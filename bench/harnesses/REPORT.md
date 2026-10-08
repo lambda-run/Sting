@@ -664,3 +664,90 @@ python3 run.py compare c-v1@sting-c=results/2026-10-08.jsonl c-v3@sting-c=result
 - **c-v1**: T1 r1 (FAILED (failures=2); done (verdict passed); verdict PASS); T1 r2 (FAILED (failures=1); done (verdict passed); verdict PASS); T1 r3 (FAILED (failures=2); done (verdict passed); verdict PASS); T5 r1 (FAILED (failures=1, errors=1); done (verdict passed); verdict PASS); T5 r2 (FAILED (errors=1); done (verdict passed); verdict PASS)
 - **c-v3**: T5 r1 (FAILED (failures=1); done (verdict passed); verdict PASS); T5 r3 (FAILED (errors=2); done (verdict passed); verdict PASS)
 - **go-v3**: T3 r1 (FAILED (errors=9); failed (model call: llm: overloaded: overloaded_error: Overl)
+
+## P7: C vs Go judge on T5
+
+**Question.** In the Sting C v3 run (c@5b1cf63), the judge passed 2 of 3 T5 runs that then failed hidden parser tests; Go v3 (go@e001310) had 0 such runs. Is that an implementation difference or model variance?
+
+### 1. Deterministic differential
+
+**Setup.** A throwaway fake Anthropic SSE server (`.bench/p7/fake_anthropic.py`, untracked) replaces the model and records every request body.
+- **Agent turns** follow a fixed tool-call script. It writes the buggy `cfg.py` that C v3 T5 r1 applied (taken from that run's saved `final.diff`), in which a tab before `;` is not treated as a comment.
+- **The verifier** (`spec_checks`) gets 7 fixed checks: one regressed, two still-failing (including the tab-comment case the buggy code fails), one invalid, two fixed and one stable. They include non-ASCII text, quotes, tabs and stderr output.
+- **The rubric judge** (`verdict`) answers pass.
+- Both binaries run `sting ask` on a fresh copy of the T5 repo at the same path with the same prompt. `.bench/p7/differential.py` then diffs every recorded request. The only normalization is unittest's elapsed time.
+
+**Scenarios.**
+1. write, then bash, then done.
+2. As 1, plus `read` with offset/limit, a bash run with more than 2 KiB of multi-byte output and stderr that exits 1, and a rubric FAIL on the first `done`. The agent then makes an `edit`, re-runs the tests and passes on the second `done`.
+3. Edge inputs: the task padded with a space and tabs, `bash` running `exit 7`, `read` of a missing file, and an `edit` whose `old` text does not match.
+
+| builds | scenario 1 | scenario 2 | scenario 3 |
+|---|---|---|---|
+| go@e001310 vs c@5b1cf63 (the v3 builds behind the result in question) | 5 of 5 requests identical | 11 of 11 identical | not run |
+| go@7cddbdf vs c@be5712b (heads used below) | 5 of 5 identical | 11 of 11 identical | 3 divergences (below) |
+
+In scenarios 1 and 2, both judges receive byte-identical inputs: the agent requests, the verifier request (pre-change text, surface, prompt layout), and the rubric request (rendered checks with pre/post runs and classes, claim, commands after the last edit, changes, diff, post-change content, transcript, truncation). This holds for both build pairs. No judge-input difference explains the C false passes.
+
+**Scenario 3 divergences.** These change what the verifier and judge see. None of them occurs in the two C v3 T5 false-pass transcripts.
+
+| # | input | Go | C | fix |
+|---|---|---|---|---|
+| D1 | task `" \t<task>\t"` | `strings.TrimSpace` on both ends (go `cmd/sting/cmd_ask.go:52`) | trims only trailing `' '`/`'\n'`, so `" \tRepository at …"` and `"… Stop when done.\t"` reach the agent, the verifier and the judge (c `src/agent.c:3664`) | C: trim both ends using Go's `unicode.IsSpace` set. CSpecCheck agreed but was out of request budget; handed to Main for a fresh C agent. **Pending.** |
+| D2 | bash `echo before; exit 7` | `before\n\n[shell error: shell: exited]` (go `agent/tools.go:185`). The shell was also left dead. | `before\n\n[shell exited with status 7; restarted]` (c `src/agent.c:2286`) | Go adopts the C text and now restarts the shell. GoAgents made the change, covered by `TestShellExitRestartsAndErrorTexts`; uncommitted in worktrees/go at the time of writing. |
+| D3 | `read` of a missing file | `openat missing.py: no such file or directory` (os.Root op name) | `open missing.py: No such file or directory` (c `src/agent.c:1896-1898`, `strerror`) | Canonical form `open missing.py: no such file or directory`. Go maps `openat` to `open` (done by GoAgents, uncommitted). C lowercases the `strerror` text (**pending**, same hand-off as D1). |
+
+### 2. Rates with the real model
+
+**Setup.**
+- T5 only, 6 runs each, with the same protocol as the benchmark.
+- Builds: Go head go@7cddbdf (sha256 1e94c689b59c) and C head c@be5712b (sha256 6fca1272b8b9). Both are newer than the v3 builds; the change in between that the judge can see is that ignored sandbox changes (`__pycache__`, git-ignored files) are no longer listed.
+- The proxy is the Go head build.
+- Seed 960238580; runs started 11:03–11:16 UTC; 3 at a time; `loadavg_1m` 27–40.
+- Results: `results/2026-10-08-p7.jsonl`.
+
+**Result.** All 12 runs passed the hidden tests, so there were **0 false passes** for either implementation (Go 0/6, C 0/6).
+
+Counting the v3 runs too, T5 false passes stand at C 2/9 and Go 0/9. A two-sided Fisher exact test gives p ≈ 0.47, so this is consistent with model variance and not with an implementation difference.
+
+The request logs of the two v3 false-pass runs hold only token counts, not bodies. Whether the verifier wrote a tab-comment check in those runs therefore cannot be recovered.
+
+**Conclusion.** No implementation difference in what the C and Go judges receive explains the C v3 false passes. The deterministic differential finds identical inputs for every normal flow, and the real-model rerun shows 0/6 false passes for both. The three edge-case divergences above (D1–D3) are real and are being fixed, but they do not occur in T5 runs.
+
+The following tables are generated by `python3 run.py compare go-head@sting-go=results/2026-10-08-p7.jsonl c-head@sting-c=results/2026-10-08-p7.jsonl`:
+
+#### sting-c, sting-go: overall
+
+| version | cells | passed | success | judge PASS | judge PASS but hidden tests fail | ended at judge FAIL cap | ended on model error | timeouts | median requests / run | median wall s | wall s / passed task | peak tree PSS MiB (median / max) |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| go-head | 6 | 6 | 100% | 6 | 0 | 0 | 0 | 0 | 28 | 216.1 | 251.3 | 42.2 / 49.6 |
+| c-head | 6 | 6 | 100% | 6 | 0 | 0 | 0 | 0 | 19 | 155.1 | 157.4 | 25.4 / 31.3 |
+
+#### Proxy tokens per passed task (all cells' tokens / passed cells)
+
+| version | uncached input | cache read | cache write | output | total | cache-read share of input |
+|---|---|---|---|---|---|---|
+| go-head | 44,738 | 469,884 | 29,118 | 25,435 | 569,174 | 86% |
+| c-head | 30,097 | 170,744 | 16,798 | 15,565 | 233,205 | 78% |
+
+#### Agent vs judge/verifier share of proxy tokens
+
+| version | cells with agent self-report | judge+verifier share of input incl. cache | judge+verifier share of output | judge+verifier share of all tokens |
+|---|---|---|---|---|
+| go-head | 6 | 6.5% | 29.4% | 7.5% |
+| c-head | 6 | 10.0% | 42.1% | 12.2% |
+
+#### Per task: passed, median wall s, median proxy tokens (input incl. cache + output)
+
+| task | go-head passed | go-head wall s | go-head tokens | c-head passed | c-head wall s | c-head tokens |
+|---|---|---|---|---|---|---|
+| T1 | 0/0 | – | – | 0/0 | – | – |
+| T2 | 0/0 | – | – | 0/0 | – | – |
+| T3 | 0/0 | – | – | 0/0 | – | – |
+| T4 | 0/0 | – | – | 0/0 | – | – |
+| T5 | 6/6 | 216.1 (160.4–477.1) | 402,734 (214,232–1,581,581) | 6/6 | 155.1 (98.4–221.6) | 190,376 (98,362–456,341) |
+
+#### Hidden-test failures
+
+- **go-head**: none
+- **c-head**: none
