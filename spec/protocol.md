@@ -56,7 +56,7 @@ Actions: `builtin:<name>` (`help diff apply judge agents stop spawn last-output`
 
 Event hooks run in addition to slots: `shell.fail` (non-zero `shell.done`), `shell.done`, `llm.done`, `agent.done`, `agent.failed`.
 
-Config: `~/.config/sting/hooks` (one per line, `#` comments): `<trigger> = <action>`, where trigger is `F1`…`F10`, `alt-1`…`alt-0`, or an event hook name. Lines push onto their slot in file order. Defaults when no file exists: F1 help, F2 diff, F3 apply, F4 judge, F5 agents, F6 `llm:{last}` (explain the last command), F10 stop.
+Config: the `[hooks]` table of the configuration (`spec/config.md`): `f1`…`f10` set the slot stacks and `hooks.on.<event>` the event hooks, each a single action or an array listed bottom to top. The defaults are in `spec/default-config.toml`: F1 help, F2 diff, F3 apply, F4 judge, F5 agents, F6 `llm:` explain the last command (`{last}`), F10 stop. An invalid action is reported like any other configuration error and its slot keeps the value of the layer below.
 
 ## 6. Models
 

@@ -64,6 +64,10 @@ First matching rule wins.
 
 The UI publishes meta-command lines (`/help`, `/diff`, …), which are never classified, as `Routed{text, route: none, reason: meta}` so other session members see them (spec/protocol.md section 3). `classify` itself never returns `meta`.
 
+## Language stages
+
+Routing is a sequence of language stages followed by the agent: the first stage that claims a line decides its route, and a line no stage claims goes to the agent (`llm`). Bash is the first and today the only stage: rules 1–9 above claim a line with `shell`, `more` or `none` and pass it on with every `llm` result. Another language joins as a further stage only through its own full-fidelity parser (decision 1 in spec/README.md), never a generic tree: it claims a line when the line parses completely in that language and passes that language's own resolution rules, it names the runtime that executes the line, and it has its own conformance vectors in `spec/vectors/`. Stages run in a fixed order after Bash, so adding one never changes how a line Bash claims is routed. The route indicator runs the same stages on every keystroke, so each stage must stay within the classify budget (spec/protocol.md section 11).
+
 ## Stopwords
 
 `a an the this that these those it its me my you your we our us they them their he she him her i is are was were be been being am does did can could should would will shall might must please why how what when where who whom whose which to of for from with about into onto and but or not no also just because`
