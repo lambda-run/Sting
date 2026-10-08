@@ -152,21 +152,6 @@ static bool live(const char *path)
 	return ok;
 }
 
-/* Display width of UTF-8 text. */
-static int text_width(const char *t, size_t n)
-{
-	int w = 0;
-	for (size_t i = 0; i < n;) {
-		uint32_t r;
-		size_t m = st_utf8_decode((const unsigned char *)t + i, n - i, &r);
-		if (!m)
-			break;
-		w += st_rune_width(r);
-		i += m;
-	}
-	return w;
-}
-
 /* Go oneLine + cut: newlines/tabs become spaces, other controls dropped,
  * shortened to n columns with a trailing "…". */
 static void one_line_cut(st_buf *out, const char *t, size_t tn, int n)
@@ -181,18 +166,19 @@ static void one_line_cut(st_buf *out, const char *t, size_t tn, int n)
 	}
 	if (!b.p)
 		st_buf_put(&b, "", 0);
-	if (text_width(b.p, b.n) <= n) {
+	if (st_string_width(b.p, b.n) <= n) {
 		st_buf_put(out, b.p, b.n);
 		st_buf_free(&b);
 		return;
 	}
 	int w = 0;
+	uint32_t prev = 0;
 	for (size_t i = 0; i < b.n;) {
 		uint32_t r;
 		size_t m = st_utf8_decode((const unsigned char *)b.p + i, b.n - i, &r);
 		if (!m)
 			break;
-		int rw = st_rune_width(r);
+		int rw = st_width(prev, r);
 		if (w + rw > n - 1) {
 			st_buf_put(out, b.p, i);
 			st_buf_puts(out, "\xe2\x80\xa6");
@@ -200,6 +186,7 @@ static void one_line_cut(st_buf *out, const char *t, size_t tn, int n)
 			return;
 		}
 		w += rw;
+		prev = r;
 		i += m;
 	}
 	st_buf_put(out, b.p, b.n);
@@ -217,9 +204,16 @@ typedef struct screen {
 	void (*prompt)(void *ud);
 	void *pud;
 	bool ed_shown, ed_below, want_ed, status_on, sync_open, frame_queued;
-	int col;
+	int col;     /* cells used on the current output row (st_width), COL_UNKNOWN after raw bytes */
+	st_buf row;  /* bytes of the current output row from its start, for reprinting */
+	bool row_ok; /* row is complete (false after raw bytes or a resize) */
+	uint32_t prev; /* last rune on the row (for st_width's VS16 rule) */
 	char *status;
 } screen;
+
+/* Bounds the bytes kept for reprinting the current row; a row with more
+ * (combining-mark floods) is simply not reprinted. */
+#define MAX_ROW (4 << 10)
 
 static void scr_frame(st_loop *l, void *ud);
 
@@ -278,6 +272,22 @@ static void scr_set_status(screen *s, const char *text)
 	scr_draw_status(s);
 }
 
+/* Records that the cursor is at the start of a fresh row on which style is
+ * active. */
+static void scr_new_row(screen *s, const char *style)
+{
+	s->col = 0;
+	s->prev = 0;
+	s->row_ok = true;
+	st_buf_reset(&s->row);
+	st_buf_puts(&s->row, style);
+}
+
+/* Removes the line editor. If it sat below a partial stream row, the
+ * cursor goes back up and that row is reprinted from its start, so the
+ * terminal itself puts the cursor after the last character: no column
+ * arithmetic that could disagree with how it drew wide or combining
+ * characters. */
 static void scr_hide_editor(screen *s)
 {
 	if (!s->ed_shown)
@@ -289,12 +299,14 @@ static void scr_hide_editor(screen *s)
 	if (!s->ed_below)
 		return;
 	s->ed_below = false;
-	if (s->col > 0 && s->col < s->cols) {
-		st_buf_printf(&s->tmp, "\033[A\033[%dG", s->col + 1);
-		scr_tmp(s);
+	if (s->row_ok && s->col > 0) {
+		scr_put(s, "\033[A\r\033[K");
+		st_out_write(s->out, s->row.p, s->row.n);
 		return;
 	}
-	s->col = 0;
+	/* The row's content is unknown (raw PTY bytes): continue on the
+	 * editor's row instead. */
+	scr_new_row(s, "");
 }
 
 static void scr_show_editor(screen *s)
@@ -403,16 +415,15 @@ static void scr_submitted(screen *s)
 		s->ed_shown = false;
 		s->ed_below = false;
 	}
-	s->col = 0;
+	scr_new_row(s, "");
 }
 
 static void scr_line_start(screen *s)
 {
 	scr_hide_editor(s);
-	if (s->col != 0) {
+	if (s->col != 0)
 		scr_put(s, SGR_RESET "\r\n");
-		s->col = 0;
-	}
+	scr_new_row(s, "");
 }
 
 static void scr_end(screen *s)
@@ -449,6 +460,8 @@ static void scr_resize(screen *s, int rows, int cols)
 	scr_hide_editor(s);
 	s->rows = rows;
 	s->cols = cols;
+	/* A resizing terminal may reflow the current row: never reprint it. */
+	s->row_ok = s->col == 0;
 	if (s->status_on) {
 		st_term_region_reset(&s->tmp, (uint16_t)rows);
 		scr_tmp(s);
@@ -464,22 +477,51 @@ static void scr_raw(screen *s, const char *b, size_t n)
 	scr_hide_editor(s);
 	st_out_write(s->out, b, n);
 	scr_touch(s);
-	s->col = b[n - 1] == '\n' ? 0 : COL_UNKNOWN;
+	if (b[n - 1] == '\n') {
+		scr_new_row(s, "");
+		return;
+	}
+	s->col = COL_UNKNOWN;
+	s->row_ok = false;
+}
+
+static void scr_emit(screen *s, uint32_t r, const char *style)
+{
+	int w = st_width(s->prev, r);
+	if (s->col > 0 && s->col + st_reserve(s->prev, r) > s->cols - 1) {
+		st_buf_put(&s->tmp, "\r\n", 2);
+		scr_new_row(s, style);
+	}
+	char u[4];
+	size_t m = st_utf8_encode(r, u);
+	st_buf_put(&s->tmp, u, m);
+	if (s->row_ok && s->row.n < MAX_ROW)
+		st_buf_put(&s->row, u, m);
+	else
+		s->row_ok = false;
+	s->col += w;
+	s->prev = r;
 }
 
 /* Model text: newlines become CRLF (the terminal is raw), tabs expand,
- * other control characters are dropped. */
+ * other control characters are dropped. Rows are broken explicitly one
+ * column before the edge: the terminal never wraps on its own and never
+ * holds a pending wrap, so the row structure is exactly what we wrote even
+ * if it draws some character narrower or wider than st_width says (widths
+ * err on the wide side). */
 static void scr_text(screen *s, const char *t, size_t n, const char *style)
 {
 	if (!n)
 		return;
+	if (!style)
+		style = "";
 	scr_hide_editor(s);
-	if (s->col == COL_UNKNOWN) {
+	if (s->col != 0 && !s->row_ok) {
 		scr_put(s, "\r\n");
-		s->col = 0;
+		scr_new_row(s, "");
 	}
-	if (style && *style)
-		st_buf_puts(&s->tmp, style);
+	st_buf_puts(&s->tmp, style);
+	st_buf_puts(&s->row, style);
 	for (size_t i = 0; i < n;) {
 		uint32_t r;
 		size_t m = st_utf8_decode((const unsigned char *)t + i, n - i, &r);
@@ -489,41 +531,36 @@ static void scr_text(screen *s, const char *t, size_t n, const char *style)
 		}
 		if (r == '\n') {
 			st_buf_put(&s->tmp, "\r\n", 2);
-			s->col = 0;
+			scr_new_row(s, style);
 		} else if (r == '\t') {
-			int k = 8 - s->col % 8;
-			for (int j = 0; j < k; j++)
-				st_buf_putc(&s->tmp, ' ');
-			s->col += k;
+			for (int k = 8 - s->col % 8; k > 0; k--)
+				scr_emit(s, ' ', style);
 		} else if (r < 0x20 || r == 0x7f || (r >= 0x80 && r < 0xa0)) {
 			/* dropped */
 		} else {
-			int w = st_rune_width(r);
-			if (s->col + w > s->cols)
-				s->col = 0;
-			char u[4];
-			st_buf_put(&s->tmp, u, st_utf8_encode(r, u));
-			s->col += w;
+			scr_emit(s, r, style);
 		}
 		i += m;
 	}
-	if (style && *style)
+	if (*style) {
 		st_buf_puts(&s->tmp, SGR_RESET);
+		st_buf_puts(&s->row, SGR_RESET);
+	}
 	scr_tmp(s);
 }
 
-/* One full line cut to the width. */
+/* One full line cut to the width (last column unused). */
 static void scr_line(screen *s, const char *t, size_t n, const char *style)
 {
 	scr_line_start(s);
 	if (style && *style)
 		st_buf_puts(&s->tmp, style);
-	one_line_cut(&s->tmp, t, n, s->cols);
+	one_line_cut(&s->tmp, t, n, s->cols - 1);
 	if (style && *style)
 		st_buf_puts(&s->tmp, SGR_RESET);
 	st_buf_puts(&s->tmp, "\r\n");
 	scr_tmp(s);
-	s->col = 0;
+	scr_new_row(s, "");
 }
 
 static void scr_linef(screen *s, const char *style, const char *fmt, ...) ST_PRINTF(3, 4);
@@ -1872,7 +1909,7 @@ static void app_key(void *ud, const st_key *k)
 		scr_hide_editor(s);
 		st_editor_detach(a->ed);
 		scr_put(s, "\033[H\033[2J");
-		s->col = 0;
+		scr_new_row(s, "");
 		scr_begin(s);
 		scr_redraw(s);
 		break;
@@ -2256,7 +2293,7 @@ static int app_setup(app *a, const run_opts *o)
 		free(hist);
 		a->out = st_out_new(a->loop, 1);
 		a->scr = (screen){.loop = a->loop, .out = a->out, .rows = rows, .cols = cols, .ed = a->ed,
-				  .prompt = app_prompt, .pud = a};
+				  .prompt = app_prompt, .pud = a, .row_ok = true};
 		a->view = (view){.scr = &a->scr, .self = a->principal, .fg_agent = DEFAULT_AGENT};
 		if (st_term_raw(0) < 0)
 			return -1;
@@ -2322,6 +2359,7 @@ static void app_teardown(app *a)
 	trk_free(&a->track);
 	free(a->scr.status);
 	st_buf_free(&a->scr.tmp);
+	st_buf_free(&a->scr.row);
 	while (a->queue) {
 		struct job *j = a->queue;
 		a->queue = j->next;
@@ -2576,7 +2614,7 @@ static void at_key(void *ud, const st_key *k)
 		scr_hide_editor(s);
 		st_editor_detach(t->ed);
 		scr_put(s, "\033[H\033[2J");
-		s->col = 0;
+		scr_new_row(s, "");
 		scr_begin(s);
 		scr_redraw(s);
 		break;
@@ -2809,7 +2847,7 @@ int cmd_attach(int argc, char **argv)
 	t.ed = st_editor_new(NULL, at_route, &t);
 	t.out = st_out_new(t.loop, 1);
 	t.scr = (screen){.loop = t.loop, .out = t.out, .rows = rows, .cols = cols, .ed = t.ed, .prompt = at_prompt,
-			 .pud = &t};
+			 .pud = &t, .row_ok = true};
 	t.view = (view){.scr = &t.scr, .self = pr, .fg_agent = DEFAULT_AGENT};
 	t.scr.status = trk_status(&t.track);
 	scr_begin(&t.scr);
@@ -2847,6 +2885,7 @@ int cmd_attach(int argc, char **argv)
 	trk_free(&t.track);
 	free(t.scr.status);
 	st_buf_free(&t.scr.tmp);
+	st_buf_free(&t.scr.row);
 	free(t.pending);
 	trim_loop = NULL;
 	trim_timer = 0;

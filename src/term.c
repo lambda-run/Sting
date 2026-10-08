@@ -12,6 +12,8 @@
 #include <sys/ioctl.h>
 #include <unistd.h>
 
+#include "width_table.h"
+
 /* ---- raw mode ---- */
 
 static struct termios saved;
@@ -171,20 +173,67 @@ size_t st_utf8_encode(uint32_t r, char out[4])
 	return 4;
 }
 
+static bool in_table(const st_width_range *t, size_t n, uint32_t r)
+{
+	size_t lo = 0, hi = n; /* first range with hi >= r */
+	while (lo < hi) {
+		size_t mid = lo + (hi - lo) / 2;
+		if (t[mid].hi < r)
+			lo = mid + 1;
+		else
+			hi = mid;
+	}
+	return lo < n && t[lo].lo <= r;
+}
+
 int st_rune_width(uint32_t r)
 {
-	if (r == 0)
+	if (r < 0x20 || r == 0x7f)
+		return 2;
+	if (r < 0x300)
+		return 1;
+	if ((r >= 0x1160 && r <= 0x11ff) || (r >= 0xd7b0 && r <= 0xd7ff))
 		return 0;
-	if ((r >= 0x300 && r <= 0x36f) || (r >= 0x200b && r <= 0x200f) || (r >= 0xfe00 && r <= 0xfe0f) ||
-	    (r >= 0x1ab0 && r <= 0x1aff) || (r >= 0x1dc0 && r <= 0x1dff) || (r >= 0x20d0 && r <= 0x20ff))
+	if (in_table(st_zero_table, st_zero_table_len, r))
 		return 0;
-	if ((r >= 0x1100 && r <= 0x115f) || (r >= 0x2e80 && r <= 0x303e) || (r >= 0x3041 && r <= 0x33ff) ||
-	    (r >= 0x3400 && r <= 0x4dbf) || (r >= 0x4e00 && r <= 0x9fff) || (r >= 0xa000 && r <= 0xa4cf) ||
-	    (r >= 0xac00 && r <= 0xd7a3) || (r >= 0xf900 && r <= 0xfaff) || (r >= 0xfe30 && r <= 0xfe4f) ||
-	    (r >= 0xff00 && r <= 0xff60) || (r >= 0xffe0 && r <= 0xffe6) || (r >= 0x1f300 && r <= 0x1f64f) ||
-	    (r >= 0x1f900 && r <= 0x1f9ff) || (r >= 0x20000 && r <= 0x3fffd))
+	if (in_table(st_wide_table, st_wide_table_len, r))
 		return 2;
 	return 1;
+}
+
+int st_width(uint32_t prev, uint32_t r)
+{
+	if (r == 0xfe0f && in_table(st_text_emoji_table, st_text_emoji_table_len, prev))
+		return 1;
+	return st_rune_width(r);
+}
+
+int st_reserve(uint32_t prev, uint32_t r)
+{
+	if (st_rune_width(r) == 0)
+		return 0;
+	if (in_table(st_text_emoji_table, st_text_emoji_table_len, r))
+		return 2;
+	return st_width(prev, r);
+}
+
+int st_string_width(const char *s, size_t n)
+{
+	const unsigned char *p = (const unsigned char *)s;
+	int w = 0;
+	uint32_t prev = 0;
+	for (size_t i = 0; i < n;) {
+		uint32_t r;
+		size_t m = st_utf8_decode(p + i, n - i, &r);
+		if (!m) {
+			m = n - i;
+			r = 0xfffd;
+		}
+		w += st_width(prev, r);
+		prev = r;
+		i += m;
+	}
+	return w;
 }
 
 /* ---- key decoder ---- */
@@ -646,7 +695,11 @@ void st_term_status(st_buf *b, uint16_t rows, uint16_t cols, const char *text)
 	st_buf_printf(b, ST_SYNC_BEGIN "\0337\033[%u;1H\033[2K", (unsigned)rows);
 	const unsigned char *p = (const unsigned char *)text;
 	size_t n = strlen(text);
+	/* The last column stays unwritten: no pending wrap on the bottom row,
+	 * and a terminal that draws something wider than counted still never
+	 * wraps (which would scroll the whole screen). */
 	int w = 0;
+	uint32_t prev = 0;
 	for (size_t i = 0; i < n;) {
 		uint32_t r;
 		size_t m = st_utf8_decode(p + i, n - i, &r);
@@ -662,12 +715,16 @@ void st_term_status(st_buf *b, uint16_t rows, uint16_t cols, const char *text)
 			i = j;
 			continue;
 		}
-		int rw = r < 0x20 ? 0 : st_rune_width(r);
-		if (w + rw > cols)
+		if (r < 0x20) {
+			i += m;
+			continue;
+		}
+		int rw = st_width(prev, r);
+		if (w + rw > cols - 1)
 			break;
 		w += rw;
-		if (r >= 0x20)
-			st_buf_put(b, p + i, m);
+		prev = r;
+		st_buf_put(b, p + i, m);
 		i += m;
 	}
 	st_buf_puts(b, "\033[0m\0338" ST_SYNC_END);

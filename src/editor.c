@@ -51,6 +51,7 @@ struct st_editor {
 	bool attached; /* an area is on screen */
 	int area_rows, cursor_row;
 	uint16_t cols;  /* width of the last render */
+	size_t *row_starts, nrow_starts, row_starts_cap; /* render scratch: offsets of row starts in b */
 	bool final;     /* buffer holds the just-submitted text until commit/render/key */
 };
 
@@ -240,6 +241,7 @@ void st_editor_free(st_editor *e)
 	free(e->prompt);
 	free(e->style);
 	free(e->hist_path);
+	free(e->row_starts);
 	free(e);
 }
 
@@ -779,18 +781,62 @@ int st_editor_slot(const st_editor *e)
 
 /* ---- rendering ---- */
 
+/* Rows are broken explicitly and the last column is never written, so the
+ * terminal never wraps on its own and the row count is exact even where
+ * its character widths differ from ours. The cursor is placed by
+ * reprinting its row up to the cursor, so the terminal computes the
+ * column itself (Go term.Editor.Render). */
 struct layout {
+	st_editor *e;
 	st_buf *out;
-	uint16_t cols;
-	int row, col;
-	int cur_row, cur_col;
+	int cols, row, col;
+	uint32_t prev;
+	const char *style; /* re-emitted after an implicit row break */
+	int crow;          /* cursor row, -1 until placed */
+	size_t cur_off;    /* offset in out where the cursor's row prefix ends */
+	bool at_cursor;
 };
+
+static void lay_row_start(struct layout *L)
+{
+	st_editor *e = L->e;
+	if (e->nrow_starts == e->row_starts_cap) {
+		e->row_starts_cap = e->row_starts_cap ? e->row_starts_cap * 2 : 8;
+		e->row_starts = st_xrealloc(e->row_starts, e->row_starts_cap * sizeof *e->row_starts);
+	}
+	e->row_starts[e->nrow_starts++] = L->out->n;
+}
 
 static void lay_newrow(struct layout *L)
 {
-	st_buf_puts(L->out, "\r\n\033[2K");
+	st_buf_puts(L->out, "\033[K\r\n");
 	L->row++;
 	L->col = 0;
+	L->prev = 0;
+	lay_row_start(L);
+}
+
+static void lay_put(struct layout *L, uint32_t r)
+{
+	int w = st_width(L->prev, r);
+	if (L->col > 0 && L->col + st_reserve(L->prev, r) > L->cols - 1) {
+		lay_newrow(L);
+		st_buf_puts(L->out, L->style);
+	}
+	if (L->at_cursor) {
+		L->crow = L->row;
+		L->cur_off = L->out->n;
+		L->at_cursor = false;
+	}
+	if (r < 0x20 || r == 0x7f) {
+		st_buf_putc(L->out, '^');
+		st_buf_putc(L->out, (char)(r ^ 0x40));
+	} else {
+		char u[4];
+		st_buf_put(L->out, u, st_utf8_encode(r, u));
+	}
+	L->col += w;
+	L->prev = r;
 }
 
 /* Lay out s (UTF-8). Control characters show as ^X. cursor: byte offset
@@ -798,19 +844,21 @@ static void lay_newrow(struct layout *L)
 static void lay_text(struct layout *L, const char *s, size_t n, size_t cursor, bool hard_newlines)
 {
 	const unsigned char *p = (const unsigned char *)s;
-	for (size_t i = 0; i <= n;) {
-		if (i == cursor) {
-			if (L->col >= L->cols)
-				lay_newrow(L);
-			L->cur_row = L->row;
-			L->cur_col = L->col;
-		}
-		if (i == n)
-			break;
+	for (size_t i = 0; i < n;) {
+		L->at_cursor = i == cursor;
 		if (p[i] == '\n' && hard_newlines) {
+			if (L->at_cursor) {
+				L->crow = L->row;
+				L->cur_off = L->out->n;
+				L->at_cursor = false;
+			}
 			lay_newrow(L);
-			st_buf_puts(L->out, CONT_PROMPT);
-			L->col = (int)strlen(CONT_PROMPT);
+			L->style = "\033[2m";
+			st_buf_puts(L->out, L->style);
+			for (const char *c = CONT_PROMPT; *c; c++)
+				lay_put(L, (unsigned char)*c);
+			st_buf_puts(L->out, "\033[0m");
+			L->style = "";
 			i++;
 			continue;
 		}
@@ -818,24 +866,16 @@ static void lay_text(struct layout *L, const char *s, size_t n, size_t cursor, b
 		size_t m = st_utf8_decode(p + i, n - i, &r);
 		if (!m)
 			m = n - i, r = 0xfffd;
-		char ctl[3] = {'^', 0, 0};
-		int w;
-		const char *show = (const char *)p + i;
-		size_t shown = m;
-		if (r < 0x20 || r == 0x7f) {
-			ctl[1] = r == 0x7f ? '?' : (char)(r + '@');
-			show = ctl;
-			shown = 2;
-			w = 2;
-		} else {
-			w = st_rune_width(r);
-		}
-		if (L->col + w > L->cols && L->col > 0)
-			lay_newrow(L);
-		st_buf_put(L->out, show, shown);
-		L->col += w;
+		lay_put(L, r);
 		i += m;
 	}
+	L->at_cursor = false;
+}
+
+static void cursor_up(st_buf *b, int n)
+{
+	if (n > 0)
+		st_buf_printf(b, "\033[%dA", n);
 }
 
 static void render_area(st_editor *e, st_buf *b, uint16_t cols);
@@ -849,13 +889,12 @@ void st_editor_render(st_editor *e, st_buf *b, uint16_t cols)
 static void render_area(st_editor *e, st_buf *b, uint16_t cols)
 {
 	e->cols = cols;
-	if (cols < 4)
-		cols = 4;
+	int c = cols < 2 ? 80 : cols;
+	cursor_up(b, e->cursor_row);
 	st_buf_putc(b, '\r');
-	if (e->attached && e->cursor_row > 0)
-		st_buf_printf(b, "\033[%dA", e->cursor_row);
-	st_buf_puts(b, "\033[2K");
-	struct layout L = {.out = b, .cols = cols, .cur_row = 0, .cur_col = 0};
+	e->nrow_starts = 0;
+	struct layout L = {.e = e, .out = b, .cols = c, .style = "", .crow = -1};
+	lay_row_start(&L);
 	if (e->searching) {
 		st_buf p = {0};
 		st_buf_printf(&p, "(%sreverse-i-search)`%s': ", e->search_failed ? "failed " : "",
@@ -867,40 +906,43 @@ static void render_area(st_editor *e, st_buf *b, uint16_t cols)
 		const char *at = e->query.n ? strstr(m, e->query.p) : NULL;
 		lay_text(&L, m, mn, at ? (size_t)(at - m) : mn, true);
 	} else {
-		st_buf_puts(b, e->style);
+		L.style = e->style;
+		st_buf_puts(b, L.style);
 		lay_text(&L, e->prompt, strlen(e->prompt), SIZE_MAX, false);
-		st_buf_puts(b, "\033[0m");
-		lay_text(&L, e->buf.p, e->buf.n, e->cur, true);
+		if (*L.style)
+			st_buf_puts(b, "\033[0m");
+		L.style = "";
+		lay_text(&L, e->buf.p ? e->buf.p : "", e->buf.n, e->cur, true);
 	}
-	int rows = L.row + 1;
-	if (e->attached && e->area_rows > rows) {
-		int extra = e->area_rows - rows;
-		for (int i = 0; i < extra; i++)
-			st_buf_puts(b, "\r\n\033[2K");
-		st_buf_printf(b, "\033[%dA", extra);
+	if (L.crow < 0) {
+		L.crow = L.row;
+		L.cur_off = b->n;
 	}
+	st_buf_puts(b, "\033[K");
+	/* Clear rows left over from a taller previous render. */
+	for (int i = L.row + 1; i < e->area_rows; i++)
+		st_buf_puts(b, "\r\n\033[K");
+	int end = L.row > e->area_rows - 1 ? L.row : e->area_rows - 1;
+	cursor_up(b, end - L.crow);
 	st_buf_putc(b, '\r');
-	if (L.row > L.cur_row)
-		st_buf_printf(b, "\033[%dA", L.row - L.cur_row);
-	if (L.cur_col > 0)
-		st_buf_printf(b, "\033[%dC", L.cur_col);
+	size_t start = e->row_starts[L.crow], len = L.cur_off - start;
+	st_buf_grow(b, len);
+	st_buf_put(b, b->p + start, len);
+	st_buf_puts(b, "\033[0m");
 	e->attached = true;
-	e->area_rows = rows;
-	e->cursor_row = L.cur_row;
+	e->area_rows = L.row + 1;
+	e->cursor_row = L.crow;
 }
 
 void st_editor_erase(st_editor *e, st_buf *b)
 {
 	if (!e->attached)
 		return;
-	st_buf_putc(b, '\r');
-	if (e->cursor_row > 0)
-		st_buf_printf(b, "\033[%dA", e->cursor_row);
-	for (int i = 0; i < e->area_rows; i++)
-		st_buf_puts(b, i ? "\r\n\033[2K" : "\033[2K");
-	if (e->area_rows > 1)
-		st_buf_printf(b, "\033[%dA", e->area_rows - 1);
-	st_buf_putc(b, '\r');
+	cursor_up(b, e->cursor_row);
+	st_buf_puts(b, "\r\033[K");
+	for (int i = 1; i < e->area_rows; i++)
+		st_buf_puts(b, "\r\n\033[K");
+	cursor_up(b, e->area_rows - 1);
 	e->attached = false;
 	e->area_rows = 0;
 	e->cursor_row = 0;

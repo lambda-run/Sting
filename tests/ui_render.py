@@ -2,24 +2,69 @@
 """Rendering regression for the inverted terminal (src/ui.c).
 
 Runs bin/sting on a PTY against an in-process fake Anthropic SSE server and
-checks the final screen through the pyte terminal emulator, sized exactly
-like the PTY. The stream covers what moves the output cursor: a partial line
-longer than the width while the user types (the line editor is drawn below
-the partial line and hidden again), a delta that ends exactly at the right
-margin (pending wrap), a newline, wide characters (emoji, CJK) and a line
-longer than the width. Also checks that $? survives across commands
+checks the screen through the pyte terminal emulator, sized exactly like the
+PTY. pyte draws with wcwidth widths (every emoji 2 cells, VS16 and ZWJ 0, a
+regional indicator 1), which differ from Sting's for VS16 emoji, flags and
+ZWJ sequences: layout must survive that (Go ui/screen_vt_test.go). The
+stream ends lines mid-row while the user types (the line editor is drawn
+below the partial row and hidden again), puts \u2705, \u2764\ufe0f, flags
+and ZWJ sequences across the right margin, has a delta of exactly the width
+(pending wrap) and a 154-character line. Every streamed logical line must be
+on screen in order, split only at row boundaries (nothing lost, overwritten
+or overprinted), with the line editor right below it and the cursor after
+the typed text. Also checks that $? survives across commands
 (spec/sting.bash) and that "$ " forces the shell.
 
-usage: python3 tests/ui_render.py bin/sting      (needs python3 + pyte)
+usage: python3 tests/ui_render.py bin/sting [-v]  (needs python3 + pyte; -v prints the screen)
 """
 import http.server, json, os, pty, select, struct, sys, tempfile, threading, time, fcntl, termios
 
-import pyte
+import unicodedata
 
-ROWS, COLS = 30, 100
+import pyte
+from wcwidth import wcwidth
+
+
+class Screen(pyte.Screen):
+    """pyte.Screen drawing like an xterm/wcwidth terminal: zero-width
+    characters that are not combining marks (ZWJ, VS16) join the previous
+    cell instead of dropping the rest of the chunk as pyte does."""
+
+    def draw(self, data):
+        for ch in data:
+            if wcwidth(ch) == 0 and not unicodedata.combining(ch):
+                y, x = self.cursor.y, self.cursor.x - 1
+                if x < 0 and y:
+                    y, x = y - 1, self.columns - 1
+                while x > 0 and self.buffer[y][x].data == '':  # stub after a wide character
+                    x -= 1
+                if x >= 0:
+                    cell = self.buffer[y][x]
+                    self.buffer[y][x] = cell._replace(data=cell.data + ch)
+                continue
+            super().draw(ch)
+
+ROWS, COLS = 40, 100
 LONG = 'L' * 70 + ' ' + 'M' * 70 + ' tail-of-long'
-PARTS = [(0.0, 'partial line ' + 'P' * 117), (1.2, 'X' * 70), (1.2, 'continued after typing\n'),
-         (0.05, 'wide \U0001F642 \u4e2d\u6587 ok\n'), (0.05, LONG), (0.05, '\nend-of-stream\n')]
+HEART, CHECK, FLAG, FAMILY = '\u2764\ufe0f', '\u2705', '\U0001F1EB\U0001F1F7', '\U0001F468\u200d\U0001F469\u200d\U0001F467'
+# (delay, text, keys typed once text is on screen)
+PARTS = [
+    (0.0, 'Hello partial', b'abc'),
+    (1.0, ' world ' + CHECK + ' done\nsecond \u4e16\u754c line ' + 'w' * 75 + ' \u26a0\ufe0f ok\n', b''),
+    (0.05, 'third: ' + FAMILY + ' family e\u0301\u0301 combining ' + FLAG + ' flag ' + HEART * 45 + ' end\n', b''),
+    (0.05, 'flags ' + FLAG * 30 + '\nzwj ' + FAMILY * 20 + '\n', b''),
+    (0.05, HEART * 4 + ' partial-two', b'y'),
+    (1.0, ' more\n', b''),
+    (0.05, ''.join(chr(ord('a') + i % 26) for i in range(COLS)), b''),  # exactly the width
+    (0.3, 'next\n', b''),
+    (0.05, CHECK * 60 + ' wait-x', b'x'),
+    (1.0, ' tail\n', b''),
+    (0.05, LONG, b''),
+    (0.05, '\nend-of-stream\n', b''),
+]
+TEXT = ''.join(t for _, t, _ in PARTS)
+TYPED = ''.join(k.decode() for _, _, k in PARTS)
+served = []
 
 
 class Fake(http.server.BaseHTTPRequestHandler):
@@ -44,7 +89,11 @@ class Fake(http.server.BaseHTTPRequestHandler):
             ev('message_start', {'type': 'message_start', 'message': {'id': 'm', 'type': 'message', 'role': 'assistant',
                'model': body.get('model'), 'content': [], 'stop_reason': None, 'usage': {'input_tokens': 1, 'output_tokens': 1}}})
             ev('content_block_start', {'type': 'content_block_start', 'index': 0, 'content_block': {'type': 'text', 'text': ''}})
-            for delay, t in PARTS:
+            served.append(1)
+            if len(served) > 1:
+                time.sleep(30)  # follow-up turns stay silent until cancelled
+                return
+            for delay, t, _ in PARTS:
                 time.sleep(delay)
                 ev('content_block_delta', {'type': 'content_block_delta', 'index': 0, 'delta': {'type': 'text_delta', 'text': t}})
             ev('content_block_stop', {'type': 'content_block_stop', 'index': 0})
@@ -100,14 +149,18 @@ def main():
     send(b'echo status=$?\r'); pump(5, 'status=1\r\n'); pump(0.3)
     send(b'$ echo forced-ok\r'); pump(5, 'forced-ok\r\n')
     pump(0.5)
-    send(b'tell me\r'); pump(10, 'partial line')
-    pump(0.3)
-    send(b'abc')
-    pump(10, 'X' * 10)
-    pump(0.3)
-    send(b'def')
+    send(b'tell me\r'); pump(10, 'Hello partial')
+    for _, t, keys in PARTS:
+        if keys:
+            pump(10, t[-7:])
+            pump(0.2)
+            send(keys)
     pump(15, 'end-of-stream')
     pump(0.5)
+    screen = Screen(COLS, ROWS)
+    pyte.ByteStream(screen).feed(bytes(out))
+    lines = [l.rstrip() for l in screen.display]
+    cursor = (screen.cursor.y, screen.cursor.x)
     send(b'\x03'); pump(0.5)      # cancel the agent's follow-up turns
     send(b'\x15'); pump(0.3)      # clear the typed line
     send(b'/quit\r'); pump(3)
@@ -115,27 +168,68 @@ def main():
         os.waitpid(pid, 0)
     except ChildProcessError:
         pass
-    screen = pyte.Screen(COLS, ROWS)
-    pyte.ByteStream(screen).feed(bytes(out))
-    lines = [l.rstrip() for l in screen.display]
-    text = '\n'.join(lines)
-    want = [
-        'status=1',
-        'forced-ok',
-        'partial line ' + 'P' * (COLS - 13),
-        'P' * 30 + 'X' * 70,
-        'continued after typing',
-        'wide \U0001F642 \u4e2d\u6587 ok',
-        'L' * 70 + ' ' + 'M' * 29,
-        'M' * 41 + ' tail-of-long',
-        'end-of-stream',
-    ]
-    missing = [w for w in want if w not in lines]
-    if missing:
-        sys.stderr.write('ui_render: FAIL, missing screen lines:\n%s\n--- screen ---\n%s\n' % ('\n'.join(missing), text))
+    err = check(screen, lines[:-1], cursor)
+    if err:
+        sys.stderr.write('ui_render: FAIL, %s\n--- screen ---\n%s\n' % (err, '\n'.join(lines)))
         return 1
+    if '-v' in sys.argv[2:]:
+        print('\n'.join(lines))
     print('ui_render: ok')
     return 0
+
+
+def nfc(s):
+    return unicodedata.normalize('NFC', s)
+
+
+def check(screen, lines, cursor):
+    """Go checkScreen: the shell results, then every streamed logical line in
+    order, each split only at row boundaries, the line editor right below
+    with the cursor after its last character, nothing else."""
+    for want in ('status=1', 'forced-ok'):
+        if want not in lines:
+            return 'missing %r' % want
+    start = [i for i, l in enumerate(lines) if l.startswith('home') and l.endswith('tell me')]
+    if not start:
+        return 'submitted line lost'
+    row = start[-1] + 1
+    parts = TEXT.split('\n')
+    for i, logical in enumerate(parts):
+        if i == len(parts) - 1 and logical == '':
+            break
+        # Rows are right-trimmed: blanks the row break swallowed are skipped,
+        # any other blank (or anything else) must match exactly.
+        want, pos = nfc(logical), 0
+        while pos < len(want) and row < len(lines) and lines[row] != '':
+            r = nfc(lines[row])
+            if not want.startswith(r, pos):
+                while pos < len(want) and want[pos] == ' ':
+                    pos += 1
+            if not want.startswith(r, pos):
+                return 'stream line %r: row %d is %r, want it to continue at %r' % (logical, row, r, want[pos:])
+            pos += len(r)
+            row += 1
+        if want[pos:].strip():
+            return 'stream line %r: lost %r (row %d)' % (logical, want[pos:], row)
+    ed = row
+    got = ''
+    while ed < len(lines) and lines[ed] != '':
+        got += lines[ed]
+        ed += 1
+    if not got.startswith('home') or not got.endswith(' ' + TYPED):
+        return 'editor %r not right below the stream (row %d): got %r' % (TYPED, row, got)
+    y, x = cursor
+    left = ''
+    for cx in range(x - 1, -1, -1):
+        if screen.buffer[y][cx].data:
+            left = screen.buffer[y][cx].data
+            break
+    if y != ed - 1 or TYPED[-1] not in left or screen.buffer[y][x].data.strip():
+        return 'cursor at row %d col %d (cell %r), want after %r on row %d' % (y, x, left, TYPED[-1], ed - 1)
+    for i in range(ed, len(lines)):
+        if lines[i]:
+            return 'stray text on row %d: %r' % (i, lines[i])
+    return None
 
 
 if __name__ == '__main__':

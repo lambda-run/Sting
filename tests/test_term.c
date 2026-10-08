@@ -350,6 +350,20 @@ static void test_editor(void)
 	free(hp);
 }
 
+static int count_str(const char *hay, const char *needle)
+{
+	int n = 0;
+	for (const char *p = hay; (p = strstr(p, needle)); p += strlen(needle))
+		n++;
+	return n;
+}
+
+static bool has_suffix(const st_buf *b, const char *s)
+{
+	size_t n = strlen(s);
+	return b->n >= n && !memcmp(b->p + b->n - n, s, n);
+}
+
 static void test_render(void)
 {
 	st_editor *e = st_editor_new(NULL, route_stub, NULL);
@@ -357,31 +371,57 @@ static void test_render(void)
 	st_buf b = {0};
 	keys(e, "ls");
 	st_editor_render(e, &b, 80);
-	/* Styled prompt, then the text; cursor after it (col 9). */
+	/* Styled prompt, then the text; the cursor is placed by reprinting its
+	 * row up to the cursor (no CSI n C). */
 	CHECK(strstr(b.p, "\033[32mproj $ \033[0mls") != NULL);
-	CHECK(strstr(b.p, "\r\033[9C") != NULL);
+	CHECK(has_suffix(&b, "\033[K\r\033[32mproj $ \033[0mls\033[0m"));
+	CHECK(strstr(b.p, "C") == NULL);
 	CHECK(strstr(b.p, "\033[J") == NULL); /* never clears the status row */
-	/* Wrap: 30 chars at 10 cols with an 7-cell prompt -> 4 rows. */
+	st_editor_free(e);
+
+	/* Go TestEditorRenderWrap. */
+	e = st_editor_new(NULL, route_stub, NULL);
+	st_editor_set_prompt(e, "", "p $ ");
 	st_buf_reset(&b);
-	keys(e, "\x15" "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+	keys(e, "xxxxxxxxxxxxxxxxxxxxxxxxx"); /* 25 */
+	/* 9 usable columns (the last is never written): 4 + 25 = 29 -> 9+9+9+2. */
 	st_editor_render(e, &b, 10);
-	int nl = 0;
-	for (size_t i = 0; i + 1 < b.n; i++)
-		nl += b.p[i] == '\r' && b.p[i + 1] == '\n';
-	CHECK(nl == 3);
-	/* Shrinking redraw clears the rows that are gone and returns. */
+	CHECK(count_str(b.p, "\r\n") == 3);
+	CHECK(strstr(b.p, "p $ xxxxx\033[K\r\nxxxxxxxxx\033[K\r\nxxxxxxxxx\033[K\r\nxx\033[K") != NULL);
+	CHECK(has_suffix(&b, "\033[K\rxx\033[0m"));
+	/* Redraw goes up from row 3, clears the three stale rows, comes back
+	 * up and reprints "p $ a" to land between a and b. */
 	st_buf_reset(&b);
-	keys(e, "\x15" "a");
+	keys(e, "\x15" "ab\033[D");
 	st_editor_render(e, &b, 10);
-	CHECK(strstr(b.p, "\033[3A") != NULL);
-	/* Continuation rows use "> ". */
+	CHECK(!strncmp(b.p, "\033[3A\r", 5));
+	CHECK(count_str(b.p, "\r\n\033[K") == 3);
+	CHECK(has_suffix(&b, "\033[3A\rp $ a\033[0m"));
+	/* 4 + 6 = 10 > 9: the third wide character wraps. */
+	st_buf_reset(&b);
+	keys(e, "\x15" "\xe4\xb8\x96\xe4\xb8\x96\xe4\xb8\x96");
+	st_editor_render(e, &b, 10);
+	CHECK(strstr(b.p, "p $ \xe4\xb8\x96\xe4\xb8\x96\033[K\r\n\xe4\xb8\x96") != NULL);
+	CHECK(count_str(b.p, "\r\n") == 1 && has_suffix(&b, "\r\xe4\xb8\x96\033[0m"));
+	/* VS16 emoji: 2 cells each, 4 + 8 > 9 -> 2 rows. */
+	st_buf_reset(&b);
+	keys(e, "\x15" "\xe2\x9a\xa0\xef\xb8\x8f\xe2\x9a\xa0\xef\xb8\x8f\xe2\x9a\xa0\xef\xb8\x8f\xe2\x9a\xa0\xef\xb8\x8f");
+	st_editor_render(e, &b, 10);
+	CHECK(count_str(b.p, "\r\n") == 1);
+	CHECK(strstr(b.p, "p $ \xe2\x9a\xa0\xef\xb8\x8f\xe2\x9a\xa0\xef\xb8\x8f\033[K\r\n") != NULL);
+	st_buf_reset(&b);
+	st_editor_commit(e, &b);
+	CHECK(!strcmp(b.p, "\r\n"));
+
+	/* Go TestEditorContinuation: continuation rows use a dim "> ". */
+	st_editor_set_prompt(e, "", "d $ ");
 	st_buf_reset(&b);
 	keys(e, "\x15" "echo 'x\r");
 	st_editor_render(e, &b, 80);
-	CHECK(strstr(b.p, "\r\n\033[2K> ") != NULL);
+	CHECK(strstr(b.p, "\r\n\033[2m> \033[0m") != NULL);
 	st_buf_reset(&b);
 	st_editor_erase(e, &b);
-	CHECK(b.n > 0);
+	CHECK(!strcmp(b.p, "\033[1A\r\033[K\r\n\033[K\033[1A"));
 	st_buf_reset(&b);
 	st_editor_erase(e, &b); /* nothing on screen */
 	CHECK(b.n == 0);
@@ -473,7 +513,14 @@ static void test_screen(void)
 	st_buf b = {0};
 	st_term_status(&b, 24, 10, "agents \033[2m1\033[0m 0123456789");
 	CHECK(strstr(b.p, "\033[24;1H\033[2K") != NULL);
-	CHECK(strstr(b.p, "agents \033[2m1\033[0m 0\033[0m") != NULL); /* truncated at 10 cells */
+	/* Truncated at 9 cells: the last column stays unwritten. */
+	CHECK(strstr(b.p, "agents \033[2m1\033[0m \033[0m") != NULL);
+	st_buf_reset(&b);
+	st_term_status(&b, 24, 10, "ok \xe2\x9c\x85\xe2\x9c\x85 x"); /* "ok ✅" fills 5, the second ✅ ends at 7 */
+	CHECK(strstr(b.p, "ok \xe2\x9c\x85\xe2\x9c\x85 x\033[0m") != NULL);
+	st_buf_reset(&b);
+	st_term_status(&b, 24, 8, "ok \xe2\x9c\x85\xe2\x9c\x85 x"); /* 7 usable: ✅✅ ends at 7, " x" dropped */
+	CHECK(strstr(b.p, "ok \xe2\x9c\x85\xe2\x9c\x85\033[0m") != NULL);
 	CHECK(!strncmp(b.p, ST_SYNC_BEGIN, strlen(ST_SYNC_BEGIN)));
 	CHECK(b.n > strlen(ST_SYNC_END) && !strcmp(b.p + b.n - strlen(ST_SYNC_END), ST_SYNC_END));
 	st_buf_reset(&b);
@@ -483,7 +530,50 @@ static void test_screen(void)
 	st_term_region_reset(&b, 24);
 	CHECK(strstr(b.p, "\033[24;1H\033[2K\033[r") != NULL);
 	st_buf_free(&b);
-	CHECK(st_rune_width('a') == 1 && st_rune_width(0x4e2d) == 2 && st_rune_width(0x301) == 0);
+}
+
+/* Go TestRuneWidth. */
+static void test_width(void)
+{
+	static const struct {
+		uint32_t r;
+		int w;
+	} runes[] = {
+		{'a', 1},     {0xe9, 1},    {0x301, 0},   {0x200d, 0},  {0x200b, 0},  {0xad, 1},
+		{0xfe0f, 0},  {0x4e16, 2},  {0xff21, 2},  {0xd55c, 2},  {0x1161, 0},  {0x2705, 2},
+		{0x274c, 2},  {0x26a0, 1},  {0x2764, 1},  {0x1f468, 2}, {0x1f1eb, 2}, {0x2026, 1},
+		{0x2502, 1},  {0x01, 2},    {0x231a, 2},
+	};
+	for (size_t i = 0; i < sizeof runes / sizeof runes[0]; i++) {
+		int got = st_rune_width(runes[i].r);
+		if (got != runes[i].w) {
+			fprintf(stderr, "st_rune_width(U+%04X) = %d, want %d\n", (unsigned)runes[i].r, got, runes[i].w);
+			failures++;
+		}
+	}
+	static const struct {
+		const char *s;
+		int w;
+	} strs[] = {
+		{"\xe2\x9a\xa0\xef\xb8\x8f", 2},                                         /* ⚠️ */
+		{"\xe2\x9d\xa4\xef\xb8\x8fx", 3},                                        /* ❤️x */
+		{"a\xef\xb8\x8f", 1},                                                    /* a + VS16 */
+		{"e\xcc\x81", 1},                                                        /* e + combining acute */
+		{"\xf0\x9f\x91\xa8\xe2\x80\x8d\xf0\x9f\x91\xa9\xe2\x80\x8d\xf0\x9f\x91\xa7", 6}, /* 👨‍👩‍👧 */
+		{"\xf0\x9f\x87\xab\xf0\x9f\x87\xb7", 4},                                 /* 🇫🇷 */
+		{"ok \xe2\x9c\x85", 5},                                                  /* ok ✅ */
+	};
+	for (size_t i = 0; i < sizeof strs / sizeof strs[0]; i++) {
+		int got = st_string_width(strs[i].s, strlen(strs[i].s));
+		if (got != strs[i].w) {
+			fprintf(stderr, "st_string_width(%s) = %d, want %d\n", strs[i].s, got, strs[i].w);
+			failures++;
+		}
+	}
+	/* Reserve: a text-default emoji keeps 2 cells free for a later VS16;
+	 * marks and VS16 never start a row. */
+	CHECK(st_reserve(0, 0x2764) == 2 && st_reserve(0x2764, 0xfe0f) == 0 && st_reserve(0, 0x301) == 0);
+	CHECK(st_reserve(0, 'a') == 1 && st_reserve(0, 0x2705) == 2 && st_width(0x2764, 0xfe0f) == 1);
 }
 
 /* ---- raw mode: restored on exit and on a fatal signal ---- */
@@ -540,6 +630,7 @@ int main(void)
 	test_render();
 	test_out();
 	test_screen();
+	test_width();
 	test_raw_restore();
 	st_buf_free(&klog);
 	if (failures) {
