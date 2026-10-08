@@ -11,6 +11,7 @@
  */
 #include "sting/shell.h"
 #include "sting/base.h"
+#include "sting/term.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -48,6 +49,7 @@ struct st_shell {
 	st_shell_opts o;
 	struct proc *proc;
 	int out_fd;   /* PTY master or output pipe read end */
+	char pts[128]; /* PTY slave path ("" for pipe shells) */
 	int cmd_fd;   /* fd 3 pipe, write end */
 	int state_fd; /* fd 4 pipe, read end */
 
@@ -555,10 +557,15 @@ st_shell *st_shell_start(st_loop *loop, const st_shell_opts *opts)
 			st_seterr("open %s: %s", name, strerror(errno));
 			goto fail;
 		}
-		/* The user's terminal modes when stdin is a tty, else the kernel's
-		 * cooked defaults (spec/shell.md). */
+		snprintf(sh->pts, sizeof sh->pts, "%s", name);
+		/* The user's terminal modes: those saved before Sting switched
+		 * the terminal to raw mode, else the tty's current ones, else the
+		 * kernel's cooked defaults (spec/shell.md). */
+		const struct termios *saved = st_term_saved();
 		struct termios tio;
-		if (isatty(0) && tcgetattr(0, &tio) == 0)
+		if (saved)
+			tcsetattr(child_out, TCSANOW, saved);
+		else if (isatty(0) && tcgetattr(0, &tio) == 0)
 			tcsetattr(child_out, TCSANOW, &tio);
 		if (sh->o.rows && sh->o.cols) {
 			struct winsize ws = {.ws_row = sh->o.rows, .ws_col = sh->o.cols};
@@ -713,6 +720,49 @@ int st_shell_interrupt(st_shell *sh)
 bool st_shell_busy(const st_shell *sh)
 {
 	return sh->busy;
+}
+
+int st_shell_take_typeahead(st_shell *sh, st_buf *out)
+{
+	if (!sh->pts[0])
+		return 0;
+	int fd = open(sh->pts, O_RDWR | O_NOCTTY | O_NONBLOCK | O_CLOEXEC);
+	if (fd < 0) {
+		st_seterr("open %s: %s", sh->pts, strerror(errno));
+		return -1;
+	}
+	struct termios t;
+	if (tcgetattr(fd, &t) < 0) {
+		st_seterr("tcgetattr %s: %s", sh->pts, strerror(errno));
+		close(fd);
+		return -1;
+	}
+	/* In canonical mode a partial line is not readable; switch to
+	 * non-canonical, non-blocking reads for the drain, then restore. */
+	struct termios raw = t;
+	raw.c_lflag &= ~(tcflag_t)ICANON;
+	raw.c_cc[VMIN] = 0;
+	raw.c_cc[VTIME] = 0;
+	if (tcsetattr(fd, TCSANOW, &raw) < 0) {
+		st_seterr("tcsetattr %s: %s", sh->pts, strerror(errno));
+		close(fd);
+		return -1;
+	}
+	char buf[4096];
+	size_t start = out->n;
+	while (out->n - start < (1u << 20)) {
+		ssize_t r = read(fd, buf, sizeof buf);
+		if (r <= 0)
+			break;
+		st_buf_put(out, buf, (size_t)r);
+	}
+	int rc = 0;
+	if (tcsetattr(fd, TCSANOW, &t) < 0) {
+		st_seterr("tcsetattr %s: %s", sh->pts, strerror(errno));
+		rc = -1;
+	}
+	close(fd);
+	return rc;
 }
 
 const st_shell_state *st_shell_last_state(const st_shell *sh)

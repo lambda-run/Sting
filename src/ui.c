@@ -1107,6 +1107,7 @@ typedef struct app {
 	bool raw;
 
 	struct job *queue, *queue_tail, *running;
+	bool typed_pt; /* keys went to the PTY during this command */
 	char *last_cmd;
 	st_buf last_out;
 
@@ -1677,6 +1678,8 @@ static void on_sh_output(void *ud, const char *p, size_t n)
 	app_pub(a, NULL, NULL, ST_KIND_PTY_OUTPUT, &b);
 }
 
+static void app_key(void *ud, const st_key *k);
+
 static void on_sh_done(void *ud, const st_shell_state *st)
 {
 	app *a = ud;
@@ -1694,6 +1697,14 @@ static void on_sh_done(void *ud, const st_shell_state *st)
 	app_pub(a, NULL, NULL, ST_KIND_SHELL_DONE, &b);
 	if (a->terminal)
 		scr_passthrough(&a->scr, false);
+	/* Keys typed after the command stopped reading belong to the line
+	 * editor, as with bash's own typeahead; they are decoded last. */
+	st_buf ahead = {0};
+	if (a->typed_pt) {
+		a->typed_pt = false;
+		if (a->terminal)
+			st_shell_take_typeahead(a->sh, &ahead);
+	}
 	if (j && !j->hook) {
 		fire_event(a, 1); /* shell.done */
 		if (st->status != 0)
@@ -1705,6 +1716,9 @@ static void on_sh_done(void *ud, const st_shell_state *st)
 		drain_typed(a);
 		after_submit(a);
 	}
+	if (ahead.n && !a->done)
+		st_keydec_feed(&a->dec, ahead.p, ahead.n, app_key, a);
+	st_buf_free(&ahead);
 }
 
 static void on_sh_exit(void *ud, int status)
@@ -1846,6 +1860,7 @@ static void app_key(void *ud, const st_key *k)
 		size_t n = 0;
 		if (k->type == ST_KEY_PASTE) {
 			st_shell_write(a->sh, k->text, k->n);
+			a->typed_pt = true;
 			return;
 		}
 		if (k->type == ST_KEY_CTRL)
@@ -1864,10 +1879,13 @@ static void app_key(void *ud, const st_key *k)
 			b[n++] = 0x1b;
 		else if (k->type == ST_KEY_UNKNOWN) {
 			st_shell_write(a->sh, k->text, k->n);
+			a->typed_pt = true;
 			return;
 		}
-		if (n)
+		if (n) {
 			st_shell_write(a->sh, b, n);
+			a->typed_pt = true;
+		}
 		return;
 	}
 	int slot = st_key_slot(k);
@@ -1945,6 +1963,7 @@ static void on_stdin(st_loop *l, int fd, uint32_t ev, void *ud)
 			a->dec.n = 0;
 		}
 		st_shell_write(a->sh, buf, (size_t)r);
+		a->typed_pt = true;
 		return;
 	}
 	st_keydec_feed(&a->dec, buf, (size_t)r, app_key, a);
@@ -2255,7 +2274,14 @@ static int app_setup(app *a, const run_opts *o)
 		st_loop_add_fd(a->loop, a->sigfd, ST_EV_READ, on_signal, a);
 
 	a->env = st_host_env_new();
-	/* The PTY starts with the user's modes: start bash before going raw. */
+	/* Raw mode first: keys typed while a slow rc file runs stay unechoed in
+	 * the tty until the editor reads them. The PTY gets the modes saved
+	 * before the switch (shell.c). */
+	if (a->terminal) {
+		if (st_term_raw(0) < 0)
+			return -1;
+		a->raw = true;
+	}
 	st_shell_opts so = {.pty = true, .dir = a->dir, .rows = rows, .cols = cols, .ud = a,
 			    .on_output = on_sh_output, .on_done = on_sh_done, .on_exit = on_sh_exit};
 	a->sh = st_shell_start(a->loop, &so);
@@ -2295,9 +2321,6 @@ static int app_setup(app *a, const run_opts *o)
 		a->scr = (screen){.loop = a->loop, .out = a->out, .rows = rows, .cols = cols, .ed = a->ed,
 				  .prompt = app_prompt, .pud = a, .row_ok = true};
 		a->view = (view){.scr = &a->scr, .self = a->principal, .fg_agent = DEFAULT_AGENT};
-		if (st_term_raw(0) < 0)
-			return -1;
-		a->raw = true;
 		st_loop_add_fd(a->loop, 0, ST_EV_READ, on_stdin, a);
 		if (a->startup.n)
 			scr_raw(&a->scr, a->startup.p, a->startup.n);

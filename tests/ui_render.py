@@ -13,7 +13,10 @@ and ZWJ sequences across the right margin, has a delta of exactly the width
 on screen in order, split only at row boundaries (nothing lost, overwritten
 or overprinted), with the line editor right below it and the cursor after
 the typed text. Also checks that $? survives across commands
-(spec/sting.bash) and that "$ " forces the shell.
+(spec/sting.bash) and that "$ " forces the shell, and, with a ~/.bashrc
+that takes 2 s, that lines typed before the shell is ready run in order and
+a line typed while a command runs (and never read by it) comes back to the
+editor.
 
 usage: python3 tests/ui_render.py bin/sting [-v]  (needs python3 + pyte; -v prints the screen)
 """
@@ -106,41 +109,98 @@ class Fake(http.server.BaseHTTPRequestHandler):
             pass
 
 
-def main():
-    binary = os.path.abspath(sys.argv[1])
-    srv = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Fake)
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
-    tmp = tempfile.mkdtemp(prefix='sting-render-')
-    home = os.path.join(tmp, 'home')
-    os.makedirs(home)
-    os.makedirs(os.path.join(tmp, 'run'), mode=0o700)
-    env = {'PATH': os.environ.get('PATH', '/usr/bin:/bin'), 'HOME': home, 'TERM': 'xterm-256color',
-           'XDG_RUNTIME_DIR': os.path.join(tmp, 'run'), 'XDG_STATE_HOME': os.path.join(tmp, 'state'),
-           'STING_ANTHROPIC_BASE_URL': 'http://127.0.0.1:%d' % srv.server_address[1], 'ANTHROPIC_API_KEY': 'sk-fake'}
-    pid, fd = pty.fork()
-    if pid == 0:
-        os.chdir(home)
-        os.execve(binary, [binary, '--no-sandbox'], env)
-    fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack('HHHH', ROWS, COLS, 0, 0))
-    out = bytearray()
+class Term:
+    """bin/sting on a PTY of ROWS x COLS in a fresh HOME (with an optional
+    ~/.bashrc), talking to the fake server."""
 
-    def pump(secs, until=None):
+    def __init__(self, binary, srv, bashrc=None):
+        tmp = tempfile.mkdtemp(prefix='sting-render-')
+        home = os.path.join(tmp, 'home')
+        os.makedirs(home)
+        os.makedirs(os.path.join(tmp, 'run'), mode=0o700)
+        if bashrc is not None:
+            with open(os.path.join(home, '.bashrc'), 'w') as f:
+                f.write(bashrc)
+        env = {'PATH': os.environ.get('PATH', '/usr/bin:/bin'), 'HOME': home, 'TERM': 'xterm-256color',
+               'XDG_RUNTIME_DIR': os.path.join(tmp, 'run'), 'XDG_STATE_HOME': os.path.join(tmp, 'state'),
+               'STING_ANTHROPIC_BASE_URL': 'http://127.0.0.1:%d' % srv.server_address[1], 'ANTHROPIC_API_KEY': 'sk-fake'}
+        self.pid, self.fd = pty.fork()
+        if self.pid == 0:
+            os.chdir(home)
+            os.execve(binary, [binary, '--no-sandbox'], env)
+        fcntl.ioctl(self.fd, termios.TIOCSWINSZ, struct.pack('HHHH', ROWS, COLS, 0, 0))
+        self.out = bytearray()
+
+    def pump(self, secs, until=None):
         end = time.time() + secs
         while time.time() < end:
-            if until and until.encode() in out:
+            if until and until.encode() in self.out:
                 return
-            r, _, _ = select.select([fd], [], [], 0.05)
+            r, _, _ = select.select([self.fd], [], [], 0.05)
             if r:
                 try:
-                    d = os.read(fd, 65536)
+                    d = os.read(self.fd, 65536)
                 except OSError:
                     return
                 if not d:
                     return
-                out.extend(d)
+                self.out.extend(d)
 
-    def send(b):
-        os.write(fd, b)
+    def send(self, b):
+        os.write(self.fd, b)
+
+    def quit(self):
+        self.send(b'\x03'); self.pump(0.5)  # cancel the agent's follow-up turns
+        self.send(b'\x15'); self.pump(0.3)  # clear the typed line
+        self.send(b'/quit\r'); self.pump(3)
+        try:
+            os.waitpid(self.pid, 0)
+        except ChildProcessError:
+            pass
+
+
+def start(binary, srv):
+    t = Term(binary, srv)
+    return t.pid, t.fd, t.out, t.pump, t.send
+
+
+def slow_rc(binary, srv):
+    """A ~/.bashrc that takes 2 s: lines typed before the shell is ready run
+    in order once it is (the terminal is raw from the start, so the tty
+    neither echoes nor holds them as a cooked line), and a line typed while
+    a command runs that the command never reads comes back to the editor."""
+    t = Term(binary, srv, bashrc='sleep 2\n')
+    t.pump(0.5)
+    t.send(b'false\r'); t.pump(0.5)
+    t.send(b'echo prev=$?\r')
+    t.pump(15, 'prev=1\r\n'); t.pump(0.5)
+    t.send(b'sleep 1\r'); t.pump(0.4)
+    t.send(b'echo second\r')  # typed while sleep runs; sleep never reads it
+    t.pump(8, '\nsecond\r\n'); t.pump(0.5)  # the output, not the tty's echo
+    screen = Screen(COLS, ROWS)
+    pyte.ByteStream(screen).feed(bytes(t.out))
+    lines = [l.rstrip() for l in screen.display]
+    t.quit()
+    want = ['home $ false', 'home $ echo prev=$?', 'prev=1', 'home $ sleep 1', 'home $ echo second', 'second']
+    at = 0
+    for i, l in enumerate(lines):
+        if at < len(want) and l == want[at]:
+            at += 1
+    if at < len(want):
+        return 'slow rc: missing %r (in order: %r)\n--- screen ---\n%s' % (want[at], want, '\n'.join(lines))
+    # Cooked mode during startup echoed the typed lines at once (as Go, keys
+    # decoded after a submit started a command still reach its PTY, so a raw
+    # "echo prev=$?" row from the PTY's echo is expected).
+    if 'false' in lines:
+        return 'slow rc: typeahead echoed by the terminal before the editor\n--- screen ---\n%s' % '\n'.join(lines)
+    return None
+
+
+def main():
+    binary = os.path.abspath(sys.argv[1])
+    srv = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Fake)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    pid, fd, out, pump, send = start(binary, srv)
 
     pump(15, 'home $')
     send(b'false\r'); pump(1)
@@ -174,6 +234,10 @@ def main():
         return 1
     if '-v' in sys.argv[2:]:
         print('\n'.join(lines))
+    err = slow_rc(binary, srv)
+    if err:
+        sys.stderr.write('ui_render: FAIL, %s\n' % err)
+        return 1
     print('ui_render: ok')
     return 0
 

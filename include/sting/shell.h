@@ -8,6 +8,7 @@
 #include <stdint.h>
 #include <sys/types.h>
 
+#include "sting/base.h"
 #include "sting/loop.h"
 
 typedef struct st_shell st_shell;
@@ -51,6 +52,13 @@ int st_shell_write(st_shell *sh, const void *data, size_t n); /* PTY input (pass
 int st_shell_resize(st_shell *sh, uint16_t rows, uint16_t cols);
 int st_shell_interrupt(st_shell *sh);                         /* SIGINT foreground job */
 bool st_shell_busy(const st_shell *sh);
+/* Appends to out (and removes from the PTY) input that is queued on it but
+ * was never read: keys typed during passthrough after the command stopped
+ * reading, which would otherwise surface in the next program that reads
+ * stdin. Call only between commands (bash then reads fd 3, not the tty).
+ * The bytes have been through the PTY's input processing (Enter arrives
+ * as "\n" with ICRNL). No-op for pipe shells; -1 with st_err on failure. */
+int st_shell_take_typeahead(st_shell *sh, st_buf *out);
 const st_shell_state *st_shell_last_state(const st_shell *sh);
 pid_t st_shell_pid(const st_shell *sh);
 void st_shell_free(st_shell *sh);                             /* SIGHUP, SIGKILL after 2 s */
