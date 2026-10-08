@@ -1,0 +1,709 @@
+package agent
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/lambda-run/Sting/actor"
+	"github.com/lambda-run/Sting/judge"
+	"github.com/lambda-run/Sting/llm"
+	"github.com/lambda-run/Sting/sandbox"
+	"github.com/lambda-run/Sting/types"
+)
+
+type call struct {
+	name string
+	args string
+}
+
+// script is a fake model: each Stream call runs the next step.
+type script struct {
+	mu    sync.Mutex
+	steps []func(ctx context.Context, req types.ModelRequest, emit func(types.Body)) (llm.Turn, error)
+	reqs  []types.ModelRequest
+}
+
+func (s *script) Stream(ctx context.Context, req types.ModelRequest, emit func(types.Body)) (llm.Turn, error) {
+	s.mu.Lock()
+	req.Messages = append([]types.Message(nil), req.Messages...)
+	s.reqs = append(s.reqs, req)
+	n := len(s.reqs)
+	if n > len(s.steps) {
+		s.mu.Unlock()
+		return llm.Turn{}, fmt.Errorf("script exhausted at call %d", n)
+	}
+	step := s.steps[n-1]
+	s.mu.Unlock()
+	return step(ctx, req, emit)
+}
+
+func (s *script) calls() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.reqs)
+}
+
+func (s *script) req(i int) types.ModelRequest {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.reqs[i]
+}
+
+var callSeq int
+
+// tools returns a step answering with text and the given tool calls.
+func tools(text string, calls ...call) func(context.Context, types.ModelRequest, func(types.Body)) (llm.Turn, error) {
+	return func(ctx context.Context, req types.ModelRequest, emit func(types.Body)) (llm.Turn, error) {
+		var parts []types.Part
+		if text != "" {
+			emit(types.Delta{Channel: types.ChannelText, Text: text})
+			parts = append(parts, types.Part{Type: types.PartText, Text: text})
+		}
+		for _, c := range calls {
+			callSeq++
+			parts = append(parts, types.Part{Type: types.PartToolCall, CallID: fmt.Sprintf("call_%d", callSeq), Name: c.name, Args: json.RawMessage(c.args)})
+		}
+		return llm.Turn{
+			Message: types.Message{Role: types.RoleAssistant, Parts: parts},
+			Done:    types.Done{Model: req.Model, Stop: "tool_use", Usage: types.Usage{InputTokens: 100, OutputTokens: 20}},
+		}, nil
+	}
+}
+
+// verdicts is a fake judge model answering pass or fail for every
+// criterion, in order.
+func verdicts(results ...string) *script {
+	s := &script{}
+	for _, r := range results {
+		s.steps = append(s.steps, func(ctx context.Context, req types.ModelRequest, emit func(types.Body)) (llm.Turn, error) {
+			m := map[string]map[string]string{}
+			for _, c := range judge.DefaultRubric().Criteria {
+				m[c.ID] = map[string]string{"evidence": "judged " + r, "result": r}
+			}
+			args, _ := json.Marshal(m)
+			return llm.Turn{
+				Message: types.Message{Role: types.RoleAssistant, Parts: []types.Part{{Type: types.PartToolCall, CallID: "v", Name: judge.ToolName, Args: args}}},
+				Done:    types.Done{Model: req.Model, Stop: "tool_use", Usage: types.Usage{InputTokens: 50, OutputTokens: 10}},
+			}, nil
+		})
+	}
+	return s
+}
+
+type harness struct {
+	t      *testing.T
+	sys    *actor.System
+	dir    string
+	events <-chan types.Envelope
+	op     types.ID
+}
+
+func start(t *testing.T, model *script, j *script, noSandbox bool) *harness {
+	t.Helper()
+	dir := t.TempDir()
+	sys := actor.NewSystem()
+	t.Cleanup(sys.Close)
+	events, cancel := sys.Subscribe(4096, func() { t.Error("test subscriber overflowed") })
+	t.Cleanup(cancel)
+	cfg := Config{Name: "a1", Model: "anthropic/test-model", Dir: dir, LLM: model, NoSandbox: noSandbox}
+	if j != nil {
+		cfg.Judge = &judge.Judge{LLM: j, Model: "anthropic/judge-model"}
+	}
+	_, err := sys.Spawn("a1", func() actor.Handler { return New(cfg) }, actor.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &harness{t: t, sys: sys, dir: dir, events: events}
+}
+
+func (h *harness) ask(text string) {
+	h.t.Helper()
+	h.op = types.NewID()
+	err := h.sys.Send(types.New(types.Address{Actor: "test"}, types.Address{Actor: "a1"}, h.op, types.Ask{Text: text}))
+	if err != nil {
+		h.t.Fatal(err)
+	}
+}
+
+// until collects events until stop returns true.
+func (h *harness) until(stop func(types.Envelope) bool) []types.Envelope {
+	h.t.Helper()
+	var got []types.Envelope
+	timeout := time.After(30 * time.Second)
+	for {
+		select {
+		case env := <-h.events:
+			got = append(got, env)
+			if stop(env) {
+				return got
+			}
+		case <-timeout:
+			for _, e := range got {
+				h.t.Logf("%s %+v", e.Kind, e.Body)
+			}
+			h.t.Fatal("timed out")
+		}
+	}
+}
+
+func terminal(env types.Envelope) bool {
+	st, ok := env.Body.(types.AgentState)
+	return ok && (st.State == types.AgentDone || st.State == types.AgentFailed || st.State == types.AgentCancelled)
+}
+
+// finalState is the last terminal agent.state in evs.
+func finalState(evs []types.Envelope) types.AgentState {
+	for i := len(evs) - 1; i >= 0; i-- {
+		if terminal(evs[i]) {
+			return evs[i].Body.(types.AgentState)
+		}
+	}
+	return types.AgentState{}
+}
+
+// finish collects through the task's end: the terminal state, then the
+// change list published with the task's op.
+func (h *harness) finish() []types.Envelope {
+	evs := h.until(terminal)
+	return append(evs, h.until(func(env types.Envelope) bool {
+		return env.Kind == types.KindChanges && env.Op == h.op
+	})...)
+}
+
+func of[T types.Body](evs []types.Envelope) []T {
+	var out []T
+	for _, e := range evs {
+		b, ok := e.Body.(T)
+		if ok {
+			out = append(out, b)
+		}
+	}
+	return out
+}
+
+func TestMultiToolTurnThenJudgedDone(t *testing.T) {
+	model := &script{steps: []func(context.Context, types.ModelRequest, func(types.Body)) (llm.Turn, error){
+		tools("Creating the file.",
+			call{"write", `{"path":"hello.txt","content":"hi\n"}`},
+			call{"bash", `{"cmd":"cat hello.txt"}`}),
+		tools("", call{"done", `{"summary":"hello.txt contains hi","evidence":"#2 cat hello.txt printed hi, exit 0"}`}),
+	}}
+	j := verdicts("pass")
+	h := start(t, model, j, true)
+	h.ask("create hello.txt containing hi and show it")
+	evs := h.until(terminal)
+	st := finalState(evs)
+	if st.State != types.AgentDone {
+		t.Fatalf("final state %+v", st)
+	}
+	data, err := os.ReadFile(filepath.Join(h.dir, "hello.txt"))
+	if err != nil || string(data) != "hi\n" {
+		t.Fatalf("hello.txt = %q, %v", data, err)
+	}
+	results := of[types.ToolResult](evs)
+	if len(results) != 3 || results[0].Name != "write" || results[1].Name != "bash" || results[2].Name != "done" {
+		t.Fatalf("results %+v", results)
+	}
+	if results[1].Status != types.ToolOK || !strings.Contains(results[1].Output, "hi\n") || !strings.Contains(results[1].Output, "[exit 0") {
+		t.Fatalf("bash result %+v", results[1])
+	}
+	calls := of[types.ToolCall](evs)
+	if len(calls) != 3 {
+		t.Fatalf("llm.tool events %d", len(calls))
+	}
+	if len(of[types.Delta](evs)) != 1 || len(of[types.Done](evs)) != 2 {
+		t.Fatal("missing llm.delta / llm.done events")
+	}
+	v := of[types.Verdict](evs)
+	if len(v) != 1 || !v[0].Pass || v[0].Model != "anthropic/judge-model" {
+		t.Fatalf("verdicts %+v", v)
+	}
+	// The second model call saw both tool results, in call order, in one
+	// user message after the assistant turn.
+	msgs := model.req(1).Messages
+	if len(msgs) != 3 || msgs[1].Role != types.RoleAssistant || msgs[2].Role != types.RoleUser {
+		t.Fatalf("conversation shape %+v", msgs)
+	}
+	if len(msgs[2].Parts) != 2 || msgs[2].Parts[0].Name != "write" || msgs[2].Parts[1].CallID != msgs[1].Parts[2].CallID {
+		t.Fatalf("tool results %+v", msgs[2].Parts)
+	}
+	if !strings.Contains(model.req(0).System, "done does not end the task") || len(model.req(0).Tools) != 5 {
+		t.Fatal("system prompt or tools missing")
+	}
+	// The judge saw the transcript, the change list and the added lines.
+	ev := j.req(0).Messages[0].Parts[0].Text
+	for _, want := range []string{"#2 bash", "cat hello.txt", "add hello.txt", "hello.txt:1: hi", "create hello.txt containing hi"} {
+		if !strings.Contains(ev, want) {
+			t.Errorf("judge evidence lacks %q", want)
+		}
+	}
+}
+
+func TestInvalidArgsRejectedBeforeExecution(t *testing.T) {
+	model := &script{steps: []func(context.Context, types.ModelRequest, func(types.Body)) (llm.Turn, error){
+		tools("",
+			call{"write", `{"path":"x.txt"}`},
+			call{"bash", `{"cmd":"touch y.txt","extra":1}`},
+			call{"bash", `{"cmd":"touch z.txt","timeout_s":99999}`},
+			call{"bash", `{"cmd":"touch w.txt","timeout_s":"10"}`},
+			call{"rm", `{"path":"x"}`},
+			call{"edit", `{"path":"q","old":"","new":"x"}`}),
+		tools("", call{"done", `{"summary":"","evidence":"none"}`}),
+	}}
+	h := start(t, model, nil, true)
+	h.ask("try things")
+	evs := h.until(func(env types.Envelope) bool {
+		r, ok := env.Body.(types.ToolResult)
+		return ok && r.Name == "done"
+	})
+	h.sys.Send(types.New(types.Address{Actor: "test"}, types.Address{Actor: "a1"}, "", types.Control{Action: types.ControlCancel}))
+	h.until(terminal)
+	results := of[types.ToolResult](evs)
+	if len(results) != 7 {
+		t.Fatalf("%d results", len(results))
+	}
+	want := []string{`missing required property "content"`, `unknown property "extra"`, "must be <= 1800", "must be an integer", `unknown tool "rm"`, "at least 1 characters", "at least 1 characters"}
+	for i, r := range results {
+		if r.Status != types.ToolDenied || !strings.Contains(r.Output, want[i]) {
+			t.Errorf("result %d: %+v (want denied with %q)", i, r, want[i])
+		}
+	}
+	if len(of[types.ToolCall](evs)) != 0 {
+		t.Fatal("invalid calls must not be published as llm.tool")
+	}
+	for _, f := range []string{"x.txt", "y.txt", "z.txt", "w.txt"} {
+		_, err := os.Stat(filepath.Join(h.dir, f))
+		if err == nil {
+			t.Errorf("%s exists: an invalid call executed", f)
+		}
+	}
+}
+
+func TestJudgeFailThenFixThenPass(t *testing.T) {
+	model := &script{steps: []func(context.Context, types.ModelRequest, func(types.Body)) (llm.Turn, error){
+		tools("", call{"write", `{"path":"a.go","content":"package a\n\n// TODO: real logic\nfunc F() int { return 1 }\n"}`}),
+		tools("", call{"done", `{"summary":"F returns 1","evidence":"wrote a.go"}`}),
+		tools("", call{"edit", `{"path":"a.go","old":"// TODO: real logic\n","new":"// F returns one.\n"}`}, call{"bash", `{"cmd":"grep -c TODO a.go; echo checked"}`}),
+		tools("", call{"done", `{"summary":"F returns 1, no TODO","evidence":"grep found 0 TODO"}`}),
+	}}
+	j := verdicts("pass")
+	h := start(t, model, j, true)
+	h.ask("write F")
+	evs := h.until(terminal)
+	if finalState(evs).State != types.AgentDone {
+		t.Fatalf("final %+v", finalState(evs))
+	}
+	v := of[types.Verdict](evs)
+	if len(v) != 2 || v[0].Pass || v[0].Model != "" || !v[1].Pass {
+		t.Fatalf("verdicts %+v", v)
+	}
+	if j.calls() != 1 {
+		t.Fatalf("judge model called %d times; the mechanical failure must not reach it", j.calls())
+	}
+	var first types.ToolResult
+	for _, r := range of[types.ToolResult](evs) {
+		if r.Name == "done" {
+			first = r
+			break
+		}
+	}
+	if first.Status != types.ToolError || !strings.Contains(first.Output, "a.go:3: TODO") || !strings.Contains(first.Output, "1 of 5") {
+		t.Fatalf("failed verdict result %+v", first)
+	}
+	// The model got the failure text as the done tool result.
+	parts := model.req(2).Messages[len(model.req(2).Messages)-1].Parts
+	if parts[0].Name != "done" || !strings.Contains(parts[0].Text, "no-placeholders") {
+		t.Fatalf("model did not receive the verdict: %+v", parts)
+	}
+}
+
+func TestFiveFailedVerdictsStop(t *testing.T) {
+	model := &script{}
+	for range 7 {
+		model.steps = append(model.steps, tools("", call{"done", `{"summary":"done","evidence":"trust me"}`}))
+	}
+	j := verdicts("fail", "unknown", "fail", "fail", "fail", "pass")
+	h := start(t, model, j, true)
+	h.ask("do the thing")
+	evs := h.until(terminal)
+	st := finalState(evs)
+	if st.State != types.AgentFailed || !strings.Contains(st.Detail, "5 failed verdicts") {
+		t.Fatalf("final %+v", st)
+	}
+	if model.calls() != 5 || j.calls() != 5 {
+		t.Fatalf("model %d calls, judge %d calls; want 5 each", model.calls(), j.calls())
+	}
+	if len(of[types.Verdict](evs)) != 5 {
+		t.Fatal("want 5 verdict events")
+	}
+}
+
+func TestNoToolTurnsAreNudgedThenFail(t *testing.T) {
+	model := &script{}
+	for range 5 {
+		model.steps = append(model.steps, tools("I think it is done."))
+	}
+	h := start(t, model, nil, true)
+	h.ask("x")
+	evs := h.until(terminal)
+	if finalState(evs).State != types.AgentFailed || model.calls() != maxNudges+1 {
+		t.Fatalf("final %+v after %d calls", finalState(evs), model.calls())
+	}
+	last := model.req(1).Messages
+	if !strings.Contains(last[len(last)-1].Parts[0].Text, "without calling a tool") {
+		t.Fatal("nudge not sent")
+	}
+}
+
+func TestCancelMidTool(t *testing.T) {
+	model := &script{steps: []func(context.Context, types.ModelRequest, func(types.Body)) (llm.Turn, error){
+		tools("", call{"bash", `{"cmd":"sleep 30; echo never"}`}, call{"write", `{"path":"after.txt","content":"x"}`}),
+	}}
+	h := start(t, model, nil, true)
+	h.ask("sleep")
+	h.until(func(env types.Envelope) bool {
+		st, ok := env.Body.(types.AgentState)
+		return ok && st.State == types.AgentTool
+	})
+	time.Sleep(100 * time.Millisecond)
+	began := time.Now()
+	err := h.sys.Send(types.New(types.Address{Actor: "test"}, types.Address{Actor: "a1"}, "", types.Control{Action: types.ControlCancel, Target: string(h.op)}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	evs := h.until(terminal)
+	if time.Since(began) > 10*time.Second {
+		t.Fatalf("cancel took %s", time.Since(began))
+	}
+	if finalState(evs).State != types.AgentCancelled {
+		t.Fatalf("final %+v", finalState(evs))
+	}
+	res := of[types.ToolResult](evs)
+	if len(res) != 2 || res[0].Status != types.ToolCancelled || strings.Contains(res[0].Output, "never") || res[1].Status != types.ToolCancelled {
+		t.Fatalf("results %+v", res)
+	}
+	_, err = os.Stat(filepath.Join(h.dir, "after.txt"))
+	if err == nil {
+		t.Fatal("call after the cancelled one ran")
+	}
+	// After the final state: the change list, then op.state{cancelled}.
+	h.until(func(env types.Envelope) bool {
+		u, ok := env.Body.(types.OpUpdate)
+		return ok && env.Op == h.op && u.State == types.OpCancelled
+	})
+}
+
+func TestCancelMidModelCall(t *testing.T) {
+	entered := make(chan struct{})
+	model := &script{steps: []func(context.Context, types.ModelRequest, func(types.Body)) (llm.Turn, error){
+		func(ctx context.Context, req types.ModelRequest, emit func(types.Body)) (llm.Turn, error) {
+			emit(types.Delta{Channel: types.ChannelText, Text: "thinking about it"})
+			close(entered)
+			<-ctx.Done()
+			return llm.Turn{}, ctx.Err()
+		},
+	}}
+	h := start(t, model, nil, true)
+	h.ask("long")
+	<-entered
+	err := h.sys.Send(types.New(types.Address{Actor: "test"}, types.Address{Actor: "a1"}, "", types.Control{Action: types.ControlCancel}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	evs := h.until(terminal)
+	if finalState(evs).State != types.AgentCancelled {
+		t.Fatalf("final %+v", finalState(evs))
+	}
+}
+
+func TestRetryableModelErrorRetried(t *testing.T) {
+	old := retryBase
+	retryBase = time.Millisecond
+	defer func() { retryBase = old }()
+	fail := func(ctx context.Context, req types.ModelRequest, emit func(types.Body)) (llm.Turn, error) {
+		return llm.Turn{}, &llm.Error{Code: "overloaded", Message: "529", Status: 529, Retryable: true}
+	}
+	model := &script{steps: []func(context.Context, types.ModelRequest, func(types.Body)) (llm.Turn, error){
+		fail, fail, tools("", call{"done", `{"summary":"s","evidence":"e"}`}),
+	}}
+	h := start(t, model, nil, true)
+	h.ask("x")
+	evs := h.until(terminal)
+	if finalState(evs).State != types.AgentDone || model.calls() != 3 {
+		t.Fatalf("final %+v after %d calls", finalState(evs), model.calls())
+	}
+	hard := &script{steps: []func(context.Context, types.ModelRequest, func(types.Body)) (llm.Turn, error){
+		func(ctx context.Context, req types.ModelRequest, emit func(types.Body)) (llm.Turn, error) {
+			return llm.Turn{}, &llm.Error{Code: "invalid_request", Message: "bad", Status: 400}
+		},
+	}}
+	h2 := start(t, hard, nil, true)
+	h2.ask("x")
+	evs = h2.until(terminal)
+	if finalState(evs).State != types.AgentFailed || hard.calls() != 1 {
+		t.Fatalf("non-retryable: %+v after %d calls", finalState(evs), hard.calls())
+	}
+}
+
+func TestReadAndEditTools(t *testing.T) {
+	model := &script{steps: []func(context.Context, types.ModelRequest, func(types.Body)) (llm.Turn, error){
+		tools("",
+			call{"write", `{"path":"sub/f.txt","content":"one\ntwo\ntwo\nthree\n"}`},
+			call{"read", `{"path":"sub/f.txt","offset":2,"limit":2}`},
+			call{"edit", `{"path":"sub/f.txt","old":"two\n","new":"2\n"}`},
+			call{"edit", `{"path":"sub/f.txt","old":"one\n","new":"1\n"}`},
+			call{"edit", `{"path":"sub/f.txt","old":"nine","new":"9"}`},
+			call{"read", `{"path":"../outside.txt"}`},
+			call{"read", `{"path":"/etc/passwd"}`}),
+		tools("", call{"done", `{"summary":"s","evidence":"e"}`}),
+	}}
+	h := start(t, model, nil, true)
+	h.ask("x")
+	evs := h.finish()
+	r := of[types.ToolResult](evs)
+	if r[1].Output != "     2\ttwo\n     3\ttwo\n[1 more lines; continue with offset 4]\n" {
+		t.Errorf("read window %q", r[1].Output)
+	}
+	if r[2].Status != types.ToolError || !strings.Contains(r[2].Output, "occurs 2 times") {
+		t.Errorf("ambiguous edit %+v", r[2])
+	}
+	if r[3].Status != types.ToolOK || r[4].Status != types.ToolError || !strings.Contains(r[4].Output, "not found") {
+		t.Errorf("edits %+v %+v", r[3], r[4])
+	}
+	if r[5].Status != types.ToolError || r[6].Status != types.ToolError {
+		t.Errorf("paths outside the project must fail: %+v %+v", r[5], r[6])
+	}
+	data, _ := os.ReadFile(filepath.Join(h.dir, "sub", "f.txt"))
+	if string(data) != "1\ntwo\ntwo\nthree\n" {
+		t.Fatalf("file %q", data)
+	}
+	ch := of[types.Changes](evs)
+	if len(ch) == 0 || len(ch[len(ch)-1].Entries) != 1 || ch[len(ch)-1].Entries[0].Path != "sub/f.txt" {
+		t.Fatalf("changes %+v", ch)
+	}
+}
+
+func TestTokenMeterSamplesWhileActive(t *testing.T) {
+	old := meterPeriod
+	meterPeriod = 20 * time.Millisecond
+	defer func() { meterPeriod = old }()
+	slow := func(ctx context.Context, req types.ModelRequest, emit func(types.Body)) (llm.Turn, error) {
+		time.Sleep(150 * time.Millisecond)
+		return tools("", call{"done", `{"summary":"s","evidence":"e"}`})(ctx, req, emit)
+	}
+	model := &script{steps: []func(context.Context, types.ModelRequest, func(types.Body)) (llm.Turn, error){slow}}
+	h := start(t, model, nil, true)
+	h.ask("x")
+	evs := h.until(terminal)
+	rates := of[types.TokenRate](evs)
+	active := 0
+	for _, r := range rates {
+		if r.ActiveCalls > 0 {
+			active++
+		}
+	}
+	last := rates[len(rates)-1]
+	if active < 3 || last.TotalIn != 100 || last.TotalOut != 20 || last.ActiveCalls != 0 {
+		t.Fatalf("%d active samples, last %+v", active, last)
+	}
+}
+
+func TestSandboxedRunKeepsDiskUntilApply(t *testing.T) {
+	err := sandbox.Supported()
+	if err != nil {
+		t.Skipf("sandbox unsupported here: %v", err)
+	}
+	model := &script{steps: []func(context.Context, types.ModelRequest, func(types.Body)) (llm.Turn, error){
+		tools("", call{"bash", `{"cmd":"echo hi > hello.txt && cat hello.txt"}`}),
+		tools("", call{"done", `{"summary":"hello.txt has hi","evidence":"cat printed hi"}`}),
+	}}
+	h := start(t, model, verdicts("pass"), false)
+	h.ask("make hello.txt")
+	evs := h.finish()
+	if finalState(evs).State != types.AgentDone {
+		t.Fatalf("final %+v", finalState(evs))
+	}
+	_, err = os.Stat(filepath.Join(h.dir, "hello.txt"))
+	if err == nil {
+		t.Fatal("sandboxed write reached the disk before apply")
+	}
+	ch := of[types.Changes](evs)
+	if len(ch) == 0 || len(ch[len(ch)-1].Entries) != 1 || ch[len(ch)-1].Entries[0].Op != types.ChangeAdd {
+		t.Fatalf("changes %+v", ch)
+	}
+	err = h.sys.Send(types.New(types.Address{Actor: "test"}, types.Address{Actor: "a1"}, "", types.Apply{Agent: "a1"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	applied := h.until(func(env types.Envelope) bool { return env.Kind == types.KindApplied || env.Kind == types.KindError })
+	a, ok := applied[len(applied)-1].Body.(types.Applied)
+	if !ok || a.Count != 1 {
+		t.Fatalf("apply: %+v", applied[len(applied)-1])
+	}
+	data, err := os.ReadFile(filepath.Join(h.dir, "hello.txt"))
+	if err != nil || string(data) != "hi\n" {
+		t.Fatalf("after apply %q %v", data, err)
+	}
+}
+
+func TestValidateSchemas(t *testing.T) {
+	for _, s := range Tools() {
+		_, err := compileSchema(s.Schema)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !json.Valid(s.Schema) {
+			t.Fatalf("%s schema invalid JSON", s.Name)
+		}
+	}
+	cases := map[string]string{
+		`{"cmd":"ls"}`:                  "",
+		`{"cmd":"ls","timeout_s":1800}`: "",
+		`{"cmd":"ls","timeout_s":0}`:    ">= 1",
+		`{"cmd":"ls","timeout_s":1.5}`:  "integer",
+		`["ls"]`:                        "object",
+		`{"cmd":"ls"} {}`:               "trailing",
+		`{"cmd":null}`:                  "string",
+	}
+	for args, want := range cases {
+		err := Validate("bash", json.RawMessage(args))
+		if want == "" && err != nil || want != "" && (err == nil || !strings.Contains(err.Error(), want)) {
+			t.Errorf("%s: %v (want %q)", args, err, want)
+		}
+	}
+}
+
+func (h *harness) control(action types.ControlAction, target string) {
+	h.t.Helper()
+	err := h.sys.Send(types.New(types.Address{Actor: "test"}, types.Address{Actor: "a1"}, "", types.Control{Action: action, Target: target}))
+	if err != nil {
+		h.t.Fatal(err)
+	}
+}
+
+func pausedState(env types.Envelope) bool {
+	st, ok := env.Body.(types.AgentState)
+	return ok && st.State == types.AgentIdle && st.Detail == "paused"
+}
+
+func toolState(name string) func(types.Envelope) bool {
+	return func(env types.Envelope) bool {
+		st, ok := env.Body.(types.AgentState)
+		return ok && st.State == types.AgentTool && st.Detail == name
+	}
+}
+
+// quiet fails if anything but token samples is published for d.
+func (h *harness) quiet(d time.Duration) {
+	h.t.Helper()
+	deadline := time.After(d)
+	for {
+		select {
+		case env := <-h.events:
+			if env.Kind != types.KindTokenRate {
+				h.t.Fatalf("event while paused: %s %+v", env.Kind, env.Body)
+			}
+		case <-deadline:
+			return
+		}
+	}
+}
+
+func TestPauseBetweenToolCallsThenResume(t *testing.T) {
+	model := &script{steps: []func(context.Context, types.ModelRequest, func(types.Body)) (llm.Turn, error){
+		tools("", call{"bash", `{"cmd":"sleep 0.3; echo one"}`}, call{"write", `{"path":"f.txt","content":"two\n"}`}),
+		tools("", call{"done", `{"summary":"s","evidence":"e"}`}),
+	}}
+	h := start(t, model, nil, true)
+	h.ask("x")
+	h.until(toolState("bash"))
+	h.control(types.ControlPause, "")
+	evs := h.until(pausedState)
+	res := of[types.ToolResult](evs)
+	if len(res) != 1 || res[0].Name != "bash" || res[0].Status != types.ToolOK || !strings.Contains(res[0].Output, "one") {
+		t.Fatalf("the in-flight tool must finish before the pause: %+v", res)
+	}
+	h.quiet(300 * time.Millisecond)
+	_, err := os.Stat(filepath.Join(h.dir, "f.txt"))
+	if err == nil || model.calls() != 1 {
+		t.Fatalf("work started while paused (f.txt err %v, %d model calls)", err, model.calls())
+	}
+	h.control(types.ControlResume, string(h.op))
+	evs = h.until(terminal)
+	states := of[types.AgentState](evs)
+	if states[0].State != types.AgentTool || states[0].Detail != "write" {
+		t.Fatalf("resume must republish the real state first, got %+v", states[0])
+	}
+	if finalState(evs).State != types.AgentDone || model.calls() != 2 {
+		t.Fatalf("final %+v after %d model calls", finalState(evs), model.calls())
+	}
+	data, err := os.ReadFile(filepath.Join(h.dir, "f.txt"))
+	if err != nil || string(data) != "two\n" {
+		t.Fatalf("f.txt %q %v", data, err)
+	}
+	// Same conversation: task, the two-call turn, both results.
+	msgs := model.req(1).Messages
+	if len(msgs) != 3 || len(msgs[2].Parts) != 2 || msgs[2].Parts[0].Name != "bash" || msgs[2].Parts[1].Name != "write" {
+		t.Fatalf("conversation after resume %+v", msgs)
+	}
+}
+
+func TestCancelWhilePaused(t *testing.T) {
+	model := &script{steps: []func(context.Context, types.ModelRequest, func(types.Body)) (llm.Turn, error){
+		tools("", call{"bash", `{"cmd":"sleep 0.2"}`}, call{"write", `{"path":"g.txt","content":"x"}`}),
+	}}
+	h := start(t, model, nil, true)
+	h.ask("x")
+	h.until(toolState("bash"))
+	h.control(types.ControlPause, "a1")
+	h.until(pausedState)
+	h.control(types.ControlCancel, string(h.op))
+	evs := h.until(terminal)
+	if finalState(evs).State != types.AgentCancelled {
+		t.Fatalf("final %+v", finalState(evs))
+	}
+	res := of[types.ToolResult](evs)
+	if len(res) != 1 || res[0].Name != "write" || res[0].Status != types.ToolCancelled {
+		t.Fatalf("results %+v", res)
+	}
+	_, err := os.Stat(filepath.Join(h.dir, "g.txt"))
+	if err == nil {
+		t.Fatal("tool ran after cancel while paused")
+	}
+}
+
+func TestPausedIdleAgentHoldsNewAsk(t *testing.T) {
+	model := &script{steps: []func(context.Context, types.ModelRequest, func(types.Body)) (llm.Turn, error){
+		tools("", call{"done", `{"summary":"s","evidence":"e"}`}),
+	}}
+	h := start(t, model, nil, true)
+	h.control(types.ControlPause, "")
+	h.until(pausedState)
+	h.ask("x")
+	h.until(pausedState)
+	h.quiet(200 * time.Millisecond)
+	if model.calls() != 0 {
+		t.Fatal("model called while paused")
+	}
+	h.control(types.ControlResume, "")
+	evs := h.until(terminal)
+	if finalState(evs).State != types.AgentDone || model.calls() != 1 {
+		t.Fatalf("final %+v after %d calls", finalState(evs), model.calls())
+	}
+	// Idle again: pause then resume republishes the last real state.
+	h.control(types.ControlPause, "")
+	h.until(pausedState)
+	h.control(types.ControlResume, "")
+	evs = h.until(func(env types.Envelope) bool { return env.Kind == types.KindAgentState && !pausedState(env) })
+	st := evs[len(evs)-1].Body.(types.AgentState)
+	if st.State != types.AgentDone {
+		t.Fatalf("resume while idle republished %+v", st)
+	}
+}

@@ -1,0 +1,951 @@
+// Package agent is Sting's coding agent (spec/protocol.md §8): an actor
+// that owns a conversation, a RAM sandbox over the project, a persistent
+// agent shell inside it, and a model. It loops model turn → validated tool
+// calls → results until the model calls done and the independent judge
+// passes the claim; failed verdicts go back to the model as the tool
+// result, and five of them end the task as failed.
+package agent
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/lambda-run/Sting/actor"
+	"github.com/lambda-run/Sting/judge"
+	"github.com/lambda-run/Sting/llm"
+	"github.com/lambda-run/Sting/sandbox"
+	"github.com/lambda-run/Sting/shell"
+	"github.com/lambda-run/Sting/types"
+)
+
+// Config configures one agent. LLM is required; Judge nil means `done`
+// is checked mechanically only (verdict rubric "mechanical").
+type Config struct {
+	Name      string
+	Model     string // default model; Ask.Model overrides per task
+	Dir       string // project directory
+	LLM       judge.Streamer
+	Judge     *judge.Judge
+	NoSandbox bool // run directly on Dir (writes hit the disk)
+}
+
+const (
+	// MaxVerdictFailures failed verdicts end a task as failed.
+	MaxVerdictFailures = 5
+	maxNudges          = 3     // consecutive tool-less turns tolerated
+	maxRetries         = 3     // retryable model errors per call
+	maxTokens          = 16384 // per model turn
+	maxScanFile        = 16 << 20
+)
+
+var retryBase = 500 * time.Millisecond
+
+// secretEnv names harness credentials that are not passed to agent shells.
+var secretEnv = []string{"STING_ANTHROPIC_API_KEY", "ANTHROPIC_API_KEY", "STING_OPENAI_API_KEY", "OPENAI_API_KEY"}
+
+// New returns the agent's actor handler. Each incarnation gets a fresh
+// handler; its sandbox and shell are created on the first task and
+// destroyed when the incarnation ends.
+func New(cfg Config) actor.Handler {
+	return &agent{cfg: cfg}
+}
+
+type agent struct {
+	cfg Config
+
+	sys   *actor.System
+	self  types.Address
+	name  string
+	llm   judge.Streamer
+	judge *judge.Judge
+
+	mu      sync.Mutex
+	conv    []types.Message // touched only by the running task's goroutine
+	cur     *run
+	last    *run // the most recent finished task (immutable once set)
+	pending []queued
+	ws      *workspace
+	closed  bool
+	life    context.Context
+	paused  bool
+	resumed chan struct{}    // closed by resume; non-nil while paused
+	shown   types.AgentState // last real (non-pause) state published
+}
+
+type queued struct {
+	op   types.ID
+	text string
+}
+
+// run is one task: an Ask and everything merged into it.
+type run struct {
+	op       types.ID
+	model    string
+	cancel   context.CancelFunc
+	task     []string
+	merged   []types.ID
+	log      []logEntry
+	failures int
+	claim    doneArgs // the latest done call
+}
+
+type logEntry struct {
+	seq    int
+	name   string
+	args   string
+	status types.ToolStatus
+	output string
+}
+
+func (a *agent) Receive(c *actor.Context, env types.Envelope) {
+	if a.sys == nil {
+		a.bind(c)
+	}
+	op := env.Op
+	if op == "" {
+		op = env.ID
+	}
+	switch b := env.Body.(type) {
+	case types.Ask:
+		a.ask(op, b)
+	case types.Control:
+		a.control(b)
+	case types.DiffRequest:
+		a.publishChanges(op)
+	case types.Apply:
+		a.apply(op, b)
+	case types.JudgeRequest:
+		a.judgeOnDemand(op, b)
+	}
+}
+
+// judgeOnDemand evaluates the last finished task as it stands now
+// (`/judge`): the request's rubric, task and evidence when given, else the
+// default rubric, the task's own text and the evidence done would build
+// from its transcript, its latest claim and the current diff. It refuses
+// while a task runs (its transcript is still moving).
+func (a *agent) judgeOnDemand(op types.ID, req types.JudgeRequest) {
+	a.mu.Lock()
+	busy, paused, last, ws := a.cur != nil, a.paused, a.last, a.ws
+	a.mu.Unlock()
+	switch {
+	case busy:
+		a.emit(op, types.Error{Code: "busy", Message: a.name + " is running a task; cancel it or wait before judging", Retryable: true})
+		return
+	case paused:
+		a.emit(op, types.Error{Code: "paused", Message: a.name + " is paused; resume it before judging", Retryable: true})
+		return
+	case ws == nil || (last == nil && req.Task == ""):
+		a.emit(op, types.Error{Code: "nothing_to_judge", Message: a.name + " has not worked on a task yet"})
+		return
+	}
+	if last == nil {
+		last = &run{}
+	}
+	go func() {
+		changes, added, err := ws.changes()
+		if err != nil {
+			a.emit(op, types.Error{Code: "sandbox", Message: err.Error()})
+			return
+		}
+		if a.judge == nil {
+			a.emit(op, judge.Mechanical(added))
+			return
+		}
+		if len(req.Rubric.Criteria) == 0 {
+			req.Rubric = judge.DefaultRubric()
+		}
+		if req.Task == "" {
+			req.Task = strings.Join(last.task, "\n\n")
+		}
+		if req.Evidence == "" {
+			req.Evidence = evidence(last, last.claim, changes, added)
+		}
+		v, err := a.judge.Evaluate(a.life, req, added)
+		if err != nil {
+			a.emit(op, types.Error{Code: "judge", Message: err.Error()})
+			return
+		}
+		a.emit(op, v)
+	}()
+}
+
+func (a *agent) bind(c *actor.Context) {
+	a.sys, a.self, a.life = c.Sys, c.Self, c.Life
+	a.name = a.cfg.Name
+	if a.name == "" {
+		a.name = c.Self.Actor
+	}
+	m := meterFor(c.Sys)
+	if a.cfg.LLM != nil {
+		a.llm = metered{inner: a.cfg.LLM, m: m}
+	}
+	if a.cfg.Judge != nil {
+		j := *a.cfg.Judge
+		if j.LLM != nil {
+			j.LLM = metered{inner: j.LLM, m: m}
+		}
+		a.judge = &j
+	}
+	context.AfterFunc(c.Life, a.cleanup)
+}
+
+func (a *agent) emit(op types.ID, body types.Body) {
+	a.sys.Publish(types.New(a.self, types.Address{}, op, body))
+}
+
+func (a *agent) state(op types.ID, st types.AgentStatus, detail string) {
+	s := types.AgentState{Agent: a.name, State: st, Detail: detail}
+	a.mu.Lock()
+	a.shown = s
+	a.mu.Unlock()
+	a.emit(op, s)
+}
+
+// gate is passed before anything new starts (workspace, model call, tool,
+// judge). While the agent is paused it publishes agent.state{idle,
+// "paused"} and waits for resume or cancellation; the caller then
+// publishes the real state of what it starts.
+func (a *agent) gate(ctx context.Context, op types.ID) error {
+	a.mu.Lock()
+	ch := a.resumed
+	a.mu.Unlock()
+	if ch == nil {
+		return ctx.Err()
+	}
+	a.emit(op, types.AgentState{Agent: a.name, State: types.AgentIdle, Detail: "paused"})
+	select {
+	case <-ch:
+		return ctx.Err()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// targets reports whether a control target names this agent or its
+// running task. Called with a.mu held.
+func (a *agent) targets(target string) bool {
+	return target == "" || target == a.name || (a.cur != nil && types.ID(target) == a.cur.op)
+}
+
+func (a *agent) ask(op types.ID, b types.Ask) {
+	a.mu.Lock()
+	if a.closed {
+		a.mu.Unlock()
+		a.emit(op, types.OpUpdate{State: types.OpRejected, Detail: "agent stopped"})
+		return
+	}
+	if a.cur != nil {
+		a.pending = append(a.pending, queued{op: op, text: b.Text})
+		a.mu.Unlock()
+		a.emit(op, types.OpUpdate{State: types.OpAccepted, Detail: "queued: delivered to the running task at its next turn"})
+		return
+	}
+	model := b.Model
+	if model == "" {
+		model = a.cfg.Model
+	}
+	if model == "" || a.llm == nil {
+		a.mu.Unlock()
+		a.emit(op, types.Error{Code: "no_model", Message: "no model configured for agent " + a.name})
+		a.emit(op, types.OpUpdate{State: types.OpRejected, Detail: "no model"})
+		return
+	}
+	r := &run{op: op, model: model}
+	ctx, cancel := context.WithCancel(context.Background())
+	r.cancel = cancel
+	a.cur = r
+	a.mu.Unlock()
+	a.emit(op, types.OpUpdate{State: types.OpAccepted})
+	go a.loop(ctx, r, b.Text)
+}
+
+// control handles cancel, pause and resume aimed at this agent (Target
+// empty or its name) or its running task (Target = the task's op). Cancel
+// cancels the model call or tool in flight; pause and resume gate what
+// starts next. Stop needs nothing here: the runtime ends the incarnation
+// and cleanup tears everything down.
+func (a *agent) control(b types.Control) {
+	switch b.Action {
+	case types.ControlCancel:
+		a.cancel(b.Target)
+	case types.ControlPause:
+		a.pause(b.Target)
+	case types.ControlResume:
+		a.resume(b.Target)
+	}
+}
+
+func (a *agent) cancel(target string) {
+	a.mu.Lock()
+	r := a.cur
+	match := r != nil && a.targets(target)
+	var dropped []queued
+	if match {
+		dropped, a.pending = a.pending, nil
+	}
+	a.mu.Unlock()
+	if !match {
+		return
+	}
+	r.cancel()
+	for _, q := range dropped {
+		a.emit(q.op, types.OpUpdate{State: types.OpCancelled, Detail: "cancelled with " + string(r.op)})
+	}
+}
+
+// pause lets the model call or tool in flight finish and starts nothing
+// new until resume. An idle agent is quiescent at once; a running task
+// reports the pause when it reaches its next gate.
+func (a *agent) pause(target string) {
+	a.mu.Lock()
+	if a.paused || !a.targets(target) {
+		a.mu.Unlock()
+		return
+	}
+	a.paused, a.resumed = true, make(chan struct{})
+	idle := a.cur == nil
+	a.mu.Unlock()
+	if idle {
+		a.emit("", types.AgentState{Agent: a.name, State: types.AgentIdle, Detail: "paused"})
+	}
+}
+
+// resume releases a paused task exactly where it stopped (its gate
+// republishes the real state) or, when idle, republishes the last state.
+func (a *agent) resume(target string) {
+	a.mu.Lock()
+	if !a.paused || !a.targets(target) {
+		a.mu.Unlock()
+		return
+	}
+	close(a.resumed)
+	a.paused, a.resumed = false, nil
+	idle, shown := a.cur == nil, a.shown
+	a.mu.Unlock()
+	if idle {
+		if shown.Agent == "" {
+			shown = types.AgentState{Agent: a.name, State: types.AgentIdle}
+		}
+		a.emit("", shown)
+	}
+}
+
+// cleanup runs when the incarnation ends (stop, restart, system close).
+func (a *agent) cleanup() {
+	a.mu.Lock()
+	a.closed = true
+	r, ws := a.cur, a.ws
+	a.ws = nil
+	a.mu.Unlock()
+	if r != nil {
+		r.cancel()
+	}
+	if ws != nil {
+		ws.close()
+	}
+}
+
+func (a *agent) loop(ctx context.Context, r *run, text string) {
+	st, detail := a.drive(ctx, r, text)
+	r.cancel()
+	a.state(r.op, st, detail)
+	a.publishChanges(r.op)
+	opst := types.OpCompleted
+	if st == types.AgentCancelled {
+		opst = types.OpCancelled
+	}
+	for _, op := range append([]types.ID{r.op}, r.merged...) {
+		a.emit(op, types.OpUpdate{State: opst, Detail: string(st)})
+	}
+	a.mu.Lock()
+	a.cur, a.last = nil, r
+	next := a.pending
+	a.pending = nil
+	closed, paused := a.closed, a.paused
+	a.mu.Unlock()
+	if paused && !closed && len(next) == 0 {
+		a.emit(r.op, types.AgentState{Agent: a.name, State: types.AgentIdle, Detail: "paused"})
+	}
+	if len(next) == 0 || closed {
+		return
+	}
+	texts := make([]string, len(next))
+	for i, q := range next {
+		texts[i] = q.text
+	}
+	a.ask(next[0].op, types.Ask{Text: strings.Join(texts, "\n\n"), Model: r.model})
+}
+
+// drive runs the task to an end state.
+func (a *agent) drive(ctx context.Context, r *run, text string) (types.AgentStatus, string) {
+	a.emit(r.op, types.OpUpdate{State: types.OpRunning})
+	if a.gate(ctx, r.op) != nil {
+		return types.AgentCancelled, ""
+	}
+	a.state(r.op, types.AgentThinking, "")
+	ws, err := a.workspace()
+	if err != nil {
+		a.emit(r.op, types.Error{Code: "workspace", Message: err.Error()})
+		return types.AgentFailed, err.Error()
+	}
+	r.task = append(r.task, text)
+	a.appendUser(types.Part{Type: types.PartText, Text: text})
+	nudges := 0
+	for {
+		if ctx.Err() != nil {
+			return types.AgentCancelled, ""
+		}
+		a.injectPending(r)
+		if a.gate(ctx, r.op) != nil {
+			return types.AgentCancelled, ""
+		}
+		a.state(r.op, types.AgentThinking, "")
+		turn, err := a.call(ctx, r, ws)
+		if ctx.Err() != nil {
+			return types.AgentCancelled, ""
+		}
+		if err != nil {
+			a.emit(r.op, errorBody(err))
+			return types.AgentFailed, "model call: " + err.Error()
+		}
+		a.emit(r.op, turn.Done)
+		if len(turn.Message.Parts) > 0 {
+			turn.Message.Role = types.RoleAssistant
+			a.conv = append(a.conv, turn.Message)
+		}
+		var calls []types.Part
+		for _, p := range turn.Message.Parts {
+			if p.Type == types.PartToolCall {
+				calls = append(calls, p)
+			}
+		}
+		if len(calls) == 0 {
+			nudges++
+			if nudges > maxNudges {
+				return types.AgentFailed, fmt.Sprintf("model ended %d consecutive turns without calling a tool", nudges)
+			}
+			a.appendUser(types.Part{Type: types.PartText, Text: nudge})
+			continue
+		}
+		nudges = 0
+		parts, end, detail := a.runTools(ctx, r, ws, calls)
+		a.appendUser(parts...)
+		if end != "" {
+			return end, detail
+		}
+	}
+}
+
+// appendUser adds parts to the conversation, merging into a trailing user
+// message so roles keep alternating.
+func (a *agent) appendUser(parts ...types.Part) {
+	n := len(a.conv)
+	if n > 0 && a.conv[n-1].Role == types.RoleUser {
+		a.conv[n-1].Parts = append(a.conv[n-1].Parts, parts...)
+		return
+	}
+	a.conv = append(a.conv, types.Message{Role: types.RoleUser, Parts: parts})
+}
+
+// injectPending merges asks that arrived while the task ran.
+func (a *agent) injectPending(r *run) {
+	a.mu.Lock()
+	q := a.pending
+	a.pending = nil
+	a.mu.Unlock()
+	for _, p := range q {
+		r.task = append(r.task, p.text)
+		r.merged = append(r.merged, p.op)
+		a.appendUser(types.Part{Type: types.PartText, Text: p.text})
+		a.emit(p.op, types.OpUpdate{State: types.OpRunning, Detail: "merged into " + string(r.op)})
+	}
+}
+
+func errorBody(err error) types.Error {
+	var le *llm.Error
+	if errors.As(err, &le) {
+		return types.Error{Code: le.Code, Message: le.Message, Retryable: le.Retryable}
+	}
+	return types.Error{Code: "model", Message: err.Error()}
+}
+
+// call makes one model call, retrying errors the adapter marks retryable
+// (they only occur before any output streamed) with exponential backoff.
+func (a *agent) call(ctx context.Context, r *run, ws *workspace) (llm.Turn, error) {
+	req := types.ModelRequest{
+		Model:     r.model,
+		System:    systemPrompt(ws.dir, ws.sb != nil),
+		Messages:  a.conv,
+		Tools:     Tools(),
+		MaxTokens: maxTokens,
+	}
+	emit := func(b types.Body) {
+		d, ok := b.(types.Delta)
+		if ok {
+			a.emit(r.op, d)
+		}
+	}
+	for attempt := 0; ; attempt++ {
+		turn, err := a.llm.Stream(ctx, req, emit)
+		if err == nil {
+			return turn, nil
+		}
+		var le *llm.Error
+		if !errors.As(err, &le) || !le.Retryable || attempt >= maxRetries || ctx.Err() != nil {
+			return turn, err
+		}
+		delay := max(retryBase<<attempt, le.RetryAfter)
+		a.emit(r.op, types.Error{Code: "retry", Message: fmt.Sprintf("%v; retry %d/%d in %s", err, attempt+1, maxRetries, delay), Retryable: true})
+		select {
+		case <-time.After(delay):
+		case <-ctx.Done():
+			return turn, ctx.Err()
+		}
+	}
+}
+
+// runTools executes one turn's tool calls in order. Arguments are
+// validated against the tool schema first; invalid calls are denied
+// without any effect. It returns the result parts (one per call) and, when
+// the task ended, its final state.
+func (a *agent) runTools(ctx context.Context, r *run, ws *workspace, calls []types.Part) ([]types.Part, types.AgentStatus, string) {
+	parts := make([]types.Part, 0, len(calls))
+	var end types.AgentStatus
+	var detail string
+	for _, call := range calls {
+		var res types.ToolResult
+		switch {
+		case ctx.Err() != nil:
+			res = types.ToolResult{Status: types.ToolCancelled, Output: "not run: the task was cancelled"}
+		case end != "":
+			res = types.ToolResult{Status: types.ToolDenied, Output: "not run: the task already ended (" + string(end) + ")"}
+		default:
+			err := Validate(call.Name, call.Args)
+			if err != nil {
+				res = types.ToolResult{Status: types.ToolDenied, Output: "invalid arguments, nothing was executed: " + err.Error()}
+				break
+			}
+			if a.gate(ctx, r.op) != nil {
+				res = types.ToolResult{Status: types.ToolCancelled, Output: "not run: the task was cancelled while paused"}
+				break
+			}
+			a.emit(r.op, types.ToolCall{CallID: call.CallID, Name: call.Name, Args: call.Args})
+			a.state(r.op, types.AgentTool, call.Name)
+			res, end, detail = a.exec(ctx, r, ws, call)
+		}
+		res.CallID, res.Name = call.CallID, call.Name
+		a.emit(r.op, res)
+		r.log = append(r.log, logEntry{seq: len(r.log) + 1, name: call.Name, args: string(call.Args), status: res.Status, output: res.Output})
+		parts = append(parts, types.Part{Type: types.PartToolResult, CallID: call.CallID, Name: call.Name, Status: res.Status, Text: res.Output})
+	}
+	if end == "" && ctx.Err() != nil {
+		end = types.AgentCancelled
+	}
+	return parts, end, detail
+}
+
+func (a *agent) exec(ctx context.Context, r *run, ws *workspace, call types.Part) (types.ToolResult, types.AgentStatus, string) {
+	switch call.Name {
+	case toolBash:
+		var args bashArgs
+		json.Unmarshal(call.Args, &args)
+		return ws.bash(ctx, args), "", ""
+	case toolRead:
+		var args readArgs
+		json.Unmarshal(call.Args, &args)
+		return ws.read(args), "", ""
+	case toolWrite:
+		var args writeArgs
+		json.Unmarshal(call.Args, &args)
+		return ws.write(args), "", ""
+	case toolEdit:
+		var args editArgs
+		json.Unmarshal(call.Args, &args)
+		return ws.edit(args), "", ""
+	}
+	var args doneArgs
+	json.Unmarshal(call.Args, &args)
+	return a.done(ctx, r, ws, args)
+}
+
+// done runs the completion gate.
+func (a *agent) done(ctx context.Context, r *run, ws *workspace, args doneArgs) (types.ToolResult, types.AgentStatus, string) {
+	a.state(r.op, types.AgentJudging, "")
+	r.claim = args
+	changes, added, err := ws.changes()
+	var v types.Verdict
+	if err == nil {
+		v, err = a.verdict(ctx, r, args, changes, added)
+	}
+	if ctx.Err() != nil {
+		return types.ToolResult{Status: types.ToolCancelled, Output: "cancelled while judging"}, types.AgentCancelled, ""
+	}
+	r.failures++
+	if err != nil {
+		out := fmt.Sprintf("the judge could not evaluate the claim (%v); this counts as failed verdict %d of %d. Call done again once the work is complete.", err, r.failures, MaxVerdictFailures)
+		a.emit(r.op, types.Error{Code: "judge", Message: err.Error()})
+		if r.failures >= MaxVerdictFailures {
+			return types.ToolResult{Status: types.ToolError, Output: out}, types.AgentFailed, "judge errors"
+		}
+		return types.ToolResult{Status: types.ToolError, Output: out}, "", ""
+	}
+	a.emit(r.op, v)
+	if v.Pass {
+		r.failures--
+		return types.ToolResult{Status: types.ToolOK, Output: "verdict: pass (rubric " + v.Rubric + ")"}, types.AgentDone, "verdict passed"
+	}
+	out := fmt.Sprintf("verdict: FAIL (%d of %d failed verdicts allowed). The task is not complete. Fix every item below, re-run the build/tests after your last edit, and call done again with the new evidence:\n%s",
+		r.failures, MaxVerdictFailures, judge.Failures(v))
+	if r.failures >= MaxVerdictFailures {
+		return types.ToolResult{Status: types.ToolError, Output: out}, types.AgentFailed, fmt.Sprintf("%d failed verdicts", r.failures)
+	}
+	return types.ToolResult{Status: types.ToolError, Output: out}, "", ""
+}
+
+func (a *agent) verdict(ctx context.Context, r *run, args doneArgs, changes []types.Change, added []judge.AddedLine) (types.Verdict, error) {
+	if a.judge == nil {
+		return judge.Mechanical(added), nil
+	}
+	req := types.JudgeRequest{
+		Rubric:   judge.DefaultRubric(),
+		Task:     strings.Join(r.task, "\n\n"),
+		Evidence: evidence(r, args, changes, added),
+	}
+	return a.judge.Evaluate(ctx, req, added)
+}
+
+const (
+	evidenceTranscript = 40 << 10
+	evidenceEntry      = 4 << 10
+	evidenceAdded      = 16 << 10
+	evidenceChanges    = 200
+)
+
+// evidence renders what the judge may see: the claim, the transcript of
+// tool calls (newest kept when over budget), the change list and the
+// added lines.
+func evidence(r *run, d doneArgs, changes []types.Change, added []judge.AddedLine) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "## Completion claim (done)\n\nsummary:\n%s\n\nevidence:\n%s\n\n", d.Summary, d.Evidence)
+
+	b.WriteString("## Transcript of tool calls, in order (#n numbering; later entries happened later)\n\n")
+	var entries []string
+	size := 0
+	for i := len(r.log) - 1; i >= 0; i-- {
+		e := r.log[i]
+		out := clip(e.output, evidenceEntry)
+		if e.name == toolDone && e.status != types.ToolDenied {
+			// Earlier claims: only the fact of rejection, not the previous
+			// judge's reasoning, so this evaluation stays independent.
+			out = "(earlier claim, rejected)"
+		}
+		s := fmt.Sprintf("#%d %s %s -> %s\n%s\n\n", e.seq, e.name, clip(e.args, 1024), e.status, out)
+		if size+len(s) > evidenceTranscript {
+			entries = append(entries, fmt.Sprintf("[entries #1-#%d omitted for length]\n\n", e.seq))
+			break
+		}
+		size += len(s)
+		entries = append(entries, s)
+	}
+	for i := len(entries) - 1; i >= 0; i-- {
+		b.WriteString(entries[i])
+	}
+
+	fmt.Fprintf(&b, "## Changes in the project (%d)\n\n", len(changes))
+	for i, c := range changes {
+		if i == evidenceChanges {
+			fmt.Fprintf(&b, "… %d more\n", len(changes)-i)
+			break
+		}
+		fmt.Fprintf(&b, "%s %s", c.Op, c.Path)
+		if c.Size > 0 {
+			fmt.Fprintf(&b, " (%d bytes)", c.Size)
+		}
+		b.WriteByte('\n')
+	}
+
+	fmt.Fprintf(&b, "\n## Added lines (%d)\n\n", len(added))
+	size = 0
+	for i, l := range added {
+		s := fmt.Sprintf("%s:%d: %s\n", l.Path, l.Line, l.Text)
+		if size+len(s) > evidenceAdded {
+			fmt.Fprintf(&b, "… %d more added lines omitted\n", len(added)-i)
+			break
+		}
+		size += len(s)
+		b.WriteString(s)
+	}
+	return b.String()
+}
+
+// clip keeps the head and tail of s within n bytes.
+func clip(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	half := n / 2
+	return s[:half] + fmt.Sprintf("\n[… %d bytes elided …]\n", len(s)-2*half) + s[len(s)-half:]
+}
+
+func (a *agent) publishChanges(op types.ID) {
+	a.mu.Lock()
+	ws := a.ws
+	a.mu.Unlock()
+	var entries []types.Change
+	if ws != nil {
+		var err error
+		entries, err = ws.diff()
+		if err != nil {
+			a.emit(op, types.Error{Code: "sandbox", Message: err.Error()})
+			return
+		}
+	}
+	a.emit(op, types.Changes{Agent: a.name, Entries: entries})
+}
+
+func (a *agent) apply(op types.ID, b types.Apply) {
+	a.mu.Lock()
+	ws := a.ws
+	a.mu.Unlock()
+	switch {
+	case a.cfg.NoSandbox:
+		a.emit(op, types.Error{Code: "no_sandbox", Message: a.name + " runs without a sandbox: its changes are already on disk"})
+		return
+	case ws == nil:
+		a.emit(op, types.Applied{Agent: a.name, Count: 0, Dest: b.Dest})
+		return
+	}
+	n, err := ws.sb.Apply(b.Paths, b.Dest)
+	if err != nil {
+		a.emit(op, types.Error{Code: "apply", Message: err.Error()})
+		return
+	}
+	dest := b.Dest
+	if dest == "" {
+		dest = ws.sb.Lower()
+	}
+	a.emit(op, types.Applied{Agent: a.name, Count: n, Dest: dest})
+}
+
+// workspace returns the agent's sandbox+shell, creating them on first use.
+func (a *agent) workspace() (*workspace, error) {
+	a.mu.Lock()
+	ws := a.ws
+	a.mu.Unlock()
+	if ws != nil {
+		return ws, nil
+	}
+	ws, err := newWorkspace(a.cfg.Dir, a.cfg.NoSandbox)
+	if err != nil {
+		return nil, err
+	}
+	a.mu.Lock()
+	if a.closed {
+		a.mu.Unlock()
+		ws.close()
+		return nil, errors.New("agent stopped")
+	}
+	a.ws = ws
+	a.mu.Unlock()
+	return ws, nil
+}
+
+// workspace is where tools act: a sandbox (or the real directory), a
+// root confining file tools to the project, and the agent shell.
+type workspace struct {
+	sb   *sandbox.Sandbox // nil without a sandbox
+	sh   *shell.Shell
+	root *os.Root
+	dir  string
+
+	mu      sync.Mutex
+	touched map[string][]byte // no sandbox: original content of files the file tools changed (nil = absent)
+}
+
+func newWorkspace(dir string, noSandbox bool) (*workspace, error) {
+	if dir == "" {
+		dir = "."
+	}
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return nil, err
+	}
+	ws := &workspace{dir: abs}
+	opts := shell.Options{Dir: abs, NoUserRC: true, Env: agentEnv()}
+	if noSandbox {
+		ws.root, err = os.OpenRoot(abs)
+		if err != nil {
+			return nil, err
+		}
+		ws.touched = map[string][]byte{}
+	} else {
+		ws.sb, err = sandbox.New(abs, sandbox.Options{})
+		if err != nil {
+			return nil, err
+		}
+		ws.dir = ws.sb.Lower()
+		ws.root, err = ws.sb.Root()
+		if err != nil {
+			ws.sb.Close()
+			return nil, err
+		}
+		opts.Spawner = ws.sb
+		opts.Dir = ws.dir
+	}
+	ws.sh, err = shell.Start(opts)
+	if err != nil {
+		ws.close()
+		return nil, fmt.Errorf("agent shell: %w", err)
+	}
+	return ws, nil
+}
+
+// agentEnv is the environment minus the harness's own API keys.
+func agentEnv() []string {
+	env := os.Environ()
+	out := env[:0:0]
+	for _, kv := range env {
+		k, _, _ := strings.Cut(kv, "=")
+		secret := false
+		for _, s := range secretEnv {
+			if k == s {
+				secret = true
+			}
+		}
+		if !secret {
+			out = append(out, kv)
+		}
+	}
+	return out
+}
+
+func (w *workspace) close() {
+	if w.sh != nil {
+		w.sh.Close()
+	}
+	if w.sb != nil {
+		w.sb.Close() // owns root
+		return
+	}
+	if w.root != nil {
+		w.root.Close()
+	}
+}
+
+// remember records a file's original content before a file tool first
+// changes it (only needed without a sandbox, where nothing else can tell
+// what changed).
+func (w *workspace) remember(rel string) {
+	if w.touched == nil {
+		return
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	_, seen := w.touched[rel]
+	if seen {
+		return
+	}
+	data, err := readLimited(w.root, rel)
+	if err != nil {
+		data = nil
+	}
+	w.touched[rel] = data
+}
+
+// diff lists changes: the sandbox's upper layer, or (without a sandbox)
+// the files the file tools changed.
+func (w *workspace) diff() ([]types.Change, error) {
+	if w.sb != nil {
+		return w.sb.Diff()
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	paths := make([]string, 0, len(w.touched))
+	for p := range w.touched {
+		paths = append(paths, p)
+	}
+	sort.Strings(paths)
+	var out []types.Change
+	for _, p := range paths {
+		orig := w.touched[p]
+		now, err := readLimited(w.root, p)
+		switch {
+		case err != nil && orig != nil:
+			out = append(out, types.Change{Path: p, Op: types.ChangeDelete})
+		case err != nil:
+		case orig == nil:
+			out = append(out, types.Change{Path: p, Op: types.ChangeAdd, Size: int64(len(now))})
+		case string(orig) != string(now):
+			out = append(out, types.Change{Path: p, Op: types.ChangeModify, Size: int64(len(now))})
+		}
+	}
+	return out, nil
+}
+
+// changes returns the change list and the lines added by it.
+func (w *workspace) changes() ([]types.Change, []judge.AddedLine, error) {
+	ch, err := w.diff()
+	if err != nil {
+		return nil, nil, err
+	}
+	readNew := func(p string) ([]byte, error) { return regular(w.root, p) }
+	readOld := func(p string) ([]byte, error) {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		return w.touched[p], nil
+	}
+	if w.sb != nil {
+		lower, err := os.OpenRoot(w.dir)
+		if err != nil {
+			return nil, nil, err
+		}
+		defer lower.Close()
+		readOld = func(p string) ([]byte, error) { return regular(lower, p) }
+	}
+	added, err := judge.AddedFrom(ch, readOld, readNew)
+	return ch, added, err
+}
+
+// regular reads up to maxScanFile bytes of a regular file; other types and
+// missing files yield nil.
+func regular(root *os.Root, p string) ([]byte, error) {
+	st, err := root.Lstat(p)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if !st.Mode().IsRegular() {
+		return nil, nil
+	}
+	return readLimited(root, p)
+}
+
+func readLimited(root *os.Root, p string) ([]byte, error) {
+	f, err := root.Open(p)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	data, err := io.ReadAll(bufio.NewReader(io.LimitReader(f, maxScanFile)))
+	if err != nil {
+		return nil, err
+	}
+	if data == nil {
+		data = []byte{}
+	}
+	return data, nil
+}
