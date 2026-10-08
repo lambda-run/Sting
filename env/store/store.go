@@ -66,8 +66,9 @@ var ramDirs = []string{"objects", "trees", "roots", "tmp"}
 
 var noticeOnce sync.Once
 
-// DiskDir returns the disk tier's directory: $XDG_CACHE_HOME/sting/store,
-// $HOME/.cache/sting/store when XDG_CACHE_HOME is unset, empty or relative.
+// DiskDir returns the disk tier's absolute directory:
+// $XDG_CACHE_HOME/sting/store, $HOME/.cache/sting/store when
+// XDG_CACHE_HOME is unset, empty or relative.
 func DiskDir() (string, error) {
 	c := os.Getenv("XDG_CACHE_HOME")
 	if c == "" || !filepath.IsAbs(c) {
@@ -77,7 +78,14 @@ func DiskDir() (string, error) {
 		}
 		c = filepath.Join(h, ".cache")
 	}
-	return filepath.Join(c, "sting", "store"), nil
+	return filepath.Abs(filepath.Join(c, "sting", "store"))
+}
+
+// RAMName is <D> of spec/env.md section 2.1: the first 16 lowercase hex
+// digits of the SHA-256 of the disk tier's absolute path, so a RAM tier
+// caches exactly one disk tier.
+func RAMName(diskDir string) string {
+	return ID([]byte(diskDir))[:16]
 }
 
 func isTmpfs(path string) bool {
@@ -89,9 +97,11 @@ func isTmpfs(path string) bool {
 // shmDir is /dev/shm (tests point it at a private directory).
 var shmDir = "/dev/shm"
 
-// RAMDir returns the RAM tier's directory, or "" with the two reasons of
-// spec/env.md section 2.1 why neither location is usable.
-func RAMDir() (dir, whyRun, whyShm string) {
+// RAMDir returns the RAM tier's directory for the disk tier diskDir, or
+// "" with the two reasons of spec/env.md section 2.1 why neither location
+// is usable.
+func RAMDir(diskDir string) (dir, whyRun, whyShm string) {
+	name := RAMName(diskDir)
 	r := os.Getenv("XDG_RUNTIME_DIR")
 	switch {
 	case r == "":
@@ -106,7 +116,7 @@ func RAMDir() (dir, whyRun, whyShm string) {
 		case !isTmpfs(r):
 			whyRun = "is not a tmpfs"
 		default:
-			return filepath.Join(r, "sting", "store"), "", ""
+			return filepath.Join(r, "sting", name), "", ""
 		}
 	}
 	if !isTmpfs(shmDir) {
@@ -122,7 +132,7 @@ func RAMDir() (dir, whyRun, whyShm string) {
 	if err != nil || st.Mode&syscall.S_IFMT != syscall.S_IFDIR || int(st.Uid) != os.Geteuid() || st.Mode&07777 != 0700 {
 		return "", whyRun, "is not usable"
 	}
-	return filepath.Join(d, "store"), whyRun, ""
+	return filepath.Join(d, name), whyRun, ""
 }
 
 // MemTotal returns MemTotal of /proc/meminfo in bytes.
@@ -158,7 +168,7 @@ func Open(o Options, warn io.Writer) (*Store, error) {
 	}
 	s.root[Disk] = d
 	if o.Store != "disk" {
-		r, whyRun, whyShm := RAMDir()
+		r, whyRun, whyShm := RAMDir(d)
 		if r == "" {
 			noticeOnce.Do(func() {
 				fmt.Fprintf(warn, "sting: env: no tmpfs for the RAM store ($XDG_RUNTIME_DIR %s, /dev/shm %s); using the disk store\n", whyRun, whyShm)

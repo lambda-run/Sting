@@ -3,8 +3,10 @@ package store
 import (
 	"bytes"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
@@ -69,6 +71,11 @@ func (s *Store) Verify(w io.Writer) (int, error) {
 				continue
 			}
 			nTrees++
+			_, err := os.Lstat(filepath.Join(s.root[Disk], "trees", n+".manifest"))
+			if errors.Is(err, fs.ErrNotExist) {
+				ps = append(ps, problem{"trees/" + n, "no manifest"})
+				continue
+			}
 			for _, p := range s.verifyTree(t, n) {
 				ps = append(ps, problem{"trees/" + n, "differs from its manifest at " + Esc(p)})
 			}

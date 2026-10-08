@@ -223,3 +223,12 @@ func TestVectorRefNames(t *testing.T) {
 		}
 	}
 }
+
+func TestVectorRAMName(t *testing.T) {
+	for _, r := range tsv(t, "ramname.tsv") {
+		got := RAMName(r[0])
+		if got != r[1] {
+			t.Errorf("RAMName(%q) = %q, want %q", r[0], got, r[1])
+		}
+	}
+}

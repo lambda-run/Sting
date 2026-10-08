@@ -223,34 +223,45 @@ func TestTierLocations(t *testing.T) {
 	}
 	file := filepath.Join(t.TempDir(), "f")
 	os.WriteFile(file, nil, 0600)
+	disk := "/c/sting/store"
 	for env, why := range map[string]string{"": "is not set", "rel/x": "is not absolute", file: "is not a directory", "/nonexistent-x": "is not a directory"} {
 		t.Setenv("XDG_RUNTIME_DIR", env)
-		_, whyRun, _ := RAMDir()
+		_, whyRun, _ := RAMDir(disk)
 		if whyRun != why {
 			t.Errorf("%q: %q", env, whyRun)
 		}
 	}
+	run := privateShm(t)
+	t.Setenv("XDG_RUNTIME_DIR", run)
+	got, _, _ := RAMDir(disk)
+	if got != filepath.Join(run, "sting", "d4252403a6618324") {
+		t.Errorf("%q", got)
+	}
+	other, _, _ := RAMDir("/other/sting/store")
+	if other == got {
+		t.Error("two disk tiers share a RAM tier")
+	}
 	dir := t.TempDir()
 	if !isTmpfs(dir) {
 		t.Setenv("XDG_RUNTIME_DIR", dir)
-		_, whyRun, _ := RAMDir()
+		_, whyRun, _ := RAMDir(disk)
 		if whyRun != "is not a tmpfs" {
 			t.Errorf("%q", whyRun)
 		}
 		// The /dev/shm fallback, on private directories.
 		shm := privateShm(t)
-		got, whyRun, whyShm := RAMDir()
-		want := filepath.Join(shm, "sting-"+strconv.Itoa(os.Geteuid()), "store")
+		got, whyRun, whyShm := RAMDir(disk)
+		want := filepath.Join(shm, "sting-"+strconv.Itoa(os.Geteuid()), "d4252403a6618324")
 		if got != want || whyRun != "is not a tmpfs" || whyShm != "" {
 			t.Errorf("%q %q %q", got, whyRun, whyShm)
 		}
 		os.Chmod(filepath.Dir(want), 0755)
-		got, _, whyShm = RAMDir()
+		got, _, whyShm = RAMDir(disk)
 		if got != "" || whyShm != "is not usable" {
 			t.Errorf("%q %q", got, whyShm)
 		}
 		shmDir = dir
-		got, _, whyShm = RAMDir()
+		got, _, whyShm = RAMDir(disk)
 		if got != "" || whyShm != "is not a tmpfs" {
 			t.Errorf("%q %q", got, whyShm)
 		}
@@ -925,6 +936,13 @@ func TestVerify(t *testing.T) {
 		"checked 2 objects, 4 manifests, 1 trees: 6 problems\n"
 	if p != 6 || out.String() != want {
 		t.Fatalf("%d\n%s\nwant\n%s", p, out.String(), want)
+	}
+	// A materialized tree whose manifest is gone: one problem, no compare.
+	os.Remove(filepath.Join(s.Root(Disk), "trees", tree+".manifest"))
+	out.Reset()
+	p, _ = s.Verify(&out)
+	if !strings.Contains(out.String(), "disk: trees/"+tree+": no manifest\n") || strings.Contains(out.String(), "differs from its manifest") || p != 5 {
+		t.Fatalf("%d\n%s", p, out.String())
 	}
 }
 
