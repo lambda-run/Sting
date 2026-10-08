@@ -10,7 +10,6 @@ if [[ -z $STING_NO_USER_RC && -r ~/.bashrc ]]; then
 	. ~/.bashrc
 fi
 shopt -s expand_aliases
-unset PROMPT_COMMAND
 PS1= PS2=
 
 # One report per finished command: the PTY barrier first, then the state.
@@ -30,13 +29,20 @@ __sting_loop() {
 		eval "$__sting_cmd" {__sting_in}<&- {__sting_out}>&-
 		__sting_report "$?"
 	done
-	__sting_eof=1
+	exit 0
 }
 
-__sting_eof=
-__sting_loop 0
-# A user `return` leaves the loop early: report it and keep serving.
-while [[ -z $__sting_eof ]]; do
-	__sting_loop "$?"
-done
-exit 0
+# A user `return` leaves __sting_loop early: report its status, keep serving.
+__sting_main() {
+	local __sting_rc=$1
+	while :; do
+		__sting_loop "$__sting_rc"
+		__sting_rc=$?
+	done
+}
+
+# Bash runs PROMPT_COMMAND before it would read a line, so the loop starts
+# once this file is done, and again after an interrupt: SIGINT in an
+# interactive shell unwinds every function, loop and sourced file back to
+# the top level (bash sig.c throw_to_top_level), which then reports $?=130.
+PROMPT_COMMAND='__sting_main "$?"'
