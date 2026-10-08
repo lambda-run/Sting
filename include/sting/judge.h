@@ -91,6 +91,10 @@ int st_judge_collect(st_judge_files *f, const st_change *ch, size_t n, st_judge_
 		     void *ud);
 void st_judge_files_free(st_judge_files *f);
 
+/* Go strings.TrimSpace over s[0..n) (unicode.IsSpace; invalid bytes kept):
+ * returns the trimmed length and sets *start to its offset. */
+size_t st_trim_space(const char *s, size_t n, size_t *start);
+
 /* ---- mechanical checks ---- */
 
 /* The first placeholder marker in line[0..n), or NULL. */

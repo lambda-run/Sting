@@ -1475,17 +1475,27 @@ static void go_quote(st_buf *b, const char *s, size_t n)
 	st_buf_putc(b, '"');
 }
 
+size_t st_trim_space(const char *s, size_t n, size_t *start)
+{
+	size_t first = n, end = 0;
+	for (size_t i = 0; i < n;) {
+		size_t w;
+		if (!uspace(rune_at((const unsigned char *)s + i, n - i, &w))) {
+			if (first == n)
+				first = i;
+			end = i + w;
+		}
+		i += w;
+	}
+	*start = first == n ? 0 : first;
+	return first == n ? 0 : end - first;
+}
+
 /* strings.TrimSpace(s) == "" */
 static bool blank(const char *s)
 {
-	size_t n = strlen(s);
-	for (size_t i = 0; i < n;) {
-		size_t w;
-		if (!uspace(rune_at((const unsigned char *)s + i, n - i, &w)))
-			return false;
-		i += w;
-	}
-	return true;
+	size_t start;
+	return st_trim_space(s, strlen(s), &start) == 0;
 }
 
 void st_judge_bound_checks(st_check *in, size_t n, st_check **ok, size_t *n_ok,

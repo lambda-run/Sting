@@ -1893,9 +1893,16 @@ static size_t line_count(const char *s, size_t n)
 	return c + (s[n - 1] != '\n');
 }
 
+/* "<what> <rel>: <errno text>", the errno text lowercased as Go's
+ * syscall.Errno.Error() prints it ("no such file or directory"). */
 static void err_result(struct agent *a, const char *what, const char *rel)
 {
-	complete_toolf(a, "error", "%s %s: %s", what, rel, strerror(errno));
+	char msg[128];
+	snprintf(msg, sizeof msg, "%s", strerror(errno));
+	for (char *p = msg; *p; p++)
+		if (*p >= 'A' && *p <= 'Z')
+			*p = (char)(*p - 'A' + 'a');
+	complete_toolf(a, "error", "%s %s: %s", what, rel, msg);
 }
 
 static void tool_read(struct agent *a, const st_json *args)
@@ -3660,9 +3667,7 @@ int cmd_ask(int argc, char **argv)
 			st_buf_putc(&task, ' ');
 		st_buf_puts(&task, argv[i]);
 	}
-	size_t tn = task.n;
-	while (tn && (task.p[tn - 1] == ' ' || task.p[tn - 1] == '\n'))
-		tn--;
+	size_t ts = 0, tn = task.n ? st_trim_space(task.p, task.n, &ts) : 0; /* Go strings.TrimSpace */
 	if (!tn) {
 		ask_usage();
 		st_buf_free(&task);
@@ -3690,7 +3695,7 @@ int cmd_ask(int argc, char **argv)
 	}
 	c.addr = st_actor_address(agent);
 	st_new_id(c.op);
-	st_ask ask_body = {{task.p, tn}, {0}, S(cfg.model)};
+	st_ask ask_body = {{task.p + ts, tn}, {0}, S(cfg.model)};
 	if (st_send(c.sys, st_envelope_new((st_address){S("cli"), 0}, c.addr, c.op, ST_KIND_ASK,
 					   &ask_body)) < 0) {
 		fprintf(stderr, "sting ask: %s\n", st_errmsg());
