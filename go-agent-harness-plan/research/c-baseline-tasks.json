@@ -1,0 +1,1796 @@
+[
+  {
+    "id": "REV-01",
+    "title": "Specify canonical identities and immutable revisions.",
+    "body": "Define logical object IDs, typed revision references, payload hashes, schema versions, parent/provenance links, snapshot IDs, attempt IDs, and named heads with monotonically changing generations. Specify deterministic encoding, hash algorithm/version tagging, validation, deletion/tombstones, and migration without rewriting old objects. Identical payload blobs may be deduplicated independently of their logical objects and histories; a hash is never an authorization token. Apply the same identities to documents and durable addressable blocks; parser positions and heading slugs are revision-local locations, not logical identity. LNG analysis handles include the source snapshot, grammar/provider identity, analysis generation, and project configuration. Parser node addresses and server-local IDs do not become persistent cross-revision identities.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "REV-02",
+    "title": "Model task definitions and plan snapshots.",
+    "body": "Version goals, acceptance criteria, scope, semantic dependency requirements, and execution constraints. A plan revision names exact member task revisions and dependency edges; each attempt resolves allowed dependency ranges to pinned revisions. Separate display-only metadata from semantic inputs. Validate missing prerequisites and cycles in the executable dependency graph, and define explicit fork, supersession, reprioritization, cancellation, and plan-merge operations.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "REV-03",
+    "title": "Define build and attempt input manifests.",
+    "body": "Pin task and plan revisions, source/object snapshot, resolved dependency evidence, toolchain/runtime and protocol schemas, model/request configuration, prompt inputs, declared environment, and applicable policy/evaluator versions. Distinguish the execution recipe from realized outputs and later observations. Capture or label clock, randomness, network/service responses, and unavailable model versions; use opaque secret references. Record output hashes and provenance after execution and share the format with BLD and GIT.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "REV-04",
+    "title": "Implement evidence-bound completion.",
+    "body": "Keep attempts and immutable progress/result events separate from the task definition; derive current status from accepted transitions. Accept completion only for the named task revision, criteria, attempt, inputs, and evaluator decision. If task revision r7 finishes after r8 is published, preserve the r7 result while r8 remains unverified unless explicit compatible evidence is accepted. Represent retries, partial results, failures, and supersession without erasing history; candidate authors cannot self-approve weakened criteria.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "REV-05",
+    "title": "Publish coordinated revisions through one commit protocol.",
+    "body": "Stage immutable records and required artifacts, then atomically check relevant heads, generations, dependencies, and authority before exposing a snapshot and its receipt. Plan edits and affected task definitions publish together when they form one change. Record parents and merge decisions, fence stale writers including a head that moved away and back, and use TDB/GIT publication reconciliation for external storage rather than claiming a cross-system SQL transaction.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "REV-06",
+    "title": "Revalidate dependencies and govern evidence reuse.",
+    "body": "Track declared, observed, and inferred input edges with their provenance; distinguish a potentially affected result from one proved compatible. On relevant changes, mark dependent results as needing review or rerun, then use precise checks where available. AST/IR facts are revision-bound derived inputs, and unknown dependencies require conservative handling. Cache reuse needs a complete eligible input closure and acceptance policy; identical model settings alone do not guarantee identical responses. Record every carry-forward decision. Include document references, documentation validity decisions, parser/configuration versions, and retrieval context through MD; propagate uncertainty without silently treating stale prose as current.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "REV-07",
+    "title": "Separate historical replay from current authority.",
+    "body": "Retain versioned policies, capabilities' provenance, and evaluator identities for explanation, while checking current authenticated grants, revocation, and generation fences at action and commit time. Rollback may restore code and compatible task state without resurrecting revoked credentials or permissions. Define replay modes for recorded model/tool observations versus fresh execution; replaying an event must not repeat an external side effect automatically.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "REV-08",
+    "title": "Bound history and protect reachable revisions.",
+    "body": "Share one retention/root registry with GIT and STA for active plan heads, running attempts, message references, retained evidence, user pins, and recovery versions. Prevent garbage collection from racing with publication or an in-flight reader; specify tombstone, compaction, and redaction behavior without silently rewriting retained evidence. Measure metadata, shared blobs, derived caches, logical history, and physical disk growth separately.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "REV-09",
+    "title": "Import and expose revision-aware planning views.",
+    "body": "Import this checklist with stable task IDs and recorded import provenance; do not invent per-task history that was never captured. Expose task/plan diffs, head selection, input manifests, attempts, evidence, and causal explanations through bounded C APIs and the browser inspector. Checkbox actions become authenticated revision-checked commands. Exported Markdown, JSON, and file projections name their snapshot and cannot become a second uncontrolled source of truth. Import planning narrative and documentation as MD objects too, with source and import provenance; Markdown task-list marks remain projections of task state.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "REV-10",
+    "title": "Validate task races replay and reuse.",
+    "body": "Exercise changed criteria during an attempt, late subagent completion, simultaneous plan edits, dependency-cycle merges, invalid evidence carry-forward, incomplete cache inputs, restart after completion publication, head generations after rollback, revoked grants, and collection concurrent with active readers. Show that title-only metadata changes follow the declared compatibility rule. Include a native/browser demo where old evidence remains inspectable while a newer task revision correctly requires revalidation.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "MD-01",
+    "title": "Define Markdown document classes and dialect.",
+    "body": "Require Markdown for persisted human-readable plans, task descriptions, specifications, API and architecture documentation, decisions, runbooks, handoffs, memory summaries, and result reports. Define concise per-kind contracts and a pinned CommonMark-based dialect with explicitly selected table/task-list extensions. Specify UTF-8, link/anchor conventions, fences, raw HTML policy, and where typed metadata lives. Keep C, machine envelopes, and binary payloads in their native representations with graph references.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "MD-02",
+    "title": "Evaluate Markdown tooling against the rich editing contract.",
+    "body": "Inventory the full pinned markdown-it core and the required extension/plugin APIs as the functional reference for block/inline inspection, attributes, links, rule ordering, extension nodes, and transformations. Compare actual markdown-it in a controlled JS worker, an embedded QuickJS profile, and MD4C/cmark plus a harness-owned typed layer. A C parser alone does not establish equivalent tooling. Pin versions/licenses and measure the whole adapter's native/browser size, parse/edit time, memory, node fidelity, and source preservation; Track every required extension/operation and its evidence; a backend with gaps remains incomplete against the contract.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "MD-03",
+    "title": "Preserve source and establish node identity.",
+    "body": "Retain exact source bytes alongside a typed parsed tree with ordered children and verified source ranges where supported; parser output alone need not preserve original formatting. Distinguish document ID, document revision, logical block ID, node revision, and parser-local node location. Define move/copy/split/merge/delete identity rules, duplicate headings, and ambiguous matches. Structured edits preserve unaffected bytes and reparse the resulting document; full reparsing is the correctness baseline before incremental optimization. Make inline constructs and their named fields addressable as well as blocks: link label/destination/title, emphasis contents, list-item metadata, fence info and body, and plugin-defined nodes where supported. Use generation-checked handles for fine-grained access and durable identities where referenced; distinguish that granularity from the persistence cost of independently storing every token. Preserve full block, inline, attribute, delimiter, source-spelling, and extension detail in the document representation. Compact or lazy views must retain lossless access; a simplified document outline is only a derived index.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "MD-04",
+    "title": "Build the typed knowledge and code graph.",
+    "body": "Connect Markdown sections, task items, decisions, examples, and claims to REV tasks/plans, C symbols/contracts, artifacts, tests, and evidence. Specify edge type, source/target revision, author/extractor, extraction version, and validation state; unresolved links remain explicit. Resolve convenient live references to pinned targets for attempts and publication. Separate containment/reference graphs from execution dependencies, and expose bounded forward/reverse impact queries through the broker. Use LNG's shared facts and exact source maps to extend links beyond C, including fenced examples and generated bindings. Preserve language-specific node kinds and distinguish a snippet from a complete compilable module.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "MD-05",
+    "title": "Enforce documentation through prompts tools and transitions.",
+    "body": "Version prompts and templates that request the appropriate Markdown document kind and concise change rationale. Tool schemas require Markdown content and revision references; broker validation checks required sections, metadata, supported constructs, resolvable typed references, permissions, and limits. CommonMark accepts arbitrary character sequences, so parse success alone cannot enforce a useful document. Keep incomplete drafts private, return targeted diagnostics with bounded repair attempts, and reject the applicable completion/publication request when required documentation evidence is absent.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "MD-06",
+    "title": "Implement structural document editing and conflict handling.",
+    "body": "Provide read_node, insert, replace, move, delete, and link operations carrying expected node/document revisions and authenticated authority. Publish through REV/OBJ transactions and MSG replies. Detect interactions through list structure, fences, shared reference definitions, heading context, and typed links; reparse and validate the combined candidate before accepting concurrent edits. Whole-document import is an explicit proposal, and task-checkbox edits invoke task-state operations rather than forging completion evidence.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "MD-07",
+    "title": "Require documentation maintenance for relevant changes.",
+    "body": "Define which API, contract, architecture, configuration, behavior, and task-criteria changes require an update, regeneration, or recorded no-impact decision under a versioned policy. Use declared links and compiler evidence to locate potentially affected prose, while acknowledging incomplete coverage. Bind documentation validity to the code/task/evaluator snapshot; publish coupled changes together where required. Evaluate content and examples against evidence instead of rewarding extra words or merely touching a file. Documentation exceptions and policy changes follow their existing authority rules.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "MD-08",
+    "title": "Implement revision-aware retrieval over nodes.",
+    "body": "Establish a lexical and typed graph-query baseline, then evaluate optional embeddings and reranking with measured relevance and footprint. Chunk by meaningful blocks/sections, carrying heading context, source ranges, node identity, document revision, and parser/chunker/index versions. Pin embedding model and input context if enabled; changes to inherited headings or links can invalidate a chunk even when its body is unchanged. Apply access and snapshot filters throughout candidate retrieval and graph expansion, bound traversal, and return exact supporting nodes with freshness/provenance. Publish complete index generations and surface lag or use a correct fallback. Include supported language structure and provider provenance in code retrieval; results retain whether a relationship is syntactic, semantically resolved, inferred, or stale.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "MD-09",
+    "title": "Expose portable document views and safe rendering.",
+    "body": "Use the same dialect and parser contract for native and browser workflows; expose outline, node diff, dependencies, documentation status, and search evidence. Export valid Markdown tied to a snapshot and import edits through the broker, preserving source fidelity and identity rules. Keep rendered HTML, Markdown file projections, and search indexes nonauthoritative. Disable or sanitize executable HTML/unsafe URLs, treat retrieved text as data, and require separate capability-checked actions to fetch resources or run fenced examples.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "MD-10",
+    "title": "Validate document correctness search and footprint.",
+    "body": "Run dialect conformance and native/Wasm parity fixtures, source-preservation checks, malformed-contract and missing-documentation cases, node-move/copy and concurrent-edit races, deleted/stale links, changed reference definitions, parser upgrades, and interrupted index publication. Bound hostile nesting and resource use; verify retrieval permissions and snapshot consistency. Measure retrieval quality on representative questions plus parse/index/update latency and memory/disk growth. Demonstrate a code change that identifies affected prose, requires its review/update, and retrieves the exact accepted evidence.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "OBJ-01",
+    "title": "Pin and inspect Niwa.",
+    "body": "Record a concrete secemp9/niwa revision; inspect its node/read/version/edit/conflict/history/export protocol and tests. Distinguish documented hooks from enforced write restrictions. The current design review used the README; code-level enforcement has not yet been verified.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "OBJ-02",
+    "title": "Classify managed objects and choose authority.",
+    "body": "Manage plans, specifications, documentation, decision records, handoffs, and reports as Markdown content under MD, alongside selected contracts and configuration; separately decide which C source regions, actor state, and policy proposals are managed. Specify the authoritative representation, persistence owner, permitted mutations, and whether file views exist. Backing storage may use files internally without granting agents direct access. Treat task definitions, plan dependency graphs, acceptance criteria, and evidence records as first-class managed objects under REV; distinguish semantic inputs from display metadata and disposable projections.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "OBJ-03",
+    "title": "Define object identities and read receipts.",
+    "body": "Give objects durable IDs, revision or snapshot identities, and schemas. Bind read receipts and mutation capabilities to runtime-authenticated actor identities, object scopes, and operations; handle rename/delete/recreate without accepting a stale identity. Use REV's shared identity and canonical revision format; identify movable heads separately and include their generation in optimistic write receipts.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "OBJ-04",
+    "title": "Implement constrained object operations.",
+    "body": "Expose bounded search/read, propose, change, resolve, and materialize operations with discoverable schemas and actionable errors. Validate type, shape, permissions, and expected revisions at the authoritative broker; model-supplied text alone never commits a mutation. Route document creation and updates through MD document-kind, structure, reference, revision, and publication-state checks; raw file projections cannot bypass them.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "OBJ-05",
+    "title": "Make validation and commit atomic.",
+    "body": "Compare the relevant object and dependency revisions in the same commit protocol as the update. Specify multi-object transaction semantics, duplicate request handling, crash recovery, and stale conflict-resolution behavior; avoid a check-then-write race.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "OBJ-06",
+    "title": "Enforce the absence of direct write paths.",
+    "body": "Run the store/broker outside candidate authority. Give models and their shell/generated-code tools only scoped broker operations plus permitted scratch access; deny writable store mounts, inherited descriptors, and alternative paths to authoritative data.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "OBJ-07",
+    "title": "Preserve source fidelity for managed C.",
+    "body": "Keep canonical source/token information for macros, comments, preprocessor configurations, and incomplete drafts, with typed AST/IR indexes derived from exact revisions. Define which structural operations can commit and which require additional analysis; a typed operation does not prove behavioral safety. Apply the same source-fidelity and mutation-authority rules to additional languages through LNG adapters; each adapter declares which transformations it can validate.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "OBJ-08",
+    "title": "Materialize controlled build and export views.",
+    "body": "Generate immutable or read-only input trees from an object snapshot with object/source hashes and serializer provenance. Keep compiler and tool outputs in separate writable areas and re-import selected changes only through validated transactions.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "OBJ-09",
+    "title": "Integrate filesystem views with object authority.",
+    "body": "Provide read-only FUSE/browser file projections for managed objects where needed, explicit export for users, and writable views for ordinary files. Ensure remounts, caches, symlinks, and tool adapters cannot create a second uncontrolled authoritative copy.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "OBJ-10",
+    "title": "Persist actor edit state and conflicts.",
+    "body": "Store each actor's observed revisions, pending proposals, conflicts, and reconciliation evidence so subagents can resume after context loss. Scope access to the actor's grants and require fresh revision checks when resolving a stored conflict.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "OBJ-11",
+    "title": "Unify object versions Git history and recovery.",
+    "body": "Choose one authoritative object commit protocol and a recoverable mapping to Git trees, artifacts, actor checkpoints, and activation records. Test interruption between store and Git updates; prototype Turso's C ABI first and compare a minimal SQLite or LMDB baseline when useful, while maintaining one mutation authority.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "OBJ-12",
+    "title": "Validate constraints and usability end to end.",
+    "body": "Have two actors read one contract, commit one change, reconcile the stale edit after a context reset, and materialize the result. Attempt raw file, shell, generated-code, projection, and forged-identity bypasses within each profile's threat model. Measure conflict rates, rejected stale writes, overhead, and useful task completion.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "FND-01",
+    "title": "Capture the product requirements.",
+    "body": "Map browser execution, small memory and disk, concurrency, fast builds, self-contained delivery, security, self-modification, AST awareness, parallel edits, Git, FUSE, constrained managed-object writes, and recovery to backlog IDs. Treat full representational fidelity and rich manipulation as explicit product requirements across source, documentation, plans, revisions, and dependency graphs. Stage implementation without silently narrowing the target to what an available backend happens to expose.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "FND-02",
+    "title": "Choose the first useful agent task.",
+    "body": "Specify one bounded task involving a model response and a tool operation that can run through native and browser hosts; keep controlled-response and live-model variants.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "FND-03",
+    "title": "Write the runtime and tooling boundary.",
+    "body": "Define the C execution core, host adapters, compiler workers, object broker, version coordinator, effect broker, and recovery supervisor; identify which process owns each responsibility.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "FND-04",
+    "title": "Record supported platforms and C dialect.",
+    "body": "Proposed starting point: C17, Linux x86_64, and wasm32 browser builds. Decide subsequent Linux ARM64 and macOS scope from actual backend support.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "FND-05",
+    "title": "Define the versioned identities.",
+    "body": "Specify IDs for actors, managed objects, read receipts, revisions, builds, artifacts, transactions, operations, checkpoints, schemas, contracts, and traces; document their relationships. Include stable task IDs, task/plan revisions, attempt IDs, input manifests, evidence revisions, and head generations from REV without introducing a second identity scheme.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "FND-06",
+    "title": "Set measurable budgets.",
+    "body": "After the first baseline, set hardware-specific budgets for artifact size, actor memory, build time, scheduling latency, throughput, and recovery time. Keep targets separate from measured results.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "FND-07",
+    "title": "Keep an architecture decision log.",
+    "body": "Record alternatives and selection evidence for compiler integration, Git storage, filesystem views, sandbox backend, state persistence, and activation semantics.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "FND-08",
+    "title": "Set project tracking conventions.",
+    "body": "Use stable task IDs, explicit prerequisites, pending/active/blocked/done states, and evidence links. Assign owners when contributors exist; do not invent dates or completion.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "REF-01",
+    "title": "Pin the comparison materials.",
+    "body": "Record exact DeepSeek Harness and Cordis revisions, the linked paper version, runtime configuration, model, and platform before making behavioral comparisons.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "REF-02",
+    "title": "Map the component lifecycle.",
+    "body": "Document registration, activation, dependency changes, cleanup ordering, reload, persistence, and the boundary of managed effects in the pinned implementation.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "REF-03",
+    "title": "Reproduce the reported core failure.",
+    "body": "Capture the user's failure scenario when available; otherwise build a separately labeled representative scenario. Retain commands and traces without claiming the user's issue was reproduced.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "REF-04",
+    "title": "Write a capability comparison.",
+    "body": "Compare plugin replacement, structural code edits, concurrent conflict handling, state migration, recovery, and footprint using observed behavior and documented scope.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "REF-05",
+    "title": "Define comparison workloads.",
+    "body": "Run equivalent useful tasks and failure scenarios with matched model settings, tools, resources, and accounting; separate implementation defects from architectural limitations.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "BLD-01",
+    "title": "Create the source repository and modules.",
+    "body": "Establish core, host, tools, protocol, tests, and examples boundaries; add build/run instructions and repository guidance before parallel coding begins.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "BLD-02",
+    "title": "Create small explicit C interfaces.",
+    "body": "Specify error handling, ownership, allocation, cancellation, and thread assumptions; keep platform APIs behind adapters.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "BLD-03",
+    "title": "Implement native and Wasm build targets.",
+    "body": "Build the shared execution core for native and browser hosts; expose a small stable host ABI and make unsupported operations explicit.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "BLD-04",
+    "title": "Set compiler diagnostics and debug profiles.",
+    "body": "Enable useful warnings and separate debug, sanitizer, and release profiles; make optimization and debug-symbol choices inspectable.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "BLD-05",
+    "title": "Record the dependency and license inventory.",
+    "body": "Distinguish execution dependencies, bundled libraries, optional tooling, compiler requirements, and model services; decide static linking where supported. Account separately for the Tree-sitter C runtime, each grammar and external scanner, parser-generation tools, optional language runtimes/servers, and browser loaders. For rich tooling, distinguish JS libraries embedded via a C engine, native Rust libraries behind a C ABI, isolated external runtimes, and any strict all-C implementation. A C interface or self-contained executable does not eliminate bundled dependencies.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "BLD-06",
+    "title": "Emit the build manifest.",
+    "body": "Record all source and generated inputs, compiler and linker versions, target, flags, dependency hashes, ABI/schema versions, and output hashes. Include the exact Turso engine/ABI build and distinguish its dependency build from ordinary C harness rebuilds. Use the REV-03 declared-input manifest format and record unavailable or non-hermetic inputs; a cache hit requires the applicable REV-06 eligibility checks.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "BLD-07",
+    "title": "Make rebuilds incremental and reproducible.",
+    "body": "Cache by complete build inputs, invalidate changed headers and flags, and verify artifact reproducibility or record unavoidable differences.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "BLD-08",
+    "title": "Add continuous build checks.",
+    "body": "Run meaningful native/Wasm compatibility and artifact checks on supported targets; keep compiler-tooling builds separate from fast runtime rebuilds.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "ACT-01",
+    "title": "Specify the actor state machine.",
+    "body": "Define creation, runnable, waiting, suspended, cancelling, failed, and completed states plus legal transitions and supervision behavior.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "ACT-02",
+    "title": "Define resumable actor frames.",
+    "body": "Store code version, schema version, continuation state, mailbox position, pending operation IDs, and capability handles as explicit data. Pin the task definition, plan snapshot, attempt, and resolved input manifest; use an explicit transition when adopting newer task or code revisions.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "ACT-03",
+    "title": "Implement bounded mailboxes.",
+    "body": "Set count and byte limits, ordering rules, overflow behavior, and backpressure for producers. Reuse MSG delivery classes and bounded control/progress handling; make acceptance and overflow visible without silently dropping required commands.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "ACT-04",
+    "title": "Build the scheduler.",
+    "body": "Start with a simple event-driven scheduler; define fairness, work budgets, wakeups, and yield points before adding worker threads. Route language analysis as bounded cancellable jobs through LNG-05 worker ownership and cache rules; expensive parsing or project indexing must not monopolize the agent scheduler.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "ACT-05",
+    "title": "Handle asynchronous completions.",
+    "body": "Correlate model/tool results with operation IDs and actor generations; reject stale or duplicate completions according to explicit rules. Use MSG correlation and causal identifiers, revocable reply routes, and distinct accepted versus completed outcomes.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "ACT-06",
+    "title": "Implement deadlines and cancellation.",
+    "body": "Propagate cancellation through child actors and host operations; release owned resources and settle pending work consistently.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "ACT-07",
+    "title": "Account for memory and resources.",
+    "body": "Track frames, mailboxes, context, buffers, and active operations per actor and per execution group; enforce quotas through the appropriate host.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "ACT-08",
+    "title": "Add actor supervision and subagents.",
+    "body": "Support parent-child relationships, bounded spawn, restart policies, failure propagation, result collection, and parent cancellation. Express delegation and task/result joins through MSG lifecycle contracts with explicit deadline and stale-generation behavior.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "ACT-09",
+    "title": "Validate concurrency boundaries.",
+    "body": "Make shared-memory access explicit if threads are introduced; document that logical actors do not isolate arbitrary native C memory corruption.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "MSG-01",
+    "title": "Specify the shared message vocabulary and envelope.",
+    "body": "Define query, command, and fact/event classes plus protocol-specific payloads such as delegate, propose edit, resolve conflict, result, and cancel. Carry message/request identity, protocol/schema version, causation/reply links, task/transaction IDs, and object snapshot or revision references. Specify received, accepted, running, completed, rejected, cancelled, and unknown outcomes where applicable; a delivery receipt never substitutes for a commit result. Task-related messages must carry the task definition revision and attempt ID; replies identify their input snapshot and result evidence rather than targeting an unqualified current task. LNG requests and replies include analysis capability, workspace snapshot, provider/configuration revision, worker generation, and completeness so late or partial facts cannot silently become current.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "MSG-02",
+    "title": "Define routing authority identity and causal order.",
+    "body": "Use runtime-authenticated actor references with incarnation/generation and scoped send/reply capabilities. Keep payload text separate from authority metadata, validate fact publishers, and use revocable reply routes for timed-out requests. Specify per-sender/per-conversation ordering within an incarnation, explicit causal links across senders, and commit ordering at the object/transaction authority; avoid relying on a global arrival order.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "MSG-03",
+    "title": "Implement durable inbox transition and outbox processing.",
+    "body": "For durable commands, atomically record the input/deduplication receipt, the permitted actor/object/protocol transition, and outgoing message intents in the chosen local transaction. Dispatch from the outbox with retry and stable operation IDs. Retain receipts through the supported retry horizon and reject stale generations after expiration. Scope the guarantee to local state; reconcile external effects separately. Ephemeral progress messages have explicit weaker guarantees.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "MSG-04",
+    "title": "Specify subagent request and cancellation lifecycles.",
+    "body": "Define bounded task delegation, acceptance, progress, result, failure, parent-child supervision, deadline handling, and result joins. Model timeout as potentially unknown completion until reconciled; specify which transition wins when cancellation races with commit. Prevent a restarted or cancelled actor's late result from silently replacing current work, and preserve durable task status for a fresh context. Apply REV-04 completion semantics to child joins: each accepted result must satisfy the revision and criteria requested by that parent attempt.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "MSG-05",
+    "title": "Express edit conflicts through the same protocol.",
+    "body": "Send edit proposals with exact read sets and versioned evidence; return accepted, stale, rejected, conflict, or committed outcomes from the authority that owns the transition. Store a conflict as an inspectable object referencing base/current/proposed versions, dispatch reconciliation as a normal task, and revalidate the resolution before commit. Define separately how contradictory task goals, ownership disputes, and code-semantic conflicts are decided.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "MSG-06",
+    "title": "Implement bounded subscriptions and model wakeups.",
+    "body": "Route changes by object, task, or contract dependency rather than broadcasting all conversations. Give progress coalescing, durable commands, and cancellation/control bounded policies and fairness; prevent blocking sends from holding transaction locks. Let deterministic runtime handlers process receipts, retries, and invalidations, invoking a model only when reasoning is needed. Measure context/token cost and handle delayed or missed notifications through authoritative revalidation.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "MSG-07",
+    "title": "Generate C message types and protocol validators.",
+    "body": "Define a versioned schema that can generate C payload types, encoders/decoders, validation code, and allowed protocol-transition tables. Keep portable wire representations independent of native pointers, padding, or compiler-owned objects. Link message contract changes into the AST/dependency index, define compatibility/migration rules, and reject unsupported protocol versions during actor handoff.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "MSG-08",
+    "title": "Validate transports failures and coordination cost.",
+    "body": "Run the same protocol fixtures over in-process/native IPC, browser worker, and VM bridges as each becomes available. Inject duplicate/lost/delayed/out-of-order deliveries, receiver crashes, slow consumers, revoked reply routes, stale object revisions, and cancellation races. Verify bounded memory, single accepted local transitions per operation, recoverable conflicts, and traceable outcomes; measure end-to-end useful throughput and model wakeups. Keep distributed cross-host transport as a later extension unless a concrete use case requires it.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "HST-01",
+    "title": "Specify the host capability interface.",
+    "body": "Define async network, storage, time, randomness, tool execution, logging, and cancellation contracts for native and browser hosts.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "HST-02",
+    "title": "Implement one model adapter.",
+    "body": "Support streaming, structured tool requests, failures, retry limits, and usage accounting; keep model-provider specifics outside the actor scheduler.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "HST-03",
+    "title": "Harden stream and message parsing.",
+    "body": "Handle partial input, oversized frames, malformed JSON or protocol data, invalid Unicode where relevant, and disconnects with bounded memory.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "HST-04",
+    "title": "Build tool dispatch and validation.",
+    "body": "Validate request schemas and granted capabilities before dispatch; give every request a durable identity and structured result. Expose MD document tools with revisioned prompt/schema contracts and actionable validation failures. Completion requests must include the documentation evidence required for their task or change class. Dispatch structural queries and edit proposals according to LNG capability declarations. Language-server edits and commands must cross the same broker validation and authority boundary as model tools.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "HST-05",
+    "title": "Implement authenticated transport.",
+    "body": "Use maintained TLS/HTTP facilities and explicit credential routing; document bundled dependencies and avoid embedding provider secrets in browser artifacts.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "HST-06",
+    "title": "Create a controlled model and tool backend.",
+    "body": "Supply reproducible responses, delays, errors, and timeouts for scheduler, replay, recovery, and throughput experiments. Add controlled outputs that omit required sections, cite stale nodes, or request completion with missing documentation to verify enforcement independently of model cooperation.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "HST-07",
+    "title": "Define capability revocation and cleanup.",
+    "body": "Track resource owners, revoke access when required, and specify what cancellation or component unloading can actually undo.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "HST-08",
+    "title": "Set context and cost budgets.",
+    "body": "Bound retained context, tool output, retries, parallel model requests, and child-agent spending; expose truncation and compaction decisions.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "STA-01",
+    "title": "Specify the event and checkpoint formats.",
+    "body": "Version actor events, messages, operation records, and checkpoints; define validation, compatibility, and maximum sizes. Include MSG protocol versions, message identity, sender incarnation, causal/reply links, and the durability class. Pin the task/plan/code/schema and input manifest needed to interpret a checkpoint; replay retains original evidence and does not confer present-day authority.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "STA-02",
+    "title": "Implement durable append and recovery.",
+    "body": "Choose commit/fsync semantics; recover interrupted tails, detect corruption, and test process loss at write boundaries.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "STA-03",
+    "title": "Serialize frames and mailboxes.",
+    "body": "Use stable IDs and values rather than raw pointers, native stack frames, file descriptors, or compiler-owned AST objects.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "STA-04",
+    "title": "Record effect intent and settlement.",
+    "body": "Journal requested, dispatched, completed, failed, and uncertain outcomes so recovery can distinguish what is known. Persist inbox deduplication, the applicable actor/object transition, and outgoing message intent in one supported local transaction; delivery and external effects retain their own receipts.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "STA-05",
+    "title": "Implement duplicate suppression and reconciliation.",
+    "body": "Use idempotency keys when external systems support them; reconcile uncertain outcomes and require an explicit policy for non-idempotent operations.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "STA-06",
+    "title": "Capture consistent checkpoints.",
+    "body": "Coordinate frames, mailbox positions, code versions, journal offsets, and capability references at defined safe points.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "STA-07",
+    "title": "Implement schema migrations.",
+    "body": "Validate migration input/output, retain the original state, and specify whether rollback uses an old checkpoint or a reversible migration.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "STA-08",
+    "title": "Define retention and replay boundaries.",
+    "body": "Separate reproducible local computation from external effects and model nondeterminism; retain needed artifacts and cap history growth.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "TDB-01",
+    "title": "Pin the Turso engine and C interface.",
+    "body": "Select an exact tursodatabase/turso revision and supported C ABI route, starting with sdk-kit/turso.h. Distinguish Turso Database from libSQL and its C bindings. Record API/ABI, transaction mode, platform, build, linking, and stability requirements before adopting features.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "TDB-02",
+    "title": "Implement a narrow C storage adapter.",
+    "body": "Wrap open/connect/prepare/bind/step/finalize/close and status ownership behind the harness storage interface. Verify borrowed row-value lifetimes, error cleanup, thread/connection ownership, cancellation, and shutdown; copy data before the underlying statement invalidates it.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "TDB-03",
+    "title": "Design the versioned object and compiler schema.",
+    "body": "Store immutable object revisions and source payload references, analysis generations, symbols/types/edges/contracts, observed dependencies, edit proposals, actor/event records, and activation/artifact references. Key compiler facts by source snapshot, build configuration, compiler version, and analysis version. Publish only complete analysis generations and preserve explicit unknown relationships; raw Clang AST memory is not a durable schema. Add inbox/outbox records, protocol-instance state, reply/correlation links, subscriptions, and deduplication receipts with retention policies. Implement REV records for task definitions, plan membership and dependency edges, attempts, input manifests, accepted evidence/events, snapshot commits, and conditional head generations. Keep immutable records distinct from mutable indexes and status projections. Add Markdown document/node revisions, ordered containment, typed authored relationships, derived extraction provenance, documentation impact decisions, and retrieval generations. Persist normalized records and source references rather than parser-owned pointers; share REV identities with the C symbol graph. Store LNG pack manifests, namespaced language node kinds, normalized facts, exact source mappings, analysis completeness, and provider/configuration provenance. Cache parser-owned trees outside the durable schema and import only selected normalized facts or versioned artifact references.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "TDB-04",
+    "title": "Integrate database progress with actors.",
+    "body": "Drive the selected C ABI's asynchronous I/O through bounded broker operations that yield and resume without busy-spinning or blocking unrelated actors. Keep database handles inside the trusted broker, bind results to stable operation IDs, and define cancellation/restart semantics without serializing live statement pointers.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "TDB-05",
+    "title": "Implement short optimistic commit transactions.",
+    "body": "Retain immutable input revisions while models and compilers run outside open database transactions. At publication, atomically revalidate the relevant read/dependency set and write new revisions, operation receipts, and publication intents. Test same-object races, cross-object write skew, stale analysis, conflict retries, and conditional updates under the pinned isolation mode; concurrent writes alone do not establish semantic serializability. For durable message handling, commit the input receipt, accepted local transition, and outbox records together; perform model calls and network delivery outside the transaction. Use REV-05 to publish a plan and its coordinated task revisions together; reject stale completion or policy assumptions as well as stale source reads.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "TDB-06",
+    "title": "Connect database durability to recovery and artifacts.",
+    "body": "Define commit acknowledgment, journal/checkpoint configuration, schema migrations, and crash recovery for the broker. Use durable publication intents or an equivalent reconciliation protocol for Git trees and external artifact storage; do not assume a SQL transaction atomically commits filesystem writes, network effects, or Git refs. Retain compatible fallback state during schema changes.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "TDB-07",
+    "title": "Preserve authority and support both host profiles.",
+    "body": "Grant models typed broker operations instead of arbitrary SQL or database handles. Keep the database file, journal/sidecars, and writable connections outside candidate authority. Validate native C integration and a separate browser-compatible storage adapter or broker path; do not assume the native ABI is directly interchangeable with a Wasm package.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "TDB-08",
+    "title": "Benchmark and validate the integration.",
+    "body": "Measure cold engine build, incremental harness relink, bundled size, memory/cache use, graph-query latency, write contention, actor responsiveness, snapshot retention, and history growth. Inject interrupted commits and broker restarts. Exercise the pinned WAL/MVCC mode and compare an appropriate baseline; record the result before final backend selection.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "LNG-01",
+    "title": "Define the shared C analysis contract.",
+    "body": "Specify opaque generation-checked handles, ownership, allocation, errors, cancellation, budgets, asynchronous replies, source spans, and capability discovery. Distinguish syntax, structural extraction, symbol resolution, types, effects, transformations, validation, and IR. Let adapters expose namespaced extensions without flattening language semantics. Unsupported, partial, stale, and failed analysis are distinct results; no capability flag alone proves a specific analysis complete. Specify per-language node/field schemas, discriminants, optionality, list invariants, builders, visitors, parent/path navigation, and scope/binding hooks. Generate repetitive C interfaces and validation tables from versioned schema inputs where feasible; this does not generate parsing, semantic analysis, or correct printing automatically. Make a complete field-by-field and operation-by-operation inventory for each target language/version, including uncommon constructs, error nodes, syntax extensions, and mixed-language forms. Keep syntax completeness, source fidelity, tooling behavior, and semantic knowledge as separate dimensions. Every deliberate abstraction must retain access to the underlying detail.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "LNG-02",
+    "title": "Specify versioned language packs.",
+    "body": "Include language/dialect identity, grammar ABI and source revision, external scanner, query and extraction recipes, edit recipes, source-map rules, licenses, compatible hosts, provider dependencies, and fixture versions. Keep parser-generation tooling separate from shipped parser runtime requirements. Pin and verify pack provenance; candidate-supplied native code does not load into the authoritative broker. Pack updates invalidate affected analyses and follow the existing staged validation process. Include the rich node schema, supported visitor/transform APIs, plugin compatibility surface, emitter behavior, and reference fixtures. Unknown fields/variants must be retained opaquely or rejected explicitly, never silently dropped during conversion. Maintain a versioned completeness ledger linking every required construct and operation to implementation, tests, current gaps, and upstream changes. Backend limitations create pending work; they do not automatically redefine the contract.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "LNG-03",
+    "title": "Prototype rich JS tooling behind the C interface.",
+    "body": "Pin the needed markdown-it and Babel parser/types/traverse/generator packages and chosen plugins. Establish behavior in a reference worker, then test a bundled QuickJS embedding with a narrow host API, per-worker ownership, memory/time limits, and no broker-write access. QuickJS's distributed Babel build establishes feasibility of the route, not compatibility of these exact packages. Measure package/runtime/AST/bridge cost and bytecode portability constraints; isolate faults and account for all bundled code. Compare a bounded Tree-sitter syntax backend only against the capabilities it actually provides.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "LNG-04",
+    "title": "Define shared graph facts and identity mappings.",
+    "body": "Normalize only useful concepts such as file, declaration, reference, import, call site, contract, generated artifact, and documentation link; retain language-native node kind and provider payload. Record source/target revisions, configuration, producer, coverage, and whether a fact is syntactic, resolved, observed, or inferred. Names and byte ranges alone do not establish durable symbol identity. Represent FFI, schema-generated clients, and RPC relationships through explicit adapters/evidence rather than spelling matches. Keep the complete supported typed tree available behind the adapter; normalized graph facts are an index, not a replacement that discards operators, arguments, annotations, or extension fields. Named-field revisions can narrow edit conflicts, while semantic read/dependency sets still govern whether changes commute.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "LNG-05",
+    "title": "Schedule isolated reusable analysis workers.",
+    "body": "Reuse bounded worker pools and caches keyed by compatible workspace, snapshot, language, and configuration; avoid one heavyweight language server per agent. Provide read-only input projections, controlled dependency access, request generation fences, deadlines, and restart recovery through ACT/MSG. Keep analysis outside open database transactions and isolate grammar scanners, plugins, macros, and build scripts as required by SEC. Denied project execution must produce explicit loss of analysis capability.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "LNG-06",
+    "title": "Build the language-server adapter.",
+    "body": "Negotiate and pin the protocol/capabilities, map document identities and versions to harness revisions, and convert byte positions to the negotiated character encoding correctly. Bind requests to a consistent workspace/overlay generation; verify provider readiness and reject replies whose source context cannot be established. Convert returned edits into broker proposals, including file operations; server commands and apply-edit requests never bypass authority. Standard LSP operations supply only the information they expose, so full typed trees or IR need other adapters.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "LNG-07",
+    "title": "Evaluate native rich syntax and semantic providers.",
+    "body": "Compare Oxc's JS/TS AST, generated builders/visitors, and scope information through a purpose-built C ABI wrapper against the Babel reference operations. Treat schema conversion and plugin compatibility as separate work; no existing drop-in C binding is assumed. Evaluate syn/Rowan for distinct Rust syntax needs and LibCST for Python refactoring as workloads require. Keep ownership, arenas, exception/panic boundaries, provider dependencies, and unsupported nodes explicit. Use TypeScript or other compilers for deeper project semantics and optional SCIP indexes for navigation. Invalidate on configuration and dependency changes as well as source edits.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "LNG-08",
+    "title": "Support embedded languages and generated source.",
+    "body": "Model Markdown fences, HTML scripts/styles, template regions, and selected embedded SQL as child analysis units with pinned host revisions and exact bidirectional mappings where possible. Handle indentation stripping, escapes, discontinuous ranges, and synthetic wrappers explicitly. A snippet may be syntactically useful but semantically incomplete. Map proposed edits back only when unambiguous; parse outer and inner documents again, and preserve generator provenance instead of editing derived output as its source of truth.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "LNG-09",
+    "title": "Implement language-specific edit recipes and validation.",
+    "body": "Begin with bounded structural operations and provider-assisted renames where supported. Each proposal carries exact source preconditions, observed dependencies, intended effects, recipe/provider revisions, and required checks. Reparse and run the applicable schema/type/build/test/contract validation on the combined candidate, then use TXN publication checks. Handle shadowing, overloads, macros, reflection, dynamic dispatch, and unknown dependencies conservatively; a successful parse does not prove the edit preserves behavior. Operate on named fields and validated language-specific structures. Preserve comments, whitespace, literal spelling, delimiters, and precedence where the chosen source-edit path promises it; code generation that reformats content must report that behavior. Invalidate or rebuild scope/binding metadata after transformations. AST-schema validity, source fidelity, and program behavior are distinct checks. Lossless inspection and unchanged-region preservation are required final capabilities. An explicit full-regeneration operation may reformat source, but its existence does not substitute for precise source-preserving edits.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "LNG-10",
+    "title": "Compare rich native and browser execution profiles.",
+    "body": "Evaluate actual JS tooling in a native QuickJS-backed worker and a browser JS Worker reached through the C/Wasm host bridge; compare a same-engine Wasm profile or native C-ABI provider only when useful. Verify exact package, module, plugin, and host-API compatibility. Keep the C core and revision protocol stable across profiles; expose reduced capability when a provider is absent. Measure the entire bundle, runtime heap, live ASTs, bridge copies, startup, and concurrent workloads. If every implementation must be pure C, record the required port/development scope instead of relabeling an embedded JS or Rust dependency.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "LNG-11",
+    "title": "Define complete rich tooling acceptance coverage.",
+    "body": "Inventory the full target Markdown and JS/TS syntax, fields, extensions, builders, visitors, path/scope APIs, transformations, and emission behaviors against pinned reference versions. Seed fixtures with links, fences, imports, destructuring, optional chaining, JSX, types, and binding-aware renames, then cover every inventory entry and meaningful interaction. Test lexical fidelity and semantics separately from tree equivalence. Report partial milestones accurately and keep missing capabilities open until implemented; apply the same complete-contract process to subsequent languages.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "LNG-12",
+    "title": "Validate correctness concurrency and resource cost.",
+    "body": "Test incremental/full-parse equivalence, syntax errors, Unicode coordinate conversion, language and configuration changes, grammar upgrades, embedded mappings, stale server results, partial indexes, rename ambiguity, worker crashes, and cancellation. Verify semantic edits and concurrent conflicts against meaningful language fixtures; include AST/schema uncertainty in expected outcomes. Measure cold/warm parsing and semantic analysis, peak memory, disk/cache growth, rebuild time, and multi-agent contention on native and browser profiles. Compare pinned reference and candidate outputs for supported constructs without requiring unrelated AST formats to be byte-identical. Add unknown-node preservation, plugin/rule-order changes, invalid builder fields, stale visitor/path handles, shadowed names after transformation, minimal source edits, and cancellation inside hosted tooling. Measure end-to-end edits and AST bridge traffic, not parser speed alone. Tie validation to the completeness ledger: detect silently dropped fields, lossy adapter conversions, unsupported constructs disguised as complete support, and changed behavior across backend upgrades. Extend fixtures and differential checks across the full inventoried contract; a few successful demos cannot close coverage gaps.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "CMP-01",
+    "title": "Choose the compiler integration boundary.",
+    "body": "Prototype libclang inspection and a separate LibTooling worker where deeper C++ APIs are needed; compare capabilities, size, startup, and maintenance cost. Implement the C compiler adapter behind LNG's common query, provenance, edit-proposal, and validation contracts while retaining its richer C-specific results.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "CMP-02",
+    "title": "Ingest compilation configuration.",
+    "body": "Track compile commands, include paths, defines, generated headers, target ABI, and supported conditional configurations.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "CMP-03",
+    "title": "Index tokens macros and source locations.",
+    "body": "Preserve source text, comments, spelling versus expansion locations, include relationships, and inactive-configuration limitations.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "CMP-04",
+    "title": "Build the typed symbol index.",
+    "body": "Index declarations, definitions, references, types, linkage, and layouts across translation units; define identities and rename/move tracking. Persist selected stable compiler facts in TDB-03, keyed by source revision and analysis configuration; retain compiler-owned AST pointers only inside their owning process.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "CMP-05",
+    "title": "Implement structural edit operations.",
+    "body": "Start with explicit operations such as replace function body, rename symbol, and change declaration; enforce revision and content preconditions and preserve unrelated text. Submit mutations of managed C objects through the object broker and validate a lossless source representation plus its revision-specific compiler view.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "CMP-06",
+    "title": "Build dependency and impact queries.",
+    "body": "Track callers, callees, type/layout consumers, includes, and generated inputs; mark unresolved indirect calls and alias relationships. Resolve typed links between C symbols/contracts and Markdown documentation or plan nodes through MD-04, keyed to the same source/build snapshot. Symbol mentions alone do not establish a dependency.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "CMP-07",
+    "title": "Connect AST analysis to control flow and IR.",
+    "body": "Expose selected control/data-flow and LLVM IR analyses with provenance; document optimization effects and incomplete source mappings.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "CMP-08",
+    "title": "Link executable failures to source versions.",
+    "body": "Resolve debug information and build IDs into the exact source snapshot, symbol, and available IR context for a failure.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "CMP-09",
+    "title": "Implement incremental invalidation.",
+    "body": "Reparse affected translation units after source, header, flag, or generated-input changes; prevent cross-revision cache contamination. Publish each completed analysis generation atomically and make queries name the matching source and configuration snapshot. Expose precise analysis provenance and conservative impact edges to REV-06; incomplete AST or IR knowledge must not authorize evidence reuse. Share source/configuration invalidation rules with LNG; syntactic changed ranges alone are insufficient to bound semantic impact.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "CMP-10",
+    "title": "Sandbox compiler workers and bound analysis.",
+    "body": "Treat source, plugins, and build scripts as untrusted when appropriate; apply limits and expose timeouts or incomplete analysis rather than invented certainty. Apply the same worker boundary to language servers, grammar external scanners, compiler plugins, and project-triggered code generation; report capability loss when required execution is disallowed.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "CMP-11",
+    "title": "Prototype AST generated actor frames.",
+    "body": "After the explicit frame API works, evaluate lowering selected C functions at declared yield points into resumable frames. Preserve stable continuation/schema identities and reject unsupported live pointers or resources; keep this experiment outside the first demo.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "CMP-12",
+    "title": "Define controlled IR transformations.",
+    "body": "Version transformation recipes and compiler inputs alongside source; validate ABI, state, and behavior after a pass change. Treat optimized IR as a derived artifact rather than assuming it can round-trip to the original C.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "CTR-01",
+    "title": "Define component descriptors.",
+    "body": "Declare provided/required services, message schemas, owned state, resources, supported code/schema versions, and capability requirements.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "CTR-02",
+    "title": "Define ownership contracts.",
+    "body": "Represent copying, borrowing, transfer, lifetime, and retention rules at actor and tool boundaries; choose enforceable conventions for the initial C API.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "CTR-03",
+    "title": "Define effect declarations.",
+    "body": "Classify pure/local computation, filesystem changes, network requests, and other host-mediated effects; distinguish declared, observed, and inferred behavior.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "CTR-04",
+    "title": "Validate reactive dependencies.",
+    "body": "Compute activation/deactivation order and detect missing providers, dependency cycles, and incompatible contracts.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "CTR-05",
+    "title": "Implement resource lifecycle tracking.",
+    "body": "Tie registrations, timers, subscriptions, and handles to an owner; test acquisition failure and cleanup ordering.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "CTR-06",
+    "title": "Link descriptors to source and runtime evidence.",
+    "body": "Generate or validate metadata against code where possible; record where a declaration still relies on author correctness or runtime checking.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "CTR-07",
+    "title": "Define unknown-analysis behavior.",
+    "body": "Conservatively expand affected validation or serialize changes when contracts cannot be established; never treat an incomplete graph as a correctness proof.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "GIT-01",
+    "title": "Integrate libgit2 behind a narrow interface.",
+    "body": "Implement repository initialization, object reads/writes, commits, branches, diffs, and revision resolution with explicit error handling.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "GIT-02",
+    "title": "Define version namespaces and lifecycle.",
+    "body": "Represent draft, built, validated, trial, active, failed, and retired candidates; distinguish accepted source from active execution.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "GIT-03",
+    "title": "Create immutable candidate snapshots.",
+    "body": "Store complete source trees and manifests before compilation; build against a stable view and retain the parent revision. Derive managed source files from exact object revisions and record the projection manifest; define one authoritative commit point for object state and Git publication.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "GIT-04",
+    "title": "Implement conditional publication.",
+    "body": "Update the intended reference only if its expected parent still matches; use a coordinator and document the exact atomicity and crash guarantees.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "GIT-05",
+    "title": "Version artifacts and evidence.",
+    "body": "Keep binary/Wasm hashes, build manifests, contracts, migrations, test-suite identity, and results associated with each candidate. Link each materialized source tree to its object snapshot, serializer version, and any structural transformation recipe. Map task/plan snapshots and run manifests to the associated candidate and evidence; share REV identifiers across database and Git exports without creating competing writable authorities.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "GIT-06",
+    "title": "Preserve fallback history.",
+    "body": "Keep known-working artifacts and checkpoints outside candidate write authority; prevent candidate edits or garbage collection from deleting required recovery objects.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "GIT-07",
+    "title": "Design storage retention and maintenance.",
+    "body": "Track reachable versions and shared blobs, protect active/trial/fallback references, and measure physical as well as logical storage growth. Use the shared REV-08 root and pin registry so active tasks, in-flight messages, validation evidence, and recovery generations remain reachable.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "TXN-01",
+    "title": "Define the edit transaction protocol.",
+    "body": "Include base revision, observed inputs, intended changes, contracts, candidate artifacts, validation evidence, and transaction state. Carry broker-issued read receipts and authenticated actor scope; recheck revisions atomically when committing, including during conflict resolution. Carry edit proposals and decisions as MSG protocol messages referring to immutable transaction objects and the exact observed dependency revisions.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "TXN-02",
+    "title": "Give each actor a stable working snapshot.",
+    "body": "Keep private writes separate; prevent actors from reading partially published peer changes or mutating each other's candidate trees.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "TXN-03",
+    "title": "Track observed and inferred dependencies.",
+    "body": "Record revision-bound object reads, approved file reads, semantic queries, contract reads, and inferred impact; invalidate cached agent context when its source assumptions change.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "TXN-04",
+    "title": "Expose edit intent and overlap notifications.",
+    "body": "Publish intended symbols/contracts and notify affected actors early; define advisory leases without making declarations the sole correctness mechanism. Publish targeted invalidation events through MSG subscriptions; final commit validation remains authoritative if notifications are delayed or absent.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "TXN-05",
+    "title": "Detect textual structural and contract conflicts.",
+    "body": "Separate overlapping text, symbol/layout changes, stale dependency reads, and incompatible ownership/message/effect assumptions. Include Markdown node edits, moves, reference-definition changes, and stale documentation assumptions; disjoint byte ranges can still affect the same parsed structure or dependency. For additional languages, attach LNG capability and completeness to conflict reports; unresolved names, generated code, dynamic dispatch, or unsupported cross-language edges remain explicit uncertainty.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "TXN-06",
+    "title": "Build optimistic validation and rebase.",
+    "body": "Recheck changed dependencies, rebuild combined candidates, rerun affected validation, and retry publication against the current parent. Revalidate the combined Markdown parse, typed links, and MD documentation obligations; coupled code/document revisions publish as one intended snapshot when consistency requires it. LNG edit recipes and server-proposed changes must be revalidated against the combined project snapshot, applicable language checks, generated artifacts, and documentation obligations.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "TXN-07",
+    "title": "Create reconciliation tasks.",
+    "body": "Provide both intents, base/current/candidate diffs, impacted symbols, and failing evidence to a resolving actor; preserve rejected proposals and provenance. Use the same request/reply and durable task protocol as other subagent work, and require a resolving result to pass a fresh commit check. Version the reconciliation task's own inputs and acceptance criteria. A plan merge must validate dependency edges and cycles, and cannot transfer a completed checkbox between incompatible task revisions.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "TXN-08",
+    "title": "Handle contention and failures.",
+    "body": "Bound retries, avoid starvation, recover abandoned transactions, and serialize high-contention or uncertain changes.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "TXN-09",
+    "title": "Validate semantic conflict fixtures.",
+    "body": "Include header-layout versus serializer changes and enqueue copy-versus-borrow changes; show which conflicts are detected statically and which need runtime evidence.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "VFS-01",
+    "title": "Define a backend-neutral workspace API.",
+    "body": "Specify snapshots, private writes, reads, deletes, renames, commit, discard, and revision lookup independently of FUSE. Classify managed objects, their read-only file projections, and ordinary writable scratch content; specify explicit import and materialization operations.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "VFS-02",
+    "title": "Implement the initial private workspace backend.",
+    "body": "Use isolated directories/worktrees or overlays for the first prototype; record whether disk blocks are copied, shared, or allocated on demand. Keep managed authoritative state outside these writable directories; expose only approved projections and separate output/scratch areas.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "VFS-03",
+    "title": "Prototype the FUSE adapter.",
+    "body": "Expose read-only projections of managed object revisions plus private writable views for ordinary files with predictable inode/path identity and bounded caches.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "VFS-04",
+    "title": "Handle real editor and compiler behavior.",
+    "body": "Test temporary files, atomic rename patterns, open handles, writes through mappings where supported, and declared durability semantics.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "VFS-05",
+    "title": "Enforce view and path boundaries.",
+    "body": "Handle symlinks, traversal, mounts, concurrent renames, and bypass paths so actors cannot mutate peers, managed backing storage, or recovery storage. Include inherited writable handles and access through shell/generated native code in the boundary checks.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "VFS-06",
+    "title": "Connect writes to explicit edit commits.",
+    "body": "Allow incomplete intermediate files; trigger parsing/building only against a consistent candidate snapshot and clean up aborted views. Managed-object drafts stay inside the broker transaction; imported tool output remains a proposal until it passes that object's validation and revision checks.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "RCV-01",
+    "title": "Implement the external supervisor.",
+    "body": "Own launch, termination, resource limits, activation records, fallback selection, and candidate health checks outside the candidate process.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "RCV-02",
+    "title": "Specify the activation transaction.",
+    "body": "Order artifact verification, checkpoint capture, trial launch, health validation, traffic/message handoff, and active-version publication.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "RCV-03",
+    "title": "Use generation fences for operation ownership.",
+    "body": "Prevent old and replacement runtimes from both acting as the current writer or issuing the same pending effect.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "RCV-04",
+    "title": "Implement safe-point handoff.",
+    "body": "Drain or checkpoint supported work at yield points; keep old actors on their code version when migration is unsupported. Retain the original task/plan/input revisions with a restored attempt; joining it to newer work requires the same compatibility checks used during normal execution.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "RCV-05",
+    "title": "Validate state and protocol compatibility.",
+    "body": "Check message, ABI, frame, and capability contracts before launch; reject incompatible migrations without overwriting the original state.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "RCV-06",
+    "title": "Implement failure detection and rollback.",
+    "body": "Exercise crashes, hangs, resource exhaustion, invalid migrations, and activation interruption; restore the retained artifact/checkpoint and reconcile effects.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "RCV-07",
+    "title": "Make boot and repair idempotent.",
+    "body": "Recover from an interrupted supervisor or machine restart by reading durable activation state; select a known usable version without depending on the broken candidate.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "RCV-08",
+    "title": "Design supervisor upgrades.",
+    "body": "Allow edits to supervisor source through a separate candidate upgrade, retaining a working external launcher and fallback authority.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "RCV-09",
+    "title": "State the recovery guarantee and limits.",
+    "body": "Name the fault model, storage/supervisor assumptions, data-loss window, external-effect limitations, and manual recovery steps.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "EVO-01",
+    "title": "Expose version-aware self inspection.",
+    "body": "Let agents query their active code, source snapshot, contracts, traces, capabilities, and pending edit transactions through bounded tools. Expose the task revision, plan snapshot, run manifest, accepted evidence, and revision diffs as well as the executing code.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "EVO-02",
+    "title": "Implement failure diagnosis to edit proposals.",
+    "body": "Attach each proposed change to an observed failure or measured opportunity and record its intended behavior and affected components.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "EVO-03",
+    "title": "Run bounded parallel candidate experiments.",
+    "body": "Give subagents independent snapshots, budgets, and evaluation tasks; collect results without enabling uncontrolled recursive spawning.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "EVO-04",
+    "title": "Separate candidate authorship from evaluation authority.",
+    "body": "Keep the active acceptance policy and baseline tests outside the candidate's write authority; version proposed evaluator changes through a separate controlled process. Apply the same separation to task acceptance criteria: a candidate may propose changes but cannot weaken the criteria governing its own evaluation.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "EVO-05",
+    "title": "Measure regressions and improvements.",
+    "body": "Use a fixed development suite and held-out checks; compare task correctness, resource use, latency, cost, and stability with retained baselines.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "EVO-06",
+    "title": "Add staged activation and stop rules.",
+    "body": "Require bounded trials, explicit promotion criteria, rollback triggers, and cost/iteration ceilings for autonomous improvement.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "EVO-07",
+    "title": "Preserve the experiment history.",
+    "body": "Record rejected changes, failing traces, test identities, decisions, and successful repairs so subsequent agents can use actual evidence.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "SEC-01",
+    "title": "Define the threat model.",
+    "body": "Cover buggy generated C, untrusted tools/build inputs, tenant boundaries, credential exposure, unauthorized effects, and resource exhaustion.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "SEC-02",
+    "title": "Specify capability enforcement ownership.",
+    "body": "Place permission decisions and effect authorization outside candidate-controlled code; define revocation and scoped delegation to subagents. Bind operation capabilities to authenticated runtime identities, object scopes, and permitted actions rather than model-supplied agent names.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "SEC-03",
+    "title": "Design secret and network handling.",
+    "body": "Use least-privilege credentials, explicit egress policy, redacted logs/checkpoints, and revocable references where feasible. Historical manifests use opaque credential references and redacted observations; restoring history must not restore revoked authority, and low-entropy secrets must not be exposed through public content hashes.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "SEC-04",
+    "title": "Contain candidate code and build tools.",
+    "body": "Choose process, container, Wasm, or VM isolation by profile; document shared-kernel and shared-process boundaries without treating the profiles as equivalent. Deny direct access to managed backing stores through mount, process, descriptor, and broker boundaries appropriate to each profile.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "SEC-05",
+    "title": "Protect the recovery and version stores.",
+    "body": "Separate authority to propose code from authority to corrupt retained history, activation records, acceptance rules, or fallback artifacts.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "SEC-06",
+    "title": "Apply C memory-safety verification.",
+    "body": "Use sanitizers, fuzzing, bounded parsing, ownership conventions, and targeted static analysis for critical native paths; track unresolved findings.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "SEC-07",
+    "title": "Define runtime and supply-chain maintenance.",
+    "body": "Pin dependencies, record artifact provenance, review update compatibility, and maintain a practical patch/rebuild process for bundled components.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "VM-01",
+    "title": "Define the sandbox backend contract.",
+    "body": "Standardize create, launch, exec, stop, resource accounting, filesystem attachment, network policy, cleanup, and optional snapshot/restore.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "VM-02",
+    "title": "Check platform prerequisites.",
+    "body": "Document KVM and host requirements for Firecracker, container/runtime requirements for Podman, and supported smol machines configurations.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "VM-03",
+    "title": "Build a Firecracker evaluation backend.",
+    "body": "Create a minimal guest image, configure appropriate jailer/host controls, broker I/O, enforce limits, and measure total guest plus VMM costs.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "VM-04",
+    "title": "Build a Podman comparison backend.",
+    "body": "Choose rootless operation where viable, constrain mounts/network/resources, and document the host-kernel trust boundary.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "VM-05",
+    "title": "Evaluate smol machines.",
+    "body": "Measure branching, checkpoint/restore, incremental memory/disk, pauses, and platform constraints on the same workload. Prepare questions for the founder without sending messages.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "VM-06",
+    "title": "Choose actor placement policies.",
+    "body": "Compare many actors per trust boundary with stronger per-workload isolation; bound scheduling density and noisy-neighbor impact.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "VM-07",
+    "title": "Validate cleanup and snapshot assumptions.",
+    "body": "Remove abandoned guests/views, reconcile external connections on restore, protect secrets in snapshots, and record version/CPU/OS compatibility requirements.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "WEB-01",
+    "title": "Run the C core in a Web Worker.",
+    "body": "Load the Wasm artifact and implement the host bridge with bounded message passing and explicit startup/shutdown.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "WEB-02",
+    "title": "Implement browser asynchronous I/O.",
+    "body": "Map model networking, cancellation, timers, and storage to supported browser APIs; expose origin and capability restrictions.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "WEB-03",
+    "title": "Choose browser authentication routing.",
+    "body": "Use a suitable backend broker, ephemeral credentials, or supported user-provided setup; keep permanent service keys out of distributed code.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "WEB-04",
+    "title": "Implement browser persistence and workspace views.",
+    "body": "Map version/state storage to supported browser facilities with quota and eviction handling; use the workspace API without requiring FUSE or a Linux VM.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "WEB-05",
+    "title": "Handle worker and tab lifecycle.",
+    "body": "Test reload, termination, suspension, loss of connectivity, and storage failure; state what durable progress survives.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "WEB-06",
+    "title": "Show actor and version state in a small UI.",
+    "body": "Display running/waiting actors, code versions, pending effects, memory accounting limits, and a useful task result. Display the Markdown outline, node/revision identity, linked tasks and C symbols, documentation validity, and search-result provenance through MD-09.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "WEB-07",
+    "title": "Define the browser self-modification profile.",
+    "body": "Choose remote compiler workers or an optional local compiler package; expose that dependency and keep portable agent-state migration distinct from VM snapshots. LNG-10 distinguishes local Wasm syntax analysis from optional local or brokered semantic providers. Verify the chosen grammar ABI, loader, and worker contract instead of assuming native language servers run unchanged in a browser.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "WEB-08",
+    "title": "Run native/browser parity fixtures.",
+    "body": "Use the same task, contracts, and controlled responses; document unavoidable host differences and verify checkpoint portability only for supported schemas.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "OBS-01",
+    "title": "Define correlated structured events.",
+    "body": "Include actor, transaction, operation, code, build, schema, and checkpoint IDs without leaking credentials or unlimited payloads. Include message, request, protocol-instance, causation, and actor-incarnation IDs so messaging and edit-conflict timelines are one inspectable causal history. Include task and plan revisions, attempt and manifest IDs, and the authoritative completion decision so a checkbox can be traced to its exact inputs and evidence.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "OBS-02",
+    "title": "Build a runtime inspector.",
+    "body": "Expose actor states, mailboxes, dependency/contract relationships, granted capabilities, and current execution versions.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "OBS-03",
+    "title": "Build an edit and activation timeline.",
+    "body": "Show concurrent proposals, overlap notices, validation outcomes, publication, trial activation, rollback, and repair. Include documentation changes, dependency-based impact decisions, and code/document publication so stale or missing documentation has an inspectable cause.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "OBS-04",
+    "title": "Implement bounded trace capture.",
+    "body": "Apply retention, size limits, redaction, and export rules; preserve enough evidence for failure investigation.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "OBS-05",
+    "title": "Support controlled replay.",
+    "body": "Replay recorded host responses and scheduling inputs where feasible; flag missing inputs and nondeterministic behavior.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "OBS-06",
+    "title": "Connect diagnostics to exact source.",
+    "body": "Link crash reports and sanitizer/compiler findings to retained artifacts and the corresponding source/AST context.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "PRF-01",
+    "title": "Define the benchmark protocol.",
+    "body": "Record hardware, OS, compiler flags, versions, warm/cold state, workload, repetitions, uncertainty, and failure counts.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "PRF-02",
+    "title": "Measure execution artifact size.",
+    "body": "Report native and Wasm sizes, stripped/unstripped and compressed/uncompressed where relevant, plus total installed runtime and optional compiler tooling. Account for the linked Turso engine and broker process separately from actor frames and compiler workers; measure native and browser distributions independently.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "PRF-03",
+    "title": "Measure memory by workload state.",
+    "body": "Report idle, waiting, active, peak, and incremental actor costs, including context/mailboxes; distinguish RSS/PSS, browser attribution limits, guest memory, and VMM overhead.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "PRF-04",
+    "title": "Measure disk and version-history growth.",
+    "body": "Separate logical file sizes from physical allocation, shared blobs, private writes, snapshots, caches, and garbage-collection effects.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "PRF-05",
+    "title": "Measure build and startup latency.",
+    "body": "Report cold clean build, incremental edit/rebuild, packaging, compiler-service startup, native/Wasm startup, and VM boot/restore separately.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "PRF-06",
+    "title": "Measure concurrency and useful throughput.",
+    "body": "Sweep actor counts and work mixes; report completed tasks/sec, p50/p95/p99 latency, CPU use, memory, fairness, and saturation under backpressure.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "PRF-07",
+    "title": "Separate runtime from model limits.",
+    "body": "Use controlled responses for harness overhead and live models for end-to-end results; report provider limits, tokens, failures, and cost.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "PRF-08",
+    "title": "Measure edit and self-upgrade costs.",
+    "body": "Track semantic query latency, impact-analysis breadth, conflict/retry rate, merged validation time, activation pause, recovery time, and lost work.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "PRF-09",
+    "title": "Compare backend and baseline configurations.",
+    "body": "Use equivalent tasks and resource accounting for native, browser, container, microVM, and the pinned DeepSeek baseline where comparable.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "PRF-10",
+    "title": "Set regression budgets from evidence.",
+    "body": "Publish raw results and repeatable commands; gate material regressions without inventing universal performance guarantees. Optimize allocation, sharing, serialization, caching, and scheduling while preserving the complete representation and operation semantics. Measure the complete tooling profile; removing required capabilities is not a performance optimization.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "VAL-01",
+    "title": "Write the invariant checklist.",
+    "body": "Cover version consistency, mailbox bounds, no stale writer after handoff, retained fallback, effect reconciliation, and capability enforcement.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "VAL-02",
+    "title": "Test actor scheduling and cancellation.",
+    "body": "Exercise bounded queues, fairness, cancellation races, child failure, stale completion, and shutdown with outstanding work. Validate MSG acceptance/completion distinctions, cancellation-versus-commit races, restart generations, and duplicate or out-of-order delivery.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "VAL-03",
+    "title": "Test compiler and contract analysis.",
+    "body": "Cover macros, multiple configurations, generated code, symbol moves, ABI/layout changes, aliases, indirect calls, and analysis timeouts. Use LNG-12 fixtures for additional languages, stale server replies, Unicode coordinates, embedded-language source maps, external-scanner failures, and incomplete semantic coverage.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "VAL-04",
+    "title": "Test transaction serializability claims.",
+    "body": "Inject interleaved reads/writes, simultaneous publish attempts, stale context, contention, coordinator loss, and abandoned candidate views.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "VAL-05",
+    "title": "Inject persistence and activation faults.",
+    "body": "Crash at journal/checkpoint/ref/activation boundaries; test disk-full, corrupted inputs, hangs, OOM, and failed migrations without losing retained evidence.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "VAL-06",
+    "title": "Fuzz high-risk interfaces.",
+    "body": "Target parsers, serialization, message schemas, structural edit inputs, path handling, and capability brokers with reproducible corpora.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "VAL-07",
+    "title": "Test effect recovery with a fake external service.",
+    "body": "Exercise success-before-acknowledgment, duplicate delivery, lost acknowledgments, and unsupported idempotency; measure repeated or uncertain effects.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "VAL-08",
+    "title": "Test the actual isolation profiles.",
+    "body": "Attempt prohibited file/network access, excessive allocation/spawn, recovery-store writes, and cross-actor view access within the chosen threat model. Include direct backing-store access, write-through projections, inherited handles, forged actor labels, and stale conflict-resolution attempts.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "VAL-09",
+    "title": "Run the end-to-end recovery and repair scenario.",
+    "body": "Combine parallel edits, a semantic conflict, candidate failure, fallback, diagnosis, corrected activation, and continued useful work.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "REL-01",
+    "title": "Package distinct execution and development profiles.",
+    "body": "Keep the small runnable agent separate from optional compiler/indexing, Git/FUSE management, and sandbox tooling; publish full dependency accounting for each. Publish a capability matrix per language/profile and ship optional pinned language packs; account for semantic-worker dependencies and their resource usage separately from the C core.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "REL-02",
+    "title": "Build a minimal operational CLI.",
+    "body": "Support run, inspect, candidate status, validate, activate, rollback, history, and export through the same version/capability interfaces.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "REL-03",
+    "title": "Document installation and compatibility.",
+    "body": "List supported platforms, host prerequisites, model access, credentials, build requirements, and browser restrictions. Author and publish this documentation through the MD contract, bound to the supported release and platform revisions.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "REL-04",
+    "title": "Publish the recovery runbook.",
+    "body": "Explain startup selection, fallback retention, storage failures, external-effect uncertainty, manual repair, and safe history cleanup. Keep the runbook revision linked to compatible runtime/schema and recovery versions, with a retained Markdown export available during repair.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "REL-05",
+    "title": "Define release provenance and updates.",
+    "body": "Attach manifests and compatibility information to artifacts, decide integrity/signing policy, and test upgrades and rollback across supported releases.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "REL-06",
+    "title": "Prepare contributor and architecture documentation.",
+    "body": "Explain interfaces, invariants, ownership, semantic-edit workflow, test evidence, benchmark reproduction, and outstanding limitations.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "DEM-01",
+    "title": "Demonstrate real browser agents.",
+    "body": "Show the C loop executing in Wasm with a tool call and inspectable actor state; identify the model and compiler services involved.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "DEM-02",
+    "title": "Demonstrate small deployment and fast rebuilds.",
+    "body": "Start from the documented compatible host, show artifact/install sizes, time a clean build and an edit/rebuild, and disclose optional tooling costs.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "DEM-03",
+    "title": "Demonstrate high actor concurrency.",
+    "body": "Run a bounded workload sweep with live throughput, latency, memory, and backpressure; show completed work rather than actor count alone.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "DEM-04",
+    "title": "Demonstrate concurrent semantic edits.",
+    "body": "Have subagents modify related code, detect the changed contract, reconcile proposals, and validate the resulting combined candidate. Show version-bound object reads and conflict resolution surviving a subagent context reset. Present the proposal, invalidation, conflict, reconciliation, and commit as one typed exchange; inject a duplicate delivery and a stale reply without duplicating a committed transition.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "DEM-05",
+    "title": "Demonstrate failed self modification and recovery.",
+    "body": "Activate a crashing or hanging candidate in its failure domain, recover the retained version and durable work, then use the trace to repair and activate a successor.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "DEM-06",
+    "title": "Demonstrate containment and version history.",
+    "body": "Show denied capabilities, enforced limits, retained source/artifact/state identities, and rollback behavior with the guarantee's stated assumptions. Attempt raw file writes to a managed contract, show the denial, then apply the authorized object operation and inspect the generated file projection. Edit a task's acceptance criteria while an older attempt runs; inspect both histories and show that the old result cannot silently mark the new task revision done. Change a documented API, inspect affected plan/document nodes, and show the documentation requirement blocking acceptance until an authorized update or no-impact decision is validated. Search the accepted snapshot and open the exact supporting nodes.",
+    "source": "sources/original-backlog.md"
+  },
+  {
+    "id": "CTX-01",
+    "title": "Specify the context manifest.",
+    "body": "Define exact instruction roles, source revisions, task/plan inputs, tool schemas, ordering, rendering, omissions and model settings for each invocation. **Acceptance evidence:** A stored manifest reconstructs the actual serialized request without consulting mutable current heads.",
+    "source": "27-additional-implementation-backlog.md"
+  },
+  {
+    "id": "CTX-02",
+    "title": "Implement typed context items.",
+    "body": "Represent content references, producer, trust provenance, visibility, validity conditions and selection reasons; keep durable state distinct from selected context. **Acceptance evidence:** Fixtures preserve source identity and authority through retrieval and serialization.",
+    "source": "27-additional-implementation-backlog.md"
+  },
+  {
+    "id": "CTX-03",
+    "title": "Implement budgeted assembly.",
+    "body": "Version the packing policy, reserve mandatory criteria and pending obligations, and record exclusions and truncation. **Acceptance evidence:** Oversized mandatory state yields an explicit failure or authorized restructuring rather than silent constraint loss.",
+    "source": "27-additional-implementation-backlog.md"
+  },
+  {
+    "id": "CTX-04",
+    "title": "Version memory and summaries.",
+    "body": "Separate event history, assertions, accepted knowledge, summaries and working hypotheses; retain evidence and omitted scope. **Acceptance evidence:** An actor can rehydrate a summary's supporting source snapshot and inspect unresolved disagreements.",
+    "source": "27-additional-implementation-backlog.md"
+  },
+  {
+    "id": "CTX-05",
+    "title": "Enforce compaction invariants.",
+    "body": "Preserve criteria, capabilities, pending effects, conflict state, decisions and uncertainty across compaction. **Acceptance evidence:** Adversarial and stale-source fixtures show that compaction neither drops obligations nor promotes tool text into policy.",
+    "source": "27-additional-implementation-backlog.md"
+  },
+  {
+    "id": "CTX-06",
+    "title": "Handle invalidation during invocation.",
+    "body": "Record immutable input context while dependencies advance; define result eligibility and follow-up reassembly. **Acceptance evidence:** A changed API or task criterion invalidates the affected result/context without rewriting the original manifest.",
+    "source": "27-additional-implementation-backlog.md"
+  },
+  {
+    "id": "CTX-07",
+    "title": "Add context inspection and parity fixtures.",
+    "body": "Expose selected items, source paths, omissions and policies on native/browser inspectors with visibility checks. **Acceptance evidence:** A useful task can be explained from exact context provenance on both hosts, including redacted and unavailable inputs.",
+    "source": "27-additional-implementation-backlog.md"
+  },
+  {
+    "id": "QRY-01",
+    "title": "Specify query identities and result states.",
+    "body": "Define versioned typed operations, parameters, snapshot/configuration/provider keys and complete/partial/unknown/error/cancelled states. **Acceptance evidence:** An unfinished index cannot produce a complete false or empty-result assertion.",
+    "source": "27-additional-implementation-backlog.md"
+  },
+  {
+    "id": "QRY-02",
+    "title": "Capture dynamic dependency receipts.",
+    "body": "Record source, field, configuration, generated-artifact and subquery reads from trusted execution paths. **Acceptance evidence:** Results and full dependency sets publish together; interrupted analysis cannot publish a prefix receipt.",
+    "source": "27-additional-implementation-backlog.md"
+  },
+  {
+    "id": "QRY-03",
+    "title": "Implement predicate and membership receipts.",
+    "body": "Track dependencies on absence, directory membership, child lists, globs and searched scopes. **Acceptance evidence:** Concurrent insertion after an empty export query is detected at commit even when no source object was returned.",
+    "source": "27-additional-implementation-backlog.md"
+  },
+  {
+    "id": "QRY-04",
+    "title": "Implement correct incremental reuse.",
+    "body": "Separate dirty state, invalidity, value equivalence and provenance renewal; validate authorization scope. **Acceptance evidence:** Cache tests cover changed headers, provider revisions, permissions and unchanged values under changed inputs.",
+    "source": "27-additional-implementation-backlog.md"
+  },
+  {
+    "id": "QRY-05",
+    "title": "Define recursive analysis behavior.",
+    "body": "Classify allowed cycles, fixed-point rules, convergence, iteration limits and incomplete outcomes by analysis. **Acceptance evidence:** Recursive fixtures terminate under the declared policy and never label a budget-limited result exhaustive.",
+    "source": "27-additional-implementation-backlog.md"
+  },
+  {
+    "id": "QRY-06",
+    "title": "Implement bounded concurrent queries.",
+    "body": "Specify shared-job cancellation, worker generations, pagination, snapshot pins and publication. **Acceptance evidence:** One cancelled waiter does not corrupt other waiters, and worker death releases all owned pins.",
+    "source": "27-additional-implementation-backlog.md"
+  },
+  {
+    "id": "QRY-07",
+    "title": "Integrate query receipts with commits and context.",
+    "body": "Make transaction validation and context assembly consume the same receipt semantics. **Acceptance evidence:** Negative-read, stale-context and partial-index scenarios pass with measured invalidation cost.",
+    "source": "27-additional-implementation-backlog.md"
+  },
+  {
+    "id": "IDN-01",
+    "title": "Specify identity domains.",
+    "body": "Separate logical objects, occurrences, symbols, revisions, heads, attempts, providers and evidence; define typed encoding domains. **Acceptance evidence:** Identical copied declarations remain distinguishable and head rewinds cannot hide generation changes.",
+    "source": "27-additional-implementation-backlog.md"
+  },
+  {
+    "id": "IDN-02",
+    "title": "Specify move copy split and merge lineage.",
+    "body": "Define operation-driven identity preservation, new occurrences and ambiguous matching behavior. **Acceptance evidence:** Fixtures retain intended lineage without inferring identity solely from names or nearby offsets.",
+    "source": "27-additional-implementation-backlog.md"
+  },
+  {
+    "id": "IDN-03",
+    "title": "Implement typed correspondence edges.",
+    "body": "Represent source/tokens/macros/syntax/bindings/lowered forms/IR/runtime and document relationships with exact endpoints. **Acceptance evidence:** Many-to-many and missing mappings are explicit and reverse edits fail when no justified source mapping exists.",
+    "source": "27-additional-implementation-backlog.md"
+  },
+  {
+    "id": "IDN-04",
+    "title": "Bind identity to configuration.",
+    "body": "Include target, defines, include paths, dialect, extensions and provider versions in semantic interpretation. **Acceptance evidence:** One header analyzed under two configurations yields distinct valid views and receipts.",
+    "source": "27-additional-implementation-backlog.md"
+  },
+  {
+    "id": "IDN-05",
+    "title": "Define canonical serialization.",
+    "body": "Specify ordering, integer/string/byte encoding, absent/null fields and hash domains separately from source bytes. **Acceptance evidence:** Cross-host fixtures produce stable identities while preserving exact source spelling.",
+    "source": "27-additional-implementation-backlog.md"
+  },
+  {
+    "id": "IDN-06",
+    "title": "Implement provider and schema lineage migration.",
+    "body": "Retain original views and decoders; produce mapped, invalidated or ambiguous identities under upgrades. **Acceptance evidence:** A schema upgrade does not silently redirect pending edits or reinterpret historical evidence.",
+    "source": "27-additional-implementation-backlog.md"
+  },
+  {
+    "id": "IDN-07",
+    "title": "Validate cross-language and embedded mappings.",
+    "body": "Add explicit adapters for generated code, fences, FFI/schema boundaries and virtual files. **Acceptance evidence:** Delimiter changes and generated wrappers invalidate stale maps; spelling similarity alone never creates a verified edge.",
+    "source": "27-additional-implementation-backlog.md"
+  },
+  {
+    "id": "XFM-01",
+    "title": "Specify transformation records.",
+    "body": "Define recipe revisions, targets, preconditions, observed reads, writes, intended effects, invalidation and required evidence. **Acceptance evidence:** Every accepted edit is explainable as a typed operation against exact inputs.",
+    "source": "27-additional-implementation-backlog.md"
+  },
+  {
+    "id": "XFM-02",
+    "title": "Define composition and commutativity laws.",
+    "body": "Specify target rebinding, list position semantics, parent deletion, copy identity and conditions for independent execution. **Acceptance evidence:** Move/rename, scope/capture and disjoint-field fixtures distinguish valid composition from semantic conflict.",
+    "source": "27-additional-implementation-backlog.md"
+  },
+  {
+    "id": "XFM-03",
+    "title": "Define structural inversion.",
+    "body": "Retain preimages and lineage; model undo as a new authorized proposal with intervening-change checks. **Acceptance evidence:** Undo restores intended structure where valid and returns conflicts rather than overwriting unrelated newer work.",
+    "source": "27-additional-implementation-backlog.md"
+  },
+  {
+    "id": "XFM-04",
+    "title": "Implement combined-candidate validation.",
+    "body": "Reparse and validate syntax, source preservation, binding, contracts, builds and documentation on the merged snapshot. **Acceptance evidence:** Two individually valid candidates that violate a combined ownership or ABI contract cannot publish unchecked.",
+    "source": "27-additional-implementation-backlog.md"
+  },
+  {
+    "id": "XFM-05",
+    "title": "Persist reconciliation protocols.",
+    "body": "Store competing intents, common base, revisions, failed assumptions and resolution requirements. **Acceptance evidence:** A new actor resumes reconciliation after context loss without reconstructing intent from prose.",
+    "source": "27-additional-implementation-backlog.md"
+  },
+  {
+    "id": "XFM-06",
+    "title": "Bound contention and escalation.",
+    "body": "Define retry limits, ownership decisions, serialization and authorized goal-conflict escalation. **Acceptance evidence:** A repeated conflict terminates in an inspectable decision rather than unbounded model spending or starvation.",
+    "source": "27-additional-implementation-backlog.md"
+  },
+  {
+    "id": "XFM-07",
+    "title": "Test publication races and authority changes.",
+    "body": "Recheck receipts, heads, policy and grants at the commit boundary; preserve idempotent operation outcomes. **Acceptance evidence:** Late revocation, stale resolution and duplicate publish requests produce allowed durable outcomes.",
+    "source": "27-additional-implementation-backlog.md"
+  },
+  {
+    "id": "PLN-01",
+    "title": "Specify goal task plan attempt and acceptance types.",
+    "body": "Separate desired outcomes, proposed methods, executions, evidence and authorized decisions. **Acceptance evidence:** Completing plan steps alone cannot mark an unmet parent goal complete.",
+    "source": "27-additional-implementation-backlog.md"
+  },
+  {
+    "id": "PLN-02",
+    "title": "Define alternatives branches and joins.",
+    "body": "Represent all-of/any-of semantics, conditions, speculation and recovery branches tied to observations. **Acceptance evidence:** A plan executes valid branches and preserves evidence from rejected or failed alternatives.",
+    "source": "27-additional-implementation-backlog.md"
+  },
+  {
+    "id": "PLN-03",
+    "title": "Define resource and budget inheritance.",
+    "body": "Carry scope, deadlines, quotas and cancellation through delegated attempts. **Acceptance evidence:** Nested speculation cannot exceed the configured aggregate budget or retain authority after revocation.",
+    "source": "27-additional-implementation-backlog.md"
+  },
+  {
+    "id": "PLN-04",
+    "title": "Implement replanning semantics.",
+    "body": "Version amendments, supersession and merges; classify running attempts as usable, obsolete or requiring revalidation. **Acceptance evidence:** A plan change does not rewrite an attempt's inputs or silently discard its pending effects.",
+    "source": "27-additional-implementation-backlog.md"
+  },
+  {
+    "id": "PLN-05",
+    "title": "Specify evidence reuse decisions.",
+    "body": "Define eligibility by check definition, dependencies, configuration, provider and policy; retain reuse rationale. **Acceptance evidence:** Old native evidence can support a new native/browser task only through an explicit valid acceptance path.",
+    "source": "27-additional-implementation-backlog.md"
+  },
+  {
+    "id": "PLN-06",
+    "title": "Implement completion and documentation gates.",
+    "body": "Check exact criteria, evidence, effect settlement and required Markdown artifacts under current authority. **Acceptance evidence:** Stale criteria, missing docs and unresolved disallowed effects block acceptance with actionable reasons.",
+    "source": "27-additional-implementation-backlog.md"
+  },
+  {
+    "id": "PLN-07",
+    "title": "Validate historical and current status projections.",
+    "body": "Display historical acceptance separately from present validity or supersession; preserve task IDs on import. **Acceptance evidence:** The original checklist imports without fabricated attempts, and later invalidation does not erase history.",
+    "source": "27-additional-implementation-backlog.md"
+  },
+  {
+    "id": "LIV-01",
+    "title": "Build the resource and wait model.",
+    "body": "Inventory mailbox credits, workers, transactions, pins, storage, commit lanes and model budgets. **Acceptance evidence:** A reviewable wait graph identifies possible cycles and release ownership.",
+    "source": "27-additional-implementation-backlog.md"
+  },
+  {
+    "id": "LIV-02",
+    "title": "Specify admission and acquisition rules.",
+    "body": "Define resource order, reservations or rollback for multi-resource operations. **Acceptance evidence:** A task cannot hold scarce resources indefinitely while waiting for a model or a full mailbox.",
+    "source": "27-additional-implementation-backlog.md"
+  },
+  {
+    "id": "LIV-03",
+    "title": "Reserve control and recovery capacity.",
+    "body": "Ensure cancellation, cleanup, failure notification, checkpointing and recovery remain schedulable. **Acceptance evidence:** Saturated ordinary work cannot prevent the operations needed to drain or stop it.",
+    "source": "27-additional-implementation-backlog.md"
+  },
+  {
+    "id": "LIV-04",
+    "title": "Implement fair work accounting.",
+    "body": "Budget expensive parsing/indexing and actor execution by useful work cost, with explicit yield points. **Acceptance evidence:** Load tests report bounded starvation and tail latency across short and long jobs.",
+    "source": "27-additional-implementation-backlog.md"
+  },
+  {
+    "id": "LIV-05",
+    "title": "Reclaim abandoned ownership.",
+    "body": "Tie resources to operation and incarnation; reconcile worker death, actor restart and expired preparation. **Acceptance evidence:** Dead workers release pins and slots exactly once without invalidating live shared users.",
+    "source": "27-additional-implementation-backlog.md"
+  },
+  {
+    "id": "LIV-06",
+    "title": "Bound restart and conflict loops.",
+    "body": "Set supervision, retry, reconciliation and speculative-branch ceilings with inspectable escalation. **Acceptance evidence:** Crash loops and repeated conflicts stop consuming resources after policy limits.",
+    "source": "27-additional-implementation-backlog.md"
+  },
+  {
+    "id": "LIV-07",
+    "title": "Explore combined saturation scenarios.",
+    "body": "Inject full queues, exhausted workers, disk pressure and cancellation at controlled schedule points. **Acceptance evidence:** The system reaches an allowed progress, failure or recovery state without unexplained deadlock.",
+    "source": "27-additional-implementation-backlog.md"
+  },
+  {
+    "id": "MEM-01",
+    "title": "Specify ownership by API and object class.",
+    "body": "Document copied, borrowed, transferred, shared and durable values, callback context and yield restrictions. **Acceptance evidence:** Every asynchronous interface has an explicit lifetime and cleanup contract.",
+    "source": "27-additional-implementation-backlog.md"
+  },
+  {
+    "id": "MEM-02",
+    "title": "Implement generation-checked handles.",
+    "body": "Separate ephemeral handles from durable references; define slot reuse, wraparound and stale access errors. **Acceptance evidence:** Late callbacks cannot target a new object in a recycled slot.",
+    "source": "27-additional-implementation-backlog.md"
+  },
+  {
+    "id": "MEM-03",
+    "title": "Prototype compact source and tree storage.",
+    "body": "Compare arenas, chunks, packed nodes, interning and copy-on-write while preserving all required fields. **Acceptance evidence:** Measure allocation overhead, locality, retained bytes and source-to-tree expansion on complete fixtures.",
+    "source": "27-additional-implementation-backlog.md"
+  },
+  {
+    "id": "MEM-04",
+    "title": "Select concurrency and reclamation mechanisms.",
+    "body": "Choose ownership/thread publication and reference/epoch mechanisms per class with a coherent lifetime argument. **Acceptance evidence:** Cancellation/completion and reader/collector races pass stress and relevant sanitizer fixtures.",
+    "source": "27-additional-implementation-backlog.md"
+  },
+  {
+    "id": "MEM-05",
+    "title": "Implement pin and retention accounting.",
+    "body": "Charge shared snapshots, candidate roots, messages and provider results to explicit budgets. **Acceptance evidence:** A small retained handle cannot hide unbounded arena or history retention.",
+    "source": "27-additional-implementation-backlog.md"
+  },
+  {
+    "id": "MEM-06",
+    "title": "Define portable durable encoding.",
+    "body": "Encode values, versions and references without raw pointers, padding or platform assumptions. **Acceptance evidence:** Supported native/browser checkpoints decode consistently and reject incompatible schemas.",
+    "source": "27-additional-implementation-backlog.md"
+  },
+  {
+    "id": "MEM-07",
+    "title": "Validate memory failure behavior.",
+    "body": "Exercise OOM, malformed lengths, cleanup failure, worker death and leak detection. **Acceptance evidence:** Failure preserves the configured recovery path and produces complete resource accounting.",
+    "source": "27-additional-implementation-backlog.md"
+  },
+  {
+    "id": "OPS-01",
+    "title": "Specify operation state machines.",
+    "body": "Separate receipt, acceptance, dispatch, progress, settlement, cancellation and uncertainty. **Acceptance evidence:** Each state has allowed transitions, durable fields and owner/incarnation rules.",
+    "source": "27-additional-implementation-backlog.md"
+  },
+  {
+    "id": "OPS-02",
+    "title": "Validate streamed model requests.",
+    "body": "Handle partial framing, Unicode and arguments; gate dispatch on complete schema-valid authorized requests. **Acceptance evidence:** Malformed or interrupted streams never execute a partial tool request.",
+    "source": "27-additional-implementation-backlog.md"
+  },
+  {
+    "id": "OPS-03",
+    "title": "Implement retry and reconciliation policy.",
+    "body": "Classify known failures versus unknown outcomes and preserve external correlation/idempotency keys. **Acceptance evidence:** Success-before-acknowledgement does not cause blind duplicate dispatch.",
+    "source": "27-additional-implementation-backlog.md"
+  },
+  {
+    "id": "OPS-04",
+    "title": "Define PTY and subprocess sessions.",
+    "body": "Specify stdin/EOF, stream handling, process groups, working snapshots, descendants and exit status. **Acceptance evidence:** Cancellation settles owned processes and reports any unresolved descendants or effects.",
+    "source": "27-additional-implementation-backlog.md"
+  },
+  {
+    "id": "OPS-05",
+    "title": "Manage background services and artifacts.",
+    "body": "Add owned service/port handles, health, expiry and bounded artifact-backed output. **Acceptance evidence:** Long output and background tools survive inspection without unbounded inline memory or leaked services.",
+    "source": "27-additional-implementation-backlog.md"
+  },
+  {
+    "id": "OPS-06",
+    "title": "Fence late replies and restored operations.",
+    "body": "Validate actor/task generations and reattach resources only under current authority. **Acceptance evidence:** A stale reply is retained as evidence but cannot advance a replacement attempt.",
+    "source": "27-additional-implementation-backlog.md"
+  },
+  {
+    "id": "OPS-07",
+    "title": "Extend controlled backends and parity tests.",
+    "body": "Inject malformed output, timeouts, duplicates, cancellation, cost uncertainty and documentation failures. **Acceptance evidence:** Native/browser adapters expose equivalent supported semantics and explicit host differences.",
+    "source": "27-additional-implementation-backlog.md"
+  },
+  {
+    "id": "UPG-01",
+    "title": "Specify compatible version-set manifests.",
+    "body": "Cover binaries, ABIs, frames, messages, storage, language/query schemas and governing policies. **Acceptance evidence:** Activation rejects incompatible combinations before overwriting working state.",
+    "source": "27-additional-implementation-backlog.md"
+  },
+  {
+    "id": "UPG-02",
+    "title": "Define durable activation points.",
+    "body": "Write the full transition and crash-state table for prepare/checkpoint/trial/promote/restore. **Acceptance evidence:** Every injected crash reaches a documented allowed outcome on boot.",
+    "source": "27-additional-implementation-backlog.md"
+  },
+  {
+    "id": "UPG-03",
+    "title": "Implement coexistence and fencing rules.",
+    "body": "Choose when old actors may finish and when safe-point migration is required. **Acceptance evidence:** Late messages and old runtimes cannot mutate state under an invalid generation.",
+    "source": "27-additional-implementation-backlog.md"
+  },
+  {
+    "id": "UPG-04",
+    "title": "Preserve migrations and historical decoders.",
+    "body": "Retain original state, conversion identity, lineage mappings and rollback limitations. **Acceptance evidence:** Historical evidence remains interpretable or is explicitly marked unavailable under a documented retention decision.",
+    "source": "27-additional-implementation-backlog.md"
+  },
+  {
+    "id": "UPG-05",
+    "title": "Build an independent bootstrap path.",
+    "body": "Define minimal launcher dependencies, integrity policy and supervisor-upgrade fallback. **Acceptance evidence:** The launcher restores a working runtime when the main binary or database adapter cannot start.",
+    "source": "27-additional-implementation-backlog.md"
+  },
+  {
+    "id": "UPG-06",
+    "title": "Specify and implement backup closure.",
+    "body": "Capture consistent state, blobs, Git objects, schemas, configuration and recovery artifacts across a separate failure domain. **Acceptance evidence:** A backup validation proves that all required referenced objects are present and authorized.",
+    "source": "27-additional-implementation-backlog.md"
+  },
+  {
+    "id": "UPG-07",
+    "title": "Test clean-host disaster restore.",
+    "body": "Restore without the original running harness, re-establish current authority and reconcile pending effects. **Acceptance evidence:** The restored task/history state is usable, revoked grants remain revoked, and loss/time are measured.",
+    "source": "27-additional-implementation-backlog.md"
+  },
+  {
+    "id": "HUM-01",
+    "title": "Define authority provenance labels.",
+    "body": "Separate authenticated governing instructions, user decisions, retrieved data, tool output and model assertions. **Acceptance evidence:** Labels survive parsing, indexing, summaries and handoffs without text-based privilege promotion.",
+    "source": "27-additional-implementation-backlog.md"
+  },
+  {
+    "id": "HUM-02",
+    "title": "Specify policy promotion operations.",
+    "body": "Require explicit scoped authority to turn a document into governing policy or acceptance criteria. **Acceptance evidence:** Editing ordinary Markdown cannot silently change the evaluator or broker authority rules.",
+    "source": "27-additional-implementation-backlog.md"
+  },
+  {
+    "id": "HUM-03",
+    "title": "Define operator command schemas.",
+    "body": "Version pause/resume/cancel, goal amendment, reprioritization, grant revocation and candidate decisions. **Acceptance evidence:** Each command has authenticated provenance, an effective state transition and an inspectable result.",
+    "source": "27-additional-implementation-backlog.md"
+  },
+  {
+    "id": "HUM-04",
+    "title": "Resolve operator and commit races.",
+    "body": "Specify outcomes when steering, revocation or stop competes with publication or external dispatch. **Acceptance evidence:** Fixtures distinguish already committed effects from cancellable pending work without rewriting history.",
+    "source": "27-additional-implementation-backlog.md"
+  },
+  {
+    "id": "HUM-05",
+    "title": "Implement independent emergency control.",
+    "body": "Keep stop/recovery access outside an unresponsive candidate and its model/UI loop. **Acceptance evidence:** A hung runtime can be fenced and stopped while pending effects remain visible for reconciliation.",
+    "source": "27-additional-implementation-backlog.md"
+  },
+  {
+    "id": "HUM-06",
+    "title": "Build reviewable decision views.",
+    "body": "Show exact base/current/candidate changes, criteria, evidence, uncertainty, costs and pending effects. **Acceptance evidence:** An authorized operator can resolve competing intents using concrete revision-bound information.",
+    "source": "27-additional-implementation-backlog.md"
+  },
+  {
+    "id": "HUM-07",
+    "title": "Validate confidentiality across retrieval and restore.",
+    "body": "Enforce visibility at query, context, export and reattachment boundaries; preserve redaction limitations. **Acceptance evidence:** Restricted data and revoked authority do not reappear through cached summaries or restored checkpoints.",
+    "source": "27-additional-implementation-backlog.md"
+  },
+  {
+    "id": "SPC-01",
+    "title": "Write the shared invariant catalog.",
+    "body": "Name authoritative transitions, linearization points, allowed failures and cross-component invariants. **Acceptance evidence:** Each requirement has a testable assertion or an explicitly scoped nonmechanical acceptance method.",
+    "source": "27-additional-implementation-backlog.md"
+  },
+  {
+    "id": "SPC-02",
+    "title": "Build a deterministic schedule harness.",
+    "body": "Control message delivery, callbacks, worker completion, time and host observations. **Acceptance evidence:** A failing interleaving can be replayed without relying on a live model.",
+    "source": "27-additional-implementation-backlog.md"
+  },
+  {
+    "id": "SPC-03",
+    "title": "Explore bounded protocol states.",
+    "body": "Model key inbox/outbox, commit, cancellation, retention and activation interactions with declared abstractions. **Acceptance evidence:** Small-state exploration checks safety/progress assertions and records its limits.",
+    "source": "27-additional-implementation-backlog.md"
+  },
+  {
+    "id": "SPC-04",
+    "title": "Create a durable-boundary fault matrix.",
+    "body": "Inject failure before/after writes, fsync, external dispatch, artifact publication and promotion. **Acceptance evidence:** Every boundary has a fixture and allowed recovery outcome.",
+    "source": "27-additional-implementation-backlog.md"
+  },
+  {
+    "id": "SPC-05",
+    "title": "Generate language coverage fixtures.",
+    "body": "Tie tests to all selected node fields, operations, extensions and configurations in the completeness ledger. **Acceptance evidence:** Missing coverage remains visible and cannot be counted as fully supported language functionality.",
+    "source": "27-additional-implementation-backlog.md"
+  },
+  {
+    "id": "SPC-06",
+    "title": "Test the audit scenarios end to end.",
+    "body": "Cover absence conflicts, stale criteria, compaction trust, ownership conflicts, saturation and schema changes. **Acceptance evidence:** The examples in the protocol document become executable evidence with exact manifests.",
+    "source": "27-additional-implementation-backlog.md"
+  },
+  {
+    "id": "SPC-07",
+    "title": "Bind benchmark and demo claims to evidence.",
+    "body": "Attach raw measurements, workload revisions, profiles, failures and limits to each public claim. **Acceptance evidence:** No footprint, throughput, build-speed, security or recovery claim exceeds its demonstrated configuration.",
+    "source": "27-additional-implementation-backlog.md"
+  }
+]

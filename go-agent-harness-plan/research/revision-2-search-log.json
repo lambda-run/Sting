@@ -1,0 +1,199 @@
+{
+  "date": "2026-10-08",
+  "timezone": "Europe/Paris",
+  "recorded_query_count": 38,
+  "queries": [
+    {
+      "area": "storage_ffi",
+      "engine": "system2",
+      "query": "site:pkg.go.dev/turso.tech/database/tursogo BeginTx Interrupt Checkpoint"
+    },
+    {
+      "area": "storage_ffi",
+      "engine": "system2",
+      "query": "site:github.com/tursodatabase/turso bindings go database_sql.go context"
+    },
+    {
+      "area": "storage_ffi",
+      "engine": "system2",
+      "query": "site:pkg.go.dev/database/sql DBStats BeginTx cancellation transaction"
+    },
+    {
+      "area": "storage_ffi",
+      "engine": "system2",
+      "query": "site:pkg.go.dev/github.com/ebitengine/purego RegisterLibFunc pointer memory"
+    },
+    {
+      "area": "more_languages",
+      "engine": "system2",
+      "query": "site:github.com/goccy/go-yaml AST token comment"
+    },
+    {
+      "area": "more_languages",
+      "engine": "system2",
+      "query": "site:github.com/pganalyze/pg_query_go CGO PostgreSQL parser"
+    },
+    {
+      "area": "more_languages",
+      "engine": "system2",
+      "query": "site:github.com/nikic/PHP-Parser format preserving AST"
+    },
+    {
+      "area": "more_languages",
+      "engine": "system2",
+      "query": "site:ruby.github.io/prism parsing comments locations"
+    },
+    {
+      "area": "languages",
+      "engine": "system2",
+      "query": "site:help.eclipse.org ASTParser setResolveBindings setEnvironment"
+    },
+    {
+      "area": "languages",
+      "engine": "system2",
+      "query": "site:learn.microsoft.com Roslyn syntax trees full fidelity trivia"
+    },
+    {
+      "area": "languages",
+      "engine": "system2",
+      "query": "site:github.com/swiftlang/swift-syntax releases toolchain"
+    },
+    {
+      "area": "languages",
+      "engine": "system2",
+      "query": "site:kotlin.github.io analysis api lifetime KaSession"
+    },
+    {
+      "area": "execution",
+      "engine": "system2",
+      "query": "site:pkg.go.dev/golang.org/x/sync/errgroup SetLimit deadlock TryGo"
+    },
+    {
+      "area": "execution",
+      "engine": "system2",
+      "query": "site:pkg.go.dev/golang.org/x/sync/semaphore Acquire starvation"
+    },
+    {
+      "area": "execution",
+      "engine": "system2",
+      "query": "site:go.dev/blog os.Root traversal resistant file APIs"
+    },
+    {
+      "area": "execution",
+      "engine": "system2",
+      "query": "site:pkg.go.dev/github.com/landlock-lsm/go-landlock thread synchronization"
+    },
+    {
+      "area": "syntax",
+      "engine": "system2",
+      "query": "site:github.com/yuin/goldmark v2 CST source positions parser"
+    },
+    {
+      "area": "syntax",
+      "engine": "system2",
+      "query": "site:markdown-it.github.io markdown-it Token map nesting markup"
+    },
+    {
+      "area": "syntax",
+      "engine": "system2",
+      "query": "site:pkg.go.dev/github.com/grafana/sobek Interrupt Promise Runtime"
+    },
+    {
+      "area": "syntax",
+      "engine": "system2",
+      "query": "site:pkg.go.dev/golang.org/x/tools/go/ast/inspector Cursor"
+    },
+    {
+      "area": "policy_transport",
+      "engine": "system2",
+      "query": "site:github.com/google/cel-go cost limit interrupt evaluation"
+    },
+    {
+      "area": "policy_transport",
+      "engine": "system2",
+      "query": "site:pkg.go.dev/github.com/santhosh-tekuri/jsonschema/v6 Compiler resource"
+    },
+    {
+      "area": "policy_transport",
+      "engine": "system2",
+      "query": "site:pkg.go.dev/github.com/fxamacker/cbor/v2 DupMapKey MaxNestedLevels"
+    },
+    {
+      "area": "policy_transport",
+      "engine": "system2",
+      "query": "site:pkg.go.dev/github.com/go-git/go-git/v6 CheckAndSetReference"
+    },
+    {
+      "area": "browser_build",
+      "engine": "system2",
+      "query": "site:sqlite.org/wasm persistence opfs sahpool concurrency COOP COEP"
+    },
+    {
+      "area": "browser_build",
+      "engine": "system2",
+      "query": "site:pkg.go.dev/github.com/tetratelabs/wazero WithCloseOnContextDone WithMemoryLimitPages"
+    },
+    {
+      "area": "browser_build",
+      "engine": "system2",
+      "query": "site:go.dev/ref/mod GOTOOLCHAIN GOPROXY GOSUMDB vendor"
+    },
+    {
+      "area": "browser_build",
+      "engine": "system2",
+      "query": "site:connectrpc.com/docs/go streaming cancellation browser"
+    },
+    {
+      "area": "remaining",
+      "engine": "system2",
+      "query": "site:pkg.go.dev/zombiezen.com/go/sqlite SetInterrupt Snapshot Backup"
+    },
+    {
+      "area": "remaining",
+      "engine": "system2",
+      "query": "site:github.com/libgit2/git2go version libgit2 cgo"
+    },
+    {
+      "area": "remaining",
+      "engine": "system2",
+      "query": "site:opentelemetry.io/docs/languages/go sampling cardinality"
+    },
+    {
+      "area": "remaining",
+      "engine": "system2",
+      "query": "site:v3.wails.io guides build linux WebKit GTK dependencies"
+    },
+    {
+      "area": "ops",
+      "engine": "system2",
+      "query": "site:github.com/openai/openai-go retries WithMaxRetries timeout"
+    },
+    {
+      "area": "ops",
+      "engine": "system2",
+      "query": "site:github.com/anthropics/anthropic-sdk-go retries WithMaxRetries"
+    },
+    {
+      "area": "ops",
+      "engine": "system2",
+      "query": "site:pkg.go.dev/github.com/modelcontextprotocol/go-sdk/mcp CallTool cancellation"
+    },
+    {
+      "area": "ops",
+      "engine": "system2",
+      "query": "site:pkg.go.dev/os/exec WaitDelay Cancel ErrWaitDelay"
+    },
+    {
+      "area": "verification",
+      "engine": "system1",
+      "query": "purego NewCallback callbacks memory never released",
+      "disposition": "off-topic results discarded; primary API inspected"
+    },
+    {
+      "area": "verification",
+      "engine": "system1",
+      "query": "Landlock BestEffort no restrictions unavailable",
+      "disposition": "off-topic results discarded; primary API inspected"
+    }
+  ]
+}

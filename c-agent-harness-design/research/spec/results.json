@@ -1,0 +1,113 @@
+{
+  "scope": "Finite abstract safety exploration, not runtime implementation validation",
+  "bounds": {
+    "agents": 2,
+    "insertions_per_agent": 1,
+    "provider_upgrades": 1,
+    "grant_revocations": 1,
+    "cancellations_per_agent": 1,
+    "retention_objects": 1,
+    "checkpoints": 1,
+    "activation_crashes": 2
+  },
+  "not_checked": [
+    "unbounded liveness/fairness",
+    "C memory ordering",
+    "database/fsync semantics",
+    "external effects and billing",
+    "full language semantics",
+    "malicious native code"
+  ],
+  "results": [
+    {
+      "name": "commit/correct",
+      "status": "safe_in_finite_model",
+      "states_discovered": 766,
+      "transitions_examined": 2197,
+      "violated": null,
+      "shortest_trace": []
+    },
+    {
+      "name": "commit/omit_predicate",
+      "status": "counterexample",
+      "states_discovered": 492,
+      "transitions_examined": 1217,
+      "violated": "I01: two insertions accepted after the same absent-export observation",
+      "shortest_trace": [
+        "A: observe absent export at scope 0, provider 0",
+        "A: build completes (may be late)",
+        "B: observe absent export at scope 0, provider 0",
+        "A: atomically validate and publish",
+        "B: build completes (may be late)",
+        "B: atomically validate and publish"
+      ]
+    },
+    {
+      "name": "commit/omit_provider",
+      "status": "counterexample",
+      "states_discovered": 194,
+      "transitions_examined": 404,
+      "violated": "I01: publish under stale provider interpretation",
+      "shortest_trace": [
+        "A: observe absent export at scope 0, provider 0",
+        "A: build completes (may be late)",
+        "upgrade: advance parser/provider interpretation",
+        "A: atomically validate and publish"
+      ]
+    },
+    {
+      "name": "commit/omit_eligibility",
+      "status": "counterexample",
+      "states_discovered": 152,
+      "transitions_examined": 321,
+      "violated": "I04/I05: publish after cancellation or revoked grant",
+      "shortest_trace": [
+        "A: observe absent export at scope 0, provider 0",
+        "A: build completes (may be late)",
+        "human: cancel A",
+        "A: atomically validate and publish"
+      ]
+    },
+    {
+      "name": "retention/correct",
+      "status": "safe_in_finite_model",
+      "states_discovered": 6,
+      "transitions_examined": 5,
+      "violated": null,
+      "shortest_trace": []
+    },
+    {
+      "name": "retention/omit_pin",
+      "status": "counterexample",
+      "states_discovered": 9,
+      "transitions_examined": 9,
+      "violated": "I07/I08: retained checkpoint references reclaimed object",
+      "shortest_trace": [
+        "checkpoint: begin without pin (deliberate bug)",
+        "checkpoint: enumerate closure",
+        "GC: collect unrooted, unpinned object",
+        "checkpoint: atomically install durable root and release pin"
+      ]
+    },
+    {
+      "name": "activation/correct",
+      "status": "safe_in_finite_model",
+      "states_discovered": 18,
+      "transitions_examined": 27,
+      "violated": null,
+      "shortest_trace": []
+    },
+    {
+      "name": "activation/promote_volatile",
+      "status": "counterexample",
+      "states_discovered": 15,
+      "transitions_examined": 20,
+      "violated": "I07/I11: durable activation record lacks durable candidate closure",
+      "shortest_trace": [
+        "prepare: write candidate closure (volatile)",
+        "promote: write activation record",
+        "storage: persist activation record"
+      ]
+    }
+  ]
+}

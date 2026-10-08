@@ -1,0 +1,314 @@
+{
+  "date": "2026-10-07",
+  "scope": "77 audit tasks across eleven gaps",
+  "queries": [
+    {
+      "task": "CTX-01",
+      "query": "MemGPT paper memory tiers event queue main context external context"
+    },
+    {
+      "task": "CTX-02",
+      "query": "The Instruction Hierarchy paper privileged instructions data source trust"
+    },
+    {
+      "task": "CTX-03",
+      "query": "Lost in the Middle long contexts position evaluation paper"
+    },
+    {
+      "task": "CTX-04",
+      "query": "Generative Agents Interactive Simulacra Human Behavior paper memory reflection retrieval"
+    },
+    {
+      "task": "CTX-05",
+      "query": "LLMLingua prompt compression budget controller paper limitations"
+    },
+    {
+      "task": "CTX-06",
+      "query": "Adapton composable demand driven incremental computation paper invalidation"
+    },
+    {
+      "task": "CTX-07",
+      "query": "Model Cards for Model Reporting paper evaluation documentation limitations"
+    },
+    {
+      "task": "QRY-01",
+      "query": "Build Systems a la Carte 2018 paper verifying traces dependencies"
+    },
+    {
+      "task": "QRY-02",
+      "query": "Adapton composable demand driven incremental computation PLDI 2014 paper"
+    },
+    {
+      "task": "QRY-03",
+      "query": "Serializable Snapshot Isolation in PostgreSQL Ports Grittner 2012 predicate locks paper"
+    },
+    {
+      "task": "QRY-04",
+      "query": "Build Systems a la Carte verifying traces constructive traces early cutoff paper"
+    },
+    {
+      "task": "QRY-05",
+      "query": "Differential Dataflow McSherry Murray Isaacs Isard 2013 paper iteration"
+    },
+    {
+      "task": "QRY-06",
+      "query": "Naiad timely dataflow 2013 progress tracking paper"
+    },
+    {
+      "task": "QRY-07",
+      "query": "Serializable isolation snapshot databases Cahill Rohm Fekete 2008 paper"
+    },
+    {
+      "task": "IDN-01",
+      "query": "Incremental Computation with Names Nominal Adapton paper Hammer 2015"
+    },
+    {
+      "task": "IDN-02",
+      "query": "Fine grained accurate source code differencing GumTree Falleri 2014 paper"
+    },
+    {
+      "task": "IDN-03",
+      "query": "Combinators for bidirectional tree transformations lenses Foster 2007 paper"
+    },
+    {
+      "task": "IDN-04",
+      "query": "A Theory of Name Resolution scope graphs Neron Tolmach Visser Wachsmuth paper"
+    },
+    {
+      "task": "IDN-05",
+      "query": "Merkle DAG canonical serialization content addressed storage paper Venti archival storage"
+    },
+    {
+      "task": "IDN-06",
+      "query": "Incremental Computation with Names from scratch consistency paper"
+    },
+    {
+      "task": "IDN-07",
+      "query": "MLIR Scaling Compiler Infrastructure for Domain Specific Computation paper 2021"
+    },
+    {
+      "task": "XFM-01",
+      "query": "A Framework for the Definition of Safe Refactorings paper name binding"
+    },
+    {
+      "task": "XFM-02",
+      "query": "Semantic Conflict Freedom in Software Merging SafeMerge Sousa Dillig Lahiri paper"
+    },
+    {
+      "task": "XFM-03",
+      "query": "Combinators bidirectional tree transformations get put lens laws paper"
+    },
+    {
+      "task": "XFM-04",
+      "query": "Semantic Conflict Freedom in Software Merging verification product programs paper"
+    },
+    {
+      "task": "XFM-05",
+      "query": "A comprehensive study of Convergent and Commutative Replicated Data Types Shapiro paper"
+    },
+    {
+      "task": "XFM-06",
+      "query": "On Optimistic Methods for Concurrency Control Kung Robinson paper 1981"
+    },
+    {
+      "task": "XFM-07",
+      "query": "Linearizability correctness condition concurrent objects Herlihy Wing 1990 paper"
+    },
+    {
+      "task": "PLN-01",
+      "query": "SHOP2 HTN planning system Nau 2003 paper preconditions tasks"
+    },
+    {
+      "task": "PLN-02",
+      "query": "UCPOP sound complete partial order planner ADL Penberthy Weld paper"
+    },
+    {
+      "task": "PLN-03",
+      "query": "Acting and Planning in Hierarchical Refinement Models Ghallab Nau Traverso paper"
+    },
+    {
+      "task": "PLN-04",
+      "query": "Planning and Acting in Partially Observable Nondeterministic Domains replanning paper"
+    },
+    {
+      "task": "PLN-05",
+      "query": "Assumption based truth maintenance system de Kleer 1986 paper environments"
+    },
+    {
+      "task": "PLN-06",
+      "query": "BDI agents from theory to practice Rao Georgeff 1995 paper goals intentions"
+    },
+    {
+      "task": "PLN-07",
+      "query": "Provenance Semirings Green Karvounarakis Tannen 2007 paper"
+    },
+    {
+      "task": "LIV-01",
+      "query": "Coffman Elphick Shoshani System Deadlocks 1971 paper"
+    },
+    {
+      "task": "LIV-02",
+      "query": "Dijkstra EWD108 banker algorithm allocation resources deadlock"
+    },
+    {
+      "task": "LIV-03",
+      "query": "SEDA architecture well conditioned scalable internet services Welsh Culler Brewer 2001 paper"
+    },
+    {
+      "task": "LIV-04",
+      "query": "Dominant Resource Fairness Fair Allocation Multiple Resource Types NSDI 2011 paper"
+    },
+    {
+      "task": "LIV-05",
+      "query": "Resource Containers new facility resource management server systems Banga Druschel Mogul 1999 paper"
+    },
+    {
+      "task": "LIV-06",
+      "query": "SEDA overload control admission resource controllers paper"
+    },
+    {
+      "task": "LIV-07",
+      "query": "CHESS systematic stress testing concurrent software 2008 paper"
+    },
+    {
+      "task": "MEM-01",
+      "query": "Cyclone region based memory management Grossman Morrisett 2002 paper"
+    },
+    {
+      "task": "MEM-02",
+      "query": "CETS compiler enforced temporal safety C 2010 paper"
+    },
+    {
+      "task": "MEM-03",
+      "query": "RRB Trees Efficient Immutable Vectors Bagwell Rompf 2011 paper"
+    },
+    {
+      "task": "MEM-04",
+      "query": "Hazard Pointers Safe Memory Reclamation Lock Free Objects Michael 2004 paper"
+    },
+    {
+      "task": "MEM-05",
+      "query": "Read Copy Update Using Execution History Solve Concurrency Problems McKenney Slingwine 1998 paper"
+    },
+    {
+      "task": "MEM-06",
+      "query": "Venti new approach archival data storage Quinlan Dorward 2002 paper"
+    },
+    {
+      "task": "MEM-07",
+      "query": "SoftBound highly compatible complete spatial memory safety C 2009 paper"
+    },
+    {
+      "task": "OPS-01",
+      "query": "Implementing Remote Procedure Calls Birrell Nelson 1984 paper call failures"
+    },
+    {
+      "task": "OPS-02",
+      "query": "Toolformer Language Models Can Teach Themselves to Use Tools paper limitations"
+    },
+    {
+      "task": "OPS-03",
+      "query": "Implementing Linearizability at Large Scale Low Latency RIFL Lee 2015 paper"
+    },
+    {
+      "task": "OPS-04",
+      "query": "Cancellation in Systems An Empirical Study OS cancellation paper"
+    },
+    {
+      "task": "OPS-05",
+      "query": "Resource Containers operating systems server resource management 1999 paper"
+    },
+    {
+      "task": "OPS-06",
+      "query": "Sagas Garcia Molina Salem 1987 paper compensating transactions"
+    },
+    {
+      "task": "OPS-07",
+      "query": "FoundationDB distributed unbundled transactional key value store simulation testing paper 2021"
+    },
+    {
+      "task": "UPG-01",
+      "query": "Kitsune Efficient General purpose Dynamic Software Updating C 2012 paper"
+    },
+    {
+      "task": "UPG-02",
+      "query": "ARIES transaction recovery write ahead logging Mohan 1992 paper"
+    },
+    {
+      "task": "UPG-03",
+      "query": "Practical Dynamic Software Updating C Ginseng Neamtiu Hicks 2006 paper"
+    },
+    {
+      "task": "UPG-04",
+      "query": "Online Asynchronous Schema Change F1 database 2013 paper"
+    },
+    {
+      "task": "UPG-05",
+      "query": "Microreboot technique cheap recovery Candea 2004 paper"
+    },
+    {
+      "task": "UPG-06",
+      "query": "Venti content addressed archival storage backup snapshots paper"
+    },
+    {
+      "task": "UPG-07",
+      "query": "Recovery Oriented Computing ROC Motivation Definition Techniques 2002 paper"
+    },
+    {
+      "task": "HUM-01",
+      "query": "Decentralized model information flow control Myers Liskov 1997 paper"
+    },
+    {
+      "task": "HUM-02",
+      "query": "Fabric platform secure distributed computation storage 2009 paper authorization revocation"
+    },
+    {
+      "task": "HUM-03",
+      "query": "Macaroons Cookies with Contextual Caveats decentralized authorization cloud 2014 paper"
+    },
+    {
+      "task": "HUM-04",
+      "query": "Time of Check to Time of Use attacks defenses permission revocation paper"
+    },
+    {
+      "task": "HUM-05",
+      "query": "The Protection of Information in Computer Systems Saltzer Schroeder 1975 complete mediation paper"
+    },
+    {
+      "task": "HUM-06",
+      "query": "Guidelines for Human AI Interaction Amershi 2019 paper user control"
+    },
+    {
+      "task": "HUM-07",
+      "query": "The Instruction Hierarchy privileged instructions prompt injection paper evaluation"
+    },
+    {
+      "task": "SPC-01",
+      "query": "Linearizability Herlihy Wing 1990 paper histories safety liveness"
+    },
+    {
+      "task": "SPC-02",
+      "query": "Finding and Reproducing Heisenbugs in Concurrent Programs CHESS 2008 paper"
+    },
+    {
+      "task": "SPC-03",
+      "query": "Specifying Systems TLA Plus Lamport model checking safety liveness book"
+    },
+    {
+      "task": "SPC-04",
+      "query": "All File Systems Are Not Created Equal Crash Consistency Pillai 2014 paper"
+    },
+    {
+      "task": "SPC-05",
+      "query": "Finding and Understanding Bugs in C Compilers Csmith 2011 paper"
+    },
+    {
+      "task": "SPC-06",
+      "query": "FoundationDB deterministic simulation testing fault injection paper"
+    },
+    {
+      "task": "SPC-07",
+      "query": "How to Lie with Statistics Benchmarking Systems Hoefler Belli 2015 scientific benchmarking paper"
+    }
+  ]
+}

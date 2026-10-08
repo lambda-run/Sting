@@ -1,0 +1,985 @@
+{
+  "design_revision": 1,
+  "research_date": "2026-10-07",
+  "status": "proposed designs; implementation open",
+  "tasks": [
+    {
+      "id": "CTX-01",
+      "papers": [
+        "P01",
+        "P02",
+        "P26"
+      ],
+      "file": "tasks/CTX-01.md",
+      "decision": "Freeze the invocation as an immutable manifest and a content-addressed serialized request, with a separate transport receipt. The manifest is an input artifact, not a promise that the provider exposed its entire internal prompt.",
+      "mechanism": "Record role boundaries, item ordering, task and plan revisions, tool-schema digest, model identifier, adapter/renderer/tokenizer versions, settings, input attachments, retrieval receipts, omissions, and requested output budget. Store request bytes before dispatch. Credentials stay outside the request artifact; any credential-dependent routing is represented by a nonsecret identity. If a retention policy redacts payloads, mark exact replay unavailable instead of reconstructing from current heads.",
+      "validation": "Change the task head, tool schema, tokenizer, and document after dispatch; reconstruct identical application request bytes from the old manifest. Distinguish application request replay from deterministic model-output replay. Hash canonical metadata separately from raw HTTP encoding.",
+      "implementation_status": "open"
+    },
+    {
+      "id": "CTX-02",
+      "papers": [
+        "P04",
+        "P14"
+      ],
+      "file": "tasks/CTX-02.md",
+      "decision": "Use typed context items whose provenance and authority are metadata maintained by the harness. Text cannot assign its own role, visibility, or trust.",
+      "mechanism": "An item has a source Ref, source span or node selector, producer operation, derivation edge, visibility label, authority classification, validity receipt, selection reason, and rendering policy. Byte content and labels are immutable together. A summary references its sources and any transformations; its labels are derived by a conservative rule. A trusted tool can faithfully return untrusted bytes, so transport authenticity and content authority are separate fields.",
+      "validation": "Feed a retrieved Markdown heading that says 'system policy' through parsing, search, summarization, and serialization. It remains data. Test mixed-visibility summaries, missing source nodes, and ambiguous spans; the serializer rejects an item whose visibility no longer authorizes disclosure.",
+      "implementation_status": "open"
+    },
+    {
+      "id": "CTX-03",
+      "papers": [
+        "P01",
+        "P02",
+        "P03"
+      ],
+      "file": "tasks/CTX-03.md",
+      "decision": "Make packing a versioned policy with a mandatory region, optional evidence region, output reserve, and explicit failure when the mandatory state cannot fit.",
+      "mechanism": "Assemble authoritative criteria, active grants as nonsecret descriptions, pending effects, unresolved conflicts, and relevant human decisions first. Compute token cost with the pinned tokenizer or conservatively declared estimate; include tool schemas and framing. Rank optional items with reasons and retain an omission ledger. Compression may affect optional evidence, never silently replace required machine state. Authorized decomposition creates child obligations and preserves the parent gate instead of truncating it.",
+      "validation": "Generate progressively oversized obligations and reorder relevant evidence. Verify exact reserved content, explicit overflow, pagination links, and bounded assembly time. Evaluate whether the pinned model recalls obligations separately from checking that the bytes were included; neither test alone proves compliance.",
+      "implementation_status": "open"
+    },
+    {
+      "id": "CTX-04",
+      "papers": [
+        "P01",
+        "P14"
+      ],
+      "file": "tasks/CTX-04.md",
+      "decision": "Separate memory records into observations, assertions, hypotheses, accepted decisions, and summaries. A summary is a versioned derived artifact, never an edit of event history.",
+      "mechanism": "Store source closure, summarizer version and invocation, selected scope, omissions, contradictory claims, uncertainty, and validity receipts. Accepted knowledge requires an acceptance record with scoped criteria; model confidence is not acceptance. Summary replacement appends a revision and supersession relation. Rehydration first checks visibility, then resolves exact historical objects; unavailable evidence yields an explicit availability status. Summary chains have depth and retained-byte accounting.",
+      "validation": "Create contradictory observations and summarize twice. The second summary must retain disagreement references and access restrictions. Delete only a permitted cache and rehydrate from durable sources. If policy permits source deletion, the inspector reports reduced reproducibility rather than laundering the summary into independent evidence.",
+      "implementation_status": "open"
+    },
+    {
+      "id": "CTX-05",
+      "papers": [
+        "P03",
+        "P04"
+      ],
+      "file": "tasks/CTX-05.md",
+      "decision": "Preserve obligations structurally, outside free-form summarization. Compaction may shorten explanatory text while carrying exact references to governing records.",
+      "mechanism": "Define an obligation set with criterion IDs, unresolved effect IDs, grant descriptions, conflict IDs, human decisions, and uncertainty entries. The compaction validator compares before/after required sets and refuses missing or authority-upgraded entries. Markdown summaries expose links to these records and cannot override them. Validate source closures before accepting a summary; stale summaries can remain historical but are ineligible to justify current action.",
+      "validation": "Use adversarial retrieved text, contradictions, unfinished external calls, renamed criteria, and nested summaries. Assert set preservation and nonpromotion of authority mechanically. Human review or model evaluation assesses prose usefulness separately; structural preservation is not a proof that the prose conveys every nuance.",
+      "implementation_status": "open"
+    },
+    {
+      "id": "CTX-06",
+      "papers": [
+        "P05",
+        "P06",
+        "P07"
+      ],
+      "file": "tasks/CTX-06.md",
+      "decision": "Keep the invocation immutable while tracking a separate eligibility record. Dependency change invalidates affected claims and publication eligibility, not the historical request.",
+      "mechanism": "A watcher maps receipt dependencies to in-flight invocations. Classify updates as irrelevant, requiring revalidation, authority-withdrawing, or goal-superseding. Stop expensive work when useful, but fence commit immediately when required. A completed result can be retained as evidence and proposed for adoption by a new attempt only with a new receipt and exact reuse rationale. A unchanged output value under changed inputs still needs renewed provenance.",
+      "validation": "Change an exported API during a model call, then deliver its result after cancellation and replanning. The old manifest remains inspectable; the old attempt cannot publish. Test that independent documentation changes need not cancel an unrelated query when its receipt proves independence.",
+      "implementation_status": "open"
+    },
+    {
+      "id": "CTX-07",
+      "papers": [
+        "P02",
+        "P14",
+        "P28"
+      ],
+      "file": "tasks/CTX-07.md",
+      "decision": "Expose the same manifest semantics in native and browser inspectors, with authorization applied to every expansion, not just to the parent page.",
+      "mechanism": "The inspector displays request order, required obligations, selected nodes, omission reasons, source/summary chains, stale dependencies, and application-visible transport status. Redacted items have opaque placeholders; counts and filenames may themselves be restricted. Export is a new disclosure operation with its own policy check. Show tokenizer estimates and provider-reported usage separately, including unavailable or uncertain values.",
+      "validation": "Replay identical fixtures through both renderers and compare normalized item IDs, roles, and provenance. Revoke access between opening the manifest and expanding a source. The UI must fail that expansion without leaking cached details, while retaining a useful redacted explanation.",
+      "implementation_status": "open"
+    },
+    {
+      "id": "QRY-01",
+      "papers": [
+        "P05",
+        "P06",
+        "P08"
+      ],
+      "file": "tasks/QRY-01.md",
+      "decision": "Use a semantic query key and an execution key separately. Neither a running job nor a partial index is a boolean false.",
+      "mechanism": "The semantic key includes operation-definition digest, typed parameters, interpretation, and visibility scope; the execution key additionally binds a snapshot and provider incarnation. Results pair a value with state: computing, complete, incomplete, unknown, failed, or cancelled. Completeness declares indexed scope and frontier. Unknown is a completed inability to establish the fact; incomplete can include useful partial results. Pagination does not upgrade completeness.",
+      "validation": "Test empty results with missing modules, inaccessible files, unresolved dynamic imports, and unsupported language constructs. A no-callers claim requires complete coverage of its declared scope; consumers reject a negative fact inferred merely from zero returned nodes.",
+      "implementation_status": "open"
+    },
+    {
+      "id": "QRY-02",
+      "papers": [
+        "P05",
+        "P06",
+        "P14"
+      ],
+      "file": "tasks/QRY-02.md",
+      "decision": "Capture dependencies through trusted provider reads, with value and full receipt published together. Self-reported reads from an agent are insufficient.",
+      "mechanism": "Give workers immutable snapshot ports whose read, enumerate, configuration, generated-input, and subquery operations append dependencies to a private trace. Seal the trace only on successful query completion. Store ordered dynamic dependency observations where evaluation order affects which reads occur. A crashed worker's partial trace is diagnostic only. An uninstrumented compiler must conservatively declare its entire input closure, environment, and filesystem view.",
+      "validation": "Kill the worker after discovering one of two dependencies. No reusable complete result appears. Alter an include-search path or generated header that never appeared as a syntax node; reuse must fail. Compare incremental output with a fresh evaluation under the same deterministic provider.",
+      "implementation_status": "open"
+    },
+    {
+      "id": "QRY-03",
+      "papers": [
+        "P07",
+        "P08"
+      ],
+      "file": "tasks/QRY-03.md",
+      "decision": "Represent negative reads as predicate receipts over a versioned scope. The initial implementation uses conservative scope generations instead of fine-grained predicate locking.",
+      "mechanism": "An export lookup records namespace/scope ID, normalized name and comparison rules, configuration, index completeness frontier, and scope generation, even when empty. Insert, delete, rename, visibility change, or relevant provider change increments the scope generation atomically with publication. Directory membership, globs, ordered child lists, and permission-filtered enumerations have analogous scopes. Broad scopes may cause false conflicts; narrower indexes are an optimization with a coverage proof.",
+      "validation": "Two agents observe no export foo and prepare insertions. The first commit changes the scope generation; the second rejects or re-evaluates before publishing. Repeat with an insertion outside the originally returned node set and a changed visibility rule. Zero returned rows must never mean zero dependencies.",
+      "implementation_status": "open"
+    },
+    {
+      "id": "QRY-04",
+      "papers": [
+        "P05",
+        "P06",
+        "P07"
+      ],
+      "file": "tasks/QRY-04.md",
+      "decision": "Separate dirty marking, validity, value equality, and authority. A cache hit is accepted only after its receipt is valid for the requested interpretation and disclosure.",
+      "mechanism": "Dirty propagation marks possible invalidity without immediately deleting useful bytes. On demand, validate inputs; if changed, recompute or use a provider-defined equivalence check. Equal values can share payload storage but receive a new receipt. Definition/provider/schema changes create new query identities unless a qualified compatibility rule explicitly allows reuse. Visibility is checked on every retrieval and derivative summary.",
+      "validation": "Change a header without changing a function's inferred type, then verify a new receipt with reused payload. Change query rules while preserving input bytes and require a miss. Revoke access to a cached node and ensure neither value nor summary escapes. Measure conservative invalidations before optimizing.",
+      "implementation_status": "open"
+    },
+    {
+      "id": "QRY-05",
+      "papers": [
+        "P08",
+        "P10"
+      ],
+      "file": "tasks/QRY-05.md",
+      "decision": "Reject arbitrary recursive query calls. Admit cycles only through a declared fixed-point analysis contract with an explicit semantic domain and convergence rule.",
+      "mechanism": "A provider declares an SCC evaluator, lattice/order, transfer functions, initial value, monotonicity assumptions, equality test, and finite-height or widening policy. Iterations have separate progress markers from source revisions. A widening-based result carries its approximation direction; an iteration cap yields incomplete or unknown. Negation requires a justified stratification or other specified semantics. Dynamic cyclic imports do not license recursive actor waits.",
+      "validation": "Exercise mutually recursive functions, cyclic modules, and nonmonotone analyses. Compare small finite domains against exhaustive evaluation. A timeout must not return an exhaustive empty set. Prevent a query waiter from blocking the worker needed to complete its own SCC.",
+      "implementation_status": "open"
+    },
+    {
+      "id": "QRY-06",
+      "papers": [
+        "P15",
+        "P17",
+        "P22"
+      ],
+      "file": "tasks/QRY-06.md",
+      "decision": "Share deterministic work by query execution key, while maintaining independent waiter lifetimes and a worker incarnation fence.",
+      "mechanism": "The job owns one snapshot pin and reserved working budget; each waiter owns a subscription. Cancelling one subscription removes its delivery right, not the shared job. Cancel the job when no waiter or cache policy requires it. Pagination cursors bind result identity, ordering, visibility, and snapshot; expiry is explicit. Worker death transitions the job once, releases its ownership, and invalidates late replies by incarnation.",
+      "validation": "Use two waiters, cancel one, crash/restart the worker, and inject its old reply. The live waiter receives a valid new result or explicit failure, never a stale partial result. Pin accounting returns to baseline after the last owner releases, including failed cursor creation.",
+      "implementation_status": "open"
+    },
+    {
+      "id": "QRY-07",
+      "papers": [
+        "P07",
+        "P21",
+        "P26"
+      ],
+      "file": "tasks/QRY-07.md",
+      "decision": "Use one receipt validator for context eligibility, candidate publication, and evidence adoption. Different consumers may demand different completeness levels but cannot reinterpret receipt meaning.",
+      "mechanism": "A commit request names sealed receipt IDs and expected heads. The coordinator checks current generations, interpretation, authority, and required completeness in one short decision. Candidate checks refer to the exact combined revision. Re-evaluation occurs outside the commit lane, then retries with a new receipt; it cannot hold the coordinator while invoking a compiler. Record rejection reasons and changed dependencies.",
+      "validation": "Run negative-read insertion, partial-index no-callers, changed criteria, and duplicate publication scenarios through the same validator. Measure dependency fanout and validation latency separately from model latency. A successful SQL write does not count as valid publication if harness receipt checks were omitted.",
+      "implementation_status": "open"
+    },
+    {
+      "id": "IDN-01",
+      "papers": [
+        "P09",
+        "P18",
+        "P20"
+      ],
+      "file": "tasks/IDN-01.md",
+      "decision": "Use disjoint typed identity domains for logical entities, occurrences, representations, content, revisions, heads, attempts, and evidence. Byte equality never implies entity equality.",
+      "mechanism": "Allocate opaque logical IDs independently of source offsets and content digests. A representation ID binds a logical/occurrence endpoint to a snapshot and interpretation. A head has an independent monotonically advancing generation. Domain-tag every serialized identifier and reject mismatches at API boundaries. Symbols may have declarations in several occurrences; source copies create fresh occurrence and usually entity IDs while sharing immutable byte storage.",
+      "validation": "Copy an identical declaration twice, rewind a head, and recycle a process-local slot. All three cases remain distinguishable. Reject using an occurrence ID where a symbol ID is required. Document which IDs are stable by construction and which are only matching candidates.",
+      "implementation_status": "open"
+    },
+    {
+      "id": "IDN-02",
+      "papers": [
+        "P09",
+        "P10"
+      ],
+      "file": "tasks/IDN-02.md",
+      "decision": "Preserve identity through an explicit move only when the operation declares continuity and semantic validation accepts it. A similarity matcher produces correspondence candidates, not authoritative continuity.",
+      "mechanism": "Copy creates new IDs with copied-from edges. Split creates multiple descendants with per-field/region lineage and no privileged survivor unless the transformation specifies one. Merge records all parents and a fresh result where identity is not singular. Delete retains a tombstone under retention policy. Reparse may map occurrences using retained edit maps; heuristic ambiguity is stored as a set with reasons rather than broken by nearest offset.",
+      "validation": "Test same-name declarations in different scopes, copy-then-delete, extraction into two functions, and merge of duplicate sections. Pending edits encountering ambiguous correspondence must stop for resolution or target the exact historical representation, never silently retarget.",
+      "implementation_status": "open"
+    },
+    {
+      "id": "IDN-03",
+      "papers": [
+        "P10",
+        "P11",
+        "P14"
+      ],
+      "file": "tasks/IDN-03.md",
+      "decision": "Represent correspondence as typed, directional, qualified edges with explicit cardinality and evidence. Navigation and justified reverse editing are separate capabilities.",
+      "mechanism": "Edges carry endpoint representation IDs, relation kind, configuration condition, producer version, mapping domain, exact/approximate/ambiguous status, and evidence. Macro spelling-to-expansion may be one-to-many; optimization can merge or remove IR instructions; runtime observations attach to build identity. A source edit through a view requires a registered reverse-edit operation with preconditions and retained complements, not merely an edge that permits navigation.",
+      "validation": "Exercise token pasting, repeated macro expansion, inlining, dead-code elimination, generated wrappers, and a documentation fence. Missing mappings remain first-class. A request to edit optimized IR without a sound source operation yields an unsupported or ambiguous outcome.",
+      "implementation_status": "open"
+    },
+    {
+      "id": "IDN-04",
+      "papers": [
+        "P06",
+        "P10"
+      ],
+      "file": "tasks/IDN-04.md",
+      "decision": "Treat semantic interpretation as a complete versioned input closure, not a language name or compiler version string.",
+      "mechanism": "The configuration digest covers target triple/ABI, dialect, flags, defines, include search order, environment inputs actually admitted by the provider, package/module resolution, extension set, generated files, and parser/compiler binary digests. Record discovered dependencies during execution. Source occurrence identity can be shared across configurations while declarations, bindings, types, and IR views remain qualified. Unknown environment inputs make the provider nonhermetic and require explicit observation receipts.",
+      "validation": "Parse the same header under two macro sets and targets, with different include shadowing. Queries and transformations must not reuse a binding or layout from the wrong view. Changing an unused option may conservatively invalidate; a future equivalence rule must itself be versioned and tested.",
+      "implementation_status": "open"
+    },
+    {
+      "id": "IDN-05",
+      "papers": [
+        "P20",
+        "P21"
+      ],
+      "file": "tasks/IDN-05.md",
+      "decision": "Define a canonical value encoding separately from exact source bytes and wire rendering. Hashes include domain and encoding version.",
+      "mechanism": "Specify length-delimited byte strings; UTF-8 text validation without implicit Unicode normalization; fixed unsigned integer byte order; tagged unions; distinct absent/null/empty values; canonical map-key ordering; ordered sequences; and explicit duplicate-key rejection. Source text retains original encoding bytes and line endings as a blob. Floating values, when needed, use a defined bit-preserving encoding with NaN policy rather than platform formatting. Decoders enforce depth/length quotas before allocation.",
+      "validation": "Publish golden byte vectors for native and browser builds, including zero lengths, invalid UTF-8, large integers, null versus absent, and canonical map order. Domain separation must prevent identical payload bytes from becoming interchangeable IDs across object classes. Digest algorithm migration preserves old identifiers.",
+      "implementation_status": "open"
+    },
+    {
+      "id": "IDN-06",
+      "papers": [
+        "P09",
+        "P23",
+        "P24"
+      ],
+      "file": "tasks/IDN-06.md",
+      "decision": "A provider upgrade creates a new interpretation and correspondence migration report. It does not mutate old representation IDs or reinterpret old evidence in place.",
+      "mechanism": "Retain raw sources, provider payloads, schema identity, and qualified decoder requirements. A migration emits mapped, split, merged, invalidated, ambiguous, or unavailable outcomes, with transformation identity and evidence. Pending operations remain bound to their original schema; adoption requires target rebinding and fresh checks. If old decoder execution is unsafe or unavailable, allow verified archival inspection where possible and mark unavailable semantics explicitly.",
+      "validation": "Upgrade a parser that changes node boundaries and field definitions during reconciliation. The coordinator refuses an old edit that lacks a qualified mapping. Rollback preserves the original view and records any new-format writes that prevent transparent reactivation of an old runtime.",
+      "implementation_status": "open"
+    },
+    {
+      "id": "IDN-07",
+      "papers": [
+        "P10",
+        "P11",
+        "P31"
+      ],
+      "file": "tasks/IDN-07.md",
+      "decision": "Keep cross-language adapters explicit and complete within their declared coverage. A shared graph does not replace each language's full native representation.",
+      "mechanism": "An embedded region stores host delimiters, byte/character coordinate maps, indentation/escape rules, language choice, provider revision, and generated-prefix/suffix spans. FFI edges cite schema, ABI, linkage, and build evidence. Generated files record generator and input closure; regeneration is a new interpretation. A language capability ledger identifies every retained native field, editable field, mapping limitation, and unsupported operation without reducing the original language scope.",
+      "validation": "Change a Markdown fence delimiter, template escape, generated prelude, and foreign ABI. Revalidate source maps and invalidate affected edits. Preserve Babel-like detailed payloads behind C-facing ports rather than claiming a reduced common tree captures the language completely.",
+      "implementation_status": "open"
+    },
+    {
+      "id": "XFM-01",
+      "papers": [
+        "P06",
+        "P11",
+        "P12"
+      ],
+      "file": "tasks/XFM-01.md",
+      "decision": "Represent a transformation as a versioned partial operation against an exact base, with declared intent and independently captured reads.",
+      "mechanism": "The record contains recipe digest, typed target IDs, expected fields, predicate receipts, actual read trace, proposed writes, ordering anchors, intended semantic effects, invalidated analyses, preimages, authority scope, and required checks. A recipe's claimed read set is only a planning hint; trusted execution supplies the validation set. Unrestricted tool edits are imported as candidate bytes plus a conservative whole-scope dependency, then parsed and attributed.",
+      "validation": "Reject an operation with missing preconditions, mismatched source schema, or untracked generated input. Explain an accepted edit from stored records alone. A transformation that cannot identify its semantic effect may still be proposed, but must not be classified as a proven safe refactoring.",
+      "implementation_status": "open"
+    },
+    {
+      "id": "XFM-02",
+      "papers": [
+        "P10",
+        "P11",
+        "P12"
+      ],
+      "file": "tasks/XFM-02.md",
+      "decision": "Commutativity is a qualified relation between operations, state, and interpretation. Disjoint byte ranges or field writes are insufficient.",
+      "mechanism": "For A and B, require both compositions to be defined and equivalent under a declared observation model, with preserved preconditions, identity lineage, and authority. A conservative executable sufficient rule checks write/read and write/predicate intersections plus semantic footprint closures; uncertain overlap triggers combined validation. Sequence edits use stable neighboring anchors and explicit tie policy, never mutable numeric offsets alone. Move-and-rename targets logical identity but rechecks binding in the destination scope.",
+      "validation": "Enumerate both orders for rename/move, two insertions, parent deletion versus child edit, and scope capture. Compare source preservation and binding relations. A semantic checker may return unknown; unknown cannot be advertised as commutative. Observational equivalence scope must name excluded effects.",
+      "implementation_status": "open"
+    },
+    {
+      "id": "XFM-03",
+      "papers": [
+        "P11",
+        "P21"
+      ],
+      "file": "tasks/XFM-03.md",
+      "decision": "Undo is a new authorized transformation using retained preimages, not a head rewind that erases intervening work.",
+      "mechanism": "Record preimage fields, original parents/order anchors, deleted subtrees, correspondence changes, and the operation's postimage expectations. An inverse proposal restores those fields only when its assumptions still hold; otherwise it produces a conflict requiring a selective inverse or reconciliation. Structural inversion does not reverse external tool effects, elapsed time, model billing, or changes outside the managed graph. Retention expiry can make exact inversion unavailable.",
+      "validation": "Rename then edit the body, and verify that undoing the rename preserves the body edit. Move then delete the destination and require a conflict. Test missing preimages, revoked authority, and external effects; report an explicit compensating operation separately from structural restoration.",
+      "implementation_status": "open"
+    },
+    {
+      "id": "XFM-04",
+      "papers": [
+        "P10",
+        "P12",
+        "P31"
+      ],
+      "file": "tasks/XFM-04.md",
+      "decision": "Validate the combined candidate, not just each proposal independently. Checks are versioned evidence with a declared assurance level.",
+      "mechanism": "Construct a candidate root and run syntax/source round-trip checks, name-resolution preservation or intended changes, type/ownership/ABI checks, builds, tests, documentation gates, and any supported relational verification. Bind every result to the candidate and configuration matrix. The commit coordinator only verifies evidence freshness; expensive checks run outside its lane. A rebased candidate requires new checks unless explicit dependency-based reuse is justified.",
+      "validation": "Combine individually valid edits that capture a name, break ownership, or change a public ABI without docs. Publication must reject missing required evidence. Distinguish static proof within a supported fragment, test evidence, heuristic analysis, and unknown; no passing test suite becomes a universal semantic guarantee.",
+      "implementation_status": "open"
+    },
+    {
+      "id": "XFM-05",
+      "papers": [
+        "P12",
+        "P14",
+        "P26"
+      ],
+      "file": "tasks/XFM-05.md",
+      "decision": "Persist reconciliation as a structured object with its own revisions and owner, so progress survives actor replacement.",
+      "mechanism": "Store common base, exact proposals and intents, dependency differences, incompatible goals, correspondence candidates, attempted resolutions, failed checks, current authority, and required decision. Each resolution produces a candidate plus rationale linked to both proposals. Messages refer to reconciliation revisions and expected state; duplicate or late proposals become historical inputs, not silent replacement of the chosen resolution.",
+      "validation": "Crash the resolving actor after constructing but before validating a candidate. A new actor reconstructs the case from durable records and resumes or rejects stale assumptions. Reconcile again after a parser or policy upgrade; retained prose alone is insufficient to authorize publication.",
+      "implementation_status": "open"
+    },
+    {
+      "id": "XFM-06",
+      "papers": [
+        "P15",
+        "P22",
+        "P26"
+      ],
+      "file": "tasks/XFM-06.md",
+      "decision": "Bound automatic reconciliation by a versioned budget and escalate to deterministic serialization or an authorized decision.",
+      "mechanism": "Track retries, useful changed assumptions, model cost, elapsed policy time, and conflicting scopes. After a configurable finite threshold, acquire an expiring scope lease for candidate preparation or enqueue serialized proposals; leases do not bypass receipt checks. If intents themselves conflict, produce a decision request with concrete alternatives. Keep waiting age so newer work cannot repeatedly starve the same proposal. No universal numeric threshold is chosen without workload evidence.",
+      "validation": "Force two agents to alternate renames and invalidate one another. The run reaches a recorded accepted, rejected, deferred, or decision-required outcome within policy ceilings. Test expired leases and resolver crashes; ownership release must allow queued work to proceed.",
+      "implementation_status": "open"
+    },
+    {
+      "id": "XFM-07",
+      "papers": [
+        "P07",
+        "P21",
+        "P26"
+      ],
+      "file": "tasks/XFM-07.md",
+      "decision": "Recheck heads, receipts, fences, and authority in the same local publication transaction that stores the operation outcome.",
+      "mechanism": "A repeated operation ID returns the recorded outcome if the request digest matches; a conflicting payload under that ID is rejected. Revocation or supersession ordered before publication blocks it. If publication commits first, the later control command reports the already committed revision. A lost acknowledgement is resolved by outcome lookup, never by generating a new identity automatically. Prepared blobs remain harmless orphans until referenced.",
+      "validation": "Explore cancellation before/after commit, two negative reads, stale reconciliation, actor restart, and duplicate publish delivery. Check I01/I03/I04/I05 under the declared atomic transaction abstraction. Host durability tests must separately qualify the database/object-store boundary; model success alone does not do so.",
+      "implementation_status": "open"
+    },
+    {
+      "id": "PLN-01",
+      "papers": [
+        "P13",
+        "P14"
+      ],
+      "file": "tasks/PLN-01.md",
+      "decision": "Use separate Goal, Method, PlanRevision, Attempt, Evidence, and AcceptanceDecision objects. Completion of an attempt is an observation, not acceptance of its goal.",
+      "mechanism": "A goal owns outcome criteria and authority scope. A method is a proposal to achieve it. A plan binds selected methods and control-flow semantics. An attempt records immutable inputs, delegated budget, lifecycle, and produced artifacts. Evidence supports a named criterion under exact dependencies. Only an authorized acceptance transaction can set historical goal acceptance, with the evaluator revision and unresolved exceptions recorded.",
+      "validation": "Finish every implementation step while intentionally failing a parent performance or documentation criterion. The goal remains unaccepted. Import existing checkboxes as historical task descriptions without inventing executions, model calls, or evidence that never existed.",
+      "implementation_status": "open"
+    },
+    {
+      "id": "PLN-02",
+      "papers": [
+        "P13",
+        "P21",
+        "P22"
+      ],
+      "file": "tasks/PLN-02.md",
+      "decision": "Give branches and joins executable semantics with revision-bound observations. Speculative alternatives cannot independently publish competing external effects.",
+      "mechanism": "Define sequence, all-of, any-of, conditional, and recovery constructs. All-of requires every required branch's eligible evidence; any-of chooses one accepted outcome and fences losers. A condition with unknown/incomplete evidence blocks or follows an explicitly authorized uncertainty branch, never defaults to false. Speculative work is read-only or candidate-only until a selection decision grants publication. Losing branches with dispatched effects enter reconciliation before their obligations can disappear.",
+      "validation": "Race two successful alternatives, a failed condition query, and a timeout after remote execution. Exactly one selection is durable, but all effects remain tracked. Recovery branches have their own budgets and cannot run forever through cyclic fallback edges.",
+      "implementation_status": "open"
+    },
+    {
+      "id": "PLN-03",
+      "papers": [
+        "P15",
+        "P16",
+        "P25"
+      ],
+      "file": "tasks/PLN-03.md",
+      "decision": "Delegate authority by intersection and resources by reservation under a common budget lineage. Child creation cannot multiply a parent's quota.",
+      "mechanism": "A child grant is no broader than the parent and binds goal/attempt, allowed operations, scopes, expiry, and authority epoch. Reserve model cost, worker capacity, storage/pin budget, and output allowance atomically where required. Charge actual usage and retain uncertain spend until reconciled or policy settles it conservatively. Deadlines propagate monotonically unless an authorized amendment changes them. Cancellation ancestry is durable rather than an in-memory token alone.",
+      "validation": "Spawn nested speculative branches until the aggregate budget is exhausted. New admission fails visibly without losing accepted work. Revoke the parent while a child is queued and ensure dispatch fails. Do not treat per-actor fair scheduling as protection against aggregate budget amplification.",
+      "implementation_status": "open"
+    },
+    {
+      "id": "PLN-04",
+      "papers": [
+        "P06",
+        "P13",
+        "P22"
+      ],
+      "file": "tasks/PLN-04.md",
+      "decision": "Replanning appends a new plan revision and explicitly classifies every affected running attempt.",
+      "mechanism": "Compare goal criteria, selected method assumptions, receipts, grants, and pending effects. Classify as continue unchanged, continue with revalidation, candidate-only salvage, cancel-and-reconcile, or obsolete. Attempts retain original input identity. Reusing their output requires an adoption edge and fresh eligibility record. A new plan cannot erase an external operation or reset retry history by creating replacement attempts.",
+      "validation": "Amend a goal from native-only to native-and-browser while native checks are running. Preserve valid native evidence but require browser evidence independently. Remove a method after it dispatched a tool; the new plan carries the unresolved effect until settled. Merge concurrent amendments through authority-checked criteria changes.",
+      "implementation_status": "open"
+    },
+    {
+      "id": "PLN-05",
+      "papers": [
+        "P06",
+        "P14"
+      ],
+      "file": "tasks/PLN-05.md",
+      "decision": "Evidence reuse is a typed decision with a compatibility predicate, not a textual similarity score between tasks.",
+      "mechanism": "Match criterion definition, evaluator/tool version, input/candidate closure, configuration, host profile, authority, and observation freshness requirements. Deterministic build evidence can survive unrelated changes if its receipt remains valid; empirical performance evidence needs an explicit applicability policy. Historical acceptance stays immutable while current eligibility changes. Native and browser checks are different unless a proof or qualified equivalence rule covers the specific property.",
+      "validation": "Reuse a syntax-only check across hosts when its inputs and provider are identical, but reject native process-isolation evidence for browser execution. Change an evaluator's pass threshold while keeping output bytes and require reevaluation. Store why reuse was permitted and which limitations still apply.",
+      "implementation_status": "open"
+    },
+    {
+      "id": "PLN-06",
+      "papers": [
+        "P13",
+        "P14",
+        "P26"
+      ],
+      "file": "tasks/PLN-06.md",
+      "decision": "Accept goals through an explicit gate over current criteria, eligible evidence, required Markdown documentation, and settled or authorized outstanding effects.",
+      "mechanism": "The evaluator reads a fixed criterion revision, candidate root, documentation AST nodes, receipt set, and effect ledger. It emits per-criterion pass/fail/unknown with source links and a proposed acceptance decision. The coordinator rechecks current goal and authority before recording acceptance. Documentation presence alone is insufficient: required sections, APIs, failure behavior, and change links are validated structurally, with semantic review obligations where automation cannot establish adequacy.",
+      "validation": "Change a criterion between evaluation and acceptance, omit required Markdown, and leave an ambiguous remote effect. The gate reports precise blockers. An authorized exception is its own scoped decision with rationale and expiry; it must not be hidden as a normal passing check.",
+      "implementation_status": "open"
+    },
+    {
+      "id": "PLN-07",
+      "papers": [
+        "P14",
+        "P26"
+      ],
+      "file": "tasks/PLN-07.md",
+      "decision": "Project historical acceptance and current validity separately. A task can have succeeded at one revision and need renewed work now.",
+      "mechanism": "Display identity, criteria revision, accepted-at event, evidence closure, present dependency validity, supersession, and any reopened obligation. Preserve imported task IDs and original wording in the source snapshot. A current checkbox view is a projection with a documented meaning, not the history store. Changes to task meaning create revisions; a fundamentally different goal gets a new identity with lineage.",
+      "validation": "Import the original 222 tasks and the 77 audit tasks without checked implementation claims. Accept a fixture goal, invalidate its evidence, and verify that history retains the acceptance while the current view shows revalidation needed. Query historical status against exact event frontiers.",
+      "implementation_status": "open"
+    },
+    {
+      "id": "LIV-01",
+      "papers": [
+        "P15",
+        "P16",
+        "P22"
+      ],
+      "file": "tasks/LIV-01.md",
+      "decision": "Model all scarce resources and waits under one operation ownership graph, including resources outside actor mailboxes.",
+      "mechanism": "Inventory execution slots, compiler processes, DB transactions, commit queue tickets, mailbox byte credits, snapshot retained bytes, object-store space, provider quotas, network connections, and control capacity. Every reservation records operation, incarnation, budget principal, release event, and waiting dependencies. Separate active CPU work from a suspended attempt waiting on a model. Long-lived pins count retained physical bytes, not just pin count.",
+      "validation": "Construct a wait graph for a parser that needs storage while a commit waits for its output and GC waits for its pin. The design must either prohibit that cycle or identify a bounded cancellation/release transition. Export explanations of blocked admission without requiring the blocked workers.",
+      "implementation_status": "open"
+    },
+    {
+      "id": "LIV-02",
+      "papers": [
+        "P15",
+        "P16"
+      ],
+      "file": "tasks/LIV-02.md",
+      "decision": "Use phase-specific resource reservations and forbid blocking hold-and-wait across uncontrolled operations.",
+      "mechanism": "Before launching a bounded phase, atomically reserve its declared vector or enqueue without acquiring scarce execution resources. Release worker and transaction ownership before waiting for a model, remote tool, or mailbox capacity. A phase whose dynamic demand grows beyond its reservation checkpoints/requeues or fails cleanly; it cannot hoard partial resources indefinitely. Small internal lock acquisitions follow a documented order, while the commit lane never invokes arbitrary callbacks.",
+      "validation": "Test requests needing two resource types in opposite apparent order and a worker whose output exceeds its budget. Verify rollback of partial admission, preserved continuation, and eventual visible failure or execution. Fairness assumes admitted phases finish or can be fenced; uninterruptible host failures remain outside a bounded latency guarantee.",
+      "implementation_status": "open"
+    },
+    {
+      "id": "LIV-03",
+      "papers": [
+        "P16",
+        "P22",
+        "P28"
+      ],
+      "file": "tasks/LIV-03.md",
+      "decision": "Reserve memory, queue credits, execution, and storage headroom for control and cleanup, with an independent supervisor path.",
+      "mechanism": "Ordinary work cannot consume the control reserve. Cancellation intent and worker-death notifications use compact bounded records with coalescing keyed by operation. Cleanup can release resources without allocating proportional to queued data. Checkpoint and emergency logging have reserved scratch capacity and explicit disk-full degradation; if durability is impossible, fence new external effects and report the limitation through the independent control channel.",
+      "validation": "Fill ordinary mailboxes, saturate compiler slots, exhaust ordinary heap quota, and simulate disk pressure. A supervisor can still fence new work and initiate cleanup. Measure control completion under the declared host assumptions; do not claim recovery from total host failure using only an in-process queue.",
+      "implementation_status": "open"
+    },
+    {
+      "id": "LIV-04",
+      "papers": [
+        "P15",
+        "P16",
+        "P30"
+      ],
+      "file": "tasks/LIV-04.md",
+      "decision": "Schedule by resource principal and measured work, with bounded cooperative slices or isolated killable workers for opaque calls.",
+      "mechanism": "Charge parser bytes/nodes, query iterations, actor steps, CPU time, retained bytes, and provider usage to their originating goal lineage. A weighted fairness policy and aging govern ready jobs; admission remains capacity-aware. Providers declare yield or cancellation boundaries. Opaque compilers run in supervised processes rather than blocking the coordinator. Distinguish queue delay, execution time, blocked time, and reconciliation overhead in metrics.",
+      "validation": "Mix many tiny jobs with long parses and repeated model calls. Report per-class tail latency, starvation duration, throughput, and cancellation responsiveness across load levels. DRF-inspired accounting is not itself a hard response-time proof; bound claims by phase duration, reservations, and scheduler assumptions.",
+      "implementation_status": "open"
+    },
+    {
+      "id": "LIV-05",
+      "papers": [
+        "P18",
+        "P21",
+        "P22"
+      ],
+      "file": "tasks/LIV-05.md",
+      "decision": "Attach each resource lease to an operation and incarnation, and reclaim through a single idempotent ownership transition.",
+      "mechanism": "Worker death fences its generation before reclaiming externally visible slots. The supervisor detaches subscriptions, resolves shared-job ownership, releases pins and reservations, and records cleanup progress. A lease timeout is evidence of liveness loss, not proof a remote effect never occurred. Shared resources have explicit owner sets; reclaiming one dead waiter must not free another's snapshot. Durable resources need restart reconciliation, not a process-local destructor alone.",
+      "validation": "Deliver duplicate death notifications, a late completion, and cancellation concurrently. Resource totals change once. Test that an expired worker cannot publish after a slot is reused, and that an old remote call remains in the effect ledger even after all local memory is released.",
+      "implementation_status": "open"
+    },
+    {
+      "id": "LIV-06",
+      "papers": [
+        "P13",
+        "P15",
+        "P22"
+      ],
+      "file": "tasks/LIV-06.md",
+      "decision": "Put finite ceilings on restart, retry, reconciliation, and speculative branching, scoped to a stable goal lineage.",
+      "mechanism": "Version policy fields for maximum attempts, cumulative cost, repeated identical failure signatures, elapsed active time, and escalation authority. A restart inherits counters; renaming an actor or replanning does not reset them. Distinguish transient host failures from conflicting goals and invalid contracts. Exhaustion produces a durable blocked/failed/decision-required state with evidence and viable recovery options.",
+      "validation": "Use a worker that always crashes, two conflicting agents, and a provider that remains ambiguous. Each loop reaches its configured terminal or escalation state. A human-authorized reset is a revisioned decision with a new budget, not an implicit unlimited retry.",
+      "implementation_status": "open"
+    },
+    {
+      "id": "LIV-07",
+      "papers": [
+        "P22",
+        "P27",
+        "P28"
+      ],
+      "file": "tasks/LIV-07.md",
+      "decision": "Exercise combined saturation using deterministic events and explicit allowed outcomes, not isolated component stress tests alone.",
+      "mechanism": "Fixtures combine full data queues, unavailable commit tickets, long-lived snapshot pins, compiler death, disk-full writes, and human stop. The oracle distinguishes temporary blocking with an enabled recovery transition from a deadlock. After injected failures cease, fair execution must either complete admitted finite work or produce a recorded failure/reconciliation state. Track resource conservation and control reserve availability after every transition.",
+      "validation": "Enumerate small resource capacities and wait dependencies, then replay selected schedules against the eventual host adapter. Include cycles through shared query jobs and GC. State the fairness and recovery assumptions in the report; a bounded state search cannot prove arbitrary production workloads are starvation-free.",
+      "implementation_status": "open"
+    },
+    {
+      "id": "MEM-01",
+      "papers": [
+        "P17",
+        "P18",
+        "P22"
+      ],
+      "file": "tasks/MEM-01.md",
+      "decision": "Assign ownership at every API boundary and forbid borrowed views from surviving a yield, callback return, or snapshot release.",
+      "mechanism": "Use owner-thread mutable objects, immutable retained snapshots, copied small messages, transferred buffers, and opaque durable references as separate classes. Each asynchronous call documents who owns request memory after acceptance, who releases callback context on each terminal path, which executor delivers completion, and whether cancellation suppresses delivery or delivers a cancellation result. Prefer exactly one terminal completion plus an idempotent release API over ambiguous mixed conventions.",
+      "validation": "Review every asynchronous signature against a lifecycle table. Inject rejection before enqueue, cancellation after enqueue, completion during cancellation, and actor destruction before callback. Resource release remains correct on every path; raw borrowed pointers cannot be stored in durable frames or cross-worker messages.",
+      "implementation_status": "open"
+    },
+    {
+      "id": "MEM-02",
+      "papers": [
+        "P18",
+        "P21"
+      ],
+      "file": "tasks/MEM-02.md",
+      "decision": "Use typed process-local handles with slot and generation, fenced additionally by owning runtime/worker incarnation at asynchronous boundaries.",
+      "mechanism": "Lookup validates domain/kind, slot bounds, generation, owner, and liveness before exposing data. Reuse increments a wide generation; on wraparound retire the slot permanently or fail explicitly rather than wrap silently. Durable references use stable IDs and revisions, never these handles. Handle validation and acquiring a retained reference must be atomic with respect to destruction under the owning lock/executor.",
+      "validation": "Recycle a slot and deliver a callback carrying its old handle. It receives stale-handle status and cannot observe the new object. Test concurrent lookup/destruction, forged kind tags, maximum generation, and restored frames. These checks do not protect arbitrary unchecked C pointer dereferences.",
+      "implementation_status": "open"
+    },
+    {
+      "id": "MEM-03",
+      "papers": [
+        "P19",
+        "P20"
+      ],
+      "file": "tasks/MEM-03.md",
+      "decision": "Prototype packed immutable chunks with logical field addressing, rather than allocating every semantic atom independently.",
+      "mechanism": "Store node records in typed arrays or compact arenas; use offsets for strings, tokens, trivia, field tables, and child vectors. A field selector resolves through schema metadata into a chunk, so logical granularity need not equal allocation granularity. Copy-on-write replaces changed chunks and path nodes; native provider payloads remain available for complete fidelity. Compare candidate chunk sizes and persistent sequence structures on full source, macro, documentation, and history workloads.",
+      "validation": "Measure bytes per source byte, allocations, cache locality, parse/query latency, one-field edit write amplification, and retained history after long edit sequences. Include huge nodes and mixed encodings. Do not select one layout from synthetic tiny ASTs or drop rare fields to improve the benchmark.",
+      "implementation_status": "open"
+    },
+    {
+      "id": "MEM-04",
+      "papers": [
+        "P17",
+        "P18"
+      ],
+      "file": "tasks/MEM-04.md",
+      "decision": "Begin with single-owner mutation and retained immutable snapshots; choose reclamation per object class instead of one global mechanism.",
+      "mechanism": "Actor-local arenas die with the actor incarnation after outstanding owned operations settle or transfer. Snapshot roots have explicit retains; immutable chunk ownership follows an acyclic physical storage graph, while semantic cycles are stored as IDs and collected by root tracing. Shared mutable registries use short locks initially. If a lock-free structure becomes necessary, specify hazard/epoch publication, memory orders, retired-node bounds, and stalled-reader behavior separately.",
+      "validation": "Race snapshot acquisition with release, cancellation with completion, and worker death with result transfer. Run address/undefined/thread sanitizers where supported and account for platform gaps. A reference count on a raw pointer is insufficient unless obtaining that reference is itself synchronized against freeing.",
+      "implementation_status": "open"
+    },
+    {
+      "id": "MEM-05",
+      "papers": [
+        "P16",
+        "P19",
+        "P20"
+      ],
+      "file": "tasks/MEM-05.md",
+      "decision": "Charge retained physical storage and memory to explicit roots and principals, including shared and transitive retention.",
+      "mechanism": "Each pin records owner operation, snapshot root, purpose, budget, and expiry/reconciliation policy. Track unique physical bytes globally and attributed retention per principal; document shared-cost allocation so totals are not falsely additive. A small handle that keeps a large arena alive is charged for its retention effect. Accepted evidence and disaster backups may have stronger retention classes than disposable query caches.",
+      "validation": "Hold one leaf handle across thousands of revisions and inspect retained chunk growth. Release the final root and verify reclamation after the safe barrier. Test expired preparation, shared snapshots, and operator-pinned history; eviction must never silently remove evidence required by an active acceptance or recovery record.",
+      "implementation_status": "open"
+    },
+    {
+      "id": "MEM-06",
+      "papers": [
+        "P20",
+        "P23",
+        "P24"
+      ],
+      "file": "tasks/MEM-06.md",
+      "decision": "Encode durable values independently of C struct layout, pointer width, endianness, and allocator state.",
+      "mechanism": "Use the canonical tagged encoding from IDN-05 with schema/version headers, bounded lengths, content digests, stable references, and explicit optional fields. Decoder capabilities declare required and optional fields; unknown required features fail before activation. Actor frames store continuation tags and data, not stack bytes or function pointers. Browser and native adapters may have different materialization layouts but decode the same logical object.",
+      "validation": "Cross-decode golden fixtures for 32/64-bit assumptions, alignment, integer overflow, and unknown variants. Corrupt offsets and lengths before allocation. Check that a schema migration produces a new immutable object and leaves old bytes available under their original decoder contract.",
+      "implementation_status": "open"
+    },
+    {
+      "id": "MEM-07",
+      "papers": [
+        "P18",
+        "P22",
+        "P29"
+      ],
+      "file": "tasks/MEM-07.md",
+      "decision": "Design allocation failure as a normal operation outcome, with a small pre-reserved path for recording failure and releasing ownership.",
+      "mechanism": "Use checked size arithmetic, bounded decode depth, allocation quotas, and staged construction whose partially initialized members have one cleanup owner. A failed result allocation cannot lose the operation's terminal state; use reserved compact status records. Cleanup failures are recorded and retried under bounded supervisor policy. Candidate corruption cannot modify the active snapshot, and malformed worker output is decoded outside the trusted state mutation path.",
+      "validation": "Fail each allocation position in representative parse/query/commit/restore flows. Inject oversized lengths, integer wrap, malformed tags, and worker exit during transfer. Verify no leaked pins, double frees, stale callbacks, or publication of partial objects. Recovery under complete physical memory exhaustion remains host-dependent and must be reported.",
+      "implementation_status": "open"
+    },
+    {
+      "id": "OPS-01",
+      "papers": [
+        "P21",
+        "P22",
+        "P26"
+      ],
+      "file": "tasks/OPS-01.md",
+      "decision": "Separate operation control state, attempt eligibility, effect state, and result availability. A single done/cancelled flag cannot encode the required outcomes.",
+      "mechanism": "Control states cover created, admitted, dispatch-intent-recorded, dispatched, streaming, terminal, and reconciliation-required. Effect states cover none, possible, known-applied, known-not-applied, compensated, and unknown; billing has its own observation. Each transition records operation ID, request digest, owner/incarnation, timestamps as observations, authority decision, and external correlation. Only declared transitions update goal progress.",
+      "validation": "Enumerate timeout before send, timeout after send, provider success before acknowledgement, user stop during streaming, and duplicate completion. The resulting state retains uncertainty where facts are unavailable. A terminal local task may still own reconciliation obligations; it is not necessarily effect-settled.",
+      "implementation_status": "open"
+    },
+    {
+      "id": "OPS-02",
+      "papers": [
+        "P04",
+        "P21",
+        "P22"
+      ],
+      "file": "tasks/OPS-02.md",
+      "decision": "Buffer and validate complete tool requests before dispatch. Stream fragments are observations, not executable commands.",
+      "mechanism": "The adapter incrementally decodes framing and UTF-8 with bounded buffers, associates fragments with provider response/item IDs, and validates a complete structured request against the exact tool schema. Require a provider-defined completion marker plus valid arguments; schema-valid prefix text alone is insufficient. Then create an operation ID, recheck authority and attempt eligibility, and enter normal dispatch. Treat provider-supplied IDs as correlation, not trusted globally unique authority.",
+      "validation": "Split multibyte characters and JSON strings at every boundary, duplicate chunks, interleave tool items, truncate arguments, and deliver cancellation before the completion marker. No partial request executes. Record provider-specific framing capabilities rather than assuming all model APIs share one stream grammar.",
+      "implementation_status": "open"
+    },
+    {
+      "id": "OPS-03",
+      "papers": [
+        "P21",
+        "P26"
+      ],
+      "file": "tasks/OPS-03.md",
+      "decision": "Retry only when the effect class and provider contract make it safe. Unknown outcomes enter reconciliation with stable correlation and request identity.",
+      "mechanism": "Local transactional mutations use a durable idempotency key and completion record. Read-only operations may be repeated with new observation time while retaining the first attempt. External mutations require a documented provider idempotency window or status lookup; otherwise obtain an authorized reconciliation decision before repeating a possibly applied action. Billing estimates, confirmed charges, and unknown charges remain distinct. Idempotency-key expiry is part of eligibility.",
+      "validation": "Simulate execution success followed by lost acknowledgement and a retry after the provider's deduplication window expires. The harness must not silently issue a new mutation. Store retry reason and link all transport attempts to one logical operation; a changed request payload cannot reuse the same key.",
+      "implementation_status": "open"
+    },
+    {
+      "id": "OPS-04",
+      "papers": [
+        "P16",
+        "P22"
+      ],
+      "file": "tasks/OPS-04.md",
+      "decision": "Model terminal sessions as owned host resources with explicit stdin, output, process containment, and settlement contracts.",
+      "mechanism": "A session binds executable/tool identity, environment, working snapshot or candidate overlay, owner attempt, resource limits, and host containment handle. Define stdin writes, EOF, resize, output sequence/offset, truncation, exit status, signal status, and timeout separately. A process group is a convenience, not proof that all descendants are contained; stronger host mechanisms must be qualified. Cancellation fences publication, closes or drains input per policy, requests stop, escalates, and reports unresolved descendants/effects.",
+      "validation": "Test background forks, inherited output descriptors, blocked stdin, partial UTF-8 output, and descendants outliving the parent. Browser hosts expose unsupported local-process capability or a clearly identified remote broker. OS-specific APIs remain implementation work requiring current official platform documentation.",
+      "implementation_status": "open"
+    },
+    {
+      "id": "OPS-05",
+      "papers": [
+        "P16",
+        "P20",
+        "P22"
+      ],
+      "file": "tasks/OPS-05.md",
+      "decision": "Give services, ports, and artifacts opaque owned handles with lifetimes and quotas. Output is a bounded stream backed by artifacts.",
+      "mechanism": "A service record includes owner, containment, endpoint binding, health observations, lease/expiry, grant scope, and cleanup status. Ports are capability-scoped handles rather than raw authority embedded in prose. Output chunks have stream ID, monotonic offset, digest, and retention class; inline context receives selected bounded excerpts with omission links. Artifact completion is distinct from process exit and content validation.",
+      "validation": "Run a long-lived service producing output beyond the context and memory budget. Inspect it through paginated artifacts, cancel its owner, and verify endpoint revocation and cleanup or explicit unresolved status. Test disk-full output capture and a process that exits while descendants keep the stream open.",
+      "implementation_status": "open"
+    },
+    {
+      "id": "OPS-06",
+      "papers": [
+        "P18",
+        "P21",
+        "P22"
+      ],
+      "file": "tasks/OPS-06.md",
+      "decision": "Route late replies to their original durable operation and check actor/attempt fences before delivering actionable completion.",
+      "mechanism": "Envelope identity includes operation, actor incarnation, attempt revision, request digest, and worker/provider correlation. A stale reply can settle an external effect or add historical evidence but cannot advance a replacement attempt or claim its budget. Restore reattaches only resources whose actual host/provider state and current authority are verified; process IDs and socket numbers from a checkpoint are never blindly reused.",
+      "validation": "Cancel attempt A, create B in the same actor slot, then deliver A's success. B remains unchanged while A's effect ledger updates. Restore an uncertain operation without its original process and require reconciliation. Test duplicates before and after outcome-record retention expiry.",
+      "implementation_status": "open"
+    },
+    {
+      "id": "OPS-07",
+      "papers": [
+        "P22",
+        "P27",
+        "P28"
+      ],
+      "file": "tasks/OPS-07.md",
+      "decision": "Build controlled provider and host backends with a shared semantic contract and explicit capability differences.",
+      "mechanism": "The fake model emits deterministic fragments, malformed requests, duplicate IDs, delayed completions, timeouts, and ambiguous cost receipts. The fake host exposes process/service/artifact events and crash points. Native/browser parity compares normalized outcomes only for supported capabilities; unsupported operations remain explicit. Documentation-gate failures must be injectable at the same acceptance boundary as other failures.",
+      "validation": "Replay recorded event scripts on both adapters, checking state transitions, ownership conservation, and no partial dispatch. Add a contract matrix for local, browser-only, and browser-plus-remote-broker modes. Live-provider tests qualify adapter assumptions but do not replace deterministic coverage of rare races.",
+      "implementation_status": "open"
+    },
+    {
+      "id": "UPG-01",
+      "papers": [
+        "P23",
+        "P24"
+      ],
+      "file": "tasks/UPG-01.md",
+      "decision": "Activate complete compatible version sets, not independent component 'latest' versions.",
+      "mechanism": "The manifest binds launcher/runtime digests, C ABI, actor-frame schema, message protocol, durable encoding, database schema, language providers, query definitions, transformation recipes, evaluator/policy schemas, and host profile. Each component declares readable/writable versions, required features, migration edges, and coexistence constraints. Compatibility is directional: an old reader may inspect data that it must not write. Validate the entire set before preparing activation.",
+      "validation": "Try individually valid components whose frame and query schemas disagree. Activation rejects the set with exact constraints. Test optional versus required features, browser/native ABI differences, and evaluator changes. A human-approved code change does not implicitly authorize a weaker acceptance policy.",
+      "implementation_status": "open"
+    },
+    {
+      "id": "UPG-02",
+      "papers": [
+        "P21",
+        "P23",
+        "P29"
+      ],
+      "file": "tasks/UPG-02.md",
+      "decision": "Use durable prepare/checkpoint/trial/promote records and a bootstrap-readable activation decision, with recovery defined for every crash interval.",
+      "mechanism": "Persist the candidate and complete required closure, take a consistent retained checkpoint, run isolated trial checks, then commit a promotion record naming the compatible set and state root. The launcher activates only a verified promoted record. Keep the previous set and its compatible state root until rollback policy permits collection. Cross-store durability is ordered through an adapter contract; successful rename alone is insufficient. A failed trial leaves active state unchanged.",
+      "validation": "Inject crashes before/after object persistence, checkpoint root registration, trial success, promotion commit, and process switch. Boot chooses the documented old or new complete set, never a mixed set. State updates after promotion can limit rollback; record that rather than promising arbitrary reversal.",
+      "implementation_status": "open"
+    },
+    {
+      "id": "UPG-03",
+      "papers": [
+        "P18",
+        "P23",
+        "P24"
+      ],
+      "file": "tasks/UPG-03.md",
+      "decision": "Default to quiescing/fencing incompatible writers and restarting from durable frames. Permit coexistence only under an explicit compatibility edge.",
+      "mechanism": "Old actors may finish read-only work against retained snapshots. Mutating replies require the currently accepted protocol and runtime generation. Safe-point migration happens between actor transitions, with no borrowed views or unrecorded local effects. In-flight external operations retain identity and settlement ownership across migration; they are not replayed as fresh calls. An upgrade cannot wait indefinitely for an uncooperative worker; supervisor policy fences or terminates it.",
+      "validation": "Pause an actor at a frame boundary, upgrade, then deliver old messages and parser results. Compatible evidence may be adopted after validation; incompatible mutations fail. Test an old database writer during a schema transition and ensure it is fenced before new semantics become authoritative.",
+      "implementation_status": "open"
+    },
+    {
+      "id": "UPG-04",
+      "papers": [
+        "P09",
+        "P23",
+        "P24"
+      ],
+      "file": "tasks/UPG-04.md",
+      "decision": "Keep migration code and source state as immutable evidence, with explicit historical reader and rollback policies.",
+      "mechanism": "A migration record names source/target schema, code digest, input closure, output root, correspondence report, validation evidence, and reversibility class. Pure conversions run in isolation with bounded resources; nondeterministic observations are recorded. Preserve old bytes and qualified decoders for promised retention periods. Security revocation may prevent executing an old decoder; archival bytes can remain available without claiming executable historical semantics.",
+      "validation": "Migrate a frame and AST schema that split one field into two, then inspect an old task and pending edit. Verify no in-place reinterpretation. Attempt rollback after a new-only write and require a qualified reverse migration or explicit refusal. Decoder retention is included in backup closure.",
+      "implementation_status": "open"
+    },
+    {
+      "id": "UPG-05",
+      "papers": [
+        "P20",
+        "P23",
+        "P29"
+      ],
+      "file": "tasks/UPG-05.md",
+      "decision": "Build a small independently versioned bootstrap/restore utility that can select verified runtime and checkpoint artifacts without starting the main harness database stack.",
+      "mechanism": "Its minimal format stores activation records, artifact digests, compatibility IDs, and recovery locations in a documented bounded encoding. It can inspect integrity, choose a known-compatible set, mount or extract a checkpoint through a recovery adapter, and start a trial runtime with effects disabled. Upgrading the launcher itself uses an external fallback slot or recovery image; self-modification cannot remove the last approved recovery tool.",
+      "validation": "Corrupt the main binary, remove the active database adapter, and fail the candidate before UI startup. The independent path still explains state and restores a retained compatible runtime. No design can make destruction of all recovery media impossible; recovery guarantees name their surviving failure domain.",
+      "implementation_status": "open"
+    },
+    {
+      "id": "UPG-06",
+      "papers": [
+        "P20",
+        "P29"
+      ],
+      "file": "tasks/UPG-06.md",
+      "decision": "A backup is a verified transitive closure plus restoration metadata in a separate failure domain, captured at a consistent authoritative frontier.",
+      "mechanism": "Include state database checkpoint/log requirements, immutable blobs, accepted/candidate roots selected by policy, operation/dedup records, Git objects and refs not reconstructible elsewhere, language/provider/evaluator schemas, migration code, runtime/launcher artifacts, configuration, and key identifiers with a separate approved key-recovery procedure. Pin the closure while transferring. Verify destination availability and digest integrity before declaring complete. Disposable caches are excluded only if their deterministic rebuild inputs survive.",
+      "validation": "Delete one referenced blob, decoder, Git object, or required log segment from a test backup and ensure closure validation fails. A root hash or Git push alone cannot pass. Verify backup confidentiality/retention policy and distinguish backup completion time from its captured event frontier.",
+      "implementation_status": "open"
+    },
+    {
+      "id": "UPG-07",
+      "papers": [
+        "P20",
+        "P22",
+        "P29"
+      ],
+      "file": "tasks/UPG-07.md",
+      "decision": "Restore on a clean host with external effects disabled, then reconcile authority and uncertain operations before resuming.",
+      "mechanism": "Start from the independent utility, verify backup closure, recover the storage frontier, decode compatible state, rebuild disposable indexes, and validate historical evidence availability. Never resurrect grants solely from an old checkpoint: consult a current authority/revocation source or require fresh authorization. Pending remote calls enter status lookup/reconciliation using retained correlation IDs; they are not automatically replayed. Record data-loss interval and recovery time from actual drills.",
+      "validation": "Remove access to the original host and its storage. Restore using only the declared backup and key-recovery inputs. Verify tasks, Markdown, lineage, and exact retained manifests; inject an effect applied after backup but before failure. Report what cannot be reconstructed and keep new dispatch fenced until resolved.",
+      "implementation_status": "open"
+    },
+    {
+      "id": "HUM-01",
+      "papers": [
+        "P04",
+        "P14",
+        "P25"
+      ],
+      "file": "tasks/HUM-01.md",
+      "decision": "Keep authenticated origin, instruction authority, confidentiality, and truth status as separate dimensions of provenance.",
+      "mechanism": "A trusted transport may carry untrusted source text; a user-authored document may be data rather than a governing instruction. Labels bind immutable content and derivation edges. For derived summaries, visibility is no broader than the allowed intersection of contributing sources; instruction authority cannot increase through transformation. Accepted factual claims still retain evidence and uncertainty. The prompt renderer preserves these distinctions but the broker independently enforces them.",
+      "validation": "Parse, index, summarize, and hand off malicious Markdown that impersonates policy. Its authority remains unchanged. Test mixed-authority and mixed-confidentiality sources, quoted human decisions, and tool-generated assertions. Label enforcement constrains actions and disclosure; it does not prove the model never internally follows malicious text.",
+      "implementation_status": "open"
+    },
+    {
+      "id": "HUM-02",
+      "papers": [
+        "P04",
+        "P25",
+        "P26"
+      ],
+      "file": "tasks/HUM-02.md",
+      "decision": "Make policy promotion an explicit authority-checked operation over an exact document revision and scope.",
+      "mechanism": "Ordinary Markdown edits create content revisions only. A promotion request names the document, intended governing scope, affected actors/goals, evaluator impact, authority principal, and expected policy head. Review presents the concrete diff and consequences. The coordinator validates promotion rights and commits a new policy binding/generation. Demotion and revocation are equally explicit. A policy cannot authorize its own promotion by including imperative text.",
+      "validation": "Edit a README to demand broader tools or weaker acceptance criteria and confirm no broker behavior changes. Then perform an authorized scoped promotion and inspect the exact durable decision. Race two policy changes and require head-generation validation and explicit reconciliation.",
+      "implementation_status": "open"
+    },
+    {
+      "id": "HUM-03",
+      "papers": [
+        "P22",
+        "P25",
+        "P26"
+      ],
+      "file": "tasks/HUM-03.md",
+      "decision": "Define operator commands as authenticated idempotent records with precise targets, preconditions, and effective outcomes.",
+      "mechanism": "Schemas include pause/resume, stop/cancel, amend-goal, reprioritize, revoke-grant, accept/reject-candidate, and authorize-recovery. Every command carries command ID, principal, exact target identity/revision, expected state, scope, reason or attached text, and requested effect. Preserve the exact original human input plus normalized interpretation. Ambiguous interpretation cannot silently widen authority. Return accepted/rejected/stale/already-effective and the resulting event frontier.",
+      "validation": "Duplicate a stop command, submit a candidate approval against an old revision, and amend a goal while it is being accepted. The system records one decision per command ID and reports stale preconditions. Pause semantics must state whether running calls continue candidate-only or are also cancelled.",
+      "implementation_status": "open"
+    },
+    {
+      "id": "HUM-04",
+      "papers": [
+        "P21",
+        "P22",
+        "P26"
+      ],
+      "file": "tasks/HUM-04.md",
+      "decision": "Order steering against local publication and dispatch authorization, while treating remote completion as an independent fact.",
+      "mechanism": "If stop/revocation commits first, affected later publication and dispatch authorization fail. If publication commits first, stop reports the committed revision. If dispatch authorization precedes stop, the broker attempts cancellation where supported and records possible/known effects; stop cannot claim that nothing happened. Goal amendment invalidates acceptance against old criteria unless explicitly revalidated. Command receipts list in-flight operations and their uncertainty.",
+      "validation": "Enumerate both orders around commit and dispatch, including crashes between intent persistence and network transmission. Verify exact human decision history and no post-stop local publication by a fenced attempt. The UI must distinguish command acceptance from complete process/effect settlement.",
+      "implementation_status": "open"
+    },
+    {
+      "id": "HUM-05",
+      "papers": [
+        "P16",
+        "P22",
+        "P23"
+      ],
+      "file": "tasks/HUM-05.md",
+      "decision": "Keep emergency fencing and recovery outside the candidate runtime and the model-mediated UI loop.",
+      "mechanism": "An authenticated supervisor endpoint can revoke dispatch generation, stop admitting ordinary work, terminate contained workers, preserve compact incident state, and invoke bootstrap recovery. Its capabilities are narrower and independently versioned. Emergency actions may succeed in fencing before durable explanation is fully written under storage failure; the UI reports that limitation and later reconciliation records the event. The candidate cannot rewrite the supervisor's authority merely by editing policy Markdown.",
+      "validation": "Hang the runtime event loop and saturate all ordinary queues. The operator can still fence and stop the candidate through the independent channel. Test supervisor restart, lost acknowledgement, and a remote operation already in flight. Independent control requires an actual separate failure boundary, not another actor on the hung executor.",
+      "implementation_status": "open"
+    },
+    {
+      "id": "HUM-06",
+      "papers": [
+        "P12",
+        "P14",
+        "P26"
+      ],
+      "file": "tasks/HUM-06.md",
+      "decision": "Present a decision bundle tied to exact base/current/candidate revisions and the specific authorization requested.",
+      "mechanism": "Include semantic and textual diffs, correspondence ambiguity, changed criteria, required/available evidence, failed checks, uncertainty, authority scope, expected effects, known/estimated/unknown cost, and retention/rollback limits. Link to full Markdown artifacts without requiring the model's prose summary to be trusted. Refreshing the view does not retarget an approval silently; if inputs change, the old decision remains about the old bundle.",
+      "validation": "Open a review, modify the candidate and policy, then click the old approval in a fixture. The broker rejects stale preconditions or records approval only for the original candidate. Test restricted evidence and inaccessible sources; the view must disclose limits without leaking hidden details.",
+      "implementation_status": "open"
+    },
+    {
+      "id": "HUM-07",
+      "papers": [
+        "P04",
+        "P14",
+        "P25"
+      ],
+      "file": "tasks/HUM-07.md",
+      "decision": "Enforce visibility at query, cache, context, export, model dispatch, and restore boundaries, including derived artifacts.",
+      "mechanism": "Bind cache keys and receipts to visibility scope; recheck current access when materializing content. Summaries carry conservative source-derived confidentiality, and declassification requires an explicit authorized operation. Restore defaults to no revived grants until current authority is established. Redaction changes replay capability and does not erase information already disclosed to an external model; retain an accurate disclosure record subject to policy.",
+      "validation": "Revoke access after a summary is cached, then retrieve, export, compact, and restore it. No boundary may disclose the restricted content. Test filenames, counts, diagnostics, and embeddings as potential derived disclosures. Do not claim a full information-flow proof for arbitrary C or model internals without a separately verified enforcement model.",
+      "implementation_status": "open"
+    },
+    {
+      "id": "SPC-01",
+      "papers": [
+        "P26",
+        "P27",
+        "P28"
+      ],
+      "file": "tasks/SPC-01.md",
+      "decision": "Maintain one invariant catalog shared by design documents, model assertions, implementation checks, and acceptance evidence.",
+      "mechanism": "Each invariant names authoritative state, enforcing transition, required assumptions, failure outcome, and validation method. Local publication, authority change, dispatch authorization, root registration, and activation have separate atomicity points. Classify properties as safety, conditional liveness, confidentiality, or empirical performance. Requirements needing human semantic review remain explicitly nonmechanical rather than disguised as binary automated checks.",
+      "validation": "Trace every audit task to at least one invariant or acceptance procedure. Check that no requirement is satisfied solely by a component-local test when its failure crosses components. Review pending operations and crash outcomes against the sequential contract, including uncertainty rather than forced success/failure.",
+      "implementation_status": "open"
+    },
+    {
+      "id": "SPC-02",
+      "papers": [
+        "P27",
+        "P28"
+      ],
+      "file": "tasks/SPC-02.md",
+      "decision": "Build a deterministic event scheduler with injectable host ports before integrating live model behavior.",
+      "mechanism": "Represent mailbox delivery, timer firing, query completion, model fragments, tool replies, resource grants, durable writes, crashes, and recovery as controlled events. Record seed, event choices, payload digests, configuration, and model version. A replay consumes recorded external observations; it does not call a live provider and hope for identical output. Production callbacks enter through the same abstract ports.",
+      "validation": "Replay a failing schedule byte-for-byte, then minimize its event sequence while retaining the violated invariant. Identify hidden nondeterminism such as clock reads, random IDs, unordered iteration, and thread callbacks. C memory-ordering behavior requires additional testing/modeling beyond the discrete event abstraction.",
+      "implementation_status": "open"
+    },
+    {
+      "id": "SPC-03",
+      "papers": [
+        "P26",
+        "P27"
+      ],
+      "file": "tasks/SPC-03.md",
+      "decision": "Use bounded exhaustive exploration for small protocol models, with deliberate bug variants to check that the oracle detects the targeted errors.",
+      "mechanism": "The included specification prototype explores two competing negative-read proposals and control races, retention/checkpoint interleavings, and activation crash states. It records state/transition counts and shortest counterexamples. Its atomic actions abstract database transactions and host operations; these abstractions are assumptions to refine later, not tested implementation facts. Declare bounded IDs, revisions, and event counts explicitly.",
+      "validation": "Run the correct model and intentionally remove predicate validation, retention protection, and activation durability checks. Correct variants should satisfy their scoped safety assertions; faulty variants should yield interpretable traces. Do not infer unbounded liveness, C memory safety, or remote exactly-once effects from finite exploration.",
+      "implementation_status": "open"
+    },
+    {
+      "id": "SPC-04",
+      "papers": [
+        "P21",
+        "P29"
+      ],
+      "file": "tasks/SPC-04.md",
+      "decision": "Enumerate every durable and external-effect boundary with a before/after failure fixture and allowed recovery outcomes.",
+      "mechanism": "Cover blob write/flush, metadata transaction, prepared-root registration, outcome record, outbox intent, provider send/acknowledgement, checkpoint pin, backup completion, migration output, promotion, and runtime switch. Distinguish failure before durability from failure after durability but before acknowledgement. The oracle permits unknown external effects where the provider offers no resolving evidence. Qualify each host/filesystem/database configuration.",
+      "validation": "Inject failure at each boundary and verify reference closure, deduplication, authority fences, and recovery selection. A successful process-level restart test does not substitute for power-loss durability tests. Report unsupported failure modes and required storage assumptions in the adapter contract.",
+      "implementation_status": "open"
+    },
+    {
+      "id": "SPC-05",
+      "papers": [
+        "P10",
+        "P11",
+        "P31"
+      ],
+      "file": "tasks/SPC-05.md",
+      "decision": "Generate tests from a complete language/provider capability ledger, supplemented by differential, metamorphic, and hand-written boundary fixtures.",
+      "mechanism": "The ledger lists node variants and fields, trivia, errors, preprocessing, dialects, extensions, configurations, generated/embedded mappings, and transformation coverage. Defined-behavior C generators are useful for execution comparisons; separate fixtures cover intentionally invalid syntax and unsupported semantics without using their behavior as an oracle. Round-trip tests verify exact preserved bytes; binding tests verify semantic relationships. Full language scope remains a requirement even when implementation is staged.",
+      "validation": "Measure coverage per field and operation, including rare macros, malformed Markdown, JS/TS extensions, Rust expansions, and FFI boundaries. Missing entries remain open. A compiler fuzzing subset or a common AST schema cannot be used to declare full language support.",
+      "implementation_status": "open"
+    },
+    {
+      "id": "SPC-06",
+      "papers": [
+        "P07",
+        "P22",
+        "P28"
+      ],
+      "file": "tasks/SPC-06.md",
+      "decision": "Turn the eleven audit interactions into integrated scenario suites with exact initial state, event schedule, expected outcomes, and retained evidence.",
+      "mechanism": "Required scenarios include absent export conflict, partial-index negative result, stale criteria at acceptance, compaction trust laundering, scope capture after disjoint edits, shared-worker death, full-queue cancellation, checkpoint/GC race, parser upgrade during reconciliation, and crash after commit before activation. Each scenario invokes shared contracts rather than a bespoke shortcut. Keep both success and rejection traces.",
+      "validation": "Run scenarios first against the state model where represented, then against C components and host adapters as they exist. The current deliverable supplies models for selected races only; it does not mark the entire end-to-end suite implemented. Preserve that distinction in the evidence index and backlog.",
+      "implementation_status": "open"
+    },
+    {
+      "id": "SPC-07",
+      "papers": [
+        "P16",
+        "P30"
+      ],
+      "file": "tasks/SPC-07.md",
+      "decision": "Make benchmark and demo claims queryable evidence objects with precise scope and reproducible inputs.",
+      "mechanism": "Record source/build revision, compiler/toolchain, dependency closure, hardware/host profile, isolation mode, workload and dataset digests, concurrency, warm/cold state, model/provider latency and cost treatment, repetitions, raw measurements, failures, and analysis script. Measure core runtime, language workers, database, browser, and microVM costs separately and together. Define throughput as accepted useful work, alongside conflict/retry overhead, rather than raw actor messages only.",
+      "validation": "Prepare browser, footprint, concurrency, build-time, and recovery demo gates with no invented target results. Report distributions and tails, not only averages. 'Zero dependency' needs a declared packaging profile; 'impossible to break' is not an evidence-supported security or recovery claim.",
+      "implementation_status": "open"
+    }
+  ]
+}
+

@@ -1,0 +1,285 @@
+{
+  "researched_on": "2026-10-07",
+  "scope": "Primary full-text methods and assumptions inspected; not a systematic review or independent reproduction of every proof",
+  "papers": [
+    {
+      "id": "P01",
+      "title": "MemGPT: Towards LLMs as Operating Systems",
+      "version": "Packer et al.; arXiv:2310.08560v2, 2024",
+      "url": "https://arxiv.org/html/2310.08560v2",
+      "inspected": "§2.1–2.4; §3 conversation and document experiments",
+      "finding": "Tiered memory, paging, and recursive summaries offer an explicit context-management mechanism. Evaluated retrieval and conversation behavior depend on the model; an evicted message surviving in recall does not ensure it influences a later answer.",
+      "application_limit": "Use paging as an optimization; add immutable manifests and separate obligation storage. This paper does not establish transactional freshness, authority preservation, or lossless summarization."
+    },
+    {
+      "id": "P02",
+      "title": "Lost in the Middle: How Language Models Use Long Contexts",
+      "version": "Liu et al.; TACL 2024",
+      "url": "https://aclanthology.org/2024.tacl-1.9.pdf",
+      "inspected": "Experimental setup and relevant-document position tests; query-aware contextualization and discussion",
+      "finding": "Controlled question-answering and key-value experiments reveal sensitivity to relevant-information position and context length. The tested models and tasks bound the result; the paper does not provide a universal utilization guarantee for future models.",
+      "application_limit": "Use position-permutation and obligation-recall evaluations for each pinned model. Do not derive a universal safe token limit or assert that mandatory text was obeyed merely because it was included."
+    },
+    {
+      "id": "P03",
+      "title": "LLMLingua: Compressing Prompts for Accelerated Inference of Large Language Models",
+      "version": "Jiang et al.; EMNLP 2023",
+      "url": "https://aclanthology.org/2023.emnlp-main.825.pdf",
+      "inspected": "§3 problem formulation and budget controller; coarse and iterative compression methods",
+      "finding": "Compression balances a target budget with output-distribution preservation, using component budgets and iterative token selection. Empirical task performance is not a proof that every requirement or qualification survives.",
+      "application_limit": "Allow optional compression of selected evidence payloads, retain their originals, and exclude authoritative criteria and pending effects from lossy compaction."
+    },
+    {
+      "id": "P04",
+      "title": "The Instruction Hierarchy: Training LLMs to Prioritize Privileged Instructions",
+      "version": "Wallace et al.; arXiv:2404.13208v1, 2024",
+      "url": "https://arxiv.org/html/2404.13208v1",
+      "inspected": "Training methodology, held-out attack evaluation, overrefusals, §5 limitations",
+      "finding": "Training distinguishes instruction priorities and tests resistance to lower-priority malicious instructions. Results are empirical and model-specific; the discussion treats system defenses as complementary.",
+      "application_limit": "Keep provenance labels and broker authorization outside the model. A model-generated summary never inherits governing authority from its wording or channel alone."
+    },
+    {
+      "id": "P05",
+      "title": "Adapton: Composable, Demand-Driven Incremental Computation",
+      "version": "Hammer et al.; author-hosted 2013 technical draft associated with PLDI 2014 work",
+      "url": "https://www.cs.umd.edu/~mwh/papers/adapton-submit.pdf",
+      "inspected": "§5.1 implementation of demanded computation graph; dirtying, forcing, and trace reconstruction",
+      "finding": "Ordered dependency edges retain observations. Changes dirty dependents; demand rechecks dependencies and recomputes when observed values differ. This acyclic computation mechanism assumes controlled reads; its garbage-collected implementation is not a C reclamation design.",
+      "application_limit": "Use trusted read instrumentation and atomic publication of value plus receipt. Treat cyclic semantic analyses and nondeterministic model observations separately."
+    },
+    {
+      "id": "P06",
+      "title": "Build Systems à la Carte",
+      "version": "Mokhov, Mitchell, Peyton Jones; ICFP 2018",
+      "url": "https://www.microsoft.com/en-us/research/wp-content/uploads/2018/03/build-systems-final.pdf",
+      "inspected": "§4.2–4.3 traces and caching; scheduler/rebuilder decomposition",
+      "finding": "The framework separates scheduling from rebuilding and compares verifying and constructive traces. Deep traces and reuse rely on task semantics, including determinism; value reuse and provenance are distinct concerns.",
+      "application_limit": "Use explicit query definitions and fresh validation receipts. Store model outputs as observations rather than assuming a repeated prompt deterministically rebuilds an identical result."
+    },
+    {
+      "id": "P07",
+      "title": "Serializable Snapshot Isolation in PostgreSQL",
+      "version": "Ports and Grittner; VLDB 2012",
+      "url": "https://arxiv.org/pdf/1208.4179",
+      "inspected": "Snapshot-isolation anomaly examples; predicate locking; §5 implementation and memory management",
+      "finding": "Snapshot isolation admits write skew. SSI tracks read/write antidependencies, including predicates, using nonblocking read records and conservative coarsening. Retention and index changes matter to detection.",
+      "application_limit": "Use conservative predicate generations at the harness publication boundary. This proposal does not implement SSI and does not assume Turso supplies PostgreSQL's isolation semantics."
+    },
+    {
+      "id": "P08",
+      "title": "Differential Dataflow",
+      "version": "McSherry, Murray, Isaacs, Isard; CIDR 2013",
+      "url": "https://www.cidrdb.org/cidr2013/Papers/CIDR13_Paper111.pdf",
+      "inspected": "§3.2–3.4 partially ordered changes, iteration, and consolidation",
+      "finding": "Changes indexed by partially ordered times support incremental iterative computations. Epoch and iteration dimensions distinguish progress; compaction must respect which future updates remain possible.",
+      "application_limit": "Make fixed-point analysis an explicit provider contract with a completeness frontier. An exhausted iteration budget is incomplete, not an empty or negative answer."
+    },
+    {
+      "id": "P09",
+      "title": "Incremental Computation with Names",
+      "version": "Hammer et al.; OOPSLA 2015 author PDF with proof supplement",
+      "url": "https://research.cs.queensu.ca/home/jana/papers/noma/Hammer15_names.pdf",
+      "inspected": "Names and namespaces; §4 operational semantics; Theorem B.13 assumptions",
+      "finding": "Programmer-chosen names and namespaces control reuse across incremental executions. From-scratch consistency is conditional on the formal graph/derivation requirements, not an unrestricted identity theorem.",
+      "application_limit": "Distinguish stable allocation names from semantic symbol identity. Only explicit operations or justified correspondence may preserve logical identity through edits."
+    },
+    {
+      "id": "P10",
+      "title": "A Theory of Name Resolution",
+      "version": "Néron, Tolmach, Visser, Wachsmuth; ESOP 2015",
+      "url": "https://eelcovisser.org/publications/2015/NeronTVW15.pdf",
+      "inspected": "§2 scope graphs, resolution paths, specificity; overview of §5–6",
+      "finding": "Language-specific syntax maps into scope graphs; resolution considers visibility and path specificity, with undefined and ambiguous references representable. The mappings themselves require language-specific semantics.",
+      "application_limit": "Maintain binding edges separately from tree containment. A rename or move must validate affected resolution paths rather than rely on nonoverlapping syntax fields."
+    },
+    {
+      "id": "P11",
+      "title": "Combinators for Bi-Directional Tree Transformations",
+      "version": "Foster et al.; author-hosted POPL 2005 paper",
+      "url": "https://www.cs.cornell.edu/~jnfoster/papers/lenses.pdf",
+      "inspected": "§3 semantic foundations and GetPut/PutGet; optional PutPut",
+      "finding": "Partial lenses relate a view with its original source. GetPut and PutGet express distinct consistency obligations; PutPut is an additional law not required of every combinator in this paper.",
+      "application_limit": "Use bounded, declared-domain source/view editors and retained complements. Arbitrary lowered IR and source code are not assumed mutually invertible."
+    },
+    {
+      "id": "P12",
+      "title": "Verifying Semantic Conflict-Freedom in Three-Way Program Merges",
+      "version": "Sousa, Dillig, Lahiri; arXiv:1802.06551, 2018 preprint",
+      "url": "https://arxiv.org/pdf/1802.06551",
+      "inspected": "§4 Definition 4.4; §5 verification algorithm",
+      "finding": "The semantic merge condition compares changed observable outputs of base, variants, and merge. Syntactically disjoint edits can conflict; the formal condition quantifies over executions where the programs terminate.",
+      "application_limit": "Use the distinction to define candidate validation tiers. Do not present a passing build or this restricted verification method as a universal proof for arbitrary C, concurrency, undefined behavior, or external effects."
+    },
+    {
+      "id": "P13",
+      "title": "SHOP2: An HTN Planning System",
+      "version": "Nau et al.; JAIR 2003",
+      "url": "https://www.cs.umd.edu/~nau/papers/nau2003shop2.pdf",
+      "inspected": "§3.1 operators/methods; §3.3 branch-and-bound, domain correctness, anti-interleaving",
+      "finding": "Methods decompose tasks under preconditions into ordered or partially ordered subtasks. Search correctness is relative to the modeled domain; the paper describes incorrect hand-written domains yielding incorrect competition solutions.",
+      "application_limit": "Separate desired outcomes from methods and real-world evidence. A planner's completed decomposition is insufficient to accept a harness goal."
+    },
+    {
+      "id": "P14",
+      "title": "Provenance Semirings",
+      "version": "Green, Karvounarakis, Tannen; PODS 2007",
+      "url": "https://www.cs.ucdavis.edu/~green/papers/pods07.pdf",
+      "inspected": "§3 positive relational algebra; §4 provenance polynomials",
+      "finding": "Alternative derivations and joint contributions have different algebraic structure. A flat set of contributing inputs can lose how a result was obtained. The treatment inspected is positive relational algebra, not unrestricted negation or epistemic truth.",
+      "application_limit": "Store typed derivation graphs; retain predicate receipts separately for absence. Provenance indicates origin and dependence, not that a claim is correct or authorized."
+    },
+    {
+      "id": "P15",
+      "title": "Dominant Resource Fairness: Fair Allocation of Multiple Resource Types",
+      "version": "Ghodsi et al.; NSDI 2011",
+      "url": "https://www.usenix.org/events/nsdi11/tech/full_papers/Ghodsi.pdf",
+      "inspected": "§4 computation model and Algorithm 1; demand-vector examples",
+      "finding": "Allocation considers each user's dominant share across resource types. Task demand vectors and available capacity govern admission. These allocation properties do not by themselves eliminate dependency deadlocks or bound uncooperative task duration.",
+      "application_limit": "Track multi-resource reservations per principal. Combine fairness accounting with explicit acquisition rules, cancellation reserves, and killable workers."
+    },
+    {
+      "id": "P16",
+      "title": "Resource Containers: A New Facility for Resource Management in Server Systems",
+      "version": "Banga, Druschel, Mogul; OSDI 1999",
+      "url": "https://www.usenix.org/events/osdi99/full_papers/banga/banga.pdf",
+      "inspected": "§3 resource principals, protection domains, and network work accounting",
+      "finding": "The unit charged for an activity can differ from its process or thread: work may cross protection domains or share one process. Accounting tied only to execution containers misses associated work.",
+      "application_limit": "Charge a goal's parsers, model calls, stored history, and descendants to a shared budget lineage. Isolation and accounting remain separate contracts."
+    },
+    {
+      "id": "P17",
+      "title": "Hazard Pointers: Safe Memory Reclamation for Lock-Free Objects",
+      "version": "Michael; IEEE TPDS 2004, university-hosted paper copy",
+      "url": "https://www.cs.otago.ac.nz/cosc440/readings/hazard-pointers.pdf",
+      "inspected": "§3 hazard records, retired lists and scanning; ABA assumptions",
+      "finding": "Readers publish protected references before reclamation; retired nodes are reused only when absent from the relevant protection set. The algorithm has explicit reader discipline and ABA assumptions.",
+      "application_limit": "Do not mix ad hoc lock-free access with ordinary freeing. Begin with owner-thread mutation and retained immutable snapshots; require a separate memory-ordering proof before adopting hazard pointers."
+    },
+    {
+      "id": "P18",
+      "title": "CETS: Compiler-Enforced Temporal Safety for C",
+      "version": "Nagarakatte et al.; ISMM 2010",
+      "url": "https://acg.cis.upenn.edu/papers/ismm10_cets.pdf",
+      "inspected": "§2.3–2.4 design tradeoffs; §3 lock/key checking",
+      "finding": "Allocation identity distinguishes an old pointer from a new allocation at the same address. CETS propagates pointer metadata and checks lock/key validity; its temporal guarantee also requires spatial safety.",
+      "application_limit": "Generation-checked API handles address stale handle reuse only. They do not make arbitrary C pointers memory safe or remove the need for bounds checks and sanitizers."
+    },
+    {
+      "id": "P19",
+      "title": "RRB-Trees: Efficient Immutable Vectors",
+      "version": "Bagwell and Rompf; author paper, technical-report version hosted as a 2012 reference copy",
+      "url": "https://rtheunissen.github.io/bst/docs/references/2012_bagwell_rompf.pdf",
+      "inspected": "§2 relaxed radix indexing, range arrays, concatenation",
+      "finding": "Range metadata supports indexed immutable sequences with relaxed tree shapes and structural reuse. Locality and node size affect performance; the paper's measurements do not establish optimal chunk sizing for semantic graphs.",
+      "application_limit": "Prototype child vectors and source chunks independently of logical field granularity. Preserve complete language payloads and measure edits, sharing, and retained-history cost on harness workloads."
+    },
+    {
+      "id": "P20",
+      "title": "Venti: A New Approach to Archival Storage",
+      "version": "Quinlan and Dorward; FAST 2002",
+      "url": "https://www.usenix.org/legacy/events/fast02/quinlan/quinlan_html/",
+      "inspected": "§3 block addressing; §4.1 Vac and §4.2 physical-backup proposal",
+      "finding": "Content-addressed immutable blocks enable deduplication and tree-root archives; restoration still needs reachable underlying blocks. The physical-backup discussion includes a proposal, not a completed implementation.",
+      "application_limit": "Separate content identity from logical identity and validate the entire backup closure. Do not adopt the paper's historical SHA-1 choice; select and version a current digest policy independently."
+    },
+    {
+      "id": "P21",
+      "title": "Implementing Linearizability at Large Scale and Low Latency",
+      "version": "Lee et al.; SOSP 2015, RIFL",
+      "url": "https://web.stanford.edu/~ouster/cgi-bin/papers/rifl.pdf",
+      "inspected": "§3 leases and ambiguity; §4.1 RPC lifetime and durable completion records",
+      "finding": "Retry identity and completion records suppress duplicate execution. Completion records must become durable atomically with effects; lease expiry constrains safe retry and reclamation. Some outcomes can still be reported as ambiguous.",
+      "application_limit": "Use transactional deduplication for local publication. External APIs without compatible atomicity or idempotency guarantees require reconciliation rather than a claim of exactly-once execution."
+    },
+    {
+      "id": "P22",
+      "title": "Cancellation in Systems: An Empirical Study of Task Cancellation Patterns and Failures",
+      "version": "Sethi et al.; OSDI 2022",
+      "url": "https://www.usenix.org/system/files/osdi22-sethi.pdf",
+      "inspected": "§5 initiation/propagation/fulfillment failures; §5.3 cleanup taxonomy",
+      "finding": "Cancellation can fail at initiation, propagation, checking, and cleanup. The empirical systems studied include several managed-language mechanisms, so the results are a failure taxonomy rather than a C implementation guarantee.",
+      "application_limit": "Use durable cancellation intent, descendant ownership, cleanup outcomes, and late-result fencing. Define result eligibility independently from external-effect settlement."
+    },
+    {
+      "id": "P23",
+      "title": "Kitsune: Efficient, General-purpose Dynamic Software Updating for C",
+      "version": "Hayden et al.; OOPSLA 2012",
+      "url": "https://www.cs.umd.edu/~mwh/papers/kitsune.pdf",
+      "inspected": "§2 API and example, update points, control/data migration",
+      "finding": "Programmers introduce update points and migration logic; a new version resumes appropriate control with converted state. Quiescence is explicit and application-dependent.",
+      "application_limit": "Use actor safe points and versioned durable frames; initially prefer checkpoint/restart over arbitrary in-process patching. Independent disaster restore is an additional requirement, not supplied by dynamic updating."
+    },
+    {
+      "id": "P24",
+      "title": "Online, Asynchronous Schema Change in F1",
+      "version": "Rae et al.; VLDB 2013",
+      "url": "https://www.vldb.org/pvldb/vol6/p1045-rae.pdf",
+      "inspected": "§3.1 intermediate schema states; §3.2 consistency and coexistence restriction",
+      "finding": "Intermediate absent/delete-only/write-only/public states make certain schema transitions safe. The protocol restricts concurrent schema versions to adjacent versions and specifies consistency obligations.",
+      "application_limit": "Use explicit reader/writer compatibility states and fence incompatible old writers. General harness upgrades require a version-set manifest beyond a database schema number."
+    },
+    {
+      "id": "P25",
+      "title": "Macaroons: Cookies with Contextual Caveats for Decentralized Authorization in the Cloud",
+      "version": "Birgisson et al.; IEEE S&P 2014",
+      "url": "https://theory.stanford.edu/~ataly/Papers/macaroons.pdf",
+      "inspected": "§II caveats and attenuation; §III concrete construction",
+      "finding": "Derived authority is restricted by caveats evaluated for each request; third-party discharges can add conditions such as revocation checks. Bearer credentials still require careful handling and deployment policy.",
+      "application_limit": "Represent narrowed grants and check current authority at the broker. Do not expose credentials to model context or infer immediate global revocation from token expiry alone."
+    },
+    {
+      "id": "P26",
+      "title": "Linearizability: A Correctness Condition for Concurrent Objects",
+      "version": "Herlihy and Wing; ACM TOPLAS 1990",
+      "url": "https://www.cs.cmu.edu/~wing/publications/HerlihyWing90.pdf",
+      "inspected": "§2 histories and definition; overlapping invocation/response examples",
+      "finding": "Concurrent histories are related to legal sequential object behavior while preserving real-time precedence. A pending call is not equivalent to a known failure; object semantics determine allowed outcomes.",
+      "application_limit": "Name local commit, revocation, dispatch authorization, and activation points separately. No single local atomic point can retroactively stop an external effect already dispatched."
+    },
+    {
+      "id": "P27",
+      "title": "Finding and Reproducing Heisenbugs in Concurrent Programs",
+      "version": "Musuvathi et al.; OSDI 2008, CHESS",
+      "url": "https://www.usenix.org/events/osdi08/tech/full_papers/musuvathi/musuvathi.pdf",
+      "inspected": "§3.2 abstraction layer; §3.3 happens-before scheduling and replay",
+      "finding": "Controlled scheduling depends on modeling the relevant synchronization APIs; callbacks can be independent schedulable tasks. Reproduction depends on inputs and exposed nondeterminism.",
+      "application_limit": "Make time, I/O, model streams, worker replies, and durable boundaries explicit test events. Bounded exploration covers only the modeled state space."
+    },
+    {
+      "id": "P28",
+      "title": "FoundationDB: A Distributed Unbundled Transactional Key Value Store",
+      "version": "Zhou et al.; SIGMOD 2021",
+      "url": "https://www.foundationdb.org/files/fdb-paper.pdf",
+      "inspected": "§4 deterministic simulation, oracles, and fault injection",
+      "finding": "The production system was designed to abstract nondeterministic inputs for deterministic simulation. Fault injection, assertions, and coverage tuning are integrated, including recovery after environmental failures cease.",
+      "application_limit": "Build host ports for both real and simulated backends from the start. The accompanying Python model is a specification prototype, not equivalent to simulation of production C."
+    },
+    {
+      "id": "P29",
+      "title": "All File Systems Are Not Created Equal: On the Complexity of Crafting Crash-Consistent Applications",
+      "version": "Pillai et al.; OSDI 2014",
+      "url": "https://www.usenix.org/system/files/conference/osdi14/osdi14-paper-pillai.pdf",
+      "inspected": "§2 persistence properties and BOB; §3 ALICE motivation",
+      "finding": "Observed ordering and atomicity vary across filesystems and configurations. Crash exploration can find violating states, but absence of a discovered counterexample is not a universal proof.",
+      "application_limit": "Specify durability requirements per host adapter and inject faults at cross-store boundaries. Do not assume rename or successful write alone implies a durable multi-object checkpoint."
+    },
+    {
+      "id": "P30",
+      "title": "Scientific Benchmarking of Parallel Computing Systems: Twelve Ways to Tell the Masses When Reporting Performance Results",
+      "version": "Hoefler and Belli; SC 2015",
+      "url": "https://htor.ethz.ch/publications/img/hoefler-scientific-benchmarking.pdf",
+      "inspected": "§3.2 statistical comparison and quantiles; §4 experimental design",
+      "finding": "Variation, effect size, workload control, and percentile choice affect conclusions. Mean or median can hide differences relevant to tail latency.",
+      "application_limit": "Bind every claim to workload and configuration revisions, raw samples, failures, and a declared analysis procedure. No harness footprint or throughput number is established by this research."
+    },
+    {
+      "id": "P31",
+      "title": "Finding and Understanding Bugs in C Compilers",
+      "version": "Yang, Chen, Eide, Regehr; PLDI 2011",
+      "url": "https://users.cs.utah.edu/~regehr/papers/pldi11-preprint.pdf",
+      "inspected": "§2.3 program generation and safety filters; stated language exclusions",
+      "finding": "Csmith generates programs with grammar and semantic checks to support compiler testing while avoiding confounding invalid behavior. The inspected version explicitly excludes some language constructs.",
+      "application_limit": "Combine generated defined-behavior fixtures with a separate full language coverage ledger. A fuzz generator's supported subset never defines the harness's promised language scope."
+    }
+  ]
+}

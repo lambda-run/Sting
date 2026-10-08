@@ -1,0 +1,18 @@
+{
+  "kind": "planning-artifact validation; not runtime tests",
+  "date": "2026-10-07",
+  "baseline_tasks": 299,
+  "mapped_tasks": 299,
+  "additional_go_tasks": 48,
+  "total_open_tasks": 347,
+  "source_records": 65,
+  "recorded_queries": 87,
+  "markdown_files": 61,
+  "local_links_checked": 2819,
+  "entry_prerequisite_graph_acyclic": true,
+  "errors": [],
+  "result": "pass",
+  "implementation_compiled": false,
+  "dependencies_installed": false,
+  "benchmarks_run": false
+}

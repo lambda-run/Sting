@@ -1,0 +1,756 @@
+{
+  "date": "2026-10-07",
+  "recorded_query_count": 125,
+  "scope": "Logged query strings; direct primary reads are recorded in sources.json. Earlier preliminary discovery queries are not counted here.",
+  "queries": [
+    {
+      "area": "go_core",
+      "query": "site.go.dev/doc/gc-guide GOMEMLIMIT soft memory limit cgo",
+      "engine": "system2"
+    },
+    {
+      "area": "go_core",
+      "query": "site.pkg.go.dev/testing/synctest durable blocking fake time",
+      "engine": "system2"
+    },
+    {
+      "area": "go_core",
+      "query": "site.go.dev/ref/mem channel goroutine synchronization",
+      "engine": "system2"
+    },
+    {
+      "area": "go_core",
+      "query": "site.github.com/asynkron/protoactor-go site.github.com/ergo-services/ergo license actors",
+      "engine": "system2"
+    },
+    {
+      "area": "go_ast",
+      "query": "site.pkg.go.dev/golang.org/x/tools/go/packages Load syntax types overlays",
+      "engine": "system2"
+    },
+    {
+      "area": "go_ast",
+      "query": "site.pkg.go.dev/golang.org/x/tools/go/ssa generics build modes",
+      "engine": "system2"
+    },
+    {
+      "area": "go_ast",
+      "query": "site.github.com/dave/dst decorations restore comments",
+      "engine": "system2"
+    },
+    {
+      "area": "go_ast",
+      "query": "site.github.com/microsoft/typescript-go compiler API package",
+      "engine": "system2"
+    },
+    {
+      "area": "go_markdown_js",
+      "query": "site.github.com/yuin/goldmark AST source segment extensions",
+      "engine": "system2"
+    },
+    {
+      "area": "go_markdown_js",
+      "query": "site.github.com/gomarkdown/markdown parser AST source positions",
+      "engine": "system2"
+    },
+    {
+      "area": "go_markdown_js",
+      "query": "site.github.com/dop251/goja nodejs Babel parser limitations",
+      "engine": "system2"
+    },
+    {
+      "area": "go_markdown_js",
+      "query": "site.github.com/grafana/sobek ECMAScript modules",
+      "engine": "system2"
+    },
+    {
+      "area": "go_native_storage",
+      "query": "site.github.com/tursodatabase/turso-go deprecated tursogo",
+      "engine": "system2"
+    },
+    {
+      "area": "go_native_storage",
+      "query": "site.github.com/tursodatabase/turso bindings go tursogo purego native library",
+      "engine": "system2"
+    },
+    {
+      "area": "go_native_storage",
+      "query": "site.github.com/ncruces/go-sqlite3 wasm wazero runtime",
+      "engine": "system2"
+    },
+    {
+      "area": "go_native_storage",
+      "query": "site.pkg.go.dev/zombiezen.com/go/sqlite modernc backup",
+      "engine": "system2"
+    },
+    {
+      "area": "go_ffi",
+      "query": "site.github.com/ebitengine/purego supported platforms cgo pointers",
+      "engine": "system2"
+    },
+    {
+      "area": "go_ffi",
+      "query": "site.pkg.go.dev/cmd/cgo passing pointers runtime.Pinner",
+      "engine": "system2"
+    },
+    {
+      "area": "go_ffi",
+      "query": "site.github.com/tetratelabs/wazero supported platforms sandbox filesystem",
+      "engine": "system2"
+    },
+    {
+      "area": "go_ffi",
+      "query": "site.github.com/tree-sitter/go-tree-sitter cgo wasm",
+      "engine": "system2"
+    },
+    {
+      "area": "isolation",
+      "query": "site.github.com/firecracker-microvm/firecracker-go-sdk jailer KVM",
+      "engine": "system2"
+    },
+    {
+      "area": "isolation",
+      "query": "site.github.com/containers/podman bindings Go API v5",
+      "engine": "system2"
+    },
+    {
+      "area": "isolation",
+      "query": "site.gvisor.dev Go runtime sandbox runsc platform",
+      "engine": "system2"
+    },
+    {
+      "area": "isolation",
+      "query": "site.github.com/landlock-lsm/go-landlock seccomp-golang libseccomp Go",
+      "engine": "system2"
+    },
+    {
+      "area": "git_fs",
+      "query": "site.github.com/go-git/go-git compatibility unsupported features",
+      "engine": "system2"
+    },
+    {
+      "area": "git_fs",
+      "query": "site.github.com/libgit2/git2go libgit2 cgo version",
+      "engine": "system2"
+    },
+    {
+      "area": "git_fs",
+      "query": "site.github.com/hanwen/go-fuse documentation Linux macOS",
+      "engine": "system2"
+    },
+    {
+      "area": "git_fs",
+      "query": "site.pkg.go.dev/os/exec Cmd Cancel WaitDelay Process",
+      "engine": "system2"
+    },
+    {
+      "area": "models_protocols",
+      "query": "site.github.com/openai/openai-go official SDK streaming retries",
+      "engine": "system2"
+    },
+    {
+      "area": "models_protocols",
+      "query": "site.github.com/anthropics/anthropic-sdk-go streaming tool use",
+      "engine": "system2"
+    },
+    {
+      "area": "models_protocols",
+      "query": "site.github.com/googleapis/go-genai official SDK",
+      "engine": "system2"
+    },
+    {
+      "area": "models_protocols",
+      "query": "site.github.com/modelcontextprotocol/go-sdk official supported protocol",
+      "engine": "system2"
+    },
+    {
+      "area": "browser_ui",
+      "query": "site.go.dev/wiki/WebAssembly wasm_exec.js browser limitations",
+      "engine": "system2"
+    },
+    {
+      "area": "browser_ui",
+      "query": "site.tinygo.org webassembly supported packages goroutines wasm",
+      "engine": "system2"
+    },
+    {
+      "area": "browser_ui",
+      "query": "site.wails.io docs webview linux dependencies v3",
+      "engine": "system2"
+    },
+    {
+      "area": "browser_ui",
+      "query": "site.github.com/maxence-charriere/go-app webassembly PWA",
+      "engine": "system2"
+    },
+    {
+      "area": "storage_search",
+      "query": "site.github.com/blevesearch/bleve full text vector search Go",
+      "engine": "system2"
+    },
+    {
+      "area": "storage_search",
+      "query": "site.github.com/blugelabs/bluge indexing immutable snapshots",
+      "engine": "system2"
+    },
+    {
+      "area": "storage_search",
+      "query": "site.github.com/cockroachdb/pebble Go key value engine",
+      "engine": "system2"
+    },
+    {
+      "area": "storage_search",
+      "query": "site.github.com/hashicorp/go-memdb immutable radix transactions",
+      "engine": "system2"
+    },
+    {
+      "area": "serialization_policy",
+      "query": "site.github.com/fxamacker/cbor deterministic encoding canonical core deterministic",
+      "engine": "system2"
+    },
+    {
+      "area": "serialization_policy",
+      "query": "site.protobuf.dev programming-guides proto3 deterministic serialization not canonical",
+      "engine": "system2"
+    },
+    {
+      "area": "serialization_policy",
+      "query": "site.github.com/open-policy-agent/opa v1 rego Go library compile eval",
+      "engine": "system2"
+    },
+    {
+      "area": "serialization_policy",
+      "query": "site.github.com/santhosh-tekuri/jsonschema v6 Go validation draft 2020",
+      "engine": "system2"
+    },
+    {
+      "area": "actors_planning",
+      "query": "site.github.com/ergo-services/ergo README license actor supervision",
+      "engine": "system2"
+    },
+    {
+      "area": "actors_planning",
+      "query": "site.github.com/temporalio/sdk-go deterministic workflow replay side effects",
+      "engine": "system2"
+    },
+    {
+      "area": "actors_planning",
+      "query": "site.github.com/gammazero/workerpool Go limited workers queue",
+      "engine": "system2"
+    },
+    {
+      "area": "actors_planning",
+      "query": "site.pkg.go.dev/golang.org/x/sync errgroup semaphore context",
+      "engine": "system2"
+    },
+    {
+      "area": "language_providers",
+      "query": "site.clang.llvm.org docs LibTooling libclang limitations AST",
+      "engine": "system2"
+    },
+    {
+      "area": "language_providers",
+      "query": "site.github.com/go-clang/clang libclang versions",
+      "engine": "system2"
+    },
+    {
+      "area": "language_providers",
+      "query": "site.libcst.readthedocs.io metadata position full fidelity",
+      "engine": "system2"
+    },
+    {
+      "area": "language_providers",
+      "query": "site.rust-analyzer.github.io book architecture salsa proc macro",
+      "engine": "system2"
+    },
+    {
+      "area": "runtime_tools",
+      "query": "site.github.com/creack/pty README context Windows",
+      "engine": "system2"
+    },
+    {
+      "area": "runtime_tools",
+      "query": "site.pkg.go.dev/golang.org/x/sys/windows JobObject",
+      "engine": "system2"
+    },
+    {
+      "area": "runtime_tools",
+      "query": "site.github.com/coder/websocket context compression origins",
+      "engine": "system2"
+    },
+    {
+      "area": "runtime_tools",
+      "query": "site.github.com/charmbracelet/bubbletea v2 terminal Go",
+      "engine": "system2"
+    },
+    {
+      "area": "security_quality",
+      "query": "site.go.dev/doc/security govulncheck fuzz race",
+      "engine": "system2"
+    },
+    {
+      "area": "security_quality",
+      "query": "site.github.com/uber-go/goleak verify test goroutine",
+      "engine": "system2"
+    },
+    {
+      "area": "security_quality",
+      "query": "site.pkg.go.dev/pgregory.net/rapid property based testing",
+      "engine": "system2"
+    },
+    {
+      "area": "security_quality",
+      "query": "site.github.com/go-tuf/go-tuf v2 trusted update",
+      "engine": "system2"
+    },
+    {
+      "area": "language_editing",
+      "query": "site.github.com/dave/dst README preserve decorations comments",
+      "engine": "system2"
+    },
+    {
+      "area": "language_editing",
+      "query": "site.babeljs.io/docs/babel-parser tokens ranges errorRecovery",
+      "engine": "system2"
+    },
+    {
+      "area": "language_editing",
+      "query": "site.babeljs.io/docs/babel-generator experimental_preserveFormat",
+      "engine": "system2"
+    },
+    {
+      "area": "language_editing",
+      "query": "site.github.com/benjamn/recast README conservative pretty printer",
+      "engine": "system2"
+    },
+    {
+      "area": "queries_proofs",
+      "query": "site.salsa-rs.github.io salsa overview incremental queries cycles",
+      "engine": "system2"
+    },
+    {
+      "area": "queries_proofs",
+      "query": "site.github.com/feldera/dbsp incremental computation Rust Go",
+      "engine": "system2"
+    },
+    {
+      "area": "queries_proofs",
+      "query": "site.github.com/souffle-lang/souffle embedding interface C++",
+      "engine": "system2"
+    },
+    {
+      "area": "queries_proofs",
+      "query": "Gobra Go verifier paper 2021 permissions concurrency",
+      "engine": "system2"
+    },
+    {
+      "area": "transport_obs",
+      "query": "site.connectrpc.com/docs/go getting started protobuf",
+      "engine": "system2"
+    },
+    {
+      "area": "transport_obs",
+      "query": "site.opentelemetry.io/docs/languages/go traces metrics logs",
+      "engine": "system2"
+    },
+    {
+      "area": "transport_obs",
+      "query": "site.pkg.go.dev/runtime/metrics Go memory goroutines",
+      "engine": "system2"
+    },
+    {
+      "area": "transport_obs",
+      "query": "site.pkg.go.dev/github.com/prometheus/client_golang/prometheus labels cardinality",
+      "engine": "system2"
+    },
+    {
+      "area": "browser_persistence",
+      "query": "site.go.dev/wiki/WebAssembly wasm_exec.js",
+      "engine": "system2"
+    },
+    {
+      "area": "browser_persistence",
+      "query": "site.go.dev/blog/wasi reactor wasip1",
+      "engine": "system2"
+    },
+    {
+      "area": "browser_persistence",
+      "query": "site.sqlite.org/wasm doc persistence OPFS worker",
+      "engine": "system2"
+    },
+    {
+      "area": "browser_persistence",
+      "query": "site.go.dev/pkg/plugin warnings cannot closed race detector",
+      "engine": "system2"
+    },
+    {
+      "area": "references_current",
+      "query": "site.github.com/secemp9/niwa README ast revisions",
+      "engine": "system2"
+    },
+    {
+      "area": "references_current",
+      "query": "site.tinygo.org/docs/reference lang-support standard-library",
+      "engine": "system2"
+    },
+    {
+      "area": "references_current",
+      "query": "site.go.dev/dl go1.27 linux",
+      "engine": "system2"
+    },
+    {
+      "area": "references_current",
+      "query": "site.github.com/segmentio/encoding json Go code-generation schema",
+      "engine": "system2"
+    },
+    {
+      "area": "authoritative_verification",
+      "engine": "system1",
+      "query": "site.github.com/microsoft/TypeScript Go native compiler API 2026 TypeScript 7",
+      "disposition": "discarded: off-topic results"
+    },
+    {
+      "area": "authoritative_verification",
+      "engine": "system1",
+      "query": "site:go.dev/doc/go1.27 Go 1.27 release notes",
+      "disposition": "discarded: off-topic results"
+    },
+    {
+      "area": "authoritative_verification",
+      "engine": "system1",
+      "query": "site:github.com/secemp9/niwa virtual filesystem tools agent",
+      "disposition": "discarded: off-topic results"
+    },
+    {
+      "area": "current_api",
+      "engine": "system2",
+      "query": "\"microsoft/TypeScript\" \"Go\" \"API\" \"internal\"",
+      "disposition": "primary verification required"
+    },
+    {
+      "area": "storage_api",
+      "engine": "system2",
+      "query": "\"turso.tech/database/tursogo\" \"BeginTx\"",
+      "disposition": "primary verification required"
+    },
+    {
+      "area": "isolation_api",
+      "engine": "system2",
+      "query": "\"gvisor.dev/gvisor/sandboxexec/sandbox\"",
+      "disposition": "primary API opened"
+    },
+    {
+      "area": "go_verification",
+      "engine": "system2",
+      "query": "Gobra Go verification concurrent programs permission paper 2021",
+      "disposition": "primary paper opened"
+    },
+    {
+      "area": "storage_ffi",
+      "engine": "system2",
+      "query": "site:pkg.go.dev/turso.tech/database/tursogo BeginTx Interrupt Checkpoint",
+      "design_revision": 2,
+      "recorded_on": "2026-10-08",
+      "timezone": "Europe/Paris"
+    },
+    {
+      "area": "storage_ffi",
+      "engine": "system2",
+      "query": "site:github.com/tursodatabase/turso bindings go database_sql.go context",
+      "design_revision": 2,
+      "recorded_on": "2026-10-08",
+      "timezone": "Europe/Paris"
+    },
+    {
+      "area": "storage_ffi",
+      "engine": "system2",
+      "query": "site:pkg.go.dev/database/sql DBStats BeginTx cancellation transaction",
+      "design_revision": 2,
+      "recorded_on": "2026-10-08",
+      "timezone": "Europe/Paris"
+    },
+    {
+      "area": "storage_ffi",
+      "engine": "system2",
+      "query": "site:pkg.go.dev/github.com/ebitengine/purego RegisterLibFunc pointer memory",
+      "design_revision": 2,
+      "recorded_on": "2026-10-08",
+      "timezone": "Europe/Paris"
+    },
+    {
+      "area": "more_languages",
+      "engine": "system2",
+      "query": "site:github.com/goccy/go-yaml AST token comment",
+      "design_revision": 2,
+      "recorded_on": "2026-10-08",
+      "timezone": "Europe/Paris"
+    },
+    {
+      "area": "more_languages",
+      "engine": "system2",
+      "query": "site:github.com/pganalyze/pg_query_go CGO PostgreSQL parser",
+      "design_revision": 2,
+      "recorded_on": "2026-10-08",
+      "timezone": "Europe/Paris"
+    },
+    {
+      "area": "more_languages",
+      "engine": "system2",
+      "query": "site:github.com/nikic/PHP-Parser format preserving AST",
+      "design_revision": 2,
+      "recorded_on": "2026-10-08",
+      "timezone": "Europe/Paris"
+    },
+    {
+      "area": "more_languages",
+      "engine": "system2",
+      "query": "site:ruby.github.io/prism parsing comments locations",
+      "design_revision": 2,
+      "recorded_on": "2026-10-08",
+      "timezone": "Europe/Paris"
+    },
+    {
+      "area": "languages",
+      "engine": "system2",
+      "query": "site:help.eclipse.org ASTParser setResolveBindings setEnvironment",
+      "design_revision": 2,
+      "recorded_on": "2026-10-08",
+      "timezone": "Europe/Paris"
+    },
+    {
+      "area": "languages",
+      "engine": "system2",
+      "query": "site:learn.microsoft.com Roslyn syntax trees full fidelity trivia",
+      "design_revision": 2,
+      "recorded_on": "2026-10-08",
+      "timezone": "Europe/Paris"
+    },
+    {
+      "area": "languages",
+      "engine": "system2",
+      "query": "site:github.com/swiftlang/swift-syntax releases toolchain",
+      "design_revision": 2,
+      "recorded_on": "2026-10-08",
+      "timezone": "Europe/Paris"
+    },
+    {
+      "area": "languages",
+      "engine": "system2",
+      "query": "site:kotlin.github.io analysis api lifetime KaSession",
+      "design_revision": 2,
+      "recorded_on": "2026-10-08",
+      "timezone": "Europe/Paris"
+    },
+    {
+      "area": "execution",
+      "engine": "system2",
+      "query": "site:pkg.go.dev/golang.org/x/sync/errgroup SetLimit deadlock TryGo",
+      "design_revision": 2,
+      "recorded_on": "2026-10-08",
+      "timezone": "Europe/Paris"
+    },
+    {
+      "area": "execution",
+      "engine": "system2",
+      "query": "site:pkg.go.dev/golang.org/x/sync/semaphore Acquire starvation",
+      "design_revision": 2,
+      "recorded_on": "2026-10-08",
+      "timezone": "Europe/Paris"
+    },
+    {
+      "area": "execution",
+      "engine": "system2",
+      "query": "site:go.dev/blog os.Root traversal resistant file APIs",
+      "design_revision": 2,
+      "recorded_on": "2026-10-08",
+      "timezone": "Europe/Paris"
+    },
+    {
+      "area": "execution",
+      "engine": "system2",
+      "query": "site:pkg.go.dev/github.com/landlock-lsm/go-landlock thread synchronization",
+      "design_revision": 2,
+      "recorded_on": "2026-10-08",
+      "timezone": "Europe/Paris"
+    },
+    {
+      "area": "syntax",
+      "engine": "system2",
+      "query": "site:github.com/yuin/goldmark v2 CST source positions parser",
+      "design_revision": 2,
+      "recorded_on": "2026-10-08",
+      "timezone": "Europe/Paris"
+    },
+    {
+      "area": "syntax",
+      "engine": "system2",
+      "query": "site:markdown-it.github.io markdown-it Token map nesting markup",
+      "design_revision": 2,
+      "recorded_on": "2026-10-08",
+      "timezone": "Europe/Paris"
+    },
+    {
+      "area": "syntax",
+      "engine": "system2",
+      "query": "site:pkg.go.dev/github.com/grafana/sobek Interrupt Promise Runtime",
+      "design_revision": 2,
+      "recorded_on": "2026-10-08",
+      "timezone": "Europe/Paris"
+    },
+    {
+      "area": "syntax",
+      "engine": "system2",
+      "query": "site:pkg.go.dev/golang.org/x/tools/go/ast/inspector Cursor",
+      "design_revision": 2,
+      "recorded_on": "2026-10-08",
+      "timezone": "Europe/Paris"
+    },
+    {
+      "area": "policy_transport",
+      "engine": "system2",
+      "query": "site:github.com/google/cel-go cost limit interrupt evaluation",
+      "design_revision": 2,
+      "recorded_on": "2026-10-08",
+      "timezone": "Europe/Paris"
+    },
+    {
+      "area": "policy_transport",
+      "engine": "system2",
+      "query": "site:pkg.go.dev/github.com/santhosh-tekuri/jsonschema/v6 Compiler resource",
+      "design_revision": 2,
+      "recorded_on": "2026-10-08",
+      "timezone": "Europe/Paris"
+    },
+    {
+      "area": "policy_transport",
+      "engine": "system2",
+      "query": "site:pkg.go.dev/github.com/fxamacker/cbor/v2 DupMapKey MaxNestedLevels",
+      "design_revision": 2,
+      "recorded_on": "2026-10-08",
+      "timezone": "Europe/Paris"
+    },
+    {
+      "area": "policy_transport",
+      "engine": "system2",
+      "query": "site:pkg.go.dev/github.com/go-git/go-git/v6 CheckAndSetReference",
+      "design_revision": 2,
+      "recorded_on": "2026-10-08",
+      "timezone": "Europe/Paris"
+    },
+    {
+      "area": "browser_build",
+      "engine": "system2",
+      "query": "site:sqlite.org/wasm persistence opfs sahpool concurrency COOP COEP",
+      "design_revision": 2,
+      "recorded_on": "2026-10-08",
+      "timezone": "Europe/Paris"
+    },
+    {
+      "area": "browser_build",
+      "engine": "system2",
+      "query": "site:pkg.go.dev/github.com/tetratelabs/wazero WithCloseOnContextDone WithMemoryLimitPages",
+      "design_revision": 2,
+      "recorded_on": "2026-10-08",
+      "timezone": "Europe/Paris"
+    },
+    {
+      "area": "browser_build",
+      "engine": "system2",
+      "query": "site:go.dev/ref/mod GOTOOLCHAIN GOPROXY GOSUMDB vendor",
+      "design_revision": 2,
+      "recorded_on": "2026-10-08",
+      "timezone": "Europe/Paris"
+    },
+    {
+      "area": "browser_build",
+      "engine": "system2",
+      "query": "site:connectrpc.com/docs/go streaming cancellation browser",
+      "design_revision": 2,
+      "recorded_on": "2026-10-08",
+      "timezone": "Europe/Paris"
+    },
+    {
+      "area": "remaining",
+      "engine": "system2",
+      "query": "site:pkg.go.dev/zombiezen.com/go/sqlite SetInterrupt Snapshot Backup",
+      "design_revision": 2,
+      "recorded_on": "2026-10-08",
+      "timezone": "Europe/Paris"
+    },
+    {
+      "area": "remaining",
+      "engine": "system2",
+      "query": "site:github.com/libgit2/git2go version libgit2 cgo",
+      "design_revision": 2,
+      "recorded_on": "2026-10-08",
+      "timezone": "Europe/Paris"
+    },
+    {
+      "area": "remaining",
+      "engine": "system2",
+      "query": "site:opentelemetry.io/docs/languages/go sampling cardinality",
+      "design_revision": 2,
+      "recorded_on": "2026-10-08",
+      "timezone": "Europe/Paris"
+    },
+    {
+      "area": "remaining",
+      "engine": "system2",
+      "query": "site:v3.wails.io guides build linux WebKit GTK dependencies",
+      "design_revision": 2,
+      "recorded_on": "2026-10-08",
+      "timezone": "Europe/Paris"
+    },
+    {
+      "area": "ops",
+      "engine": "system2",
+      "query": "site:github.com/openai/openai-go retries WithMaxRetries timeout",
+      "design_revision": 2,
+      "recorded_on": "2026-10-08",
+      "timezone": "Europe/Paris"
+    },
+    {
+      "area": "ops",
+      "engine": "system2",
+      "query": "site:github.com/anthropics/anthropic-sdk-go retries WithMaxRetries",
+      "design_revision": 2,
+      "recorded_on": "2026-10-08",
+      "timezone": "Europe/Paris"
+    },
+    {
+      "area": "ops",
+      "engine": "system2",
+      "query": "site:pkg.go.dev/github.com/modelcontextprotocol/go-sdk/mcp CallTool cancellation",
+      "design_revision": 2,
+      "recorded_on": "2026-10-08",
+      "timezone": "Europe/Paris"
+    },
+    {
+      "area": "ops",
+      "engine": "system2",
+      "query": "site:pkg.go.dev/os/exec WaitDelay Cancel ErrWaitDelay",
+      "design_revision": 2,
+      "recorded_on": "2026-10-08",
+      "timezone": "Europe/Paris"
+    },
+    {
+      "area": "verification",
+      "engine": "system1",
+      "query": "purego NewCallback callbacks memory never released",
+      "disposition": "off-topic results discarded; primary API inspected",
+      "design_revision": 2,
+      "recorded_on": "2026-10-08",
+      "timezone": "Europe/Paris"
+    },
+    {
+      "area": "verification",
+      "engine": "system1",
+      "query": "Landlock BestEffort no restrictions unavailable",
+      "disposition": "off-topic results discarded; primary API inspected",
+      "design_revision": 2,
+      "recorded_on": "2026-10-08",
+      "timezone": "Europe/Paris"
+    }
+  ],
+  "research_window": "2026-10-07 UTC; revision 2 recorded 2026-10-08 Europe/Paris"
+}

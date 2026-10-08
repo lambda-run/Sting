@@ -1,0 +1,8 @@
+# Branch worktrees: go -> worktrees/go, c -> worktrees/c
+/worktrees/
+
+# Fetched reference material; only the manifest and fetch script are tracked
+/reference/*
+!/reference/README.md
+!/reference/manifest.tsv
+!/reference/fetch.sh

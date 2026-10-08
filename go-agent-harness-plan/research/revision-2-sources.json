@@ -1,0 +1,387 @@
+{
+  "design_revision": 2,
+  "date": "2026-10-08",
+  "timezone": "Europe/Paris",
+  "sources": [
+    {
+      "id": "G66",
+      "name": "database/sql lifecycle API",
+      "url": "https://pkg.go.dev/database/sql",
+      "route": "wrap",
+      "status": "Connection/transaction adapter",
+      "observation": "Transactions bind to one connection; Raw access is limited to its callback. Cancellation support also depends on the driver.",
+      "gate": "Bound connections/rows and distinguish driver guarantees from requested options.",
+      "retrieval": "primary API documentation inspected",
+      "retrieved_on": "2026-10-08",
+      "timezone": "Europe/Paris",
+      "refs": [
+        "turn210view0"
+      ]
+    },
+    {
+      "id": "G67",
+      "name": "Turso v0.8.2 driver implementation",
+      "url": "https://github.com/tursodatabase/turso/blob/bindings/go/v0.8.2/bindings/go/driver_db.go",
+      "route": "source-audit/wrap",
+      "status": "Pinned storage implementation input",
+      "observation": "The inspected BeginTx ignores TxOptions and issues BEGIN; Commit calls execution with a background context. These facts do not establish the engine isolation level.",
+      "gate": "Reject unsupported options, define publication settlement and test the exact pinned engine/driver pair.",
+      "retrieval": "pinned implementation sections inspected",
+      "retrieved_on": "2026-10-08",
+      "timezone": "Europe/Paris",
+      "refs": [
+        "turn242view0",
+        "turn242view1",
+        "turn242view2",
+        "turn242view3",
+        "turn242view4",
+        "turn242view5"
+      ]
+    },
+    {
+      "id": "G68",
+      "name": "purego callback and ABI API",
+      "url": "https://pkg.go.dev/github.com/ebitengine/purego",
+      "route": "bind",
+      "status": "Native-call lifecycle",
+      "observation": "NewCallback allocations are documented as unreleased and limited per process. RegisterFunc cannot verify matching native signatures or struct layout.",
+      "gate": "Use bounded stable callbacks, explicit native ownership and ABI fixtures; recycle isolated workers if needed.",
+      "retrieval": "primary API documentation inspected",
+      "retrieved_on": "2026-10-08",
+      "timezone": "Europe/Paris",
+      "refs": [
+        "turn205view0"
+      ]
+    },
+    {
+      "id": "G69",
+      "name": "errgroup execution API",
+      "url": "https://pkg.go.dev/golang.org/x/sync/errgroup",
+      "route": "reuse",
+      "status": "Structured task helper",
+      "observation": "Go can block waiting for configured capacity; TryGo provides nonblocking admission. The derived context is cancelled when Wait returns.",
+      "gate": "Keep global admission outside nested group submission and test join/cancellation ownership.",
+      "retrieval": "primary API documentation inspected",
+      "retrieved_on": "2026-10-08",
+      "timezone": "Europe/Paris",
+      "refs": [
+        "turn203view0"
+      ]
+    },
+    {
+      "id": "G70",
+      "name": "Weighted semaphore API",
+      "url": "https://pkg.go.dev/golang.org/x/sync/semaphore",
+      "route": "reuse",
+      "status": "Single-resource reservation helper",
+      "observation": "Acquire waits for weight or cancellation; failed acquisition leaves the semaphore unchanged.",
+      "gate": "Implement vector admission separately and release acquired resources on partial reservation failure.",
+      "retrieval": "primary API documentation inspected",
+      "retrieved_on": "2026-10-08",
+      "timezone": "Europe/Paris",
+      "refs": [
+        "turn204view0"
+      ]
+    },
+    {
+      "id": "G71",
+      "name": "Traversal-resistant Go file access",
+      "url": "https://go.dev/blog/osroot",
+      "route": "reuse",
+      "status": "Workspace path operations",
+      "observation": "os.Root constrains traversal through relative paths/symlinks but does not itself exclude mount traversal.",
+      "gate": "Combine descriptor-relative access with mount policy, writable-layer ownership and platform tests.",
+      "retrieval": "primary API documentation inspected",
+      "retrieved_on": "2026-10-08",
+      "timezone": "Europe/Paris",
+      "refs": [
+        "turn209view0"
+      ]
+    },
+    {
+      "id": "G72",
+      "name": "Go Landlock enforcement API",
+      "url": "https://pkg.go.dev/github.com/landlock-lsm/go-landlock/landlock",
+      "route": "wrap",
+      "status": "Host enforcement qualification",
+      "observation": "BestEffort may return success without available restrictions. Documented thread and network limitations depend on ABI and setup.",
+      "gate": "Require the actual enforced rights set, fail closed for mandatory capabilities and test native-thread initialization order.",
+      "retrieval": "primary API documentation inspected",
+      "retrieved_on": "2026-10-08",
+      "timezone": "Europe/Paris",
+      "refs": [
+        "turn206view0"
+      ]
+    },
+    {
+      "id": "G73",
+      "name": "wazero runtime configuration",
+      "url": "https://pkg.go.dev/github.com/tetratelabs/wazero",
+      "route": "wrap",
+      "status": "Bounded Wasm execution",
+      "observation": "Memory limits apply per memory; cancellation-triggered module closure requires explicit configuration and is disabled by default.",
+      "gate": "Charge aggregate memory and compiled caches, bound host calls and discard cancelled module handles.",
+      "retrieval": "primary API documentation inspected",
+      "retrieved_on": "2026-10-08",
+      "timezone": "Europe/Paris",
+      "refs": [
+        "turn207view0"
+      ]
+    },
+    {
+      "id": "G74",
+      "name": "Go AST inspector Cursor API",
+      "url": "https://pkg.go.dev/golang.org/x/tools/go/ast/inspector",
+      "route": "reuse",
+      "status": "Go syntax traversal",
+      "observation": "Cursor supports parent/child/sibling traversal and source-position lookup over Go syntax trees.",
+      "gate": "Treat indexes and cursors as snapshot-local, and retain all non-AST source information separately.",
+      "retrieval": "primary API documentation inspected",
+      "retrieved_on": "2026-10-08",
+      "timezone": "Europe/Paris",
+      "refs": [
+        "turn236view0"
+      ]
+    },
+    {
+      "id": "G75",
+      "name": "Eclipse JDT ASTParser",
+      "url": "https://help.eclipse.org/latest/topic/org.eclipse.jdt.doc.isv/reference/api/org/eclipse/jdt/core/dom/ASTParser.html",
+      "route": "worker",
+      "status": "Java provider",
+      "observation": "Bindings require project/environment and source-unit configuration; parser settings reset after tree creation.",
+      "gate": "Reapply immutable configuration per job, export complete required structure/bindings and validate rewrites.",
+      "retrieval": "primary API documentation inspected",
+      "retrieved_on": "2026-10-08",
+      "timezone": "Europe/Paris",
+      "refs": [
+        "turn215view0"
+      ]
+    },
+    {
+      "id": "G76",
+      "name": "Roslyn syntax model",
+      "url": "https://learn.microsoft.com/en-us/dotnet/csharp/roslyn-sdk/work-with-syntax",
+      "route": "worker",
+      "status": "C# provider",
+      "observation": "Syntax includes nodes, tokens and trivia, including malformed-input representations, with immutable trees.",
+      "gate": "Export tokens/trivia explicitly, bind semantic models to project snapshots and measure retained solution memory.",
+      "retrieval": "primary API documentation inspected",
+      "retrieved_on": "2026-10-08",
+      "timezone": "Europe/Paris",
+      "refs": [
+        "turn212view0"
+      ]
+    },
+    {
+      "id": "G77",
+      "name": "SwiftSyntax",
+      "url": "https://github.com/swiftlang/swift-syntax",
+      "route": "worker",
+      "status": "Swift syntax provider",
+      "observation": "Provides source-accurate syntax and macro-related structures; releases align with language/tooling versions.",
+      "gate": "Add separate compiler semantic evidence and expansion provenance; qualify exact toolchain pairing.",
+      "retrieval": "primary API documentation inspected",
+      "retrieved_on": "2026-10-08",
+      "timezone": "Europe/Paris",
+      "refs": [
+        "turn211view0"
+      ]
+    },
+    {
+      "id": "G78",
+      "name": "Kotlin Analysis API",
+      "url": "https://kotlin.github.io/analysis-api/fundamentals.html",
+      "route": "worker",
+      "status": "Kotlin semantic provider",
+      "observation": "KaSession and dependent objects have analysis/read-action lifetimes; symbol pointers can restore into another session with possible absence.",
+      "gate": "Export durable facts within valid sessions and treat restoration failure as unresolved correspondence.",
+      "retrieval": "primary API documentation inspected",
+      "retrieved_on": "2026-10-08",
+      "timezone": "Europe/Paris",
+      "refs": [
+        "turn217view0"
+      ]
+    },
+    {
+      "id": "G79",
+      "name": "PHP-Parser",
+      "url": "https://github.com/nikic/PHP-Parser",
+      "route": "worker",
+      "status": "PHP syntax/edit provider",
+      "observation": "Supports partial ASTs, locations, traversal and formatting-preserving transformations for selected edits.",
+      "gate": "Pair with a separately qualified semantic analyzer; test required language versions and printer fallbacks.",
+      "retrieval": "primary API documentation inspected",
+      "retrieved_on": "2026-10-08",
+      "timezone": "Europe/Paris",
+      "refs": [
+        "turn219view0"
+      ]
+    },
+    {
+      "id": "G80",
+      "name": "Ruby Prism API",
+      "url": "https://ruby.github.io/prism/rb/Prism.html",
+      "route": "worker/bind",
+      "status": "Ruby syntax provider",
+      "observation": "Offers AST/token parsing, comments and source-referenced serialization interfaces.",
+      "gate": "Pin serialization and encoding, preserve dynamic-semantic uncertainty and compare C-binding versus Ruby-worker closure.",
+      "retrieval": "primary API documentation inspected",
+      "retrieved_on": "2026-10-08",
+      "timezone": "Europe/Paris",
+      "refs": [
+        "turn221view0"
+      ]
+    },
+    {
+      "id": "G81",
+      "name": "goccy/go-yaml",
+      "url": "https://github.com/goccy/go-yaml",
+      "route": "wrap",
+      "status": "Structured configuration provider",
+      "observation": "Exposes tokenizer/parser interfaces and source-oriented editing facilities beyond plain decode/encode.",
+      "gate": "Test aliases, anchors, comments, tags, merge behavior and exact source preservation per operation.",
+      "retrieval": "primary API documentation inspected",
+      "retrieved_on": "2026-10-08",
+      "timezone": "Europe/Paris",
+      "refs": [
+        "turn216view0"
+      ]
+    },
+    {
+      "id": "G82",
+      "name": "pg_query_go",
+      "url": "https://github.com/pganalyze/pg_query_go",
+      "route": "bind/worker",
+      "status": "PostgreSQL SQL syntax provider",
+      "observation": "Uses PostgreSQL parser source through a cgo extension and returns its native parse structure.",
+      "gate": "Pin PostgreSQL grammar/version, retain original tokens and add catalog-aware semantics separately.",
+      "retrieval": "primary API documentation inspected",
+      "retrieved_on": "2026-10-08",
+      "timezone": "Europe/Paris",
+      "refs": [
+        "turn213view0"
+      ]
+    },
+    {
+      "id": "G83",
+      "name": "go-git reference storage API",
+      "url": "https://pkg.go.dev/github.com/go-git/go-git/v6/plumbing/storer",
+      "route": "wrap",
+      "status": "Conditional Git projection",
+      "observation": "ReferenceStorer exposes CheckAndSetReference; its value comparison is distinct from harness generation identity.",
+      "gate": "Keep projection journal and ABA protection in the harness; test backend atomicity and multi-ref behavior.",
+      "retrieval": "primary API documentation inspected",
+      "retrieved_on": "2026-10-08",
+      "timezone": "Europe/Paris",
+      "refs": [
+        "turn226view0"
+      ]
+    },
+    {
+      "id": "G84",
+      "name": "JSON Schema Go compiler",
+      "url": "https://pkg.go.dev/github.com/santhosh-tekuri/jsonschema/v6",
+      "route": "wrap",
+      "status": "Tool-schema validation",
+      "observation": "Compiler supports custom resource loaders; some assertions are opt-in depending on schema draft.",
+      "gate": "Use an immutable allowlisted loader, explicit draft/assertions and bounded validation under hostile inputs.",
+      "retrieval": "primary API documentation inspected",
+      "retrieved_on": "2026-10-08",
+      "timezone": "Europe/Paris",
+      "refs": [
+        "turn225view0"
+      ]
+    },
+    {
+      "id": "G85",
+      "name": "CEL-Go evaluation API",
+      "url": "https://pkg.go.dev/github.com/google/cel-go/cel",
+      "route": "wrap",
+      "status": "Optional plan predicate evaluator",
+      "observation": "CostLimit bounds an operation-cost metric rather than memory; context checks and extensions need separate configuration.",
+      "gate": "Supply immutable receipt-bearing inputs, forbid ambient I/O and preserve unknown/error as distinct from false.",
+      "retrieval": "primary API documentation inspected",
+      "retrieved_on": "2026-10-08",
+      "timezone": "Europe/Paris",
+      "refs": [
+        "turn239view0"
+      ]
+    },
+    {
+      "id": "G86",
+      "name": "Connect Go streaming",
+      "url": "https://connectrpc.com/docs/go/streaming/",
+      "route": "wrap",
+      "status": "Optional broker RPC transport",
+      "observation": "Streaming depends on HTTP/proxy behavior; bidirectional streams require end-to-end HTTP/2 support.",
+      "gate": "Use application receipts/cursors for delivery semantics and qualify browser-client features separately.",
+      "retrieval": "primary API documentation inspected",
+      "retrieved_on": "2026-10-08",
+      "timezone": "Europe/Paris",
+      "refs": [
+        "turn228view0"
+      ]
+    },
+    {
+      "id": "G87",
+      "name": "Go module reference",
+      "url": "https://go.dev/ref/mod",
+      "route": "reuse",
+      "status": "Hermetic dependency closure",
+      "observation": "Module resolution, proxy configuration, vendoring and toolchain directives affect build inputs and network access.",
+      "gate": "Separate acquisition from offline build; pin local replacements and verify provider/native assets beyond modules.",
+      "retrieval": "primary API documentation inspected",
+      "retrieved_on": "2026-10-08",
+      "timezone": "Europe/Paris",
+      "refs": [
+        "turn238view0"
+      ]
+    },
+    {
+      "id": "G88",
+      "name": "OpenAI Go request options",
+      "url": "https://github.com/openai/openai-go/blob/main/option/requestoption.go",
+      "route": "wrap",
+      "status": "Retry and timeout policy",
+      "observation": "The SDK exposes request retry controls and limits; source-level behavior is an input to harness retry decisions.",
+      "gate": "Own the retry budget in the operation protocol and record every transport attempt separately.",
+      "retrieval": "primary API documentation inspected",
+      "retrieved_on": "2026-10-08",
+      "timezone": "Europe/Paris",
+      "refs": [
+        "turn233view0"
+      ]
+    },
+    {
+      "id": "G89",
+      "name": "MCP Go operation API",
+      "url": "https://pkg.go.dev/github.com/modelcontextprotocol/go-sdk/mcp",
+      "route": "wrap",
+      "status": "Protocol operation lifecycle",
+      "observation": "Provides tool/session/cancellation interfaces and versioned protocol types.",
+      "gate": "Map cancellation to harness settlement rather than assuming external work was undone.",
+      "retrieval": "primary API documentation inspected",
+      "retrieved_on": "2026-10-08",
+      "timezone": "Europe/Paris",
+      "refs": [
+        "turn227view0"
+      ]
+    },
+    {
+      "id": "G90",
+      "name": "Sobek runtime API",
+      "url": "https://pkg.go.dev/github.com/grafana/sobek",
+      "route": "wrap",
+      "status": "Embedded JS qualification",
+      "observation": "Runtime use is single-goroutine; Interrupt affects JavaScript execution but not native Go callbacks, and interruption affects pending jobs.",
+      "gate": "Use a runtime event loop, fenced host completions and process containment for hard limits.",
+      "retrieval": "primary API documentation inspected",
+      "retrieved_on": "2026-10-08",
+      "timezone": "Europe/Paris",
+      "refs": [
+        "turn218view0"
+      ]
+    }
+  ]
+}

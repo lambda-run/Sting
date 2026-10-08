@@ -1,0 +1,2858 @@
+{
+  "design_revision": 2,
+  "status": "all open",
+  "new_task_count": 84,
+  "tasks": [
+    {
+      "id": "GDX-001",
+      "title": "Enforce supported transaction options",
+      "status": "open",
+      "workstream": "GDX",
+      "dossier": "01-storage-publication",
+      "route": "Wrap Turso with an explicit contract; implement publication and settlement ourselves",
+      "prerequisites": [
+        "GO-TDB-01",
+        "GO-TDB-05"
+      ],
+      "steps": [
+        "Build an adapter capability table for isolation, read-only mode, cancellation and durability; reject unsupported options before BeginTx.",
+        "Add a pinned-driver conformance test that inspects requested versus effective behavior rather than trusting a nil error."
+      ],
+      "acceptance": "A nondefault option cannot be reported enforced without evidence; fallback behavior is explicit in the profile.",
+      "source_ids": [
+        "G66",
+        "G67"
+      ],
+      "paper_ids": [
+        "P07",
+        "P20",
+        "P29"
+      ],
+      "paper_basis": "Inherited task-specific C research; no new paper reproduction claimed",
+      "file": "implementation/01-storage-publication.md",
+      "evidence_required": true,
+      "failure_cases": "Ignored read-only or isolation request, driver upgrade changing defaults.",
+      "proposed_api_surface": "database/sql DB.Conn, Conn.BeginTx, Tx.Commit/Rollback, Rows.Close/Err, Conn.Raw; pinned Turso driver; no assumed engine-specific isolation API."
+    },
+    {
+      "id": "GDX-002",
+      "title": "Implement idempotent publication identity",
+      "status": "open",
+      "workstream": "GDX",
+      "dossier": "01-storage-publication",
+      "route": "Wrap Turso with an explicit contract; implement publication and settlement ourselves",
+      "prerequisites": [
+        "GO-REV-05",
+        "GO-STA-05",
+        "GDX-001"
+      ],
+      "steps": [
+        "Persist proposal digest and publication ID with the coordinated head updates, and reject ID reuse for another digest.",
+        "Add InspectPublication with accepted, absent-at-observed-store-state and unresolved outcomes; preserve the original ID across reconciliation."
+      ],
+      "acceptance": "Lost commit acknowledgement resolves to the original accepted publication or an explicit unresolved state, never duplicate accepted history.",
+      "source_ids": [
+        "G66",
+        "G67"
+      ],
+      "paper_ids": [
+        "P06",
+        "P09",
+        "P14",
+        "P20",
+        "P21",
+        "P26",
+        "P29"
+      ],
+      "paper_basis": "Inherited task-specific C research; no new paper reproduction claimed",
+      "file": "implementation/01-storage-publication.md",
+      "evidence_required": true,
+      "failure_cases": "Timeout after commit, process crash before acknowledgement, duplicate ID with changed content.",
+      "proposed_api_surface": "database/sql DB.Conn, Conn.BeginTx, Tx.Commit/Rollback, Rows.Close/Err, Conn.Raw; pinned Turso driver; no assumed engine-specific isolation API."
+    },
+    {
+      "id": "GDX-003",
+      "title": "Separate caller cancellation from settlement",
+      "status": "open",
+      "workstream": "GDX",
+      "dossier": "01-storage-publication",
+      "route": "Wrap Turso with an explicit contract; implement publication and settlement ourselves",
+      "prerequisites": [
+        "GO-OPS-03",
+        "GO-LIV-03",
+        "GDX-002"
+      ],
+      "steps": [
+        "Stop new preparation on caller cancellation, but give commit inspection and cleanup an independently budgeted control context.",
+        "Define connection disposal and backend restart policy for a commit that exceeds its bounded settlement window."
+      ],
+      "acceptance": "Cancellation cannot claim rollback from an error alone, and stuck cleanup cannot consume ordinary or emergency capacity indefinitely.",
+      "source_ids": [
+        "G66",
+        "G67"
+      ],
+      "paper_ids": [
+        "P16",
+        "P21",
+        "P22",
+        "P26",
+        "P28"
+      ],
+      "paper_basis": "Inherited task-specific C research; no new paper reproduction claimed",
+      "file": "implementation/01-storage-publication.md",
+      "evidence_required": true,
+      "failure_cases": "Cancel before BEGIN, during commit, after durable commit, during rollback failure.",
+      "proposed_api_surface": "database/sql DB.Conn, Conn.BeginTx, Tx.Commit/Rollback, Rows.Close/Err, Conn.Raw; pinned Turso driver; no assumed engine-specific isolation API."
+    },
+    {
+      "id": "GDX-004",
+      "title": "Implement checked metadata updates",
+      "status": "open",
+      "workstream": "GDX",
+      "dossier": "01-storage-publication",
+      "route": "Wrap Turso with an explicit contract; implement publication and settlement ourselves",
+      "prerequisites": [
+        "GO-QRY-03",
+        "GO-TXN-06",
+        "GDX-001",
+        "GDX-002"
+      ],
+      "steps": [
+        "Specify SQL constraints and update predicates for head generations, scope epochs, publication rows and outbox intents, plus the durable-install barrier for external payload blocks.",
+        "Treat unexpected affected-row counts as conflicts or corruption signals; prohibit untracked metadata writers."
+      ],
+      "acceptance": "Two proposals based on one scope epoch cannot both introduce the same forbidden binding.",
+      "source_ids": [
+        "G66",
+        "G67"
+      ],
+      "paper_ids": [
+        "P07",
+        "P08",
+        "P11",
+        "P12",
+        "P26"
+      ],
+      "paper_basis": "Inherited task-specific C research; no new paper reproduction claimed",
+      "file": "implementation/01-storage-publication.md",
+      "evidence_required": true,
+      "failure_cases": "Head ABA, missing scope update, external writer, missing payload after crash, GC during staging, partial metadata mutation.",
+      "proposed_api_surface": "database/sql DB.Conn, Conn.BeginTx, Tx.Commit/Rollback, Rows.Close/Err, Conn.Raw; pinned Turso driver; no assumed engine-specific isolation API."
+    },
+    {
+      "id": "GDX-005",
+      "title": "Close rows and raw handles correctly",
+      "status": "open",
+      "workstream": "GDX",
+      "dossier": "01-storage-publication",
+      "route": "Wrap Turso with an explicit contract; implement publication and settlement ourselves",
+      "prerequisites": [
+        "GO-TDB-02",
+        "GO-CTR-05",
+        "GDX-001"
+      ],
+      "steps": [
+        "Lease explicit connections only where needed and close every Rows/Stmt before releasing ownership; keep Raw values inside their callback.",
+        "Instrument connection wait duration and outstanding leases, including error and cancellation paths."
+      ],
+      "acceptance": "Repeated cancelled scans and health checks return connection/pin counts to the declared baseline.",
+      "source_ids": [
+        "G66",
+        "G25"
+      ],
+      "paper_ids": [
+        "P07",
+        "P10",
+        "P12",
+        "P17",
+        "P18",
+        "P20",
+        "P22",
+        "P29"
+      ],
+      "paper_basis": "Inherited task-specific C research; no new paper reproduction claimed",
+      "file": "implementation/01-storage-publication.md",
+      "evidence_required": true,
+      "failure_cases": "Early row exit, Scan error, leaked Ping result, escaped driver handle.",
+      "proposed_api_surface": "database/sql DB.Conn, Conn.BeginTx, Tx.Commit/Rollback, Rows.Close/Err, Conn.Raw; pinned Turso driver; no assumed engine-specific isolation API."
+    },
+    {
+      "id": "GDX-006",
+      "title": "Specify backup versus checkpoint closure",
+      "status": "open",
+      "workstream": "GDX",
+      "dossier": "01-storage-publication",
+      "route": "Wrap Turso with an explicit contract; implement publication and settlement ourselves",
+      "prerequisites": [
+        "GO-TDB-06",
+        "GO-UPG-06",
+        "GDX-002",
+        "GDX-005"
+      ],
+      "steps": [
+        "Map actual engine checkpoint/backup calls to immutable object roots and journal positions, with a separate consistency manifest.",
+        "Test a snapshot backup while writes continue and interrupt both engine copying and manifest finalization."
+      ],
+      "acceptance": "A backup is accepted only when every retained head/operation reference is present and verifiable on a clean host.",
+      "source_ids": [
+        "G21",
+        "G25",
+        "G67"
+      ],
+      "paper_ids": [
+        "P07",
+        "P20",
+        "P29"
+      ],
+      "paper_basis": "Inherited task-specific C research; no new paper reproduction claimed",
+      "file": "implementation/01-storage-publication.md",
+      "evidence_required": true,
+      "failure_cases": "Database copied without journal state, interrupted backup, missing native decoder payload.",
+      "proposed_api_surface": "database/sql DB.Conn, Conn.BeginTx, Tx.Commit/Rollback, Rows.Close/Err, Conn.Raw; pinned Turso driver; no assumed engine-specific isolation API."
+    },
+    {
+      "id": "GDX-007",
+      "title": "Generate an ABI conformance manifest",
+      "status": "open",
+      "workstream": "GDX",
+      "dossier": "02-ffi-worker-ownership",
+      "route": "Bind only narrow justified APIs; use process workers for large or untrusted native providers",
+      "prerequisites": [
+        "GEX-17",
+        "GEX-18"
+      ],
+      "steps": [
+        "Define signature, struct-layout, allocator-pair, callback and error-domain descriptors for each imported native symbol.",
+        "Build native size/offset probes and Go cross-checks for every supported architecture and loader variant."
+      ],
+      "acceptance": "A mismatch is detected before authoritative state is opened or provider work begins.",
+      "source_ids": [
+        "G26",
+        "G27",
+        "G68"
+      ],
+      "paper_ids": [],
+      "paper_basis": "Inherited task-specific C research; no new paper reproduction claimed",
+      "file": "implementation/02-ffi-worker-ownership.md",
+      "evidence_required": true,
+      "failure_cases": "Wrong library version, padding mismatch, integer truncation, unsupported callback ABI.",
+      "proposed_api_surface": "purego RegisterFunc/RegisterLibFunc/NewCallback; cgo.Handle/Pinner qualification; native alloc/free ABI; wazero RuntimeConfig and module Close."
+    },
+    {
+      "id": "GDX-008",
+      "title": "Bound native callback allocation",
+      "status": "open",
+      "workstream": "GDX",
+      "dossier": "02-ffi-worker-ownership",
+      "route": "Bind only narrow justified APIs; use process workers for large or untrusted native providers",
+      "prerequisites": [
+        "GEX-18",
+        "GO-MEM-02",
+        "GDX-007"
+      ],
+      "steps": [
+        "Inventory callbacks that can share a stable trampoline and those requiring unique addresses.",
+        "Implement a bounded generation-tagged registry; choose worker recycling or another route for APIs that cannot meet its lifecycle contract."
+      ],
+      "acceptance": "Long-running repeated operations do not allocate unbounded unreleasable callbacks.",
+      "source_ids": [
+        "G68"
+      ],
+      "paper_ids": [
+        "P18",
+        "P21"
+      ],
+      "paper_basis": "Inherited task-specific C research; no new paper reproduction claimed",
+      "file": "implementation/02-ffi-worker-ownership.md",
+      "evidence_required": true,
+      "failure_cases": "Callback-per-request growth, callback after close, stale slot reused for a new owner.",
+      "proposed_api_surface": "purego RegisterFunc/RegisterLibFunc/NewCallback; cgo.Handle/Pinner qualification; native alloc/free ABI; wazero RuntimeConfig and module Close."
+    },
+    {
+      "id": "GDX-009",
+      "title": "Make native result ownership explicit",
+      "status": "open",
+      "workstream": "GDX",
+      "dossier": "02-ffi-worker-ownership",
+      "route": "Bind only narrow justified APIs; use process workers for large or untrusted native providers",
+      "prerequisites": [
+        "GO-MEM-01",
+        "GO-CTR-02",
+        "GDX-007"
+      ],
+      "steps": [
+        "Copy transient native buffers before enqueue or expose a leased immutable view with the matching destructor.",
+        "Record allocator origin, byte charge and allowed lifetime in the generated wrapper; prohibit hidden retain across async dispatch."
+      ],
+      "acceptance": "Closing a statement/tree cannot invalidate bytes already promised to an accepted result.",
+      "source_ids": [
+        "G27",
+        "G68"
+      ],
+      "paper_ids": [
+        "P10",
+        "P12",
+        "P17",
+        "P18",
+        "P22"
+      ],
+      "paper_basis": "Inherited task-specific C research; no new paper reproduction claimed",
+      "file": "implementation/02-ffi-worker-ownership.md",
+      "evidence_required": true,
+      "failure_cases": "Destructor before copy, aliased byte slice, double free, foreign allocation omitted from quota.",
+      "proposed_api_surface": "purego RegisterFunc/RegisterLibFunc/NewCallback; cgo.Handle/Pinner qualification; native alloc/free ABI; wazero RuntimeConfig and module Close."
+    },
+    {
+      "id": "GDX-010",
+      "title": "Separate native callbacks from actor turns",
+      "status": "open",
+      "workstream": "GDX",
+      "dossier": "02-ffi-worker-ownership",
+      "route": "Bind only narrow justified APIs; use process workers for large or untrusted native providers",
+      "prerequisites": [
+        "GO-ACT-05",
+        "GO-LIV-02",
+        "GDX-008",
+        "GDX-009"
+      ],
+      "steps": [
+        "Limit callbacks to validation, bounded copying and nonblocking completion enqueue; define overflow behavior without dropping settlement.",
+        "Add reentrancy guards and a control-path reservation so callbacks never wait for a turn that is waiting for them."
+      ],
+      "acceptance": "A callback during native Close cannot deadlock the broker or execute an actor transition concurrently.",
+      "source_ids": [
+        "G68",
+        "G69"
+      ],
+      "paper_ids": [
+        "P15",
+        "P16",
+        "P21",
+        "P22",
+        "P26"
+      ],
+      "paper_basis": "Inherited task-specific C research; no new paper reproduction claimed",
+      "file": "implementation/02-ffi-worker-ownership.md",
+      "evidence_required": true,
+      "failure_cases": "Reentrant close, full completion queue, broker lock held across native call.",
+      "proposed_api_surface": "purego RegisterFunc/RegisterLibFunc/NewCallback; cgo.Handle/Pinner qualification; native alloc/free ABI; wazero RuntimeConfig and module Close."
+    },
+    {
+      "id": "GDX-011",
+      "title": "Implement killable native job ownership",
+      "status": "open",
+      "workstream": "GDX",
+      "dossier": "02-ffi-worker-ownership",
+      "route": "Bind only narrow justified APIs; use process workers for large or untrusted native providers",
+      "prerequisites": [
+        "GO-LNG-05",
+        "GO-OPS-06",
+        "GDX-010"
+      ],
+      "steps": [
+        "Assign each worker process a lease, generation, operation set and descendant boundary; record uncertain writes separately.",
+        "On cancellation timeout, fence before termination, then expire handles/pins and reconcile outputs from durable IDs."
+      ],
+      "acceptance": "Worker death settles or quarantines every owned resource without accepting stale completions.",
+      "source_ids": [
+        "G41",
+        "G68"
+      ],
+      "paper_ids": [
+        "P09",
+        "P10",
+        "P11",
+        "P12",
+        "P18",
+        "P21",
+        "P22"
+      ],
+      "paper_basis": "Inherited task-specific C research; no new paper reproduction claimed",
+      "file": "implementation/02-ffi-worker-ownership.md",
+      "evidence_required": true,
+      "failure_cases": "Native hang, fatal crash, orphan compiler child, late shared-memory reply.",
+      "proposed_api_surface": "purego RegisterFunc/RegisterLibFunc/NewCallback; cgo.Handle/Pinner qualification; native alloc/free ABI; wazero RuntimeConfig and module Close."
+    },
+    {
+      "id": "GDX-012",
+      "title": "Qualify Wasm aggregate limits",
+      "status": "open",
+      "workstream": "GDX",
+      "dossier": "02-ffi-worker-ownership",
+      "route": "Bind only narrow justified APIs; use process workers for large or untrusted native providers",
+      "prerequisites": [
+        "GO-VM-01",
+        "GEX-27",
+        "GDX-009"
+      ],
+      "steps": [
+        "Set explicit module cancellation and memory limits, then add harness quotas for caches, modules, host buffers and host functions.",
+        "Exercise interpreter/compiler modes and host calls that ignore cancellation; select process isolation where hard termination is required."
+      ],
+      "acceptance": "The measured process-wide limit holds across multiple modules and a cancelled instance is never reused.",
+      "source_ids": [
+        "G28",
+        "G73"
+      ],
+      "paper_ids": [
+        "P16",
+        "P22",
+        "P30"
+      ],
+      "paper_basis": "Inherited task-specific C research; no new paper reproduction claimed",
+      "file": "implementation/02-ffi-worker-ownership.md",
+      "evidence_required": true,
+      "failure_cases": "Multiple memories/modules, growing code cache, blocked host function, stale module handle.",
+      "proposed_api_surface": "purego RegisterFunc/RegisterLibFunc/NewCallback; cgo.Handle/Pinner qualification; native alloc/free ABI; wazero RuntimeConfig and module Close."
+    },
+    {
+      "id": "GDX-013",
+      "title": "Implement AnalysisUniverse ownership",
+      "status": "open",
+      "workstream": "GDX",
+      "dossier": "03-go-analysis-edit-engine",
+      "route": "Reuse Go AST/types/SSA and Cursor traversal; implement durable identity and edit validation",
+      "prerequisites": [
+        "GEX-10",
+        "GEX-11"
+      ],
+      "steps": [
+        "Define immutable universe manifests and leases owning package/type/FileSet/Cursor/SSA objects.",
+        "Export only domain-tagged durable references or generation-scoped ephemeral handles; forbid cross-universe pointer comparisons."
+      ],
+      "acceptance": "Repeated loads of the same package preserve justified lineage while incompatible configurations remain separate.",
+      "source_ids": [
+        "G05",
+        "G06",
+        "G74"
+      ],
+      "paper_ids": [],
+      "paper_basis": "Inherited task-specific C research; no new paper reproduction claimed",
+      "file": "implementation/03-go-analysis-edit-engine.md",
+      "evidence_required": true,
+      "failure_cases": "Test-package variants, changed replace directive, stale Cursor, mixed type universe.",
+      "proposed_api_surface": "go/packages.Load and overlays; go/token FileSet; go/types.Info; inspector.Cursor; dst decorator/restorer; go/format only for explicit formatting operations."
+    },
+    {
+      "id": "GDX-014",
+      "title": "Build complete source/AST alignment",
+      "status": "open",
+      "workstream": "GDX",
+      "dossier": "03-go-analysis-edit-engine",
+      "route": "Reuse Go AST/types/SSA and Cursor traversal; implement durable identity and edit validation",
+      "prerequisites": [
+        "GEX-09",
+        "GEX-12",
+        "GDX-013"
+      ],
+      "steps": [
+        "Join scanner tokens and comments with every required native AST field while retaining unrepresented byte regions.",
+        "Produce coverage maps for directives, invalid syntax and zero-width/missing constructs; preserve byte/line coordinate conversions."
+      ],
+      "acceptance": "Every source byte belongs to a retained source region and required native fields survive export.",
+      "source_ids": [
+        "G05",
+        "G07",
+        "G74"
+      ],
+      "paper_ids": [],
+      "paper_basis": "Inherited task-specific C research; no new paper reproduction claimed",
+      "file": "implementation/03-go-analysis-edit-engine.md",
+      "evidence_required": true,
+      "failure_cases": "CRLF, Unicode, comments between tokens, recovered syntax, line directives.",
+      "proposed_api_surface": "go/packages.Load and overlays; go/token FileSet; go/types.Info; inspector.Cursor; dst decorator/restorer; go/format only for explicit formatting operations."
+    },
+    {
+      "id": "GDX-015",
+      "title": "Implement preimage-checked patch application",
+      "status": "open",
+      "workstream": "GDX",
+      "dossier": "03-go-analysis-edit-engine",
+      "route": "Reuse Go AST/types/SSA and Cursor traversal; implement durable identity and edit validation",
+      "prerequisites": [
+        "GO-CMP-05",
+        "GO-XFM-01",
+        "GDX-014"
+      ],
+      "steps": [
+        "Represent patches in base-revision byte coordinates with interval preimage digests and explicit insertion ordering.",
+        "Validate bounds/overlap before one-pass application to new bytes, then reparse and attach new source mappings."
+      ],
+      "acceptance": "Stale or overlapping patches cannot partially modify accepted source, and untouched regions are byte-identical where promised.",
+      "source_ids": [
+        "G07",
+        "G74"
+      ],
+      "paper_ids": [
+        "P06",
+        "P09",
+        "P10",
+        "P11",
+        "P12",
+        "P31"
+      ],
+      "paper_basis": "Inherited task-specific C research; no new paper reproduction claimed",
+      "file": "implementation/03-go-analysis-edit-engine.md",
+      "evidence_required": true,
+      "failure_cases": "Same-offset insertions, UTF-8 split, stale preimage, renderer expanding changed region.",
+      "proposed_api_surface": "go/packages.Load and overlays; go/token FileSet; go/types.Info; inspector.Cursor; dst decorator/restorer; go/format only for explicit formatting operations."
+    },
+    {
+      "id": "GDX-016",
+      "title": "Implement receipt-bearing rename",
+      "status": "open",
+      "workstream": "GDX",
+      "dossier": "03-go-analysis-edit-engine",
+      "route": "Reuse Go AST/types/SSA and Cursor traversal; implement durable identity and edit validation",
+      "prerequisites": [
+        "GO-CMP-04",
+        "GO-QRY-03",
+        "GDX-015",
+        "GDX-044"
+      ],
+      "steps": [
+        "Resolve target declaration and covered uses, record scope membership reads, and detect collisions in destination scopes.",
+        "Include imports, receiver/method relations and documented configuration coverage before validating the combined candidate."
+      ],
+      "acceptance": "Rename catches shadowing/capture even when the colliding declaration was absent in the original node read set.",
+      "source_ids": [
+        "G05",
+        "G06",
+        "G74"
+      ],
+      "paper_ids": [
+        "P06",
+        "P07",
+        "P08",
+        "P09",
+        "P10",
+        "P12",
+        "P31"
+      ],
+      "paper_basis": "Inherited task-specific C research; no new paper reproduction claimed",
+      "file": "implementation/03-go-analysis-edit-engine.md",
+      "evidence_required": true,
+      "failure_cases": "New shadowing declaration, external client missing, alias collision, generic method use.",
+      "proposed_api_surface": "go/packages.Load and overlays; go/token FileSet; go/types.Info; inspector.Cursor; dst decorator/restorer; go/format only for explicit formatting operations."
+    },
+    {
+      "id": "GDX-017",
+      "title": "Implement semantic move with directive policy",
+      "status": "open",
+      "workstream": "GDX",
+      "dossier": "03-go-analysis-edit-engine",
+      "route": "Reuse Go AST/types/SSA and Cursor traversal; implement durable identity and edit validation",
+      "prerequisites": [
+        "GO-CMP-05",
+        "GEX-12",
+        "GDX-015",
+        "GDX-016"
+      ],
+      "steps": [
+        "Define attachment rules for comments, build constraints, cgo preambles and compiler directives before moving declarations.",
+        "Compute destination imports/visibility changes and expand evidence to every affected package or reject unsupported movement."
+      ],
+      "acceptance": "A source-preserving move cannot silently change build inclusion, directive target or name resolution.",
+      "source_ids": [
+        "G05",
+        "G07"
+      ],
+      "paper_ids": [
+        "P06",
+        "P09",
+        "P10",
+        "P12",
+        "P31"
+      ],
+      "paper_basis": "Inherited task-specific C research; no new paper reproduction claimed",
+      "file": "implementation/03-go-analysis-edit-engine.md",
+      "evidence_required": true,
+      "failure_cases": "Moving across tagged files, package-private access, import cycles, misplaced compiler directives.",
+      "proposed_api_surface": "go/packages.Load and overlays; go/token FileSet; go/types.Info; inspector.Cursor; dst decorator/restorer; go/format only for explicit formatting operations."
+    },
+    {
+      "id": "GDX-018",
+      "title": "Bound analysis universes and cache reuse",
+      "status": "open",
+      "workstream": "GDX",
+      "dossier": "03-go-analysis-edit-engine",
+      "route": "Reuse Go AST/types/SSA and Cursor traversal; implement durable identity and edit validation",
+      "prerequisites": [
+        "GEX-16",
+        "GEX-25",
+        "GDX-013",
+        "GDX-045"
+      ],
+      "steps": [
+        "Charge retained package graphs and source buffers to leases and expire unused universes by explicit policy.",
+        "Reuse semantic facts through validated receipts while rebuilding provider-local objects when required."
+      ],
+      "acceptance": "Closing the final lease removes logical pins and measured retention stays within the declared cache budget.",
+      "source_ids": [
+        "G04",
+        "G05",
+        "G06"
+      ],
+      "paper_ids": [],
+      "paper_basis": "Inherited task-specific C research; no new paper reproduction claimed",
+      "file": "implementation/03-go-analysis-edit-engine.md",
+      "evidence_required": true,
+      "failure_cases": "Tiny subslice retaining large source, stale package cache, cancelled indexing retaining FileSet.",
+      "proposed_api_surface": "go/packages.Load and overlays; go/token FileSet; go/types.Info; inspector.Cursor; dst decorator/restorer; go/format only for explicit formatting operations."
+    },
+    {
+      "id": "GDX-019",
+      "title": "Define a parser-field coverage ledger",
+      "status": "open",
+      "workstream": "GDX",
+      "dossier": "04-markdown-configuration",
+      "route": "Qualify Goldmark and goccy YAML; port only demonstrated gaps; implement managed document semantics",
+      "prerequisites": [
+        "GO-MD-02",
+        "GO-LNG-11"
+      ],
+      "steps": [
+        "Enumerate required Markdown node fields, delimiters, trivia and extension behavior against pinned native schemas.",
+        "Classify direct, source-derived, patch-required and unsupported fields with one executable fixture per case."
+      ],
+      "acceptance": "No required field disappears behind a generic node or HTML-equivalence comparison.",
+      "source_ids": [
+        "G08",
+        "G09"
+      ],
+      "paper_ids": [
+        "P09",
+        "P10",
+        "P11",
+        "P12",
+        "P14"
+      ],
+      "paper_basis": "Inherited task-specific C research; no new paper reproduction claimed",
+      "file": "implementation/04-markdown-configuration.md",
+      "evidence_required": true,
+      "failure_cases": "Entities with equal rendered text, repeated headings, malformed fences, plugin precedence.",
+      "proposed_api_surface": "Goldmark native AST/CST and extension hooks; pinned markdown-it rules/plugins as reference; goccy lexer/parser/AST; source patch engine shared at byte level only."
+    },
+    {
+      "id": "GDX-020",
+      "title": "Build the Markdown differential corpus",
+      "status": "open",
+      "workstream": "GDX",
+      "dossier": "04-markdown-configuration",
+      "route": "Qualify Goldmark and goccy YAML; port only demonstrated gaps; implement managed document semantics",
+      "prerequisites": [
+        "GO-MD-01",
+        "GO-MD-10"
+      ],
+      "steps": [
+        "Pin markdown-it and required plugin versions and record their exact options/rule order.",
+        "Compare parse structure, source ranges and controlled edits with Goldmark while preserving intentional dialect differences."
+      ],
+      "acceptance": "Every mismatch is classified and blocks only the corresponding declared capability, with no silently skipped fixture.",
+      "source_ids": [
+        "G08",
+        "G09"
+      ],
+      "paper_ids": [
+        "P09",
+        "P10",
+        "P14"
+      ],
+      "paper_basis": "Inherited task-specific C research; no new paper reproduction claimed",
+      "file": "implementation/04-markdown-configuration.md",
+      "evidence_required": true,
+      "failure_cases": "Different list tightness, escaped delimiters, reference labels, raw HTML boundaries.",
+      "proposed_api_surface": "Goldmark native AST/CST and extension hooks; pinned markdown-it rules/plugins as reference; goccy lexer/parser/AST; source patch engine shared at byte level only."
+    },
+    {
+      "id": "GDX-021",
+      "title": "Implement block lineage and source patches",
+      "status": "open",
+      "workstream": "GDX",
+      "dossier": "04-markdown-configuration",
+      "route": "Qualify Goldmark and goccy YAML; port only demonstrated gaps; implement managed document semantics",
+      "prerequisites": [
+        "GO-MD-03",
+        "GO-IDN-02",
+        "GDX-019"
+      ],
+      "steps": [
+        "Give documents durable block identities with explicit move/copy/split/merge operations and source preimages.",
+        "Apply local source patches or a declared renderer fallback, then recompute links and correspondence."
+      ],
+      "acceptance": "Reordering identical list items or headings cannot retarget a pending edit by text similarity alone.",
+      "source_ids": [
+        "G08",
+        "G09"
+      ],
+      "paper_ids": [
+        "P09",
+        "P10",
+        "P14"
+      ],
+      "paper_basis": "Inherited task-specific C research; no new paper reproduction claimed",
+      "file": "implementation/04-markdown-configuration.md",
+      "evidence_required": true,
+      "failure_cases": "Duplicate content, split paragraph, moved task block, whole-document printer drift.",
+      "proposed_api_surface": "Goldmark native AST/CST and extension hooks; pinned markdown-it rules/plugins as reference; goccy lexer/parser/AST; source patch engine shared at byte level only."
+    },
+    {
+      "id": "GDX-022",
+      "title": "Create a narrow parser-port procedure",
+      "status": "open",
+      "workstream": "GDX",
+      "dossier": "04-markdown-configuration",
+      "route": "Qualify Goldmark and goccy YAML; port only demonstrated gaps; implement managed document semantics",
+      "prerequisites": [
+        "GO-MD-02",
+        "GEX-06",
+        "GDX-019",
+        "GDX-020"
+      ],
+      "steps": [
+        "For each missing dialect feature, record upstream grammar/algorithm, license, dependency interactions and maintenance owner.",
+        "Prefer extension hooks or a small maintained patch; retain reference output and upstream regression fixtures."
+      ],
+      "acceptance": "A port is accepted only with full required behavior and a documented upgrade strategy.",
+      "source_ids": [
+        "G08",
+        "G09"
+      ],
+      "paper_ids": [
+        "P09",
+        "P10",
+        "P14"
+      ],
+      "paper_basis": "Inherited task-specific C research; no new paper reproduction claimed",
+      "file": "implementation/04-markdown-configuration.md",
+      "evidence_required": true,
+      "failure_cases": "Plugin depends on Node APIs, delimiter interactions, changed native schema, unsupported printer case.",
+      "proposed_api_surface": "Goldmark native AST/CST and extension hooks; pinned markdown-it rules/plugins as reference; goccy lexer/parser/AST; source patch engine shared at byte level only."
+    },
+    {
+      "id": "GDX-023",
+      "title": "Implement YAML native-field preservation",
+      "status": "open",
+      "workstream": "GDX",
+      "dossier": "04-markdown-configuration",
+      "route": "Qualify Goldmark and goccy YAML; port only demonstrated gaps; implement managed document semantics",
+      "prerequisites": [
+        "GO-LNG-04",
+        "GO-QRY-02"
+      ],
+      "steps": [
+        "Export token/AST structure, anchors/aliases, tags, document separators and source styles without normalizing them away.",
+        "Keep derived alias expansion separate, bounded and receipt-bearing; configure duplicate-key and scalar-typing policy."
+      ],
+      "acceptance": "Editing one configuration value preserves unrelated source and detects alias-dependent invalidation.",
+      "source_ids": [
+        "G81"
+      ],
+      "paper_ids": [
+        "P05",
+        "P06",
+        "P09",
+        "P10",
+        "P11",
+        "P12",
+        "P14"
+      ],
+      "paper_basis": "Inherited task-specific C research; no new paper reproduction claimed",
+      "file": "implementation/04-markdown-configuration.md",
+      "evidence_required": true,
+      "failure_cases": "Alias cycles, merge keys, duplicate keys, multi-document stream, folded/literal scalar changes.",
+      "proposed_api_surface": "Goldmark native AST/CST and extension hooks; pinned markdown-it rules/plugins as reference; goccy lexer/parser/AST; source patch engine shared at byte level only."
+    },
+    {
+      "id": "GDX-024",
+      "title": "Bind documentation gates to semantic change",
+      "status": "open",
+      "workstream": "GDX",
+      "dossier": "04-markdown-configuration",
+      "route": "Qualify Goldmark and goccy YAML; port only demonstrated gaps; implement managed document semantics",
+      "prerequisites": [
+        "GO-MD-05",
+        "GO-PLN-06",
+        "GDX-021",
+        "GDX-083"
+      ],
+      "steps": [
+        "Generate documentation obligations from changed descriptors and typed dependency queries.",
+        "Validate linked examples and record explicit reviewed exceptions against exact contract/doc revisions."
+      ],
+      "acceptance": "A checked Markdown task cannot satisfy a missing example or stale public-interface explanation.",
+      "source_ids": [
+        "G08",
+        "G09",
+        "G81"
+      ],
+      "paper_ids": [
+        "P09",
+        "P10",
+        "P13",
+        "P14",
+        "P26"
+      ],
+      "paper_basis": "Inherited task-specific C research; no new paper reproduction claimed",
+      "file": "implementation/04-markdown-configuration.md",
+      "evidence_required": true,
+      "failure_cases": "Reworded heading hiding obligation, stale embedded code, configuration change invalidating examples.",
+      "proposed_api_surface": "Goldmark native AST/CST and extension hooks; pinned markdown-it rules/plugins as reference; goccy lexer/parser/AST; source patch engine shared at byte level only."
+    },
+    {
+      "id": "GDX-025",
+      "title": "Freeze the JS provider package closure",
+      "status": "open",
+      "workstream": "GDX",
+      "dossier": "05-javascript-runtime",
+      "route": "Use the real Babel/Recast ecosystem as reference; qualify Node, browser and Sobek/Goja routes independently",
+      "prerequisites": [
+        "GO-LNG-03",
+        "GEX-24"
+      ],
+      "steps": [
+        "Inventory parser, traversal, types, printer and plugin versions plus all runtime assets and host APIs.",
+        "Produce Node/browser/embedded-runtime manifests with identical dialect fixtures and explicit unsupported features."
+      ],
+      "acceptance": "A successful toy parse cannot qualify an untested Babel plugin or required printer path.",
+      "source_ids": [
+        "G10",
+        "G11",
+        "G14",
+        "G90"
+      ],
+      "paper_ids": [
+        "P09",
+        "P10",
+        "P11",
+        "P12"
+      ],
+      "paper_basis": "Inherited task-specific C research; no new paper reproduction claimed",
+      "file": "implementation/05-javascript-runtime.md",
+      "evidence_required": true,
+      "failure_cases": "Dynamic import left external, Node builtin dependency, plugin version mismatch.",
+      "proposed_api_surface": "Babel parser/traverse/types and Recast; TypeScript supported API pending qualification; Sobek Runtime, Interrupt, NewPromise and module hooks."
+    },
+    {
+      "id": "GDX-026",
+      "title": "Export native AST schemas without loss",
+      "status": "open",
+      "workstream": "GDX",
+      "dossier": "05-javascript-runtime",
+      "route": "Use the real Babel/Recast ecosystem as reference; qualify Node, browser and Sobek/Goja routes independently",
+      "prerequisites": [
+        "GO-LNG-01",
+        "GO-LNG-11",
+        "GDX-025"
+      ],
+      "steps": [
+        "Generate descriptors/readers for required Babel/plugin fields and preserve unknown negotiated extension fields.",
+        "Encode cyclic metadata and special scalar values deliberately; keep provider-private pointer identity out of durable objects."
+      ],
+      "acceptance": "Full-field export/import preserves the accepted native structure and reports unsupported mandatory fields.",
+      "source_ids": [
+        "G10",
+        "G11"
+      ],
+      "paper_ids": [
+        "P09",
+        "P10",
+        "P11",
+        "P12"
+      ],
+      "paper_basis": "Inherited task-specific C research; no new paper reproduction claimed",
+      "file": "implementation/05-javascript-runtime.md",
+      "evidence_required": true,
+      "failure_cases": "Dropped comments, BigInt conversion, cycles in metadata, plugin-only node types.",
+      "proposed_api_surface": "Babel parser/traverse/types and Recast; TypeScript supported API pending qualification; Sobek Runtime, Interrupt, NewPromise and module hooks."
+    },
+    {
+      "id": "GDX-027",
+      "title": "Implement a single-owner JS event loop",
+      "status": "open",
+      "workstream": "GDX",
+      "dossier": "05-javascript-runtime",
+      "route": "Use the real Babel/Recast ecosystem as reference; qualify Node, browser and Sobek/Goja routes independently",
+      "prerequisites": [
+        "GO-ACT-05",
+        "GEX-24",
+        "GDX-025"
+      ],
+      "steps": [
+        "Route all runtime value access and promise completion through one owner loop.",
+        "Queue bounded immutable host results with attempt/runtime generations, and prevent direct resolution from worker goroutines."
+      ],
+      "acceptance": "Concurrent host completions cannot race runtime access or resolve promises for a superseded attempt.",
+      "source_ids": [
+        "G90"
+      ],
+      "paper_ids": [
+        "P15",
+        "P16",
+        "P21",
+        "P22",
+        "P26"
+      ],
+      "paper_basis": "Inherited task-specific C research; no new paper reproduction claimed",
+      "file": "implementation/05-javascript-runtime.md",
+      "evidence_required": true,
+      "failure_cases": "Resolve during VM execution, stale host reply, queue saturation, nested callback reentry.",
+      "proposed_api_surface": "Babel parser/traverse/types and Recast; TypeScript supported API pending qualification; Sobek Runtime, Interrupt, NewPromise and module hooks."
+    },
+    {
+      "id": "GDX-028",
+      "title": "Define embedded-runtime cancellation recovery",
+      "status": "open",
+      "workstream": "GDX",
+      "dossier": "05-javascript-runtime",
+      "route": "Use the real Babel/Recast ecosystem as reference; qualify Node, browser and Sobek/Goja routes independently",
+      "prerequisites": [
+        "GO-OPS-06",
+        "GEX-19",
+        "GDX-027",
+        "GDX-059"
+      ],
+      "steps": [
+        "Distinguish JavaScript interruption from blocked native host work and record separate settlement states.",
+        "Discard or explicitly reset interrupted runtimes only after host completions are fenced and their resources settled."
+      ],
+      "acceptance": "A cancelled runtime cannot carry stale jobs, globals or authority into a new request.",
+      "source_ids": [
+        "G14",
+        "G90"
+      ],
+      "paper_ids": [
+        "P18",
+        "P21",
+        "P22"
+      ],
+      "paper_basis": "Inherited task-specific C research; no new paper reproduction claimed",
+      "file": "implementation/05-javascript-runtime.md",
+      "evidence_required": true,
+      "failure_cases": "Native callback ignores cancellation, queued promises cleared, interrupt affects next Run call.",
+      "proposed_api_surface": "Babel parser/traverse/types and Recast; TypeScript supported API pending qualification; Sobek Runtime, Interrupt, NewPromise and module hooks."
+    },
+    {
+      "id": "GDX-029",
+      "title": "Implement source-preserving JS edit evidence",
+      "status": "open",
+      "workstream": "GDX",
+      "dossier": "05-javascript-runtime",
+      "route": "Use the real Babel/Recast ecosystem as reference; qualify Node, browser and Sobek/Goja routes independently",
+      "prerequisites": [
+        "GO-LNG-09",
+        "GO-XFM-04",
+        "GDX-026",
+        "GDX-044"
+      ],
+      "steps": [
+        "Retain parser/printer origin metadata and describe which ranges may be regenerated by each recipe.",
+        "Validate renamed/moved bindings against compiler facts and attach correspondence to the combined candidate."
+      ],
+      "acceptance": "A formatting fallback expands the write set instead of claiming unchanged bytes.",
+      "source_ids": [
+        "G10",
+        "G11",
+        "G13"
+      ],
+      "paper_ids": [
+        "P09",
+        "P10",
+        "P11",
+        "P12",
+        "P31"
+      ],
+      "paper_basis": "Inherited task-specific C research; no new paper reproduction claimed",
+      "file": "implementation/05-javascript-runtime.md",
+      "evidence_required": true,
+      "failure_cases": "Lost original metadata, import collision, decorator/proposal syntax, stale compiler snapshot.",
+      "proposed_api_surface": "Babel parser/traverse/types and Recast; TypeScript supported API pending qualification; Sobek Runtime, Interrupt, NewPromise and module hooks."
+    },
+    {
+      "id": "GDX-030",
+      "title": "Choose the TypeScript semantic integration route",
+      "status": "open",
+      "workstream": "GDX",
+      "dossier": "05-javascript-runtime",
+      "route": "Use the real Babel/Recast ecosystem as reference; qualify Node, browser and Sobek/Goja routes independently",
+      "prerequisites": [
+        "GEX-15",
+        "GO-LNG-07",
+        "GDX-026"
+      ],
+      "steps": [
+        "Inspect a current supported release API/protocol and compare helper export with a maintained fork only where necessary.",
+        "Record public versus internal dependencies, source acquisition gaps and compatibility tests against the Babel syntax layer."
+      ],
+      "acceptance": "The chosen route exposes required semantic detail without claiming an unverified stable Go embedding API.",
+      "source_ids": [
+        "G12",
+        "G13"
+      ],
+      "paper_ids": [
+        "P09",
+        "P10",
+        "P11",
+        "P12"
+      ],
+      "paper_basis": "Inherited task-specific C research; no new paper reproduction claimed",
+      "file": "implementation/05-javascript-runtime.md",
+      "evidence_required": true,
+      "failure_cases": "Archived roadmap used as current evidence, internal import restriction, compiler/schema drift.",
+      "proposed_api_surface": "Babel parser/traverse/types and Recast; TypeScript supported API pending qualification; Sobek Runtime, Interrupt, NewPromise and module hooks."
+    },
+    {
+      "id": "GDX-031",
+      "title": "Build a JDT project snapshot adapter",
+      "status": "open",
+      "workstream": "GDX",
+      "dossier": "06-java-csharp-kotlin-swift",
+      "route": "Wrap the native rich tooling in workers; implement stable harness exporters rather than porting entire compilers",
+      "prerequisites": [
+        "GO-LNG-02",
+        "GO-LNG-07"
+      ],
+      "steps": [
+        "Translate immutable Java project/classpath/module/language inputs into a fresh complete ASTParser configuration per job.",
+        "Export native structure, comments and bindings with explicit unresolved/recovered states and sealed dependency requests."
+      ],
+      "acceptance": "Reused parser workers cannot retain another project's settings or report missing bindings as absent symbols.",
+      "source_ids": [
+        "G75"
+      ],
+      "paper_ids": [
+        "P09",
+        "P10",
+        "P11",
+        "P12"
+      ],
+      "paper_basis": "Inherited task-specific C research; no new paper reproduction claimed",
+      "file": "implementation/06-java-csharp-kotlin-swift.md",
+      "evidence_required": true,
+      "failure_cases": "Configuration reset, missing classpath, annotation processor output, recovered binding.",
+      "proposed_api_surface": "JDT ASTParser and binding resolution; Roslyn SyntaxTree/Compilation/SemanticModel; Kotlin PSI/KaSession/KaSymbolPointer; SwiftSyntax plus separately qualified compiler semantics."
+    },
+    {
+      "id": "GDX-032",
+      "title": "Build a Roslyn full-fidelity exporter",
+      "status": "open",
+      "workstream": "GDX",
+      "dossier": "06-java-csharp-kotlin-swift",
+      "route": "Wrap the native rich tooling in workers; implement stable harness exporters rather than porting entire compilers",
+      "prerequisites": [
+        "GO-LNG-04",
+        "GO-LNG-11"
+      ],
+      "steps": [
+        "Traverse nodes, tokens and trivia including directives and missing/skipped syntax, retaining exact source and native field descriptors.",
+        "Bind semantic facts to a pinned Compilation/Solution and analyzer/generator closure with leased snapshot ownership."
+      ],
+      "acceptance": "Node-only omissions are detected and changing project references invalidates the correct semantic facts.",
+      "source_ids": [
+        "G76"
+      ],
+      "paper_ids": [
+        "P09",
+        "P10",
+        "P11",
+        "P12"
+      ],
+      "paper_basis": "Inherited task-specific C research; no new paper reproduction claimed",
+      "file": "implementation/06-java-csharp-kotlin-swift.md",
+      "evidence_required": true,
+      "failure_cases": "Inactive preprocessor branch, generated document, nullable configuration, retained old solutions.",
+      "proposed_api_surface": "JDT ASTParser and binding resolution; Roslyn SyntaxTree/Compilation/SemanticModel; Kotlin PSI/KaSession/KaSymbolPointer; SwiftSyntax plus separately qualified compiler semantics."
+    },
+    {
+      "id": "GDX-033",
+      "title": "Build a Kotlin session-safe exporter",
+      "status": "open",
+      "workstream": "GDX",
+      "dossier": "06-java-csharp-kotlin-swift",
+      "route": "Wrap the native rich tooling in workers; implement stable harness exporters rather than porting entire compilers",
+      "prerequisites": [
+        "GO-IDN-03",
+        "GO-MEM-01"
+      ],
+      "steps": [
+        "Perform semantic queries inside valid analysis/read scopes and serialize immutable fact records before leaving them.",
+        "Treat symbol pointers as provider-local restoration aids and record restoration failure/ambiguity as new correspondence evidence."
+      ],
+      "acceptance": "No session-bound semantic object escapes into durable actor state or a later invalid read action.",
+      "source_ids": [
+        "G78"
+      ],
+      "paper_ids": [
+        "P10",
+        "P11",
+        "P14",
+        "P17",
+        "P18",
+        "P22"
+      ],
+      "paper_basis": "Inherited task-specific C research; no new paper reproduction claimed",
+      "file": "implementation/06-java-csharp-kotlin-swift.md",
+      "evidence_required": true,
+      "failure_cases": "Session expiry, module visibility change, pointer restores no symbol, concurrent PSI mutation.",
+      "proposed_api_surface": "JDT ASTParser and binding resolution; Roslyn SyntaxTree/Compilation/SemanticModel; Kotlin PSI/KaSession/KaSymbolPointer; SwiftSyntax plus separately qualified compiler semantics."
+    },
+    {
+      "id": "GDX-034",
+      "title": "Build a Swift syntax and semantic pair",
+      "status": "open",
+      "workstream": "GDX",
+      "dossier": "06-java-csharp-kotlin-swift",
+      "route": "Wrap the native rich tooling in workers; implement stable harness exporters rather than porting entire compilers",
+      "prerequisites": [
+        "GO-LNG-07",
+        "GO-CMP-07"
+      ],
+      "steps": [
+        "Export SwiftSyntax fields/source maps and separately qualify compiler semantic queries under the same project manifest.",
+        "Model macro invocation, plugin execution, generated syntax and compiler evidence as distinct linked revisions."
+      ],
+      "acceptance": "A syntax-only provider cannot satisfy a semantic rename gate, and macro changes invalidate dependent facts.",
+      "source_ids": [
+        "G77"
+      ],
+      "paper_ids": [
+        "P06",
+        "P09",
+        "P10",
+        "P11",
+        "P12",
+        "P31"
+      ],
+      "paper_basis": "Inherited task-specific C research; no new paper reproduction claimed",
+      "file": "implementation/06-java-csharp-kotlin-swift.md",
+      "evidence_required": true,
+      "failure_cases": "SDK/target drift, macro plugin crash, source-accurate tree with unresolved types.",
+      "proposed_api_surface": "JDT ASTParser and binding resolution; Roslyn SyntaxTree/Compilation/SemanticModel; Kotlin PSI/KaSession/KaSymbolPointer; SwiftSyntax plus separately qualified compiler semantics."
+    },
+    {
+      "id": "GDX-035",
+      "title": "Define foreign build-environment manifests",
+      "status": "open",
+      "workstream": "GDX",
+      "dossier": "06-java-csharp-kotlin-swift",
+      "route": "Wrap the native rich tooling in workers; implement stable harness exporters rather than porting entire compilers",
+      "prerequisites": [
+        "GO-CMP-02",
+        "GO-OBJ-08"
+      ],
+      "steps": [
+        "Specify classpaths, project files, compiler flags, generated inputs, SDK references and plugin digests for each provider.",
+        "Acquire dependencies separately, then analyze a sealed view with explicit missing-input diagnostics."
+      ],
+      "acceptance": "Native tooling cannot silently inspect a mutable host project or fetch undeclared dependencies.",
+      "source_ids": [
+        "G75",
+        "G76",
+        "G77",
+        "G78"
+      ],
+      "paper_ids": [
+        "P06",
+        "P07",
+        "P09",
+        "P10",
+        "P12",
+        "P14",
+        "P25",
+        "P26",
+        "P31"
+      ],
+      "paper_basis": "Inherited task-specific C research; no new paper reproduction claimed",
+      "file": "implementation/06-java-csharp-kotlin-swift.md",
+      "evidence_required": true,
+      "failure_cases": "Hidden SDK lookup, build daemon cache contamination, undeclared generated file.",
+      "proposed_api_surface": "JDT ASTParser and binding resolution; Roslyn SyntaxTree/Compilation/SemanticModel; Kotlin PSI/KaSession/KaSymbolPointer; SwiftSyntax plus separately qualified compiler semantics."
+    },
+    {
+      "id": "GDX-036",
+      "title": "Add cross-language identity and edit fixtures",
+      "status": "open",
+      "workstream": "GDX",
+      "dossier": "06-java-csharp-kotlin-swift",
+      "route": "Wrap the native rich tooling in workers; implement stable harness exporters rather than porting entire compilers",
+      "prerequisites": [
+        "GO-IDN-07",
+        "GO-LNG-12",
+        "GDX-031",
+        "GDX-032",
+        "GDX-033",
+        "GDX-034",
+        "GDX-035"
+      ],
+      "steps": [
+        "Test overloaded/generic symbols, directives, macros, generated members and cross-module moves with native validators.",
+        "Record exact provider schema/configuration coverage and ambiguous many-to-many correspondence."
+      ],
+      "acceptance": "Rich language support is gated per field and semantic operation rather than by file extension.",
+      "source_ids": [
+        "G75",
+        "G76",
+        "G77",
+        "G78"
+      ],
+      "paper_ids": [
+        "P09",
+        "P10",
+        "P11",
+        "P12",
+        "P31"
+      ],
+      "paper_basis": "Inherited task-specific C research; no new paper reproduction claimed",
+      "file": "implementation/06-java-csharp-kotlin-swift.md",
+      "evidence_required": true,
+      "failure_cases": "Identical syntax in different projects, overload ambiguity, stale semantic model after edit.",
+      "proposed_api_surface": "JDT ASTParser and binding resolution; Roslyn SyntaxTree/Compilation/SemanticModel; Kotlin PSI/KaSession/KaSymbolPointer; SwiftSyntax plus separately qualified compiler semantics."
+    },
+    {
+      "id": "GDX-037",
+      "title": "Build a Prism source-preserving provider",
+      "status": "open",
+      "workstream": "GDX",
+      "dossier": "07-ruby-php-sql",
+      "route": "Use Prism, PHP-Parser and PostgreSQL parser routes; build environment-aware facts and safe edits separately",
+      "prerequisites": [
+        "GO-LNG-07",
+        "GO-MEM-06"
+      ],
+      "steps": [
+        "Export AST, tokens, comments, source encoding and diagnostics from a pinned Prism API/serialization version.",
+        "Compare Ruby-worker and native-binding deployment/ownership costs using the same source corpus."
+      ],
+      "acceptance": "Required syntax fields and original source survive round-trip without treating serialization as a stable cross-version format.",
+      "source_ids": [
+        "G80"
+      ],
+      "paper_ids": [
+        "P09",
+        "P10",
+        "P11",
+        "P12",
+        "P20",
+        "P23",
+        "P24"
+      ],
+      "paper_basis": "Inherited task-specific C research; no new paper reproduction claimed",
+      "file": "implementation/07-ruby-php-sql.md",
+      "evidence_required": true,
+      "failure_cases": "Invalid encoding, heredoc, partial syntax, changed serialized node schema.",
+      "proposed_api_surface": "Prism parse/parse_lex/comments/serialization; PHP-Parser traversers and format-preserving printing; pg_query_go native PostgreSQL parse trees."
+    },
+    {
+      "id": "GDX-038",
+      "title": "Model Ruby dynamic semantic evidence",
+      "status": "open",
+      "workstream": "GDX",
+      "dossier": "07-ruby-php-sql",
+      "route": "Use Prism, PHP-Parser and PostgreSQL parser routes; build environment-aware facts and safe edits separately",
+      "prerequisites": [
+        "GO-QRY-01",
+        "GO-CTR-07",
+        "GDX-037",
+        "GDX-043"
+      ],
+      "steps": [
+        "Define syntactic references, inferred resolution and observed runtime bindings as separate fact kinds.",
+        "Capture environment/load inputs and conservative unknown effects for metaprogramming and refinements."
+      ],
+      "acceptance": "No-caller or safe-rename claims are rejected when dynamic coverage is insufficient.",
+      "source_ids": [
+        "G80"
+      ],
+      "paper_ids": [
+        "P05",
+        "P06",
+        "P08",
+        "P10",
+        "P12",
+        "P17",
+        "P18",
+        "P22"
+      ],
+      "paper_basis": "Inherited task-specific C research; no new paper reproduction claimed",
+      "file": "implementation/07-ruby-php-sql.md",
+      "evidence_required": true,
+      "failure_cases": "define_method, method_missing, runtime require, changing refinement scope.",
+      "proposed_api_surface": "Prism parse/parse_lex/comments/serialization; PHP-Parser traversers and format-preserving printing; pg_query_go native PostgreSQL parse trees."
+    },
+    {
+      "id": "GDX-039",
+      "title": "Build a PHP syntax/edit worker",
+      "status": "open",
+      "workstream": "GDX",
+      "dossier": "07-ruby-php-sql",
+      "route": "Use Prism, PHP-Parser and PostgreSQL parser routes; build environment-aware facts and safe edits separately",
+      "prerequisites": [
+        "GO-LNG-09",
+        "GO-LNG-11"
+      ],
+      "steps": [
+        "Pin parser/runtime language versions and preserve node attributes, source tokens and printer metadata.",
+        "Validate recipe-specific formatting preservation and retain explicit partial-parse status."
+      ],
+      "acceptance": "An edit either preserves promised regions or expands its write set and evidence requirements.",
+      "source_ids": [
+        "G79"
+      ],
+      "paper_ids": [
+        "P09",
+        "P10",
+        "P11",
+        "P12"
+      ],
+      "paper_basis": "Inherited task-specific C research; no new paper reproduction claimed",
+      "file": "implementation/07-ruby-php-sql.md",
+      "evidence_required": true,
+      "failure_cases": "Dynamic include, comments on moved nodes, syntax-version mismatch, printer fallback.",
+      "proposed_api_surface": "Prism parse/parse_lex/comments/serialization; PHP-Parser traversers and format-preserving printing; pg_query_go native PostgreSQL parse trees."
+    },
+    {
+      "id": "GDX-040",
+      "title": "Add PHP environment and semantic adapter",
+      "status": "open",
+      "workstream": "GDX",
+      "dossier": "07-ruby-php-sql",
+      "route": "Use Prism, PHP-Parser and PostgreSQL parser routes; build environment-aware facts and safe edits separately",
+      "prerequisites": [
+        "GO-CMP-02",
+        "GO-IDN-03",
+        "GDX-039",
+        "GDX-043"
+      ],
+      "steps": [
+        "Record Composer/autoload/include configuration and select a separately qualified semantic analysis route.",
+        "Map analyzer symbols to native source occurrences with unknown/conditional results where runtime behavior is dynamic."
+      ],
+      "acceptance": "Namespace resolution alone cannot certify complete type or call-graph knowledge.",
+      "source_ids": [
+        "G79"
+      ],
+      "paper_ids": [
+        "P06",
+        "P09",
+        "P10",
+        "P11",
+        "P12",
+        "P14",
+        "P31"
+      ],
+      "paper_basis": "Inherited task-specific C research; no new paper reproduction claimed",
+      "file": "implementation/07-ruby-php-sql.md",
+      "evidence_required": true,
+      "failure_cases": "Autoload change, generated class, magic method, stale analyzer configuration.",
+      "proposed_api_surface": "Prism parse/parse_lex/comments/serialization; PHP-Parser traversers and format-preserving printing; pg_query_go native PostgreSQL parse trees."
+    },
+    {
+      "id": "GDX-041",
+      "title": "Build a PostgreSQL dialect provider",
+      "status": "open",
+      "workstream": "GDX",
+      "dossier": "07-ruby-php-sql",
+      "route": "Use Prism, PHP-Parser and PostgreSQL parser routes; build environment-aware facts and safe edits separately",
+      "prerequisites": [
+        "GO-LNG-02",
+        "GO-LNG-07"
+      ],
+      "steps": [
+        "Export the full pinned PostgreSQL parse schema through pg_query_go or a native worker, retaining original tokens/source.",
+        "Add catalog/search-path/role/extension/parameter-type manifests for semantic resolution."
+      ],
+      "acceptance": "PostgreSQL syntax is never silently reused for Turso metadata SQL or another dialect.",
+      "source_ids": [
+        "G82"
+      ],
+      "paper_ids": [
+        "P09",
+        "P10",
+        "P11",
+        "P12"
+      ],
+      "paper_basis": "Inherited task-specific C research; no new paper reproduction claimed",
+      "file": "implementation/07-ruby-php-sql.md",
+      "evidence_required": true,
+      "failure_cases": "Dialect mismatch, overloaded function, missing catalog, quoted-name normalization.",
+      "proposed_api_surface": "Prism parse/parse_lex/comments/serialization; PHP-Parser traversers and format-preserving printing; pg_query_go native PostgreSQL parse trees."
+    },
+    {
+      "id": "GDX-042",
+      "title": "Separate SQL edits from migration effects",
+      "status": "open",
+      "workstream": "GDX",
+      "dossier": "07-ruby-php-sql",
+      "route": "Use Prism, PHP-Parser and PostgreSQL parser routes; build environment-aware facts and safe edits separately",
+      "prerequisites": [
+        "GO-XFM-01",
+        "GO-OPS-03",
+        "GDX-041",
+        "GDX-057",
+        "GDX-060"
+      ],
+      "steps": [
+        "Represent schema/query edits as transformation proposals and actual migration execution as a separately authorized operation.",
+        "Specify catalog preconditions, effect intent, backup closure and uncertain-outcome reconciliation before dispatch."
+      ],
+      "acceptance": "Parse success cannot trigger a migration, and a lost response cannot cause an unqualified repeat.",
+      "source_ids": [
+        "G82",
+        "G66",
+        "G67"
+      ],
+      "paper_ids": [
+        "P06",
+        "P11",
+        "P12",
+        "P21",
+        "P26"
+      ],
+      "paper_basis": "Inherited task-specific C research; no new paper reproduction claimed",
+      "file": "implementation/07-ruby-php-sql.md",
+      "evidence_required": true,
+      "failure_cases": "Implicit commit behavior, dynamic SQL, trigger effects, partial external migration.",
+      "proposed_api_surface": "Prism parse/parse_lex/comments/serialization; PHP-Parser traversers and format-preserving printing; pg_query_go native PostgreSQL parse trees."
+    },
+    {
+      "id": "GDX-043",
+      "title": "Implement validated query result variants",
+      "status": "open",
+      "workstream": "GDX",
+      "dossier": "08-query-receipt-engine",
+      "route": "Implement the harness engine in Go; reuse understood incremental algorithms and primitive data structures",
+      "prerequisites": [
+        "GO-QRY-01",
+        "GO-PLN-02"
+      ],
+      "steps": [
+        "Define constructors/decoders for lifecycle, truth, coverage and diagnostics so invalid combinations cannot enter durable state.",
+        "Make plan conditions and context retrieval branch explicitly on incomplete, unknown, failed and computing."
+      ],
+      "acceptance": "An empty partial index cannot satisfy a global no-callers precondition.",
+      "source_ids": [
+        "G36",
+        "G47",
+        "G84"
+      ],
+      "paper_ids": [
+        "P05",
+        "P06",
+        "P08",
+        "P13",
+        "P21",
+        "P22"
+      ],
+      "paper_basis": "Inherited task-specific C research; no new paper reproduction claimed",
+      "file": "implementation/08-query-receipt-engine.md",
+      "evidence_required": true,
+      "failure_cases": "Cancelled memo marked complete, failed query mapped to false, coverage omitted.",
+      "proposed_api_surface": "TrackedReader, QueryRule, MemoStore, ReceiptValidator and ScopeEpochIndex are proposed harness interfaces, not claims about an existing package."
+    },
+    {
+      "id": "GDX-044",
+      "title": "Implement conservative scope epochs",
+      "status": "open",
+      "workstream": "GDX",
+      "dossier": "08-query-receipt-engine",
+      "route": "Implement the harness engine in Go; reuse understood incremental algorithms and primitive data structures",
+      "prerequisites": [
+        "GO-QRY-03",
+        "GO-TDB-05",
+        "GDX-004",
+        "GDX-043"
+      ],
+      "steps": [
+        "Define mutation-to-scope impact rules and update epochs in the same publication transaction as membership changes.",
+        "Store predicate parameters and searched universe in absence receipts; use coarse invalidation when impact is uncertain."
+      ],
+      "acceptance": "Insert/delete/reinsert and rename/move races invalidate all affected negative observations.",
+      "source_ids": [
+        "G36",
+        "G67"
+      ],
+      "paper_ids": [
+        "P07",
+        "P08",
+        "P20",
+        "P29"
+      ],
+      "paper_basis": "Inherited task-specific C research; no new paper reproduction claimed",
+      "file": "implementation/08-query-receipt-engine.md",
+      "evidence_required": true,
+      "failure_cases": "ABA content, missed destination scope, visibility-filtered absence, partial index watermark.",
+      "proposed_api_surface": "TrackedReader, QueryRule, MemoStore, ReceiptValidator and ScopeEpochIndex are proposed harness interfaces, not claims about an existing package."
+    },
+    {
+      "id": "GDX-045",
+      "title": "Implement memo validation and backdating",
+      "status": "open",
+      "workstream": "GDX",
+      "dossier": "08-query-receipt-engine",
+      "route": "Implement the harness engine in Go; reuse understood incremental algorithms and primitive data structures",
+      "prerequisites": [
+        "GO-QRY-04",
+        "GO-IDN-04",
+        "GDX-043",
+        "GDX-044"
+      ],
+      "steps": [
+        "Compare receipt closure before reuse and define equality separately for syntax, source, type and documentation facts.",
+        "Persist derived-result lineage and re-evaluation evidence without importing provider-local pointers across snapshots."
+      ],
+      "acceptance": "Comment-only edits may reuse type facts while invalidating source locations and documentation dependencies.",
+      "source_ids": [
+        "G36",
+        "G05",
+        "G08"
+      ],
+      "paper_ids": [
+        "P05",
+        "P06",
+        "P07",
+        "P10"
+      ],
+      "paper_basis": "Inherited task-specific C research; no new paper reproduction claimed",
+      "file": "implementation/08-query-receipt-engine.md",
+      "evidence_required": true,
+      "failure_cases": "Overbroad equality, branch mismatch, provider upgrade, stale span reuse.",
+      "proposed_api_surface": "TrackedReader, QueryRule, MemoStore, ReceiptValidator and ScopeEpochIndex are proposed harness interfaces, not claims about an existing package."
+    },
+    {
+      "id": "GDX-046",
+      "title": "Implement shared-query subscriber leases",
+      "status": "open",
+      "workstream": "GDX",
+      "dossier": "08-query-receipt-engine",
+      "route": "Implement the harness engine in Go; reuse understood incremental algorithms and primitive data structures",
+      "prerequisites": [
+        "GO-QRY-06",
+        "GO-LIV-05",
+        "GDX-050"
+      ],
+      "steps": [
+        "Track owner counts, per-subscriber cancellation and a generation-tagged result installation point.",
+        "Bound queued work and retained snapshots, cancelling only when no valid owner remains."
+      ],
+      "acceptance": "Cancelling one actor cannot destroy a result still needed by another or install a late stale result.",
+      "source_ids": [
+        "G69",
+        "G70",
+        "G36"
+      ],
+      "paper_ids": [
+        "P15",
+        "P17",
+        "P18",
+        "P21",
+        "P22"
+      ],
+      "paper_basis": "Inherited task-specific C research; no new paper reproduction claimed",
+      "file": "implementation/08-query-receipt-engine.md",
+      "evidence_required": true,
+      "failure_cases": "Last-owner race, new subscriber during cancel, worker completion after replacement.",
+      "proposed_api_surface": "TrackedReader, QueryRule, MemoStore, ReceiptValidator and ScopeEpochIndex are proposed harness interfaces, not claims about an existing package."
+    },
+    {
+      "id": "GDX-047",
+      "title": "Implement declared recursive analysis",
+      "status": "open",
+      "workstream": "GDX",
+      "dossier": "08-query-receipt-engine",
+      "route": "Implement the harness engine in Go; reuse understood incremental algorithms and primitive data structures",
+      "prerequisites": [
+        "GO-QRY-05",
+        "GO-SPC-03",
+        "GDX-043"
+      ],
+      "steps": [
+        "Require fixed-point rules to expose lattice, merge, monotonicity assumptions and iteration/work bounds.",
+        "Evaluate strongly connected components coherently and persist incomplete convergence evidence."
+      ],
+      "acceptance": "Cycles never resolve by silently substituting empty sets or false values.",
+      "source_ids": [
+        "G36"
+      ],
+      "paper_ids": [
+        "P08",
+        "P10",
+        "P26",
+        "P27"
+      ],
+      "paper_basis": "Inherited task-specific C research; no new paper reproduction claimed",
+      "file": "implementation/08-query-receipt-engine.md",
+      "evidence_required": true,
+      "failure_cases": "Nonmonotone rule, expanding universe, iteration exhaustion, cycle introduced by provider update.",
+      "proposed_api_surface": "TrackedReader, QueryRule, MemoStore, ReceiptValidator and ScopeEpochIndex are proposed harness interfaces, not claims about an existing package."
+    },
+    {
+      "id": "GDX-048",
+      "title": "Build receipt-driven selective invalidation",
+      "status": "open",
+      "workstream": "GDX",
+      "dossier": "08-query-receipt-engine",
+      "route": "Implement the harness engine in Go; reuse understood incremental algorithms and primitive data structures",
+      "prerequisites": [
+        "GO-QRY-07",
+        "GO-SPC-05",
+        "GDX-044",
+        "GDX-045",
+        "GDX-046",
+        "GDX-047"
+      ],
+      "steps": [
+        "Maintain reverse dependencies from object fields, scopes, configs and rule versions into memos, contexts and proposals.",
+        "Compare every optimized invalidation result with a full reference recomputation on generated edit histories."
+      ],
+      "acceptance": "No accepted result differs from full recomputation within the declared analysis coverage.",
+      "source_ids": [
+        "G36",
+        "G56"
+      ],
+      "paper_ids": [
+        "P07",
+        "P10",
+        "P11",
+        "P21",
+        "P26",
+        "P31"
+      ],
+      "paper_basis": "Inherited task-specific C research; no new paper reproduction claimed",
+      "file": "implementation/08-query-receipt-engine.md",
+      "evidence_required": true,
+      "failure_cases": "Missing reverse edge, stale context assembly, cache eviction losing dependency knowledge.",
+      "proposed_api_surface": "TrackedReader, QueryRule, MemoStore, ReceiptValidator and ScopeEpochIndex are proposed harness interfaces, not claims about an existing package."
+    },
+    {
+      "id": "GDX-049",
+      "title": "Implement atomic actor turn acceptance",
+      "status": "open",
+      "workstream": "GDX",
+      "dossier": "09-actor-admission",
+      "route": "Implement durable actor semantics and global admission; reuse goroutines, errgroup and semaphores as local primitives",
+      "prerequisites": [
+        "GO-ACT-01",
+        "GO-MSG-03",
+        "GDX-002",
+        "GDX-004"
+      ],
+      "steps": [
+        "Commit next frame, inbox cursor, dedup records and outgoing intents under one publication identity.",
+        "Dispatch only accepted intents and restore pending operations from the durable frame after restart."
+      ],
+      "acceptance": "Crash at every turn boundary cannot lose an accepted message or repeat an unqualified effect.",
+      "source_ids": [
+        "G33",
+        "G34",
+        "G67"
+      ],
+      "paper_ids": [
+        "P14",
+        "P15",
+        "P16",
+        "P21",
+        "P22",
+        "P26"
+      ],
+      "paper_basis": "Inherited task-specific C research; no new paper reproduction claimed",
+      "file": "implementation/09-actor-admission.md",
+      "evidence_required": true,
+      "failure_cases": "Crash after frame commit, duplicate delivery, actor generation replaced, failed outbox dispatch.",
+      "proposed_api_surface": "errgroup.WithContext/SetLimit/TryGo; semaphore.Weighted.Acquire/Release; harness ResourceVector, Reservation, TurnLease and ControlBudget interfaces."
+    },
+    {
+      "id": "GDX-050",
+      "title": "Implement vector admission by phase",
+      "status": "open",
+      "workstream": "GDX",
+      "dossier": "09-actor-admission",
+      "route": "Implement durable actor semantics and global admission; reuse goroutines, errgroup and semaphores as local primitives",
+      "prerequisites": [
+        "GO-LIV-01",
+        "GO-LIV-02",
+        "GDX-049"
+      ],
+      "steps": [
+        "Define phase resource vectors and reserve atomically under a central or formally equivalent partitioned admission policy.",
+        "Reconcile actual usage and exchange reservations before starting a child phase or waiting for a join."
+      ],
+      "acceptance": "No admitted phase holds resources while indefinitely waiting for a reservation forbidden by its acquisition rules.",
+      "source_ids": [
+        "G69",
+        "G70"
+      ],
+      "paper_ids": [
+        "P15",
+        "P16",
+        "P22"
+      ],
+      "paper_basis": "Inherited task-specific C research; no new paper reproduction claimed",
+      "file": "implementation/09-actor-admission.md",
+      "evidence_required": true,
+      "failure_cases": "Nested errgroup saturation, connection plus pin deadlock, underestimated native allocation.",
+      "proposed_api_surface": "errgroup.WithContext/SetLimit/TryGo; semaphore.Weighted.Acquire/Release; harness ResourceVector, Reservation, TurnLease and ControlBudget interfaces."
+    },
+    {
+      "id": "GDX-051",
+      "title": "Reserve cancellation and settlement capacity",
+      "status": "open",
+      "workstream": "GDX",
+      "dossier": "09-actor-admission",
+      "route": "Implement durable actor semantics and global admission; reuse goroutines, errgroup and semaphores as local primitives",
+      "prerequisites": [
+        "GO-LIV-03",
+        "GO-OPS-06",
+        "GDX-050",
+        "GDX-003"
+      ],
+      "steps": [
+        "Allocate separate bounded queues, worker slots, memory and disk headroom for cancellation, commit inspection and recovery.",
+        "Refuse ordinary work before consuming the declared control reserve and exercise control paths under maximum admitted load."
+      ],
+      "acceptance": "Stop and settlement complete within their specified bounds or produce an explicit quarantined state.",
+      "source_ids": [
+        "G69",
+        "G70"
+      ],
+      "paper_ids": [
+        "P16",
+        "P18",
+        "P21",
+        "P22",
+        "P28"
+      ],
+      "paper_basis": "Inherited task-specific C research; no new paper reproduction claimed",
+      "file": "implementation/09-actor-admission.md",
+      "evidence_required": true,
+      "failure_cases": "Full mailbox, disk near quota, all workers blocked, commit acknowledgement lost.",
+      "proposed_api_surface": "errgroup.WithContext/SetLimit/TryGo; semaphore.Weighted.Acquire/Release; harness ResourceVector, Reservation, TurnLease and ControlBudget interfaces."
+    },
+    {
+      "id": "GDX-052",
+      "title": "Implement fair scheduling and wait diagnostics",
+      "status": "open",
+      "workstream": "GDX",
+      "dossier": "09-actor-admission",
+      "route": "Implement durable actor semantics and global admission; reuse goroutines, errgroup and semaphores as local primitives",
+      "prerequisites": [
+        "GO-LIV-04",
+        "GO-SPC-04",
+        "GDX-050"
+      ],
+      "steps": [
+        "Specify run/task weights, aging, queue limits and max-wait responses; record wait-for edges by durable operation ID.",
+        "Detect resource/dependency cycles and apply a reviewed victim/recovery policy with reproducible scheduler traces."
+      ],
+      "acceptance": "A continuously eligible task progresses under the stated assumptions, and violations have inspectable causes.",
+      "source_ids": [
+        "G69",
+        "G70"
+      ],
+      "paper_ids": [
+        "P15",
+        "P16",
+        "P21",
+        "P29",
+        "P30"
+      ],
+      "paper_basis": "Inherited task-specific C research; no new paper reproduction claimed",
+      "file": "implementation/09-actor-admission.md",
+      "evidence_required": true,
+      "failure_cases": "Priority inversion, stalled worker, cyclic joins, unfair hot actor.",
+      "proposed_api_surface": "errgroup.WithContext/SetLimit/TryGo; semaphore.Weighted.Acquire/Release; harness ResourceVector, Reservation, TurnLease and ControlBudget interfaces."
+    },
+    {
+      "id": "GDX-053",
+      "title": "Bound reconciliation and speculative work",
+      "status": "open",
+      "workstream": "GDX",
+      "dossier": "09-actor-admission",
+      "route": "Implement durable actor semantics and global admission; reuse goroutines, errgroup and semaphores as local primitives",
+      "prerequisites": [
+        "GO-TXN-07",
+        "GO-PLN-05",
+        "GDX-048",
+        "GDX-052"
+      ],
+      "steps": [
+        "Track reconciliation round, conflicting receipt set, cost budget and deadline in a revisioned conflict object.",
+        "Escalate to deterministic serialization, a different method or human decision when automatic negotiation exhausts its allowance."
+      ],
+      "acceptance": "Two agents cannot spend unbounded resources repeatedly replacing each other's valid proposals.",
+      "source_ids": [
+        "G36",
+        "G56"
+      ],
+      "paper_ids": [
+        "P06",
+        "P07",
+        "P11",
+        "P12",
+        "P14",
+        "P26"
+      ],
+      "paper_basis": "Inherited task-specific C research; no new paper reproduction claimed",
+      "file": "implementation/09-actor-admission.md",
+      "evidence_required": true,
+      "failure_cases": "Oscillating edits, repeated stale rebases, speculative branch storm, ambiguous tie.",
+      "proposed_api_surface": "errgroup.WithContext/SetLimit/TryGo; semaphore.Weighted.Acquire/Release; harness ResourceVector, Reservation, TurnLease and ControlBudget interfaces."
+    },
+    {
+      "id": "GDX-054",
+      "title": "Validate progress across component boundaries",
+      "status": "open",
+      "workstream": "GDX",
+      "dossier": "09-actor-admission",
+      "route": "Implement durable actor semantics and global admission; reuse goroutines, errgroup and semaphores as local primitives",
+      "prerequisites": [
+        "GO-SPC-01",
+        "GO-LIV-07",
+        "GDX-049",
+        "GDX-051",
+        "GDX-052",
+        "GDX-053"
+      ],
+      "steps": [
+        "Extend the shared state model with admissions, worker leases, pins, commit queue and emergency capacity.",
+        "Explore tiny capacities and adversarial completion orders, then replay counterexample traces through the Go integration harness."
+      ],
+      "acceptance": "Stated progress properties include fairness assumptions and no component-local test is presented as a system-wide proof.",
+      "source_ids": [
+        "G55",
+        "G56",
+        "G69",
+        "G70"
+      ],
+      "paper_ids": [
+        "P22",
+        "P26",
+        "P27",
+        "P28"
+      ],
+      "paper_basis": "Inherited task-specific C research; no new paper reproduction claimed",
+      "file": "implementation/09-actor-admission.md",
+      "evidence_required": true,
+      "failure_cases": "GC waits for checkpoint pin, cancellation waits for saturated executor, worker dies holding lease.",
+      "proposed_api_surface": "errgroup.WithContext/SetLimit/TryGo; semaphore.Weighted.Acquire/Release; harness ResourceVector, Reservation, TurnLease and ControlBudget interfaces."
+    },
+    {
+      "id": "GDX-055",
+      "title": "Implement bounded stream assembly",
+      "status": "open",
+      "workstream": "GDX",
+      "dossier": "10-model-tools-schemas",
+      "route": "Wrap provider/MCP SDKs; implement one durable operation ledger and schema admission layer",
+      "prerequisites": [
+        "GO-OPS-01",
+        "GO-OPS-02",
+        "GDX-057"
+      ],
+      "steps": [
+        "Persist normalized provider events and assemble argument fragments with size, nesting, sequencing and timeout checks.",
+        "Advance to a complete request only on the provider-specific completion event and retain malformed/interrupted fragments as evidence."
+      ],
+      "acceptance": "Partial or duplicate stream fragments can never dispatch a tool.",
+      "source_ids": [
+        "G43",
+        "G44",
+        "G45",
+        "G88"
+      ],
+      "paper_ids": [
+        "P04",
+        "P21",
+        "P22",
+        "P26"
+      ],
+      "paper_basis": "Inherited task-specific C research; no new paper reproduction claimed",
+      "file": "implementation/10-model-tools-schemas.md",
+      "evidence_required": true,
+      "failure_cases": "Repeated event, malformed UTF-8/JSON, interrupted arguments, completion without matching call ID.",
+      "proposed_api_surface": "Provider retry options including WithMaxRetries; MCP sessions/tools/cancellation; jsonschema Compiler.AddResource/UseLoader; harness StreamAssembler and OperationLedger."
+    },
+    {
+      "id": "GDX-056",
+      "title": "Implement a single retry and budget owner",
+      "status": "open",
+      "workstream": "GDX",
+      "dossier": "10-model-tools-schemas",
+      "route": "Wrap provider/MCP SDKs; implement one durable operation ledger and schema admission layer",
+      "prerequisites": [
+        "GO-OPS-03",
+        "GO-PLN-03",
+        "GDX-055"
+      ],
+      "steps": [
+        "Audit SDK retry defaults/options and configure them explicitly for each provider route.",
+        "Record retry decisions, idempotency support, local estimates and provider-confirmed usage separately."
+      ],
+      "acceptance": "A lost response cannot silently cause an unbounded retry or a false claim of no execution/no billing.",
+      "source_ids": [
+        "G43",
+        "G44",
+        "G45",
+        "G88"
+      ],
+      "paper_ids": [
+        "P15",
+        "P16",
+        "P21",
+        "P25",
+        "P26"
+      ],
+      "paper_basis": "Inherited task-specific C research; no new paper reproduction claimed",
+      "file": "implementation/10-model-tools-schemas.md",
+      "evidence_required": true,
+      "failure_cases": "Timeout after acceptance, hidden SDK retry, rate-limit loop, missing usage trailer.",
+      "proposed_api_surface": "Provider retry options including WithMaxRetries; MCP sessions/tools/cancellation; jsonschema Compiler.AddResource/UseLoader; harness StreamAssembler and OperationLedger."
+    },
+    {
+      "id": "GDX-057",
+      "title": "Implement sealed schema compilation",
+      "status": "open",
+      "workstream": "GDX",
+      "dossier": "10-model-tools-schemas",
+      "route": "Wrap provider/MCP SDKs; implement one durable operation ledger and schema admission layer",
+      "prerequisites": [
+        "GO-CTR-03",
+        "GO-SEC-02",
+        "GDX-079"
+      ],
+      "steps": [
+        "Load schema references from a versioned allowlist using AddResource/custom loaders and record dialect/vocabulary closure.",
+        "Enforce compilation/validation limits and qualify format/content policies against adversarial schema fixtures."
+      ],
+      "acceptance": "Schema evaluation cannot fetch arbitrary remote resources or accept a mandatory unsupported contract silently.",
+      "source_ids": [
+        "G84"
+      ],
+      "paper_ids": [
+        "P04",
+        "P10",
+        "P12",
+        "P17",
+        "P18",
+        "P22",
+        "P25"
+      ],
+      "paper_basis": "Inherited task-specific C research; no new paper reproduction claimed",
+      "file": "implementation/10-model-tools-schemas.md",
+      "evidence_required": true,
+      "failure_cases": "Recursive reference, remote URI, pathological expression, unsupported keyword or format.",
+      "proposed_api_surface": "Provider retry options including WithMaxRetries; MCP sessions/tools/cancellation; jsonschema Compiler.AddResource/UseLoader; harness StreamAssembler and OperationLedger."
+    },
+    {
+      "id": "GDX-058",
+      "title": "Implement MCP session and cancellation fencing",
+      "status": "open",
+      "workstream": "GDX",
+      "dossier": "10-model-tools-schemas",
+      "route": "Wrap provider/MCP SDKs; implement one durable operation ledger and schema admission layer",
+      "prerequisites": [
+        "GO-MSG-04",
+        "GO-OPS-06",
+        "GDX-055",
+        "GDX-059"
+      ],
+      "steps": [
+        "Bind session capabilities and tool schemas to authority/revision and reject stale transport-generation requests.",
+        "Persist dispatch/settlement independently of session reconnect and route cancellation as a request whose outcome is observed."
+      ],
+      "acceptance": "Reconnection or cancellation acknowledgement cannot erase an unresolved effect.",
+      "source_ids": [
+        "G89"
+      ],
+      "paper_ids": [
+        "P14",
+        "P18",
+        "P21",
+        "P22",
+        "P26"
+      ],
+      "paper_basis": "Inherited task-specific C research; no new paper reproduction claimed",
+      "file": "implementation/10-model-tools-schemas.md",
+      "evidence_required": true,
+      "failure_cases": "Disconnect after dispatch, server ignores cancel, changed schema on reconnect, duplicate late result.",
+      "proposed_api_surface": "Provider retry options including WithMaxRetries; MCP sessions/tools/cancellation; jsonschema Compiler.AddResource/UseLoader; harness StreamAssembler and OperationLedger."
+    },
+    {
+      "id": "GDX-059",
+      "title": "Implement artifact and late-result destinations",
+      "status": "open",
+      "workstream": "GDX",
+      "dossier": "10-model-tools-schemas",
+      "route": "Wrap provider/MCP SDKs; implement one durable operation ledger and schema admission layer",
+      "prerequisites": [
+        "GO-OPS-05",
+        "GO-CTX-04",
+        "GDX-002"
+      ],
+      "steps": [
+        "Store late output under its original operation/attempt with provenance, retention and visibility labels.",
+        "Expose immutable artifact handles through brokered reads and reject expired or mismatched generation references."
+      ],
+      "acceptance": "A cancelled attempt can settle its effects without advancing a replacement attempt or leaking its output.",
+      "source_ids": [
+        "G89",
+        "G66"
+      ],
+      "paper_ids": [
+        "P01",
+        "P14",
+        "P16",
+        "P20",
+        "P22"
+      ],
+      "paper_basis": "Inherited task-specific C research; no new paper reproduction claimed",
+      "file": "implementation/10-model-tools-schemas.md",
+      "evidence_required": true,
+      "failure_cases": "Reply after goal amendment, artifact GC race, mutable URL content, cross-run handle reuse.",
+      "proposed_api_surface": "Provider retry options including WithMaxRetries; MCP sessions/tools/cancellation; jsonschema Compiler.AddResource/UseLoader; harness StreamAssembler and OperationLedger."
+    },
+    {
+      "id": "GDX-060",
+      "title": "Exercise end-to-end operation state machines",
+      "status": "open",
+      "workstream": "GDX",
+      "dossier": "10-model-tools-schemas",
+      "route": "Wrap provider/MCP SDKs; implement one durable operation ledger and schema admission layer",
+      "prerequisites": [
+        "GO-SPC-02",
+        "GO-OPS-07",
+        "GDX-055",
+        "GDX-056",
+        "GDX-057",
+        "GDX-058",
+        "GDX-059",
+        "GDX-051"
+      ],
+      "steps": [
+        "Generate traces covering stream interruption, cancellation, retry, dispatch, external completion and publication.",
+        "Compare SDK adapters to the shared allowed-outcome model and retain provider-specific uncertainty cases."
+      ],
+      "acceptance": "Every dispatched operation reaches a known terminal or explicitly unresolved state with an owner for reconciliation.",
+      "source_ids": [
+        "G56",
+        "G88",
+        "G89"
+      ],
+      "paper_ids": [
+        "P22",
+        "P27",
+        "P28"
+      ],
+      "paper_basis": "Inherited task-specific C research; no new paper reproduction claimed",
+      "file": "implementation/10-model-tools-schemas.md",
+      "evidence_required": true,
+      "failure_cases": "Stop racing dispatch, duplicate success, crash between intent and send, late result after publication.",
+      "proposed_api_surface": "Provider retry options including WithMaxRetries; MCP sessions/tools/cancellation; jsonschema Compiler.AddResource/UseLoader; harness StreamAssembler and OperationLedger."
+    },
+    {
+      "id": "GDX-061",
+      "title": "Implement revision-backed workspace projection",
+      "status": "open",
+      "workstream": "GDX",
+      "dossier": "11-filesystems-sandboxes",
+      "route": "Wrap os.Root and platform sandbox APIs; keep authority in the broker; qualify Firecracker/Podman separately",
+      "prerequisites": [
+        "GO-VFS-01",
+        "GO-VFS-06",
+        "GDX-015",
+        "GDX-004"
+      ],
+      "steps": [
+        "Define path-to-object mappings, snapshot read consistency and attempt-owned writable overlays.",
+        "Import writes as preimage-checked transformation proposals with current authority and receipt validation."
+      ],
+      "acceptance": "No raw file write directly mutates accepted managed objects.",
+      "source_ids": [
+        "G32",
+        "G71"
+      ],
+      "paper_ids": [
+        "P25",
+        "P29"
+      ],
+      "paper_basis": "Inherited task-specific C research; no new paper reproduction claimed",
+      "file": "implementation/11-filesystems-sandboxes.md",
+      "evidence_required": true,
+      "failure_cases": "Alternate path, stale snapshot handle, overwrite via rename, raw Git checkout.",
+      "proposed_api_surface": "os.OpenRoot/Root operations where supported; go-fuse handles and mount lifecycle; Landlock strict configuration; Firecracker/Podman control APIs and process supervisor."
+    },
+    {
+      "id": "GDX-062",
+      "title": "Define FUSE handle and filesystem edge semantics",
+      "status": "open",
+      "workstream": "GDX",
+      "dossier": "11-filesystems-sandboxes",
+      "route": "Wrap os.Root and platform sandbox APIs; keep authority in the broker; qualify Firecracker/Podman separately",
+      "prerequisites": [
+        "GO-VFS-03",
+        "GO-VFS-04",
+        "GDX-061"
+      ],
+      "steps": [
+        "Version open handles and specify flush/close/rename/unlink behavior plus symlink/hardlink/xattr policy.",
+        "Preserve per-handle authority lineage while fencing publication after revocation or attempt replacement."
+      ],
+      "acceptance": "A stale descriptor cannot publish into a newer run, and unsupported filesystem features fail explicitly.",
+      "source_ids": [
+        "G32"
+      ],
+      "paper_ids": [
+        "P25",
+        "P29"
+      ],
+      "paper_basis": "Inherited task-specific C research; no new paper reproduction claimed",
+      "file": "implementation/11-filesystems-sandboxes.md",
+      "evidence_required": true,
+      "failure_cases": "Hardlink alias, unlink-open file, delayed flush, case-fold collision.",
+      "proposed_api_surface": "os.OpenRoot/Root operations where supported; go-fuse handles and mount lifecycle; Landlock strict configuration; Firecracker/Podman control APIs and process supervisor."
+    },
+    {
+      "id": "GDX-063",
+      "title": "Qualify os.Root and filesystem boundaries",
+      "status": "open",
+      "workstream": "GDX",
+      "dossier": "11-filesystems-sandboxes",
+      "route": "Wrap os.Root and platform sandbox APIs; keep authority in the broker; qualify Firecracker/Podman separately",
+      "prerequisites": [
+        "GO-VFS-05",
+        "GO-SEC-04",
+        "GDX-061"
+      ],
+      "steps": [
+        "Use descriptor-relative APIs for supported operations and document unsupported operations requiring a broker alternative.",
+        "Exercise symlink replacement, mount crossings, inherited descriptors and concurrent rename against each supported OS/filesystem."
+      ],
+      "acceptance": "Path confinement claims match the observed profile and do not imply a mount or process isolation boundary.",
+      "source_ids": [
+        "G71"
+      ],
+      "paper_ids": [
+        "P04",
+        "P18",
+        "P25",
+        "P29"
+      ],
+      "paper_basis": "Inherited task-specific C research; no new paper reproduction claimed",
+      "file": "implementation/11-filesystems-sandboxes.md",
+      "evidence_required": true,
+      "failure_cases": "Mount substitution, magic link, inherited writable descriptor, platform API gap.",
+      "proposed_api_surface": "os.OpenRoot/Root operations where supported; go-fuse handles and mount lifecycle; Landlock strict configuration; Firecracker/Podman control APIs and process supervisor."
+    },
+    {
+      "id": "GDX-064",
+      "title": "Enforce mandatory Landlock rights",
+      "status": "open",
+      "workstream": "GDX",
+      "dossier": "11-filesystems-sandboxes",
+      "route": "Wrap os.Root and platform sandbox APIs; keep authority in the broker; qualify Firecracker/Podman separately",
+      "prerequisites": [
+        "GO-SEC-01",
+        "GO-SEC-04",
+        "GDX-063"
+      ],
+      "steps": [
+        "Map each profile's mandatory restrictions to available kernel ABI/rights and reject unavailable enforcement.",
+        "Validate installation timing, thread/process inheritance and child/native-initializer behavior without BestEffort success masking failure."
+      ],
+      "acceptance": "Untrusted execution never starts with weaker restrictions than its declared mandatory profile.",
+      "source_ids": [
+        "G40",
+        "G72"
+      ],
+      "paper_ids": [
+        "P04",
+        "P18",
+        "P25"
+      ],
+      "paper_basis": "Inherited task-specific C research; no new paper reproduction claimed",
+      "file": "implementation/11-filesystems-sandboxes.md",
+      "evidence_required": true,
+      "failure_cases": "Old kernel, unsupported network right, multithreaded startup, zero effective rules.",
+      "proposed_api_surface": "os.OpenRoot/Root operations where supported; go-fuse handles and mount lifecycle; Landlock strict configuration; Firecracker/Podman control APIs and process supervisor."
+    },
+    {
+      "id": "GDX-065",
+      "title": "Specify microVM and container resource closures",
+      "status": "open",
+      "workstream": "GDX",
+      "dossier": "11-filesystems-sandboxes",
+      "route": "Wrap os.Root and platform sandbox APIs; keep authority in the broker; qualify Firecracker/Podman separately",
+      "prerequisites": [
+        "GO-VM-03",
+        "GO-VM-04",
+        "GDX-064",
+        "GDX-050"
+      ],
+      "steps": [
+        "Define Firecracker and Podman manifests covering images, kernels, mounts, network, devices, users and broker channels.",
+        "Qualify startup/termination, host privilege and disk/memory costs independently for each profile."
+      ],
+      "acceptance": "A container result cannot be used as evidence for a microVM guarantee or browser capability.",
+      "source_ids": [
+        "G37",
+        "G38"
+      ],
+      "paper_ids": [
+        "P16",
+        "P22",
+        "P30"
+      ],
+      "paper_basis": "Inherited task-specific C research; no new paper reproduction claimed",
+      "file": "implementation/11-filesystems-sandboxes.md",
+      "evidence_required": true,
+      "failure_cases": "Writable host mount, unexpected network, guest disk exhaustion, unavailable virtualization.",
+      "proposed_api_surface": "os.OpenRoot/Root operations where supported; go-fuse handles and mount lifecycle; Landlock strict configuration; Firecracker/Podman control APIs and process supervisor."
+    },
+    {
+      "id": "GDX-066",
+      "title": "Implement crash-reconciled sandbox cleanup",
+      "status": "open",
+      "workstream": "GDX",
+      "dossier": "11-filesystems-sandboxes",
+      "route": "Wrap os.Root and platform sandbox APIs; keep authority in the broker; qualify Firecracker/Podman separately",
+      "prerequisites": [
+        "GO-VM-07",
+        "GO-OPS-06",
+        "GDX-011",
+        "GDX-065"
+      ],
+      "steps": [
+        "Journal resource creation and ownership before activation, then fence and dispose resources through idempotent transitions.",
+        "Reconcile orphan process groups, mounts, guest disks and network resources after broker/worker crashes."
+      ],
+      "acceptance": "Each created resource is active under one owner, disposed, or quarantined with a bounded recovery path.",
+      "source_ids": [
+        "G37",
+        "G38",
+        "G41"
+      ],
+      "paper_ids": [
+        "P16",
+        "P18",
+        "P21",
+        "P22",
+        "P30"
+      ],
+      "paper_basis": "Inherited task-specific C research; no new paper reproduction claimed",
+      "file": "implementation/11-filesystems-sandboxes.md",
+      "evidence_required": true,
+      "failure_cases": "Crash during mount, failed unmount, orphan child, reused resource ID.",
+      "proposed_api_surface": "os.OpenRoot/Root operations where supported; go-fuse handles and mount lifecycle; Landlock strict configuration; Firecracker/Podman control APIs and process supervisor."
+    },
+    {
+      "id": "GDX-067",
+      "title": "Define browser capability profiles",
+      "status": "open",
+      "workstream": "GDX",
+      "dossier": "12-browser-persistence",
+      "route": "Build a constrained browser profile; qualify Wasm/OPFS storage and transport capabilities without assuming host features",
+      "prerequisites": [
+        "GO-WEB-01",
+        "GEX-33",
+        "GDX-043"
+      ],
+      "steps": [
+        "Enumerate local worker, remote UI and desktop-shell operations with explicit storage/isolation/provider support.",
+        "Enforce capability negotiation at request admission and render unsupported methods as unavailable plan branches."
+      ],
+      "acceptance": "A local browser profile never silently delegates an operation using undeclared remote authority.",
+      "source_ids": [
+        "G51",
+        "G52",
+        "G86"
+      ],
+      "paper_ids": [
+        "P21",
+        "P22",
+        "P25",
+        "P29"
+      ],
+      "paper_basis": "Inherited task-specific C research; no new paper reproduction claimed",
+      "file": "implementation/12-browser-persistence.md",
+      "evidence_required": true,
+      "failure_cases": "Missing OPFS, remote broker disconnect, native-only provider, offline model unavailable.",
+      "proposed_api_surface": "Go js/wasm bridge and matching wasm_exec.js; Web Workers/transferable buffers; SQLite Wasm OPFS VFS; Connect streaming or a separately specified resumable transport."
+    },
+    {
+      "id": "GDX-068",
+      "title": "Qualify OPFS writer fencing",
+      "status": "open",
+      "workstream": "GDX",
+      "dossier": "12-browser-persistence",
+      "route": "Build a constrained browser profile; qualify Wasm/OPFS storage and transport capabilities without assuming host features",
+      "prerequisites": [
+        "GEX-35",
+        "GO-TDB-05",
+        "GDX-002",
+        "GDX-004"
+      ],
+      "steps": [
+        "Choose a documented VFS and test locking under tabs, workers, suspension and crash before implementing takeover.",
+        "Persist writer epochs with checked transactional admission or restrict unsafe multi-instance operation explicitly."
+      ],
+      "acceptance": "Two resumed tabs cannot both accept conflicting publications from one expected head.",
+      "source_ids": [
+        "G52"
+      ],
+      "paper_ids": [
+        "P07",
+        "P20",
+        "P29"
+      ],
+      "paper_basis": "Inherited task-specific C research; no new paper reproduction claimed",
+      "file": "implementation/12-browser-persistence.md",
+      "evidence_required": true,
+      "failure_cases": "Suspended writer resumes, stale lock, partial transaction, VFS concurrency mismatch.",
+      "proposed_api_surface": "Go js/wasm bridge and matching wasm_exec.js; Web Workers/transferable buffers; SQLite Wasm OPFS VFS; Connect streaming or a separately specified resumable transport."
+    },
+    {
+      "id": "GDX-069",
+      "title": "Implement browser storage recovery and export",
+      "status": "open",
+      "workstream": "GDX",
+      "dossier": "12-browser-persistence",
+      "route": "Build a constrained browser profile; qualify Wasm/OPFS storage and transport capabilities without assuming host features",
+      "prerequisites": [
+        "GO-WEB-05",
+        "GO-UPG-06",
+        "GDX-006",
+        "GDX-068",
+        "GDX-080"
+      ],
+      "steps": [
+        "Track quota/headroom and make publication failure leave accepted roots inspectable.",
+        "Export/import verified backup closures with schema checks and current-policy revalidation of restored authority."
+      ],
+      "acceptance": "Clean-profile restoration works without the original tab/cache and does not resurrect withdrawn grants.",
+      "source_ids": [
+        "G52",
+        "G87"
+      ],
+      "paper_ids": [
+        "P20",
+        "P21",
+        "P22",
+        "P25",
+        "P29"
+      ],
+      "paper_basis": "Inherited task-specific C research; no new paper reproduction claimed",
+      "file": "implementation/12-browser-persistence.md",
+      "evidence_required": true,
+      "failure_cases": "Quota exhaustion, storage eviction, interrupted download, old authority in backup.",
+      "proposed_api_surface": "Go js/wasm bridge and matching wasm_exec.js; Web Workers/transferable buffers; SQLite Wasm OPFS VFS; Connect streaming or a separately specified resumable transport."
+    },
+    {
+      "id": "GDX-070",
+      "title": "Implement bounded Go/JS transfer ownership",
+      "status": "open",
+      "workstream": "GDX",
+      "dossier": "12-browser-persistence",
+      "route": "Build a constrained browser profile; qualify Wasm/OPFS storage and transport capabilities without assuming host features",
+      "prerequisites": [
+        "GEX-34",
+        "GO-MEM-03",
+        "GDX-067"
+      ],
+      "steps": [
+        "Define copied versus transferred buffers, callback cleanup and generation-tagged result pages.",
+        "Batch AST fields and measure bridge bytes/allocations while enforcing cancellation and snapshot lease limits."
+      ],
+      "acceptance": "Neither side reads a detached buffer or retains unbounded callbacks/pages after an attempt ends.",
+      "source_ids": [
+        "G51"
+      ],
+      "paper_ids": [
+        "P19",
+        "P20"
+      ],
+      "paper_basis": "Inherited task-specific C research; no new paper reproduction claimed",
+      "file": "implementation/12-browser-persistence.md",
+      "evidence_required": true,
+      "failure_cases": "Detached buffer, stale worker reply, giant tree page, leaked callback.",
+      "proposed_api_surface": "Go js/wasm bridge and matching wasm_exec.js; Web Workers/transferable buffers; SQLite Wasm OPFS VFS; Connect streaming or a separately specified resumable transport."
+    },
+    {
+      "id": "GDX-071",
+      "title": "Implement resumable remote observation",
+      "status": "open",
+      "workstream": "GDX",
+      "dossier": "12-browser-persistence",
+      "route": "Build a constrained browser profile; qualify Wasm/OPFS storage and transport capabilities without assuming host features",
+      "prerequisites": [
+        "GO-WEB-03",
+        "GO-MSG-04",
+        "GDX-049",
+        "GDX-059"
+      ],
+      "steps": [
+        "Define durable event cursors, deduplication, snapshot fallback and authority-filtered replay independently of transport.",
+        "Qualify Connect/browser/proxy streaming combinations and choose an explicit alternate transport when required."
+      ],
+      "acceptance": "Reconnect does not lose a human stop decision or reinterpret transport acknowledgement as effect completion.",
+      "source_ids": [
+        "G86"
+      ],
+      "paper_ids": [
+        "P14",
+        "P21",
+        "P22",
+        "P25",
+        "P26",
+        "P29"
+      ],
+      "paper_basis": "Inherited task-specific C research; no new paper reproduction claimed",
+      "file": "implementation/12-browser-persistence.md",
+      "evidence_required": true,
+      "failure_cases": "Proxy buffers stream, HTTP downgrade, duplicate event, cursor predates retained history.",
+      "proposed_api_surface": "Go js/wasm bridge and matching wasm_exec.js; Web Workers/transferable buffers; SQLite Wasm OPFS VFS; Connect streaming or a separately specified resumable transport."
+    },
+    {
+      "id": "GDX-072",
+      "title": "Benchmark browser lifecycle limits",
+      "status": "open",
+      "workstream": "GDX",
+      "dossier": "12-browser-persistence",
+      "route": "Build a constrained browser profile; qualify Wasm/OPFS storage and transport capabilities without assuming host features",
+      "prerequisites": [
+        "GO-PRF-01",
+        "GO-WEB-08",
+        "GDX-068",
+        "GDX-070",
+        "GDX-071"
+      ],
+      "steps": [
+        "Measure worker start, Wasm compilation, bridge copies, OPFS commits and foreground/background behavior on declared browsers.",
+        "Separate cold caches, warm caches, local execution and remote round trips in reproducible manifests."
+      ],
+      "acceptance": "Published browser footprint/throughput claims identify capabilities and lifecycle conditions actually measured.",
+      "source_ids": [
+        "G51",
+        "G52",
+        "G86"
+      ],
+      "paper_ids": [
+        "P15",
+        "P16",
+        "P21",
+        "P22",
+        "P25",
+        "P29",
+        "P30"
+      ],
+      "paper_basis": "Inherited task-specific C research; no new paper reproduction claimed",
+      "file": "implementation/12-browser-persistence.md",
+      "evidence_required": true,
+      "failure_cases": "Background throttling, cache eviction, private mode, network reconnect storm.",
+      "proposed_api_surface": "Go js/wasm bridge and matching wasm_exec.js; Web Workers/transferable buffers; SQLite Wasm OPFS VFS; Connect streaming or a separately specified resumable transport."
+    },
+    {
+      "id": "GDX-073",
+      "title": "Build a sealed Go dependency manifest",
+      "status": "open",
+      "workstream": "GDX",
+      "dossier": "13-build-git-upgrades",
+      "route": "Reuse Go/Git primitives; implement dependency closure, version-set compatibility and independent activation",
+      "prerequisites": [
+        "GEX-01",
+        "GEX-02"
+      ],
+      "steps": [
+        "Record modules, replacements, toolchain, generated/native inputs, environment and assets with immutable digests.",
+        "Separate acquisition from builds and disable undeclared fetching with both toolchain configuration and sandbox policy."
+      ],
+      "acceptance": "A clean empty-cache build succeeds from the declared closure or names every missing input.",
+      "source_ids": [
+        "G01",
+        "G87"
+      ],
+      "paper_ids": [],
+      "paper_basis": "Inherited task-specific C research; no new paper reproduction claimed",
+      "file": "implementation/13-build-git-upgrades.md",
+      "evidence_required": true,
+      "failure_cases": "Auto toolchain download, local replace path, cgo header lookup, generated network input.",
+      "proposed_api_surface": "Go module/vendor/toolchain controls; go-git storer.CheckAndSetReference; optional libgit2 adapter; immutable version-set manifests and independent supervisor protocol."
+    },
+    {
+      "id": "GDX-074",
+      "title": "Implement generation-aware Git projection",
+      "status": "open",
+      "workstream": "GDX",
+      "dossier": "13-build-git-upgrades",
+      "route": "Reuse Go/Git primitives; implement dependency closure, version-set compatibility and independent activation",
+      "prerequisites": [
+        "GO-GIT-03",
+        "GO-REV-05",
+        "GDX-002",
+        "GDX-004"
+      ],
+      "steps": [
+        "Persist projection intent after harness acceptance and compare expected Git refs before updating them.",
+        "Track projection generation separately from ref hashes and reconcile objects/ref updates idempotently after crashes."
+      ],
+      "acceptance": "ABA refs and duplicate outbox delivery cannot project a superseded revision over a newer one.",
+      "source_ids": [
+        "G29",
+        "G30",
+        "G31",
+        "G83"
+      ],
+      "paper_ids": [
+        "P06",
+        "P09",
+        "P14",
+        "P20",
+        "P26",
+        "P29"
+      ],
+      "paper_basis": "Inherited task-specific C research; no new paper reproduction claimed",
+      "file": "implementation/13-build-git-upgrades.md",
+      "evidence_required": true,
+      "failure_cases": "Ref returns to old hash, object written without ref, external Git writer, stale projection intent.",
+      "proposed_api_surface": "Go module/vendor/toolchain controls; go-git storer.CheckAndSetReference; optional libgit2 adapter; immutable version-set manifests and independent supervisor protocol."
+    },
+    {
+      "id": "GDX-075",
+      "title": "Define multi-ref and index coordination",
+      "status": "open",
+      "workstream": "GDX",
+      "dossier": "13-build-git-upgrades",
+      "route": "Reuse Go/Git primitives; implement dependency closure, version-set compatibility and independent activation",
+      "prerequisites": [
+        "GO-GIT-04",
+        "GO-GIT-06",
+        "GDX-074"
+      ],
+      "steps": [
+        "Enumerate which refs/index/worktree operations require one logical publication and qualify backend atomicity.",
+        "Use a broker serialization or explicit staged protocol when the selected Git API cannot atomically cover the required set."
+      ],
+      "acceptance": "Partial Git projection is visible and recoverable without falsely reporting whole-publication success.",
+      "source_ids": [
+        "G29",
+        "G30",
+        "G31",
+        "G83"
+      ],
+      "paper_ids": [
+        "P20",
+        "P26",
+        "P29"
+      ],
+      "paper_basis": "Inherited task-specific C research; no new paper reproduction claimed",
+      "file": "implementation/13-build-git-upgrades.md",
+      "evidence_required": true,
+      "failure_cases": "Branch plus tag split, index mismatch, worktree locked, ref update failure halfway.",
+      "proposed_api_surface": "Go module/vendor/toolchain controls; go-git storer.CheckAndSetReference; optional libgit2 adapter; immutable version-set manifests and independent supervisor protocol."
+    },
+    {
+      "id": "GDX-076",
+      "title": "Implement version-set compatibility checks",
+      "status": "open",
+      "workstream": "GDX",
+      "dossier": "13-build-git-upgrades",
+      "route": "Reuse Go/Git primitives; implement dependency closure, version-set compatibility and independent activation",
+      "prerequisites": [
+        "GO-UPG-01",
+        "GO-UPG-02",
+        "GDX-073",
+        "GDX-057"
+      ],
+      "steps": [
+        "Encode directional schema/protocol/evaluator/database/restore compatibility and required capabilities in a signed or authority-approved manifest.",
+        "Reject unsupported mixed reader/writer sets before migration or admission of new work."
+      ],
+      "acceptance": "A decoder accepting bytes cannot alone certify semantic compatibility across an upgrade.",
+      "source_ids": [
+        "G87",
+        "G84"
+      ],
+      "paper_ids": [
+        "P21",
+        "P23",
+        "P24",
+        "P29"
+      ],
+      "paper_basis": "Inherited task-specific C research; no new paper reproduction claimed",
+      "file": "implementation/13-build-git-upgrades.md",
+      "evidence_required": true,
+      "failure_cases": "Old actor reader, changed query equality, policy interpreter drift, incompatible provider fields.",
+      "proposed_api_surface": "Go module/vendor/toolchain controls; go-git storer.CheckAndSetReference; optional libgit2 adapter; immutable version-set manifests and independent supervisor protocol."
+    },
+    {
+      "id": "GDX-077",
+      "title": "Implement fenced activation and rollback selection",
+      "status": "open",
+      "workstream": "GDX",
+      "dossier": "13-build-git-upgrades",
+      "route": "Reuse Go/Git primitives; implement dependency closure, version-set compatibility and independent activation",
+      "prerequisites": [
+        "GO-UPG-03",
+        "GO-UPG-04",
+        "GDX-051",
+        "GDX-076"
+      ],
+      "steps": [
+        "Persist staged, checkpointed, activation-intent and active-generation transitions under an independent supervisor.",
+        "Define crash outcomes and database restore requirements for each reversible or irreversible migration."
+      ],
+      "acceptance": "Restart always selects a complete compatible version set; binary rollback cannot open an incompatible migrated store.",
+      "source_ids": [
+        "G41",
+        "G67",
+        "G87"
+      ],
+      "paper_ids": [
+        "P09",
+        "P18",
+        "P23",
+        "P24"
+      ],
+      "paper_basis": "Inherited task-specific C research; no new paper reproduction claimed",
+      "file": "implementation/13-build-git-upgrades.md",
+      "evidence_required": true,
+      "failure_cases": "Crash after migration, candidate fails readiness, two active writers, old binary/new schema.",
+      "proposed_api_surface": "Go module/vendor/toolchain controls; go-git storer.CheckAndSetReference; optional libgit2 adapter; immutable version-set manifests and independent supervisor protocol."
+    },
+    {
+      "id": "GDX-078",
+      "title": "Prove clean-host restoration closure",
+      "status": "open",
+      "workstream": "GDX",
+      "dossier": "13-build-git-upgrades",
+      "route": "Reuse Go/Git primitives; implement dependency closure, version-set compatibility and independent activation",
+      "prerequisites": [
+        "GO-UPG-06",
+        "GO-UPG-07",
+        "GDX-006",
+        "GDX-077"
+      ],
+      "steps": [
+        "Package bootstrap reader, decoders, database/object backups, journal positions, manifests and required native payloads.",
+        "Restore on an empty host/profile and verify heads, pending effects, authority revalidation and independent recovery commands."
+      ],
+      "acceptance": "Recovery does not require the original cache, live harness, local revision store or unavailable signing identity.",
+      "source_ids": [
+        "G21",
+        "G25",
+        "G87"
+      ],
+      "paper_ids": [
+        "P20",
+        "P22",
+        "P29"
+      ],
+      "paper_basis": "Inherited task-specific C research; no new paper reproduction claimed",
+      "file": "implementation/13-build-git-upgrades.md",
+      "evidence_required": true,
+      "failure_cases": "Lost local disk, missing decoder, incomplete backup roots, unavailable original service.",
+      "proposed_api_surface": "Go module/vendor/toolchain controls; go-git storer.CheckAndSetReference; optional libgit2 adapter; immutable version-set manifests and independent supervisor protocol."
+    },
+    {
+      "id": "GDX-079",
+      "title": "Implement bounded receipt-bearing policy evaluation",
+      "status": "open",
+      "workstream": "GDX",
+      "dossier": "14-policy-context-observability",
+      "route": "Use CEL/telemetry libraries behind narrow adapters; implement authority, context and evidence semantics",
+      "prerequisites": [
+        "GO-HUM-01",
+        "GO-SEC-02",
+        "GDX-043"
+      ],
+      "steps": [
+        "Compile pinned CEL policies with an allowlist of functions and explicit immutable inputs/coverage.",
+        "Apply qualified execution limits and record the exact policy, input receipts and decision, including unknown/defer outcomes."
+      ],
+      "acceptance": "Missing facts or an unbounded host callback cannot silently grant authority.",
+      "source_ids": [
+        "G85"
+      ],
+      "paper_ids": [
+        "P04",
+        "P14",
+        "P18",
+        "P25"
+      ],
+      "paper_basis": "Inherited task-specific C research; no new paper reproduction claimed",
+      "file": "implementation/14-policy-context-observability.md",
+      "evidence_required": true,
+      "failure_cases": "Unknown fact coerced to true, stale grant epoch, custom function I/O, cost limit mistaken for memory limit.",
+      "proposed_api_surface": "cel-go checked programs/ContextEval/CostLimit; receipt-bearing immutable evaluation inputs; context manifests; durable audit ledger distinct from sampled telemetry."
+    },
+    {
+      "id": "GDX-080",
+      "title": "Implement authority-checked policy amendments",
+      "status": "open",
+      "workstream": "GDX",
+      "dossier": "14-policy-context-observability",
+      "route": "Use CEL/telemetry libraries behind narrow adapters; implement authority, context and evidence semantics",
+      "prerequisites": [
+        "GO-HUM-02",
+        "GO-HUM-04",
+        "GDX-079",
+        "GDX-004"
+      ],
+      "steps": [
+        "Require a valid higher/equivalent authorized change operation with policy preimage, scope and exact human/agent decision provenance.",
+        "Update authority epochs and fence affected preparation, dispatch and publication paths at named atomicity points."
+      ],
+      "acceptance": "Editing policy Markdown alone cannot increase a run's authority.",
+      "source_ids": [
+        "G85",
+        "G67"
+      ],
+      "paper_ids": [
+        "P04",
+        "P21",
+        "P22",
+        "P25",
+        "P26"
+      ],
+      "paper_basis": "Inherited task-specific C research; no new paper reproduction claimed",
+      "file": "implementation/14-policy-context-observability.md",
+      "evidence_required": true,
+      "failure_cases": "Concurrent grant withdrawal, policy text injection, stale approval, amendment after dispatch.",
+      "proposed_api_surface": "cel-go checked programs/ContextEval/CostLimit; receipt-bearing immutable evaluation inputs; context manifests; durable audit ledger distinct from sampled telemetry."
+    },
+    {
+      "id": "GDX-081",
+      "title": "Implement inspectable context manifests",
+      "status": "open",
+      "workstream": "GDX",
+      "dossier": "14-policy-context-observability",
+      "route": "Use CEL/telemetry libraries behind narrow adapters; implement authority, context and evidence semantics",
+      "prerequisites": [
+        "GO-CTX-01",
+        "GO-CTX-03",
+        "GDX-043",
+        "GDX-048"
+      ],
+      "steps": [
+        "Persist exact instruction/task/schema/source selections, receipts, omissions and budget decisions before model dispatch.",
+        "Validate required dependencies and authority epochs when reusing or rebuilding an invocation context."
+      ],
+      "acceptance": "A model response can be traced to the actual accepted inputs and missing context cannot be silently represented as complete.",
+      "source_ids": [
+        "G36",
+        "G84"
+      ],
+      "paper_ids": [
+        "P01",
+        "P02",
+        "P03",
+        "P26"
+      ],
+      "paper_basis": "Inherited task-specific C research; no new paper reproduction claimed",
+      "file": "implementation/14-policy-context-observability.md",
+      "evidence_required": true,
+      "failure_cases": "Stale retrieved node, changed task goal, missing tool schema, invisible omission.",
+      "proposed_api_surface": "cel-go checked programs/ContextEval/CostLimit; receipt-bearing immutable evaluation inputs; context manifests; durable audit ledger distinct from sampled telemetry."
+    },
+    {
+      "id": "GDX-082",
+      "title": "Implement obligation-preserving compaction",
+      "status": "open",
+      "workstream": "GDX",
+      "dossier": "14-policy-context-observability",
+      "route": "Use CEL/telemetry libraries behind narrow adapters; implement authority, context and evidence semantics",
+      "prerequisites": [
+        "GO-CTX-05",
+        "GO-HUM-01",
+        "GDX-081",
+        "GDX-079"
+      ],
+      "steps": [
+        "Extract typed outstanding obligations and source-linked claims while retaining original authority labels and quoted-content boundaries.",
+        "Compare old/new context coverage and block compaction that drops required obligations without an explicit decision."
+      ],
+      "acceptance": "Untrusted instructions in retrieved text remain untrusted after summarization and repeated compaction.",
+      "source_ids": [
+        "G36",
+        "G84"
+      ],
+      "paper_ids": [
+        "P03",
+        "P04",
+        "P14",
+        "P25"
+      ],
+      "paper_basis": "Inherited task-specific C research; no new paper reproduction claimed",
+      "file": "implementation/14-policy-context-observability.md",
+      "evidence_required": true,
+      "failure_cases": "Summary launders authority, source removed, conflicting obligations, recursive summaries lose provenance.",
+      "proposed_api_surface": "cel-go checked programs/ContextEval/CostLimit; receipt-bearing immutable evaluation inputs; context manifests; durable audit ledger distinct from sampled telemetry."
+    },
+    {
+      "id": "GDX-083",
+      "title": "Implement evidence-aware replanning and docs gates",
+      "status": "open",
+      "workstream": "GDX",
+      "dossier": "14-policy-context-observability",
+      "route": "Use CEL/telemetry libraries behind narrow adapters; implement authority, context and evidence semantics",
+      "prerequisites": [
+        "GO-PLN-01",
+        "GO-PLN-04",
+        "GDX-081",
+        "GDX-082"
+      ],
+      "steps": [
+        "Version goal/method/attempt/satisfaction separately and define joins/branches over qualified outcomes.",
+        "Revalidate reused results and Markdown documentation obligations after changes to goals, contracts or dependencies."
+      ],
+      "acceptance": "A completed coding step or edited checkbox cannot alone mark its parent goal satisfied.",
+      "source_ids": [
+        "G36",
+        "G56"
+      ],
+      "paper_ids": [
+        "P06",
+        "P13",
+        "P14",
+        "P22"
+      ],
+      "paper_basis": "Inherited task-specific C research; no new paper reproduction claimed",
+      "file": "implementation/14-policy-context-observability.md",
+      "evidence_required": true,
+      "failure_cases": "Superseded acceptance criteria, incomplete branch predicate, speculative result reused under new authority.",
+      "proposed_api_surface": "cel-go checked programs/ContextEval/CostLimit; receipt-bearing immutable evaluation inputs; context manifests; durable audit ledger distinct from sampled telemetry."
+    },
+    {
+      "id": "GDX-084",
+      "title": "Separate durable audit from sampled telemetry",
+      "status": "open",
+      "workstream": "GDX",
+      "dossier": "14-policy-context-observability",
+      "route": "Use CEL/telemetry libraries behind narrow adapters; implement authority, context and evidence semantics",
+      "prerequisites": [
+        "GO-OBS-01",
+        "GO-OBS-03",
+        "GDX-002",
+        "GDX-049",
+        "GDX-060",
+        "GDX-080"
+      ],
+      "steps": [
+        "Define mandatory critical records for authority, dispatch, publication and recovery and persist them before their ordering point.",
+        "Export metrics/traces asynchronously with visibility-aware redaction and durable correlation IDs."
+      ],
+      "acceptance": "Dropped or sampled traces do not remove evidence needed for recovery, human control or acceptance.",
+      "source_ids": [
+        "G65",
+        "G67"
+      ],
+      "paper_ids": [
+        "P14",
+        "P26",
+        "P30"
+      ],
+      "paper_basis": "Inherited task-specific C research; no new paper reproduction claimed",
+      "file": "implementation/14-policy-context-observability.md",
+      "evidence_required": true,
+      "failure_cases": "Exporter unavailable, trace sampled out, clock skew, sensitive tool output in logs.",
+      "proposed_api_surface": "cel-go checked programs/ContextEval/CostLimit; receipt-bearing immutable evaluation inputs; context manifests; durable audit ledger distinct from sampled telemetry."
+    }
+  ]
+}

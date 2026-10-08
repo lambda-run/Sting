@@ -1,0 +1,1276 @@
+{
+  "date": "2026-10-07",
+  "scope": "Primary documentation reconnaissance and contract design; no dependency has been installed or benchmark-qualified",
+  "sources": [
+    {
+      "id": "G01",
+      "name": "Go toolchain",
+      "url": "https://go.dev/dl/",
+      "route": "reuse",
+      "status": "Qualification baseline",
+      "observation": "Featured stable download observed as Go 1.27.1. This is an observation, not a committed project toolchain pin.",
+      "gate": "Pin archive checksum, target, GOTOOLCHAIN policy and license; rerun supported target builds.",
+      "retrieval": "primary documentation inspected",
+      "retrieved_on": "2026-10-07",
+      "refs": [
+        "turn154view0"
+      ]
+    },
+    {
+      "id": "G02",
+      "name": "Go release semantics",
+      "url": "https://go.dev/doc/go1.27",
+      "route": "reuse",
+      "status": "Toolchain compatibility input",
+      "observation": "Release notes describe language, formatter, runtime and JSON behavior changes. Treat toolchain upgrades as semantic input changes.",
+      "gate": "Retain old decoders and formatter versions; compare canonical encodings independently of standard JSON behavior.",
+      "retrieval": "primary documentation inspected",
+      "retrieved_on": "2026-10-07",
+      "refs": [
+        "turn189view1"
+      ]
+    },
+    {
+      "id": "G03",
+      "name": "Go memory model",
+      "url": "https://go.dev/ref/mem",
+      "route": "reuse",
+      "status": "Concurrency contract",
+      "observation": "Synchronization defines visibility; sharing a slice through a channel does not make its backing storage immutable.",
+      "gate": "Race-test snapshot and mailbox ownership; prohibit writable aliases after publication.",
+      "retrieval": "primary documentation inspected",
+      "retrieved_on": "2026-10-07",
+      "refs": [
+        "turn152view0"
+      ]
+    },
+    {
+      "id": "G04",
+      "name": "Go GC guide",
+      "url": "https://go.dev/doc/gc-guide",
+      "route": "reuse",
+      "status": "Resource policy input",
+      "observation": "The memory limit is soft and excludes memory held outside Go's runtime. Non-memory resources need explicit lifecycle management.",
+      "gate": "Measure process RSS, native allocations, stacks, mapped pages, pinned snapshots and worker totals under pressure.",
+      "retrieval": "primary documentation inspected",
+      "retrieved_on": "2026-10-07",
+      "refs": [
+        "turn137view0",
+        "turn137view1"
+      ]
+    },
+    {
+      "id": "G05",
+      "name": "go/packages",
+      "url": "https://pkg.go.dev/golang.org/x/tools/go/packages",
+      "route": "wrap",
+      "status": "Preferred Go project loader",
+      "observation": "Provides configurable syntax/type loading and source overlays. Project loading can involve the Go build driver.",
+      "gate": "Pin x/tools with toolchain; capture module, build-tag, environment and overlay inputs; forbid implicit network access.",
+      "retrieval": "primary documentation inspected",
+      "retrieved_on": "2026-10-07",
+      "refs": [
+        "turn146view0"
+      ]
+    },
+    {
+      "id": "G06",
+      "name": "go/ssa",
+      "url": "https://pkg.go.dev/golang.org/x/tools/go/ssa",
+      "route": "wrap",
+      "status": "Preferred Go analysis IR",
+      "observation": "Builds an analysis SSA representation from typed Go input. It is a separate interface from compiler optimization internals.",
+      "gate": "Qualify generics, source correspondence, partial programs and reflection boundaries; label incomplete call graphs.",
+      "retrieval": "primary documentation inspected",
+      "retrieved_on": "2026-10-07",
+      "refs": [
+        "turn148view0"
+      ]
+    },
+    {
+      "id": "G07",
+      "name": "dave/dst",
+      "url": "https://github.com/dave/dst",
+      "route": "wrap",
+      "status": "Go editing candidate",
+      "observation": "Decorated syntax trees attach formatting information to syntax and convert to/from go/ast.",
+      "gate": "Test comment movement, directives and untouched-byte preservation; supplement with source patches where needed.",
+      "retrieval": "primary documentation inspected",
+      "retrieved_on": "2026-10-07",
+      "refs": [
+        "turn147view0"
+      ]
+    },
+    {
+      "id": "G08",
+      "name": "Goldmark v2",
+      "url": "https://github.com/yuin/goldmark",
+      "route": "wrap",
+      "status": "Preferred Markdown qualification candidate",
+      "observation": "The current README exposes a v2 AST/CST design and source-aware values. Extension compatibility needs qualification.",
+      "gate": "Enumerate native fields and dialect extensions; test byte round-trips, invalid input, source maps and semantic edits.",
+      "retrieval": "primary documentation inspected",
+      "retrieved_on": "2026-10-07",
+      "refs": [
+        "turn132view0"
+      ]
+    },
+    {
+      "id": "G09",
+      "name": "markdown-it",
+      "url": "https://github.com/markdown-it/markdown-it",
+      "route": "reference/port",
+      "status": "Markdown behavior reference",
+      "observation": "User-nominated ecosystem reference; required plugin set is not yet specified or pinned.",
+      "gate": "Pin parser and plugins; compare concrete fixtures; port only measured gaps with license and maintenance records.",
+      "retrieval": "search-discovery; deeper qualification open",
+      "retrieved_on": "2026-10-07",
+      "refs": []
+    },
+    {
+      "id": "G10",
+      "name": "Babel parser",
+      "url": "https://babeljs.io/docs/babel-parser",
+      "route": "worker",
+      "status": "Rich JS/TS syntax baseline",
+      "observation": "Offers syntax options, tokens/ranges and recoverable parsing; Babel's representation has its own node conventions.",
+      "gate": "Export every supported field and plugin configuration; preserve diagnostics and unrecoverable outcomes.",
+      "retrieval": "primary documentation inspected",
+      "retrieved_on": "2026-10-07",
+      "refs": [
+        "turn166view0"
+      ]
+    },
+    {
+      "id": "G11",
+      "name": "Recast",
+      "url": "https://github.com/benjamn/recast",
+      "route": "worker",
+      "status": "JS/TS source-preserving edit candidate",
+      "observation": "Source reuse depends on its parse/copy metadata; changed regions can require generic printing.",
+      "gate": "Keep provider-native provenance through transforms; record reprinted ranges and compare mappings.",
+      "retrieval": "primary documentation inspected",
+      "retrieved_on": "2026-10-07",
+      "refs": [
+        "turn171view0"
+      ]
+    },
+    {
+      "id": "G12",
+      "name": "TypeScript native staging repository",
+      "url": "https://github.com/microsoft/typescript-go",
+      "route": "worker/fork",
+      "status": "Historical migration evidence",
+      "observation": "The staging repository is archived and points to the main TypeScript repository. Its API roadmap is not current qualification evidence.",
+      "gate": "Do not adopt archived internals as a stable embedding API; inspect current supported interfaces before selection.",
+      "retrieval": "primary documentation inspected",
+      "retrieved_on": "2026-10-07",
+      "refs": [
+        "turn134view0"
+      ]
+    },
+    {
+      "id": "G13",
+      "name": "TypeScript current upstream",
+      "url": "https://github.com/microsoft/TypeScript",
+      "route": "worker",
+      "status": "Current compiler provider candidate",
+      "observation": "Current upstream is the required qualification target. Direct retrieval of two detailed API/source paths failed in this research run.",
+      "gate": "Pin a release and verify supported compiler/API protocol locally; separate compiler facts from Babel edit structures.",
+      "retrieval": "primary documentation inspected",
+      "retrieved_on": "2026-10-07",
+      "refs": [
+        "turn135view0"
+      ]
+    },
+    {
+      "id": "G14",
+      "name": "Goja",
+      "url": "https://github.com/dop251/goja",
+      "route": "wrap",
+      "status": "Optional embedded JS experiment",
+      "observation": "A Go JS interpreter with explicit runtime concurrency restrictions and host-provided facilities.",
+      "gate": "Bundle actual required Babel/Markdown plugins; test syntax, module loading, interruption and process-level memory limits.",
+      "retrieval": "primary documentation inspected",
+      "retrieved_on": "2026-10-07",
+      "refs": [
+        "turn133view0"
+      ]
+    },
+    {
+      "id": "G15",
+      "name": "Sobek",
+      "url": "https://github.com/grafana/sobek",
+      "route": "wrap",
+      "status": "Alternative JS experiment",
+      "observation": "Discovered as a Goja-derived JS runtime; not deeply qualified in this pass.",
+      "gate": "Inspect current APIs/license and run the same dependency-closure corpus before comparing with Node and Goja.",
+      "retrieval": "search-discovery; deeper qualification open",
+      "retrieved_on": "2026-10-07",
+      "refs": []
+    },
+    {
+      "id": "G16",
+      "name": "esbuild Go API",
+      "url": "https://esbuild.github.io/api/",
+      "route": "reuse",
+      "status": "Provider/UI packaging helper",
+      "observation": "The public API covers building and transforming code, including browser Wasm use; it is not the chosen rich editing contract.",
+      "gate": "Use public APIs for bundling only; inventory dynamic imports and runtime assets left outside the bundle.",
+      "retrieval": "primary documentation inspected",
+      "retrieved_on": "2026-10-07",
+      "refs": [
+        "turn182view0"
+      ]
+    },
+    {
+      "id": "G17",
+      "name": "Clang tooling interfaces",
+      "url": "https://clang.llvm.org/docs/Tooling.html",
+      "route": "worker/bind",
+      "status": "C/C++ full analysis route",
+      "observation": "Clang offers different integration surfaces with different stability and AST-access tradeoffs.",
+      "gate": "Prototype a pinned LibTooling helper for full detail; measure any libclang-only adapter's missing fields.",
+      "retrieval": "primary documentation inspected",
+      "retrieved_on": "2026-10-07",
+      "refs": [
+        "turn170view0"
+      ]
+    },
+    {
+      "id": "G18",
+      "name": "Rust-analyzer architecture",
+      "url": "https://rust-analyzer.github.io/book/contributing/architecture.html",
+      "route": "worker",
+      "status": "Rust syntax/semantic route",
+      "observation": "Documents syntax and HIR boundaries, configuration inputs and one-to-many syntax/semantic mappings.",
+      "gate": "Pin a helper against internal APIs; preserve macro provenance, cfg variants and proc-macro isolation.",
+      "retrieval": "primary documentation inspected",
+      "retrieved_on": "2026-10-07",
+      "refs": [
+        "turn169view0"
+      ]
+    },
+    {
+      "id": "G19",
+      "name": "LibCST metadata",
+      "url": "https://libcst.readthedocs.io/en/latest/metadata.html",
+      "route": "worker",
+      "status": "Python editing route",
+      "observation": "Metadata providers associate information with immutable CST nodes; wrapper copying affects object identity.",
+      "gate": "Export provider-local identities with snapshot mappings; combine with a separate type-analysis provider where needed.",
+      "retrieval": "primary documentation inspected",
+      "retrieved_on": "2026-10-07",
+      "refs": [
+        "turn165view0"
+      ]
+    },
+    {
+      "id": "G20",
+      "name": "Official Tree-sitter Go bindings",
+      "url": "https://github.com/tree-sitter/go-tree-sitter",
+      "route": "bind",
+      "status": "Supplementary parser only",
+      "observation": "The binding owns C allocations and explicitly requires Close on several object classes.",
+      "gate": "Audit every native lifetime and grammar license; never substitute its syntax tree for required semantic coverage.",
+      "retrieval": "primary documentation inspected",
+      "retrieved_on": "2026-10-07",
+      "refs": [
+        "turn164view0"
+      ]
+    },
+    {
+      "id": "G21",
+      "name": "Turso Go driver",
+      "url": "https://pkg.go.dev/turso.tech/database/tursogo",
+      "route": "bind",
+      "status": "Preferred database qualification candidate",
+      "observation": "Observed v0.8.2 uses purego to invoke a Rust implementation through a C ABI; no cgo does not remove native artifacts.",
+      "gate": "Pin engine, driver and platform payloads together; verify commit, cancellation, sync, backup and crash semantics.",
+      "retrieval": "primary documentation inspected",
+      "retrieved_on": "2026-10-07",
+      "refs": [
+        "turn130view0"
+      ]
+    },
+    {
+      "id": "G22",
+      "name": "Turso platform libraries",
+      "url": "https://github.com/tursodatabase/turso-go-platform-libs",
+      "route": "bind",
+      "status": "Native payload closure",
+      "observation": "Repository packages precompiled platform-specific libraries for the Go route.",
+      "gate": "Record extraction/loading, ABI, checksums, executable-directory permissions and unsupported targets.",
+      "retrieval": "primary documentation inspected",
+      "retrieved_on": "2026-10-07",
+      "refs": [
+        "turn138view0",
+        "turn138view1"
+      ]
+    },
+    {
+      "id": "G23",
+      "name": "modernc SQLite",
+      "url": "https://pkg.go.dev/modernc.org/sqlite",
+      "route": "wrap",
+      "status": "Alternative database profile",
+      "observation": "Cgo-free translated SQLite; package documentation calls out libc version coupling and third-party code beyond the module graph.",
+      "gate": "Qualify exact engine/features, libc pairing, target support, footprint and backup behavior separately from Turso.",
+      "retrieval": "primary documentation inspected",
+      "retrieved_on": "2026-10-07",
+      "refs": [
+        "turn175view0"
+      ]
+    },
+    {
+      "id": "G24",
+      "name": "ncruces SQLite",
+      "url": "https://github.com/ncruces/go-sqlite3",
+      "route": "wrap",
+      "status": "Alternative database profile",
+      "observation": "Current repository describes wasm2go translation and connection-level concurrency restrictions, rather than its older wazero backend.",
+      "gate": "Pin actual backend, VFS, connection ownership and memory profile; do not reuse assumptions from old releases.",
+      "retrieval": "primary documentation inspected",
+      "retrieved_on": "2026-10-07",
+      "refs": [
+        "turn131view0"
+      ]
+    },
+    {
+      "id": "G25",
+      "name": "zombiezen SQLite",
+      "url": "https://pkg.go.dev/zombiezen.com/go/sqlite",
+      "route": "wrap",
+      "status": "Alternative direct SQLite API",
+      "observation": "Discovery candidate for a cgo-free direct SQLite interface and backup operations.",
+      "gate": "Read exact version APIs and underlying engine closure; compare explicit transactions with database/sql behavior.",
+      "retrieval": "search-discovery; deeper qualification open",
+      "retrieved_on": "2026-10-07",
+      "refs": []
+    },
+    {
+      "id": "G26",
+      "name": "purego",
+      "url": "https://github.com/ebitengine/purego",
+      "route": "bind",
+      "status": "FFI dependency",
+      "observation": "Provides native calls without cgo on supported targets; platform tiers and ABI restrictions differ.",
+      "gate": "Test callbacks, calling convention, library loading, Go pointer lifetimes and foreign-thread behavior per target.",
+      "retrieval": "primary documentation inspected",
+      "retrieved_on": "2026-10-07",
+      "refs": [
+        "turn168view0"
+      ]
+    },
+    {
+      "id": "G27",
+      "name": "cgo rules",
+      "url": "https://pkg.go.dev/cmd/cgo",
+      "route": "bind",
+      "status": "Alternative explicit FFI route",
+      "observation": "Official pointer and call rules govern any cgo adapter; use them as a required audit input.",
+      "gate": "Review runtime/cgo.Handle and Pinner use, retained pointers, callback reentrancy, cancellation and sanitizer builds.",
+      "retrieval": "search-discovery; deeper qualification open",
+      "retrieved_on": "2026-10-07",
+      "refs": []
+    },
+    {
+      "id": "G28",
+      "name": "wazero",
+      "url": "https://github.com/tetratelabs/wazero",
+      "route": "wrap",
+      "status": "Optional native Wasm worker runtime",
+      "observation": "Repository redirects to wazero/wazero and describes a cgo-free runtime; compiler and interpreter target support differ.",
+      "gate": "Read go.mod before pinning the import path; qualify memory/time limits and every host capability.",
+      "retrieval": "primary documentation inspected",
+      "retrieved_on": "2026-10-07",
+      "refs": [
+        "turn145view0"
+      ]
+    },
+    {
+      "id": "G29",
+      "name": "go-git v6",
+      "url": "https://github.com/go-git/go-git",
+      "route": "wrap",
+      "status": "Preferred Git projection candidate",
+      "observation": "Current README uses github.com/go-git/go-git/v6 and exposes plumbing plus custom storage.",
+      "gate": "Run compatibility fixtures for chosen features; keep the harness commit authority outside Git porcelain.",
+      "retrieval": "primary documentation inspected",
+      "retrieved_on": "2026-10-07",
+      "refs": [
+        "turn158view0"
+      ]
+    },
+    {
+      "id": "G30",
+      "name": "go-git compatibility matrix",
+      "url": "https://github.com/go-git/go-git/blob/main/COMPATIBILITY.md",
+      "route": "reference",
+      "status": "Git acceptance input",
+      "observation": "Feature compatibility must be checked against the selected version and required Git operations.",
+      "gate": "Test object format, shallow/partial repositories, submodules, filters, signatures, worktrees and atomic refs as applicable.",
+      "retrieval": "search-discovery; deeper qualification open",
+      "retrieved_on": "2026-10-07",
+      "refs": []
+    },
+    {
+      "id": "G31",
+      "name": "git2go/libgit2",
+      "url": "https://github.com/libgit2/git2go",
+      "route": "bind",
+      "status": "Alternative Git integration",
+      "observation": "Discovery candidate with native libgit2 coupling.",
+      "gate": "Pin matching library/binding revisions, thread/ownership rules and packaging; compare with a controlled Git CLI adapter.",
+      "retrieval": "search-discovery; deeper qualification open",
+      "retrieved_on": "2026-10-07",
+      "refs": []
+    },
+    {
+      "id": "G32",
+      "name": "go-fuse",
+      "url": "https://github.com/hanwen/go-fuse",
+      "route": "wrap",
+      "status": "Optional filesystem projection",
+      "observation": "Provides a Go FUSE interface, including documented macOS considerations; deployment remains host-specific.",
+      "gate": "Verify kernel/userspace prerequisites and exact OS support; stress rename, mmap, fsync, invalidation and shutdown.",
+      "retrieval": "primary documentation inspected",
+      "retrieved_on": "2026-10-07",
+      "refs": [
+        "turn129view0"
+      ]
+    },
+    {
+      "id": "G33",
+      "name": "Protoactor Go",
+      "url": "https://github.com/asynkron/protoactor-go",
+      "route": "compare/wrap",
+      "status": "Actor framework experiment",
+      "observation": "Provides actor messaging and supervision mechanisms.",
+      "gate": "Evaluate bounded bytes, fairness, durable turns and generation fences; do not infer harness recovery semantics from actor APIs.",
+      "retrieval": "primary documentation inspected",
+      "retrieved_on": "2026-10-07",
+      "refs": [
+        "turn160view0"
+      ]
+    },
+    {
+      "id": "G34",
+      "name": "Ergo",
+      "url": "https://github.com/ergo-services/ergo",
+      "route": "compare/wrap",
+      "status": "Actor framework experiment",
+      "observation": "Current README presents a pure-Go actor framework with supervision and MIT licensing.",
+      "gate": "Pin the exact revision and all notices; evaluate queues, persistence boundaries, remote authority and footprint independently.",
+      "retrieval": "primary documentation inspected",
+      "retrieved_on": "2026-10-07",
+      "refs": [
+        "turn156view0"
+      ]
+    },
+    {
+      "id": "G35",
+      "name": "errgroup",
+      "url": "https://pkg.go.dev/golang.org/x/sync/errgroup",
+      "route": "reuse",
+      "status": "Structured worker helper",
+      "observation": "Discovery candidate for grouped goroutines and cancellation.",
+      "gate": "Verify SetLimit behavior, parent cancellation and nested waits; place global admission before goroutine creation.",
+      "retrieval": "search-discovery; deeper qualification open",
+      "retrieved_on": "2026-10-07",
+      "refs": []
+    },
+    {
+      "id": "G36",
+      "name": "Salsa algorithm",
+      "url": "https://salsa-rs.github.io/salsa/reference/algorithm.html",
+      "route": "algorithm-port",
+      "status": "Incremental engine reference",
+      "observation": "Tracks query dependencies and revision changes, with reuse when outputs remain equivalent.",
+      "gate": "Implement a Go receipt engine for branching snapshots and negative predicates; document departures from Salsa's revision model.",
+      "retrieval": "primary documentation inspected",
+      "retrieved_on": "2026-10-07",
+      "refs": [
+        "turn167view0"
+      ]
+    },
+    {
+      "id": "G37",
+      "name": "Firecracker Go SDK",
+      "url": "https://github.com/firecracker-microvm/firecracker-go-sdk",
+      "route": "wrap",
+      "status": "MicroVM control candidate",
+      "observation": "Controls Firecracker and documents networking/setup requirements; SDK feature coverage is not complete.",
+      "gate": "Pin VMM/jailer/guest artifacts; test KVM checks, network setup, fencing and full resource cleanup.",
+      "retrieval": "primary documentation inspected",
+      "retrieved_on": "2026-10-07",
+      "refs": [
+        "turn161view0"
+      ]
+    },
+    {
+      "id": "G38",
+      "name": "Podman Go bindings",
+      "url": "https://github.com/podman-container-tools/podman/blob/main/pkg/bindings/README.md",
+      "route": "wrap",
+      "status": "Container comparison backend",
+      "observation": "Current examples use go.podman.io/podman/v6; bindings require a running Podman service.",
+      "gate": "Pin service/API versions; use remote build profile where qualified; restrict socket access and verify rootless behavior.",
+      "retrieval": "primary documentation inspected",
+      "retrieved_on": "2026-10-07",
+      "refs": [
+        "turn159view0"
+      ]
+    },
+    {
+      "id": "G39",
+      "name": "gVisor Go SDK",
+      "url": "https://gvisor.dev/docs/sdk/go/",
+      "route": "wrap",
+      "status": "Experimental isolation candidate",
+      "observation": "Official API reference labels the SDK experimental and requires runsc.",
+      "gate": "Keep outside initial production claim; qualify runtime prerequisites and cancellation independently of examples.",
+      "retrieval": "primary documentation inspected",
+      "retrieved_on": "2026-10-07",
+      "refs": [
+        "turn191view2"
+      ]
+    },
+    {
+      "id": "G40",
+      "name": "Go Landlock",
+      "url": "https://github.com/landlock-lsm/go-landlock",
+      "route": "wrap",
+      "status": "Linux defense layer",
+      "observation": "Wraps Linux Landlock restrictions, whose available rights depend on kernel support.",
+      "gate": "Read thread-synchronization and ABI behavior; fail closed when required restrictions cannot be installed.",
+      "retrieval": "primary documentation inspected",
+      "retrieved_on": "2026-10-07",
+      "refs": [
+        "turn157view0"
+      ]
+    },
+    {
+      "id": "G41",
+      "name": "os/exec",
+      "url": "https://pkg.go.dev/os/exec",
+      "route": "reuse",
+      "status": "Process adapter foundation",
+      "observation": "Supports context cancellation and WaitDelay, but complete descendant control needs a host-specific policy.",
+      "gate": "Implement process-group/job/cgroup ownership, bounded output draining and explicit descendant settlement.",
+      "retrieval": "primary documentation inspected",
+      "retrieved_on": "2026-10-07",
+      "refs": [
+        "turn144view0"
+      ]
+    },
+    {
+      "id": "G42",
+      "name": "creack/pty",
+      "url": "https://github.com/creack/pty",
+      "route": "wrap",
+      "status": "Unix PTY candidate",
+      "observation": "Provides pseudo-terminal support with platform-specific implementation files.",
+      "gate": "Test terminal resizing, blocked readers, signals and session cleanup; select a separate Windows ConPTY route.",
+      "retrieval": "primary documentation inspected",
+      "retrieved_on": "2026-10-07",
+      "refs": [
+        "turn187view0"
+      ]
+    },
+    {
+      "id": "G43",
+      "name": "OpenAI Go SDK",
+      "url": "https://github.com/openai/openai-go",
+      "route": "wrap",
+      "status": "Model transport candidate",
+      "observation": "Current import path is github.com/openai/openai-go/v3; exposes streaming Responses APIs.",
+      "gate": "Pin SDK; inspect retry defaults and request IDs; route all tool calls through harness validation and effect journaling.",
+      "retrieval": "primary documentation inspected",
+      "retrieved_on": "2026-10-07",
+      "refs": [
+        "turn178view0"
+      ]
+    },
+    {
+      "id": "G44",
+      "name": "Anthropic Go SDK",
+      "url": "https://github.com/anthropics/anthropic-sdk-go",
+      "route": "wrap",
+      "status": "Model transport candidate",
+      "observation": "Official Go SDK is available with its own minimum Go version and feature surface.",
+      "gate": "Implement normalized stream states and ambiguous-outcome policy; avoid implicit autonomous filesystem/tool execution.",
+      "retrieval": "primary documentation inspected",
+      "retrieved_on": "2026-10-07",
+      "refs": [
+        "turn177view0"
+      ]
+    },
+    {
+      "id": "G45",
+      "name": "Google GenAI Go SDK",
+      "url": "https://github.com/googleapis/go-genai",
+      "route": "wrap",
+      "status": "Model transport candidate",
+      "observation": "Official module is google.golang.org/genai and supports Google's generative-model APIs.",
+      "gate": "Pin API family and SDK, capture usage and finish states, and isolate credential routing from durable requests.",
+      "retrieval": "primary documentation inspected",
+      "retrieved_on": "2026-10-07",
+      "refs": [
+        "turn179view0"
+      ]
+    },
+    {
+      "id": "G46",
+      "name": "Official MCP Go SDK",
+      "url": "https://github.com/modelcontextprotocol/go-sdk",
+      "route": "wrap",
+      "status": "Tool protocol candidate",
+      "observation": "SDK publishes protocol-version support and OAuth primitives; current documentation includes feature deprecations.",
+      "gate": "Negotiate exact protocol capabilities; keep authentication, tool authority and data provenance separate.",
+      "retrieval": "primary documentation inspected",
+      "retrieved_on": "2026-10-07",
+      "refs": [
+        "turn172view0"
+      ]
+    },
+    {
+      "id": "G47",
+      "name": "fxamacker CBOR",
+      "url": "https://github.com/fxamacker/cbor",
+      "route": "wrap",
+      "status": "Durable encoding candidate",
+      "observation": "Supports deterministic encoding options and bounded decoding with duplicate-key checks.",
+      "gate": "Define the harness canonical subset and unknown-field rules; compare exact C/Go/browser golden bytes.",
+      "retrieval": "primary documentation inspected",
+      "retrieved_on": "2026-10-07",
+      "refs": [
+        "turn162view0"
+      ]
+    },
+    {
+      "id": "G48",
+      "name": "Protobuf canonicalization warning",
+      "url": "https://protobuf.dev/programming-guides/serialization-not-canonical/",
+      "route": "reference",
+      "status": "Transport/hash separation",
+      "observation": "Official documentation states deterministic protobuf serialization is not a canonical content representation.",
+      "gate": "Use a separate versioned canonical object encoding for hashes; reserve protobuf for negotiated transport if chosen.",
+      "retrieval": "primary documentation inspected",
+      "retrieved_on": "2026-10-07",
+      "refs": [
+        "turn176view0"
+      ]
+    },
+    {
+      "id": "G49",
+      "name": "Pebble",
+      "url": "https://github.com/cockroachdb/pebble",
+      "route": "wrap",
+      "status": "Optional disposable-index store",
+      "observation": "Offers snapshots and explicit on-disk format versions; format upgrades constrain compatibility.",
+      "gate": "Avoid a second authoritative store initially; test snapshot closure, compaction and recoverable cache rebuilds.",
+      "retrieval": "primary documentation inspected",
+      "retrieved_on": "2026-10-07",
+      "refs": [
+        "turn184view0"
+      ]
+    },
+    {
+      "id": "G50",
+      "name": "Bleve vector extension",
+      "url": "https://github.com/blevesearch/bleve/blob/master/docs/vectors.md",
+      "route": "bind",
+      "status": "Optional vector profile",
+      "observation": "Documented vector integration requires a FAISS native library and build configuration.",
+      "gate": "Separate lexical and vector dependency closure; benchmark exact scoped search before adding this profile.",
+      "retrieval": "primary documentation inspected",
+      "retrieved_on": "2026-10-07",
+      "refs": [
+        "turn174view0"
+      ]
+    },
+    {
+      "id": "G51",
+      "name": "Go WebAssembly",
+      "url": "https://go.dev/wiki/WebAssembly",
+      "route": "reuse",
+      "status": "Browser Go runtime route",
+      "observation": "Documents js/wasm and the compiler-matched wasm_exec.js support file.",
+      "gate": "Pin runtime script with binary; test workers, async callbacks, storage limits and cancellation on real browsers.",
+      "retrieval": "primary documentation inspected",
+      "retrieved_on": "2026-10-07",
+      "refs": [
+        "turn155view0"
+      ]
+    },
+    {
+      "id": "G52",
+      "name": "SQLite Wasm persistence",
+      "url": "https://www.sqlite.org/wasm/doc/trunk/persistence.md",
+      "route": "JS bridge",
+      "status": "Browser database candidate",
+      "observation": "Documents OPFS VFS choices and worker/browser constraints.",
+      "gate": "Qualify locking, quotas, private mode, durability and abrupt tab termination; advertise unsupported operations explicitly.",
+      "retrieval": "primary documentation inspected",
+      "retrieved_on": "2026-10-07",
+      "refs": [
+        "turn150view0"
+      ]
+    },
+    {
+      "id": "G53",
+      "name": "TinyGo language support",
+      "url": "https://tinygo.org/docs/reference/lang-support/",
+      "route": "experiment",
+      "status": "Reduced runtime experiment",
+      "observation": "The retrieved support page is old and explicitly warns of incomplete details; compilation alone does not establish behavior.",
+      "gate": "Pin a current release and execute the complete required package/semantic corpus before any support claim.",
+      "retrieval": "primary documentation inspected",
+      "retrieved_on": "2026-10-07",
+      "refs": [
+        "turn183view0"
+      ]
+    },
+    {
+      "id": "G54",
+      "name": "coder/websocket",
+      "url": "https://github.com/coder/websocket",
+      "route": "wrap",
+      "status": "Browser/native stream transport",
+      "observation": "Repository documents context integration, close handling and Wasm support.",
+      "gate": "Test bounded messages, reconnect cursors, origin checks and backpressure; durable delivery stays in the harness.",
+      "retrieval": "primary documentation inspected",
+      "retrieved_on": "2026-10-07",
+      "refs": [
+        "turn181view0"
+      ]
+    },
+    {
+      "id": "G55",
+      "name": "testing/synctest",
+      "url": "https://pkg.go.dev/testing/synctest",
+      "route": "reuse",
+      "status": "Clock/concurrency test helper",
+      "observation": "Provides a test bubble with fake time and durable-blocking rules; real I/O is outside parts of that model.",
+      "gate": "Combine with explicit transition scheduling; do not call it exhaustive interleaving exploration.",
+      "retrieval": "primary documentation inspected",
+      "retrieved_on": "2026-10-07",
+      "refs": [
+        "turn149view0"
+      ]
+    },
+    {
+      "id": "G56",
+      "name": "rapid",
+      "url": "https://pkg.go.dev/pgregory.net/rapid",
+      "route": "reuse",
+      "status": "Property-test candidate",
+      "observation": "Provides generated inputs and shrinking for Go tests.",
+      "gate": "Build model-based operation sequences with retained seeds; distinguish test framework from protocol proof.",
+      "retrieval": "primary documentation inspected",
+      "retrieved_on": "2026-10-07",
+      "refs": [
+        "turn180view0"
+      ]
+    },
+    {
+      "id": "G57",
+      "name": "Gobra paper",
+      "url": "https://arxiv.org/pdf/2105.13840",
+      "route": "research",
+      "status": "Optional small-kernel verification",
+      "observation": "Permission-based specifications connect Go state, interfaces and concurrency to a verification backend.",
+      "gate": "Start with bounded broker ownership examples; report supported language subset and assumptions separately from the full system.",
+      "retrieval": "primary documentation inspected",
+      "retrieved_on": "2026-10-07",
+      "refs": [
+        "turn192view0"
+      ]
+    },
+    {
+      "id": "G58",
+      "name": "Static race/deadlock analysis paper",
+      "url": "https://arxiv.org/pdf/2004.12859",
+      "route": "research",
+      "status": "Concurrency abstraction reference",
+      "observation": "Studies behavioral models combining Go shared-memory and channel communication for safety/liveness analysis.",
+      "gate": "Extract finite broker/worker protocols; validate abstraction correspondence and leave unsupported Go features explicit.",
+      "retrieval": "primary documentation inspected",
+      "retrieved_on": "2026-10-07",
+      "refs": [
+        "turn193view0"
+      ]
+    },
+    {
+      "id": "G59",
+      "name": "Go plugin package",
+      "url": "https://pkg.go.dev/plugin",
+      "route": "reject-default",
+      "status": "Self-update comparison",
+      "observation": "Plugins have strict build compatibility requirements and cannot be unloaded.",
+      "gate": "Use staged process replacement and durable frame migration instead of in-process plugin upgrades.",
+      "retrieval": "primary documentation inspected",
+      "retrieved_on": "2026-10-07",
+      "refs": [
+        "turn151view0"
+      ]
+    },
+    {
+      "id": "G60",
+      "name": "go-tuf v2",
+      "url": "https://github.com/theupdateframework/go-tuf",
+      "route": "wrap",
+      "status": "Signed release metadata candidate",
+      "observation": "Current project distinguishes v2 from deprecated legacy code and implements TUF metadata/update mechanisms.",
+      "gate": "Add harness version-set compatibility and authority checks; test expiry, rollback, key rotation and offline recovery.",
+      "retrieval": "primary documentation inspected",
+      "retrieved_on": "2026-10-07",
+      "refs": [
+        "turn173view0"
+      ]
+    },
+    {
+      "id": "G61",
+      "name": "Go security guidance",
+      "url": "https://go.dev/doc/security/best-practices",
+      "route": "reuse",
+      "status": "Supply-chain qualification input",
+      "observation": "Official guidance is an input to dependency and vulnerability maintenance.",
+      "gate": "Pin tools, retain SBOM/native payload provenance and run govulncheck on the actual build profile.",
+      "retrieval": "search-discovery; deeper qualification open",
+      "retrieved_on": "2026-10-07",
+      "refs": []
+    },
+    {
+      "id": "G62",
+      "name": "Niwa",
+      "url": "https://github.com/secemp9/niwa",
+      "route": "reference/port",
+      "status": "User-nominated design inspiration",
+      "observation": "Direct source retrieval failed in this run; no new implementation claim is made about the repository.",
+      "gate": "Obtain an accessible pinned snapshot, map constrained-object behavior, and check licenses before porting code.",
+      "retrieval": "retrieval blocked",
+      "retrieved_on": "2026-10-07",
+      "refs": []
+    },
+    {
+      "id": "G63",
+      "name": "Bubble Tea v2",
+      "url": "https://github.com/charmbracelet/bubbletea",
+      "route": "wrap",
+      "status": "Optional native terminal UI",
+      "observation": "Discovery results use charm.land/bubbletea/v2; not required by the broker.",
+      "gate": "Pin current module and terminal support; keep state transitions in the broker, not the UI event loop.",
+      "retrieval": "search-discovery; deeper qualification open",
+      "retrieved_on": "2026-10-07",
+      "refs": []
+    },
+    {
+      "id": "G64",
+      "name": "Wails v3",
+      "url": "https://v3.wails.io/guides/build/linux/",
+      "route": "wrap",
+      "status": "Optional desktop shell",
+      "observation": "Discovery documentation lists native webview/toolchain requirements; do not call the whole application dependency-free.",
+      "gate": "Verify release maturity and OS runtime closure; compare with browser UI before adopting.",
+      "retrieval": "search-discovery; deeper qualification open",
+      "retrieved_on": "2026-10-07",
+      "refs": []
+    },
+    {
+      "id": "G65",
+      "name": "OpenTelemetry Go",
+      "url": "https://opentelemetry.io/docs/languages/go/",
+      "route": "wrap",
+      "status": "Optional export adapter",
+      "observation": "Official Go observability documentation is available; telemetry is not the authoritative event log.",
+      "gate": "Bound queues/cardinality, redact labels and test exporter failure without blocking cancellation.",
+      "retrieval": "search-discovery; deeper qualification open",
+      "retrieved_on": "2026-10-07",
+      "refs": []
+    },
+    {
+      "id": "G66",
+      "name": "database/sql lifecycle API",
+      "url": "https://pkg.go.dev/database/sql",
+      "route": "wrap",
+      "status": "Connection/transaction adapter",
+      "observation": "Transactions bind to one connection; Raw access is limited to its callback. Cancellation support also depends on the driver.",
+      "gate": "Bound connections/rows and distinguish driver guarantees from requested options.",
+      "retrieval": "primary API documentation inspected",
+      "retrieved_on": "2026-10-08",
+      "timezone": "Europe/Paris",
+      "refs": [
+        "turn210view0"
+      ]
+    },
+    {
+      "id": "G67",
+      "name": "Turso v0.8.2 driver implementation",
+      "url": "https://github.com/tursodatabase/turso/blob/bindings/go/v0.8.2/bindings/go/driver_db.go",
+      "route": "source-audit/wrap",
+      "status": "Pinned storage implementation input",
+      "observation": "The inspected BeginTx ignores TxOptions and issues BEGIN; Commit calls execution with a background context. These facts do not establish the engine isolation level.",
+      "gate": "Reject unsupported options, define publication settlement and test the exact pinned engine/driver pair.",
+      "retrieval": "pinned implementation sections inspected",
+      "retrieved_on": "2026-10-08",
+      "timezone": "Europe/Paris",
+      "refs": [
+        "turn242view0",
+        "turn242view1",
+        "turn242view2",
+        "turn242view3",
+        "turn242view4",
+        "turn242view5"
+      ]
+    },
+    {
+      "id": "G68",
+      "name": "purego callback and ABI API",
+      "url": "https://pkg.go.dev/github.com/ebitengine/purego",
+      "route": "bind",
+      "status": "Native-call lifecycle",
+      "observation": "NewCallback allocations are documented as unreleased and limited per process. RegisterFunc cannot verify matching native signatures or struct layout.",
+      "gate": "Use bounded stable callbacks, explicit native ownership and ABI fixtures; recycle isolated workers if needed.",
+      "retrieval": "primary API documentation inspected",
+      "retrieved_on": "2026-10-08",
+      "timezone": "Europe/Paris",
+      "refs": [
+        "turn205view0"
+      ]
+    },
+    {
+      "id": "G69",
+      "name": "errgroup execution API",
+      "url": "https://pkg.go.dev/golang.org/x/sync/errgroup",
+      "route": "reuse",
+      "status": "Structured task helper",
+      "observation": "Go can block waiting for configured capacity; TryGo provides nonblocking admission. The derived context is cancelled when Wait returns.",
+      "gate": "Keep global admission outside nested group submission and test join/cancellation ownership.",
+      "retrieval": "primary API documentation inspected",
+      "retrieved_on": "2026-10-08",
+      "timezone": "Europe/Paris",
+      "refs": [
+        "turn203view0"
+      ]
+    },
+    {
+      "id": "G70",
+      "name": "Weighted semaphore API",
+      "url": "https://pkg.go.dev/golang.org/x/sync/semaphore",
+      "route": "reuse",
+      "status": "Single-resource reservation helper",
+      "observation": "Acquire waits for weight or cancellation; failed acquisition leaves the semaphore unchanged.",
+      "gate": "Implement vector admission separately and release acquired resources on partial reservation failure.",
+      "retrieval": "primary API documentation inspected",
+      "retrieved_on": "2026-10-08",
+      "timezone": "Europe/Paris",
+      "refs": [
+        "turn204view0"
+      ]
+    },
+    {
+      "id": "G71",
+      "name": "Traversal-resistant Go file access",
+      "url": "https://go.dev/blog/osroot",
+      "route": "reuse",
+      "status": "Workspace path operations",
+      "observation": "os.Root constrains traversal through relative paths/symlinks but does not itself exclude mount traversal.",
+      "gate": "Combine descriptor-relative access with mount policy, writable-layer ownership and platform tests.",
+      "retrieval": "primary API documentation inspected",
+      "retrieved_on": "2026-10-08",
+      "timezone": "Europe/Paris",
+      "refs": [
+        "turn209view0"
+      ]
+    },
+    {
+      "id": "G72",
+      "name": "Go Landlock enforcement API",
+      "url": "https://pkg.go.dev/github.com/landlock-lsm/go-landlock/landlock",
+      "route": "wrap",
+      "status": "Host enforcement qualification",
+      "observation": "BestEffort may return success without available restrictions. Documented thread and network limitations depend on ABI and setup.",
+      "gate": "Require the actual enforced rights set, fail closed for mandatory capabilities and test native-thread initialization order.",
+      "retrieval": "primary API documentation inspected",
+      "retrieved_on": "2026-10-08",
+      "timezone": "Europe/Paris",
+      "refs": [
+        "turn206view0"
+      ]
+    },
+    {
+      "id": "G73",
+      "name": "wazero runtime configuration",
+      "url": "https://pkg.go.dev/github.com/tetratelabs/wazero",
+      "route": "wrap",
+      "status": "Bounded Wasm execution",
+      "observation": "Memory limits apply per memory; cancellation-triggered module closure requires explicit configuration and is disabled by default.",
+      "gate": "Charge aggregate memory and compiled caches, bound host calls and discard cancelled module handles.",
+      "retrieval": "primary API documentation inspected",
+      "retrieved_on": "2026-10-08",
+      "timezone": "Europe/Paris",
+      "refs": [
+        "turn207view0"
+      ]
+    },
+    {
+      "id": "G74",
+      "name": "Go AST inspector Cursor API",
+      "url": "https://pkg.go.dev/golang.org/x/tools/go/ast/inspector",
+      "route": "reuse",
+      "status": "Go syntax traversal",
+      "observation": "Cursor supports parent/child/sibling traversal and source-position lookup over Go syntax trees.",
+      "gate": "Treat indexes and cursors as snapshot-local, and retain all non-AST source information separately.",
+      "retrieval": "primary API documentation inspected",
+      "retrieved_on": "2026-10-08",
+      "timezone": "Europe/Paris",
+      "refs": [
+        "turn236view0"
+      ]
+    },
+    {
+      "id": "G75",
+      "name": "Eclipse JDT ASTParser",
+      "url": "https://help.eclipse.org/latest/topic/org.eclipse.jdt.doc.isv/reference/api/org/eclipse/jdt/core/dom/ASTParser.html",
+      "route": "worker",
+      "status": "Java provider",
+      "observation": "Bindings require project/environment and source-unit configuration; parser settings reset after tree creation.",
+      "gate": "Reapply immutable configuration per job, export complete required structure/bindings and validate rewrites.",
+      "retrieval": "primary API documentation inspected",
+      "retrieved_on": "2026-10-08",
+      "timezone": "Europe/Paris",
+      "refs": [
+        "turn215view0"
+      ]
+    },
+    {
+      "id": "G76",
+      "name": "Roslyn syntax model",
+      "url": "https://learn.microsoft.com/en-us/dotnet/csharp/roslyn-sdk/work-with-syntax",
+      "route": "worker",
+      "status": "C# provider",
+      "observation": "Syntax includes nodes, tokens and trivia, including malformed-input representations, with immutable trees.",
+      "gate": "Export tokens/trivia explicitly, bind semantic models to project snapshots and measure retained solution memory.",
+      "retrieval": "primary API documentation inspected",
+      "retrieved_on": "2026-10-08",
+      "timezone": "Europe/Paris",
+      "refs": [
+        "turn212view0"
+      ]
+    },
+    {
+      "id": "G77",
+      "name": "SwiftSyntax",
+      "url": "https://github.com/swiftlang/swift-syntax",
+      "route": "worker",
+      "status": "Swift syntax provider",
+      "observation": "Provides source-accurate syntax and macro-related structures; releases align with language/tooling versions.",
+      "gate": "Add separate compiler semantic evidence and expansion provenance; qualify exact toolchain pairing.",
+      "retrieval": "primary API documentation inspected",
+      "retrieved_on": "2026-10-08",
+      "timezone": "Europe/Paris",
+      "refs": [
+        "turn211view0"
+      ]
+    },
+    {
+      "id": "G78",
+      "name": "Kotlin Analysis API",
+      "url": "https://kotlin.github.io/analysis-api/fundamentals.html",
+      "route": "worker",
+      "status": "Kotlin semantic provider",
+      "observation": "KaSession and dependent objects have analysis/read-action lifetimes; symbol pointers can restore into another session with possible absence.",
+      "gate": "Export durable facts within valid sessions and treat restoration failure as unresolved correspondence.",
+      "retrieval": "primary API documentation inspected",
+      "retrieved_on": "2026-10-08",
+      "timezone": "Europe/Paris",
+      "refs": [
+        "turn217view0"
+      ]
+    },
+    {
+      "id": "G79",
+      "name": "PHP-Parser",
+      "url": "https://github.com/nikic/PHP-Parser",
+      "route": "worker",
+      "status": "PHP syntax/edit provider",
+      "observation": "Supports partial ASTs, locations, traversal and formatting-preserving transformations for selected edits.",
+      "gate": "Pair with a separately qualified semantic analyzer; test required language versions and printer fallbacks.",
+      "retrieval": "primary API documentation inspected",
+      "retrieved_on": "2026-10-08",
+      "timezone": "Europe/Paris",
+      "refs": [
+        "turn219view0"
+      ]
+    },
+    {
+      "id": "G80",
+      "name": "Ruby Prism API",
+      "url": "https://ruby.github.io/prism/rb/Prism.html",
+      "route": "worker/bind",
+      "status": "Ruby syntax provider",
+      "observation": "Offers AST/token parsing, comments and source-referenced serialization interfaces.",
+      "gate": "Pin serialization and encoding, preserve dynamic-semantic uncertainty and compare C-binding versus Ruby-worker closure.",
+      "retrieval": "primary API documentation inspected",
+      "retrieved_on": "2026-10-08",
+      "timezone": "Europe/Paris",
+      "refs": [
+        "turn221view0"
+      ]
+    },
+    {
+      "id": "G81",
+      "name": "goccy/go-yaml",
+      "url": "https://github.com/goccy/go-yaml",
+      "route": "wrap",
+      "status": "Structured configuration provider",
+      "observation": "Exposes tokenizer/parser interfaces and source-oriented editing facilities beyond plain decode/encode.",
+      "gate": "Test aliases, anchors, comments, tags, merge behavior and exact source preservation per operation.",
+      "retrieval": "primary API documentation inspected",
+      "retrieved_on": "2026-10-08",
+      "timezone": "Europe/Paris",
+      "refs": [
+        "turn216view0"
+      ]
+    },
+    {
+      "id": "G82",
+      "name": "pg_query_go",
+      "url": "https://github.com/pganalyze/pg_query_go",
+      "route": "bind/worker",
+      "status": "PostgreSQL SQL syntax provider",
+      "observation": "Uses PostgreSQL parser source through a cgo extension and returns its native parse structure.",
+      "gate": "Pin PostgreSQL grammar/version, retain original tokens and add catalog-aware semantics separately.",
+      "retrieval": "primary API documentation inspected",
+      "retrieved_on": "2026-10-08",
+      "timezone": "Europe/Paris",
+      "refs": [
+        "turn213view0"
+      ]
+    },
+    {
+      "id": "G83",
+      "name": "go-git reference storage API",
+      "url": "https://pkg.go.dev/github.com/go-git/go-git/v6/plumbing/storer",
+      "route": "wrap",
+      "status": "Conditional Git projection",
+      "observation": "ReferenceStorer exposes CheckAndSetReference; its value comparison is distinct from harness generation identity.",
+      "gate": "Keep projection journal and ABA protection in the harness; test backend atomicity and multi-ref behavior.",
+      "retrieval": "primary API documentation inspected",
+      "retrieved_on": "2026-10-08",
+      "timezone": "Europe/Paris",
+      "refs": [
+        "turn226view0"
+      ]
+    },
+    {
+      "id": "G84",
+      "name": "JSON Schema Go compiler",
+      "url": "https://pkg.go.dev/github.com/santhosh-tekuri/jsonschema/v6",
+      "route": "wrap",
+      "status": "Tool-schema validation",
+      "observation": "Compiler supports custom resource loaders; some assertions are opt-in depending on schema draft.",
+      "gate": "Use an immutable allowlisted loader, explicit draft/assertions and bounded validation under hostile inputs.",
+      "retrieval": "primary API documentation inspected",
+      "retrieved_on": "2026-10-08",
+      "timezone": "Europe/Paris",
+      "refs": [
+        "turn225view0"
+      ]
+    },
+    {
+      "id": "G85",
+      "name": "CEL-Go evaluation API",
+      "url": "https://pkg.go.dev/github.com/google/cel-go/cel",
+      "route": "wrap",
+      "status": "Optional plan predicate evaluator",
+      "observation": "CostLimit bounds an operation-cost metric rather than memory; context checks and extensions need separate configuration.",
+      "gate": "Supply immutable receipt-bearing inputs, forbid ambient I/O and preserve unknown/error as distinct from false.",
+      "retrieval": "primary API documentation inspected",
+      "retrieved_on": "2026-10-08",
+      "timezone": "Europe/Paris",
+      "refs": [
+        "turn239view0"
+      ]
+    },
+    {
+      "id": "G86",
+      "name": "Connect Go streaming",
+      "url": "https://connectrpc.com/docs/go/streaming/",
+      "route": "wrap",
+      "status": "Optional broker RPC transport",
+      "observation": "Streaming depends on HTTP/proxy behavior; bidirectional streams require end-to-end HTTP/2 support.",
+      "gate": "Use application receipts/cursors for delivery semantics and qualify browser-client features separately.",
+      "retrieval": "primary API documentation inspected",
+      "retrieved_on": "2026-10-08",
+      "timezone": "Europe/Paris",
+      "refs": [
+        "turn228view0"
+      ]
+    },
+    {
+      "id": "G87",
+      "name": "Go module reference",
+      "url": "https://go.dev/ref/mod",
+      "route": "reuse",
+      "status": "Hermetic dependency closure",
+      "observation": "Module resolution, proxy configuration, vendoring and toolchain directives affect build inputs and network access.",
+      "gate": "Separate acquisition from offline build; pin local replacements and verify provider/native assets beyond modules.",
+      "retrieval": "primary API documentation inspected",
+      "retrieved_on": "2026-10-08",
+      "timezone": "Europe/Paris",
+      "refs": [
+        "turn238view0"
+      ]
+    },
+    {
+      "id": "G88",
+      "name": "OpenAI Go request options",
+      "url": "https://github.com/openai/openai-go/blob/main/option/requestoption.go",
+      "route": "wrap",
+      "status": "Retry and timeout policy",
+      "observation": "The SDK exposes request retry controls and limits; source-level behavior is an input to harness retry decisions.",
+      "gate": "Own the retry budget in the operation protocol and record every transport attempt separately.",
+      "retrieval": "primary API documentation inspected",
+      "retrieved_on": "2026-10-08",
+      "timezone": "Europe/Paris",
+      "refs": [
+        "turn233view0"
+      ]
+    },
+    {
+      "id": "G89",
+      "name": "MCP Go operation API",
+      "url": "https://pkg.go.dev/github.com/modelcontextprotocol/go-sdk/mcp",
+      "route": "wrap",
+      "status": "Protocol operation lifecycle",
+      "observation": "Provides tool/session/cancellation interfaces and versioned protocol types.",
+      "gate": "Map cancellation to harness settlement rather than assuming external work was undone.",
+      "retrieval": "primary API documentation inspected",
+      "retrieved_on": "2026-10-08",
+      "timezone": "Europe/Paris",
+      "refs": [
+        "turn227view0"
+      ]
+    },
+    {
+      "id": "G90",
+      "name": "Sobek runtime API",
+      "url": "https://pkg.go.dev/github.com/grafana/sobek",
+      "route": "wrap",
+      "status": "Embedded JS qualification",
+      "observation": "Runtime use is single-goroutine; Interrupt affects JavaScript execution but not native Go callbacks, and interruption affects pending jobs.",
+      "gate": "Use a runtime event loop, fenced host completions and process containment for hard limits.",
+      "retrieval": "primary API documentation inspected",
+      "retrieved_on": "2026-10-08",
+      "timezone": "Europe/Paris",
+      "refs": [
+        "turn218view0"
+      ]
+    }
+  ],
+  "design_revision": 2,
+  "research_window": "2026-10-07 UTC; revision 2 recorded 2026-10-08 Europe/Paris"
+}
