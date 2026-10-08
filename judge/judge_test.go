@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math/rand/v2"
 	"reflect"
 	"strings"
@@ -160,7 +161,7 @@ func TestSchemaShape(t *testing.T) {
 	if err != nil {
 		t.Fatalf("schema is not JSON: %v\n%s", err, raw)
 	}
-	ids := []string{"task-done", "no-placeholders", "tests-run", "claims-supported"}
+	ids := []string{"task-done", "requirements-covered", "no-placeholders", "tests-run", "claims-supported"}
 	if s.Type != "object" || !reflect.DeepEqual(s.Required, ids) || s.Additional == nil || *s.Additional {
 		t.Fatalf("top level wrong: %+v", s)
 	}
@@ -206,23 +207,39 @@ func answerJSON(results map[string]string) json.RawMessage {
 	return b
 }
 
+// results answers every default criterion plus "style" with v, then
+// applies overrides given as id, value pairs ("" deletes the id).
+func results(v string, overrides ...string) map[string]string {
+	m := map[string]string{"style": v}
+	for _, c := range DefaultRubric().Criteria {
+		m[c.ID] = v
+	}
+	for i := 0; i+1 < len(overrides); i += 2 {
+		if overrides[i+1] == "" {
+			delete(m, overrides[i])
+			continue
+		}
+		m[overrides[i]] = overrides[i+1]
+	}
+	return m
+}
+
 func TestDecideRules(t *testing.T) {
 	r := DefaultRubric()
 	r.Criteria = append(r.Criteria, types.Criterion{ID: "style", Mandatory: false})
-	all := func(v string) map[string]string {
-		return map[string]string{"task-done": v, "no-placeholders": v, "tests-run": v, "claims-supported": v, "style": v}
-	}
 	cases := []struct {
 		name string
 		raw  json.RawMessage
 		pass bool
 	}{
-		{"all pass", answerJSON(all("pass")), true},
-		{"optional fails", answerJSON(map[string]string{"task-done": "pass", "no-placeholders": "pass", "tests-run": "pass", "claims-supported": "pass", "style": "fail"}), true},
-		{"one unknown", answerJSON(map[string]string{"task-done": "pass", "no-placeholders": "pass", "tests-run": "unknown", "claims-supported": "pass", "style": "pass"}), false},
-		{"one fail", answerJSON(map[string]string{"task-done": "fail", "no-placeholders": "pass", "tests-run": "pass", "claims-supported": "pass", "style": "pass"}), false},
-		{"missing criterion", answerJSON(map[string]string{"task-done": "pass", "no-placeholders": "pass", "tests-run": "pass", "style": "pass"}), false},
-		{"bad value", answerJSON(map[string]string{"task-done": "PASS", "no-placeholders": "pass", "tests-run": "pass", "claims-supported": "pass", "style": "pass"}), false},
+		{"all pass", answerJSON(results("pass")), true},
+		{"optional fails", answerJSON(results("pass", "style", "fail")), true},
+		{"one unknown", answerJSON(results("pass", "tests-run", "unknown")), false},
+		{"one fail", answerJSON(results("pass", "task-done", "fail")), false},
+		{"requirements not covered", answerJSON(results("pass", "requirements-covered", "fail")), false},
+		{"missing criterion", answerJSON(results("pass", "claims-supported", "")), false},
+		{"missing requirements-covered", answerJSON(results("pass", "requirements-covered", "")), false},
+		{"bad value", answerJSON(results("pass", "task-done", "PASS")), false},
 		{"no answer", nil, false},
 		{"garbage", json.RawMessage(`{"task-done":`), false},
 	}
@@ -238,6 +255,9 @@ func TestDecideRules(t *testing.T) {
 	v := Decide(r, answerJSON(map[string]string{"task-done": "PASS"}), "m")
 	if v.Criteria[0].Result != types.TriUnknown || v.Criteria[1].Result != types.TriUnknown {
 		t.Fatalf("unrecognized/missing must be unknown: %+v", v.Criteria)
+	}
+	if !strings.Contains(Failures(v), "- requirements-covered: unknown — criterion missing from the judge's answer") {
+		t.Fatalf("failure text lacks the missing criterion:\n%s", Failures(v))
 	}
 }
 
@@ -278,7 +298,7 @@ func TestEvaluateMechanicalFailSkipsModel(t *testing.T) {
 }
 
 func TestEvaluateForcedToolCall(t *testing.T) {
-	args := answerJSON(map[string]string{"task-done": "pass", "no-placeholders": "pass", "tests-run": "pass", "claims-supported": "pass"})
+	args := answerJSON(results("pass", "style", ""))
 	f := &fakeModel{turn: llm.Turn{
 		Message: types.Message{Role: types.RoleAssistant, Parts: []types.Part{{Type: types.PartToolCall, CallID: "c1", Name: ToolName, Args: args}}},
 		Done:    types.Done{Model: "anthropic/judge-1"},
@@ -292,18 +312,114 @@ func TestEvaluateForcedToolCall(t *testing.T) {
 		t.Fatalf("verdict %+v", v)
 	}
 	req := f.reqs[0]
-	if req.ForceTool != ToolName || !req.Strict || len(req.Tools) != 1 || req.Tools[0].Name != ToolName || req.Thinking {
+	if req.ForceTool != ToolName || !req.Strict || !req.NoCache || len(req.Tools) != 1 || req.Tools[0].Name != ToolName || req.Thinking {
 		t.Fatalf("request not a strict forced tool call: %+v", req)
 	}
 	prompt := req.Messages[0].Parts[0].Text
-	for _, want := range []string{"make it", "exit 0", "tests-run", "requirement:", "1 added lines scanned"} {
+	for _, want := range []string{"make it", "exit 0", "tests-run", "requirements-covered", "requirement:", "1 added lines scanned"} {
 		if !strings.Contains(prompt, want) {
 			t.Errorf("prompt lacks %q", want)
 		}
+	}
+	if !strings.Contains(req.System, "enumerate them yourself") || !strings.Contains(req.System, "including each edge case it names") {
+		t.Error("judge system prompt lacks the requirement-enumeration rule")
 	}
 	f.err = errors.New("boom")
 	_, err = j.Evaluate(context.Background(), types.JudgeRequest{Task: "x"}, nil)
 	if err == nil {
 		t.Fatal("model error must surface")
+	}
+}
+
+func TestUnifiedDiff(t *testing.T) {
+	old := lines("a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l")
+	new := lines("a", "B", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m")
+	want := "--- a/f.txt\n+++ b/f.txt\n" +
+		"@@ -1,5 +1,5 @@\n a\n-b\n+B\n c\n d\n e\n" +
+		"@@ -10,3 +10,4 @@\n j\n k\n l\n+m\n"
+	got := Unified("f.txt", old, new)
+	if got != want {
+		t.Fatalf("got\n%s\nwant\n%s", got, want)
+	}
+	// Changes at most 6 unchanged lines apart share one hunk.
+	merged := Unified("f.txt", lines("1", "2", "3", "4", "5", "6", "7", "8"), lines("1", "X", "3", "4", "5", "6", "7", "8", "9"))
+	if strings.Count(merged, "@@ -") != 1 {
+		t.Fatalf("hunks not merged:\n%s", merged)
+	}
+	created := Unified("n.txt", nil, lines("x", "y"))
+	if created != "--- /dev/null\n+++ b/n.txt\n@@ -0,0 +1,2 @@\n+x\n+y\n" {
+		t.Fatalf("new file diff:\n%s", created)
+	}
+	// The kept/added lines of the unified diff agree with Added.
+	r := rand.New(rand.NewPCG(3, 4))
+	for range 500 {
+		var a, b []string
+		for range r.IntN(12) {
+			a = append(a, string(rune('a'+r.IntN(3))))
+		}
+		for range r.IntN(12) {
+			b = append(b, string(rune('a'+r.IntN(3))))
+		}
+		ab, bb := []byte{}, []byte{}
+		if len(a) > 0 {
+			ab = lines(a...)
+		}
+		if len(b) > 0 {
+			bb = lines(b...)
+		}
+		u := Unified("p", ab, bb)
+		plus := strings.Count(u, "\n+") - 1 // minus the +++ header
+		if plus != len(Added("p", ab, bb)) {
+			t.Fatalf("a=%v b=%v: %d '+' lines, %d added\n%s", a, b, plus, len(Added("p", ab, bb)), u)
+		}
+	}
+}
+
+func TestCollectBounds(t *testing.T) {
+	files := map[string][]byte{}
+	old := map[string][]byte{}
+	var changes []types.Change
+	add := func(path string, op types.ChangeOp, before, after []byte) {
+		files[path] = after
+		old[path] = before
+		changes = append(changes, types.Change{Path: path, Op: op})
+	}
+	doc := []byte("def slugify(text, max_len=None):\n    \"\"\"Truncate at a word boundary when max_len is set.\"\"\"\n    return text\n")
+	add("a/slug.py", types.ChangeModify, doc, append(doc, "# done\n"...))
+	big := strings.Repeat("line of text that is long enough\n", 2000) // ~66 KiB
+	add("b/big.txt", types.ChangeAdd, nil, []byte(big))
+	add("c/blob.bin", types.ChangeAdd, nil, []byte("\x00\x01\x02"))
+	for i := range 6 {
+		add(fmt.Sprintf("d/f%d.txt", i), types.ChangeAdd, nil, []byte(strings.Repeat("x\n", 9000))) // 81 KiB numbered: cut to 32 KiB each
+	}
+	changes = append(changes, types.Change{Path: "e/gone.txt", Op: types.ChangeDelete})
+	readNew := func(p string) ([]byte, error) { return files[p], nil }
+	readOld := func(p string) ([]byte, error) { return old[p], nil }
+	f, err := Collect(changes, readOld, readNew)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Unchanged docstring lines are in the content (with line numbers),
+	// not in the added lines.
+	if !strings.Contains(f.Contents, "     2\t    \"\"\"Truncate at a word boundary when max_len is set.\"\"\"") {
+		t.Fatalf("docstring not in contents:\n%.400s", f.Contents)
+	}
+	if len(f.Added) == 0 || f.Added[0] != (AddedLine{"a/slug.py", 4, "# done"}) {
+		t.Fatalf("added %+v", f.Added[:1])
+	}
+	if !strings.Contains(f.Contents, "elided: file exceeds the 32 KiB per-file budget") {
+		t.Fatal("big file not cut")
+	}
+	if !strings.Contains(f.Contents, "=== c/blob.bin: binary, 3 bytes, not shown") {
+		t.Fatal("binary file not named")
+	}
+	if !strings.Contains(f.Contents, "omitted: the 128 KiB evidence budget is used up") || len(f.Contents) > FilesCap+4096 {
+		t.Fatalf("content budget not enforced: %d bytes", len(f.Contents))
+	}
+	if !strings.Contains(f.Diff, "omitted: the 32 KiB evidence budget is used up") || len(f.Diff) > DiffCap+4096 {
+		t.Fatalf("diff budget not enforced: %d bytes", len(f.Diff))
+	}
+	if strings.Contains(f.Contents, "gone.txt") || strings.Contains(f.Diff, "gone.txt") {
+		t.Fatal("deleted file read")
 	}
 }

@@ -20,6 +20,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/lambda-run/Sting/actor"
 	"github.com/lambda-run/Sting/judge"
@@ -105,6 +106,8 @@ type logEntry struct {
 	seq    int
 	name   string
 	args   string
+	cmd    string // bash only
+	exit   int    // bash exit status; -1 when it did not complete or not bash
 	status types.ToolStatus
 	output string
 }
@@ -155,13 +158,13 @@ func (a *agent) judgeOnDemand(op types.ID, req types.JudgeRequest) {
 		last = &run{}
 	}
 	go func() {
-		changes, added, err := ws.changes()
+		changes, files, err := ws.changes()
 		if err != nil {
 			a.emit(op, types.Error{Code: "sandbox", Message: err.Error()})
 			return
 		}
 		if a.judge == nil {
-			a.emit(op, judge.Mechanical(added))
+			a.emit(op, judge.Mechanical(files.Added))
 			return
 		}
 		if len(req.Rubric.Criteria) == 0 {
@@ -171,9 +174,9 @@ func (a *agent) judgeOnDemand(op types.ID, req types.JudgeRequest) {
 			req.Task = strings.Join(last.task, "\n\n")
 		}
 		if req.Evidence == "" {
-			req.Evidence = evidence(last, last.claim, changes, added)
+			req.Evidence = evidence(last, last.claim, changes, files)
 		}
-		v, err := a.judge.Evaluate(a.life, req, added)
+		v, err := a.judge.Evaluate(a.life, req, files.Added)
 		if err != nil {
 			a.emit(op, types.Error{Code: "judge", Message: err.Error()})
 			return
@@ -526,29 +529,32 @@ func (a *agent) runTools(ctx context.Context, r *run, ws *workspace, calls []typ
 	var end types.AgentStatus
 	var detail string
 	for _, call := range calls {
-		var res types.ToolResult
+		var out outcome
+		res := &out.res
+		out.exit = -1
 		switch {
 		case ctx.Err() != nil:
-			res = types.ToolResult{Status: types.ToolCancelled, Output: "not run: the task was cancelled"}
+			*res = types.ToolResult{Status: types.ToolCancelled, Output: "not run: the task was cancelled"}
 		case end != "":
-			res = types.ToolResult{Status: types.ToolDenied, Output: "not run: the task already ended (" + string(end) + ")"}
+			*res = types.ToolResult{Status: types.ToolDenied, Output: "not run: the task already ended (" + string(end) + ")"}
 		default:
 			err := Validate(call.Name, call.Args)
 			if err != nil {
-				res = types.ToolResult{Status: types.ToolDenied, Output: "invalid arguments, nothing was executed: " + err.Error()}
+				*res = types.ToolResult{Status: types.ToolDenied, Output: "invalid arguments, nothing was executed: " + err.Error()}
 				break
 			}
 			if a.gate(ctx, r.op) != nil {
-				res = types.ToolResult{Status: types.ToolCancelled, Output: "not run: the task was cancelled while paused"}
+				*res = types.ToolResult{Status: types.ToolCancelled, Output: "not run: the task was cancelled while paused"}
 				break
 			}
 			a.emit(r.op, types.ToolCall{CallID: call.CallID, Name: call.Name, Args: call.Args})
 			a.state(r.op, types.AgentTool, call.Name)
-			res, end, detail = a.exec(ctx, r, ws, call)
+			out = a.exec(ctx, r, ws, call)
+			end, detail = out.end, out.detail
 		}
 		res.CallID, res.Name = call.CallID, call.Name
-		a.emit(r.op, res)
-		r.log = append(r.log, logEntry{seq: len(r.log) + 1, name: call.Name, args: string(call.Args), status: res.Status, output: res.Output})
+		a.emit(r.op, *res)
+		r.log = append(r.log, logEntry{seq: len(r.log) + 1, name: call.Name, args: string(call.Args), cmd: out.cmd, exit: out.exit, status: res.Status, output: res.Output})
 		parts = append(parts, types.Part{Type: types.PartToolResult, CallID: call.CallID, Name: call.Name, Status: res.Status, Text: res.Output})
 	}
 	if end == "" && ctx.Err() != nil {
@@ -557,38 +563,51 @@ func (a *agent) runTools(ctx context.Context, r *run, ws *workspace, calls []typ
 	return parts, end, detail
 }
 
-func (a *agent) exec(ctx context.Context, r *run, ws *workspace, call types.Part) (types.ToolResult, types.AgentStatus, string) {
+// outcome is one executed tool call: its result, for bash the command
+// and exit status (-1 when it did not complete), and whether it ended the
+// task.
+type outcome struct {
+	res    types.ToolResult
+	cmd    string
+	exit   int
+	end    types.AgentStatus
+	detail string
+}
+
+func (a *agent) exec(ctx context.Context, r *run, ws *workspace, call types.Part) outcome {
 	switch call.Name {
 	case toolBash:
 		var args bashArgs
 		json.Unmarshal(call.Args, &args)
-		return ws.bash(ctx, args), "", ""
+		res, exit := ws.bash(ctx, args)
+		return outcome{res: res, cmd: args.Cmd, exit: exit}
 	case toolRead:
 		var args readArgs
 		json.Unmarshal(call.Args, &args)
-		return ws.read(args), "", ""
+		return outcome{res: ws.read(args), exit: -1}
 	case toolWrite:
 		var args writeArgs
 		json.Unmarshal(call.Args, &args)
-		return ws.write(args), "", ""
+		return outcome{res: ws.write(args), exit: -1}
 	case toolEdit:
 		var args editArgs
 		json.Unmarshal(call.Args, &args)
-		return ws.edit(args), "", ""
+		return outcome{res: ws.edit(args), exit: -1}
 	}
 	var args doneArgs
 	json.Unmarshal(call.Args, &args)
-	return a.done(ctx, r, ws, args)
+	res, end, detail := a.done(ctx, r, ws, args)
+	return outcome{res: res, exit: -1, end: end, detail: detail}
 }
 
 // done runs the completion gate.
 func (a *agent) done(ctx context.Context, r *run, ws *workspace, args doneArgs) (types.ToolResult, types.AgentStatus, string) {
 	a.state(r.op, types.AgentJudging, "")
 	r.claim = args
-	changes, added, err := ws.changes()
+	changes, files, err := ws.changes()
 	var v types.Verdict
 	if err == nil {
-		v, err = a.verdict(ctx, r, args, changes, added)
+		v, err = a.verdict(ctx, r, args, changes, files)
 	}
 	if ctx.Err() != nil {
 		return types.ToolResult{Status: types.ToolCancelled, Output: "cancelled while judging"}, types.AgentCancelled, ""
@@ -615,54 +634,66 @@ func (a *agent) done(ctx context.Context, r *run, ws *workspace, args doneArgs) 
 	return types.ToolResult{Status: types.ToolError, Output: out}, "", ""
 }
 
-func (a *agent) verdict(ctx context.Context, r *run, args doneArgs, changes []types.Change, added []judge.AddedLine) (types.Verdict, error) {
+func (a *agent) verdict(ctx context.Context, r *run, args doneArgs, changes []types.Change, files judge.Files) (types.Verdict, error) {
 	if a.judge == nil {
-		return judge.Mechanical(added), nil
+		return judge.Mechanical(files.Added), nil
 	}
 	req := types.JudgeRequest{
 		Rubric:   judge.DefaultRubric(),
 		Task:     strings.Join(r.task, "\n\n"),
-		Evidence: evidence(r, args, changes, added),
+		Evidence: evidence(r, args, changes, files),
 	}
-	return a.judge.Evaluate(ctx, req, added)
+	return a.judge.Evaluate(ctx, req, files.Added)
 }
 
+// Evidence bounds (bytes). With the judge.Files caps (diff 32 KiB, file
+// contents 128 KiB) a bundle stays under about 230 KiB.
 const (
-	evidenceTranscript = 40 << 10
-	evidenceEntry      = 4 << 10
-	evidenceAdded      = 16 << 10
-	evidenceChanges    = 200
+	evidenceClaim      = 8 << 10  // each of done.summary and done.evidence
+	evidencePostEdit   = 16 << 10 // commands after the last edit
+	evidenceCommand    = 2 << 10  // one command's output
+	evidenceTranscript = 24 << 10 // the whole transcript
+	evidenceEntry      = 2 << 10  // one transcript entry's output
+	evidenceChanges    = 200      // change-list entries
 )
 
-// evidence renders what the judge may see: the claim, the transcript of
-// tool calls (newest kept when over budget), the change list and the
-// added lines.
-func evidence(r *run, d doneArgs, changes []types.Change, added []judge.AddedLine) string {
+// evidence renders what the judge may see, most decisive first: the
+// claim, the commands run after the last file edit with their exit
+// statuses, the change list, the diff, the full post-change content of
+// the changed text files, and the transcript of tool calls. Where a
+// section is over budget the newest entries are kept and the cut is
+// marked.
+func evidence(r *run, d doneArgs, changes []types.Change, files judge.Files) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "## Completion claim (done)\n\nsummary:\n%s\n\nevidence:\n%s\n\n", d.Summary, d.Evidence)
+	fmt.Fprintf(&b, "## Completion claim (done)\n\nsummary:\n%s\n\nevidence:\n%s\n\n", clip(d.Summary, evidenceClaim), clip(d.Evidence, evidenceClaim))
 
-	b.WriteString("## Transcript of tool calls, in order (#n numbering; later entries happened later)\n\n")
-	var entries []string
-	size := 0
-	for i := len(r.log) - 1; i >= 0; i-- {
-		e := r.log[i]
-		out := clip(e.output, evidenceEntry)
-		if e.name == toolDone && e.status != types.ToolDenied {
-			// Earlier claims: only the fact of rejection, not the previous
-			// judge's reasoning, so this evaluation stays independent.
-			out = "(earlier claim, rejected)"
+	lastEdit := 0
+	for _, e := range r.log {
+		if (e.name == toolWrite || e.name == toolEdit) && e.status == types.ToolOK {
+			lastEdit = e.seq
 		}
-		s := fmt.Sprintf("#%d %s %s -> %s\n%s\n\n", e.seq, e.name, clip(e.args, 1024), e.status, out)
-		if size+len(s) > evidenceTranscript {
-			entries = append(entries, fmt.Sprintf("[entries #1-#%d omitted for length]\n\n", e.seq))
-			break
+	}
+	if lastEdit == 0 {
+		b.WriteString("## Commands run after the last file edit, with exit status (no write/edit tool call succeeded: every command)\n\n")
+	} else {
+		fmt.Fprintf(&b, "## Commands run after the last file edit (#%d), with exit status\n\n", lastEdit)
+	}
+	b.WriteString("Files changed through bash are not tracked separately; the transcript has the full order.\n\n")
+	var cmds []string
+	for _, e := range r.log {
+		if e.name != toolBash || e.seq <= lastEdit || e.status == types.ToolDenied {
+			continue
 		}
-		size += len(s)
-		entries = append(entries, s)
+		status := fmt.Sprintf("exit %d", e.exit)
+		if e.exit < 0 {
+			status = "did not complete (" + string(e.status) + ")"
+		}
+		cmds = append(cmds, fmt.Sprintf("#%d $ %s -> %s\n%s\n\n", e.seq, clip(e.cmd, 1024), status, clip(e.output, evidenceCommand)))
 	}
-	for i := len(entries) - 1; i >= 0; i-- {
-		b.WriteString(entries[i])
+	if len(cmds) == 0 {
+		b.WriteString("(none)\n\n")
 	}
+	writeNewest(&b, cmds, evidencePostEdit, "commands")
 
 	fmt.Fprintf(&b, "## Changes in the project (%d)\n\n", len(changes))
 	for i, c := range changes {
@@ -677,27 +708,62 @@ func evidence(r *run, d doneArgs, changes []types.Change, added []judge.AddedLin
 		b.WriteByte('\n')
 	}
 
-	fmt.Fprintf(&b, "\n## Added lines (%d)\n\n", len(added))
-	size = 0
-	for i, l := range added {
-		s := fmt.Sprintf("%s:%d: %s\n", l.Path, l.Line, l.Text)
-		if size+len(s) > evidenceAdded {
-			fmt.Fprintf(&b, "… %d more added lines omitted\n", len(added)-i)
-			break
-		}
-		size += len(s)
-		b.WriteString(s)
+	b.WriteString("\n## Diff of changed text files (unified, 3 lines of context)\n\n")
+	if files.Diff == "" {
+		b.WriteString("(no text file changed)\n")
 	}
+	b.WriteString(files.Diff)
+	b.WriteString("\n## Post-change content of changed text files (line-numbered)\n\n")
+	if files.Contents == "" {
+		b.WriteString("(no text file changed)\n")
+	}
+	b.WriteString(files.Contents)
+
+	b.WriteString("\n## Transcript of tool calls, in order (#n numbering; later entries happened later)\n\n")
+	entries := make([]string, 0, len(r.log))
+	for _, e := range r.log {
+		out := clip(e.output, evidenceEntry)
+		if e.name == toolDone && e.status != types.ToolDenied {
+			// Earlier claims: only the fact of rejection, not the previous
+			// judge's reasoning, so this evaluation stays independent.
+			out = "(earlier claim, rejected)"
+		}
+		entries = append(entries, fmt.Sprintf("#%d %s %s -> %s\n%s\n\n", e.seq, e.name, clip(e.args, 1024), e.status, out))
+	}
+	writeNewest(&b, entries, evidenceTranscript, "entries")
 	return b.String()
 }
 
-// clip keeps the head and tail of s within n bytes.
+// writeNewest writes the newest entries that fit budget, in order,
+// preceded by a marker counting the omitted older ones.
+func writeNewest(b *strings.Builder, entries []string, budget int, what string) {
+	first, size := len(entries), 0
+	for first > 0 && size+len(entries[first-1]) <= budget {
+		first--
+		size += len(entries[first])
+	}
+	if first > 0 {
+		fmt.Fprintf(b, "[%d older %s omitted for length]\n\n", first, what)
+	}
+	for _, e := range entries[first:] {
+		b.WriteString(e)
+	}
+}
+
+// clip keeps the head and tail of s within n bytes, cutting on UTF-8
+// rune boundaries.
 func clip(s string, n int) string {
 	if len(s) <= n {
 		return s
 	}
-	half := n / 2
-	return s[:half] + fmt.Sprintf("\n[… %d bytes elided …]\n", len(s)-2*half) + s[len(s)-half:]
+	head, tail := n/2, len(s)-n/2
+	for head > 0 && !utf8.RuneStart(s[head]) {
+		head--
+	}
+	for tail < len(s) && !utf8.RuneStart(s[tail]) {
+		tail++
+	}
+	return s[:head] + fmt.Sprintf("\n[… %d bytes elided …]\n", tail-head) + s[tail:]
 }
 
 func (a *agent) publishChanges(op types.ID) {
@@ -898,11 +964,12 @@ func (w *workspace) diff() ([]types.Change, error) {
 	return out, nil
 }
 
-// changes returns the change list and the lines added by it.
-func (w *workspace) changes() ([]types.Change, []judge.AddedLine, error) {
+// changes returns the change list and what the judge sees of it (added
+// lines, diff, post-change contents).
+func (w *workspace) changes() ([]types.Change, judge.Files, error) {
 	ch, err := w.diff()
 	if err != nil {
-		return nil, nil, err
+		return nil, judge.Files{}, err
 	}
 	readNew := func(p string) ([]byte, error) { return regular(w.root, p) }
 	readOld := func(p string) ([]byte, error) {
@@ -913,13 +980,13 @@ func (w *workspace) changes() ([]types.Change, []judge.AddedLine, error) {
 	if w.sb != nil {
 		lower, err := os.OpenRoot(w.dir)
 		if err != nil {
-			return nil, nil, err
+			return nil, judge.Files{}, err
 		}
 		defer lower.Close()
 		readOld = func(p string) ([]byte, error) { return regular(lower, p) }
 	}
-	added, err := judge.AddedFrom(ch, readOld, readNew)
-	return ch, added, err
+	files, err := judge.Collect(ch, readOld, readNew)
+	return ch, files, err
 }
 
 // regular reads up to maxScanFile bytes of a regular file; other types and

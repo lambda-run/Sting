@@ -74,11 +74,11 @@ var toolSpecs = []types.ToolSpec{
 	},
 	{
 		Name: toolDone,
-		Description: "Claim the task is complete. This does not end the task: an independent judge checks your diff for placeholders and " +
-			"checks every claim against the transcript. A failed verdict comes back as this tool's result; fix every listed problem and call done again.",
+		Description: "Claim the task is complete. This does not end the task: an independent judge checks your diff for placeholders, enumerates the requirements " +
+			"of the task and of the docstrings/comments of the code you touched, and checks each requirement and claim against the evidence. A failed verdict comes back as this tool's result; fix every listed problem and call done again.",
 		Schema: json.RawMessage(`{"type":"object","properties":{` +
 			`"summary":{"type":"string","minLength":1,"description":"what was done, as checkable claims"},` +
-			`"evidence":{"type":"string","minLength":1,"description":"the commands you ran after your last edit and their exit statuses/outputs that prove each claim"}` +
+			`"evidence":{"type":"string","minLength":1,"description":"one line per requirement (from the task and from the docstrings/comments of the touched code): requirement -> check command -> result (exit status/output); then the build/tests run after your last edit with their exit statuses"}` +
 			`},"required":["summary","evidence"],"additionalProperties":false}`),
 	},
 }
@@ -165,7 +165,9 @@ func (w *workspace) relPath(p string) (string, error) {
 	return p, nil
 }
 
-func (w *workspace) bash(ctx context.Context, a bashArgs) types.ToolResult {
+// bash runs one command and returns its result and exit status (-1 when
+// the command did not complete).
+func (w *workspace) bash(ctx context.Context, a bashArgs) (types.ToolResult, int) {
 	timeout := a.TimeoutS
 	if timeout == 0 {
 		timeout = defaultTimeout
@@ -176,17 +178,17 @@ func (w *workspace) bash(ctx context.Context, a bashArgs) types.ToolResult {
 	out := string(res.Output)
 	switch {
 	case res.Cancelled && ctx.Err() != nil:
-		return types.ToolResult{Status: types.ToolCancelled, Output: out + "\n[cancelled by the user; shell restarted]", Truncated: res.Truncated}
+		return types.ToolResult{Status: types.ToolCancelled, Output: out + "\n[cancelled by the user; shell restarted]", Truncated: res.Truncated}, -1
 	case res.Cancelled:
-		return types.ToolResult{Status: types.ToolCancelled, Output: out + fmt.Sprintf("\n[timed out after %ds; shell restarted in %s]", timeout, res.State.Cwd), Truncated: res.Truncated}
+		return types.ToolResult{Status: types.ToolCancelled, Output: out + fmt.Sprintf("\n[timed out after %ds; shell restarted in %s]", timeout, res.State.Cwd), Truncated: res.Truncated}, -1
 	case err != nil:
-		return types.ToolResult{Status: types.ToolError, Output: out + "\n[shell error: " + err.Error() + "]", Truncated: res.Truncated}
+		return types.ToolResult{Status: types.ToolError, Output: out + "\n[shell error: " + err.Error() + "]", Truncated: res.Truncated}, -1
 	}
 	status := types.ToolOK
 	if res.State.Status != 0 {
 		status = types.ToolError
 	}
-	return types.ToolResult{Status: status, Output: out + fmt.Sprintf("\n[exit %d, cwd %s]", res.State.Status, res.State.Cwd), Truncated: res.Truncated}
+	return types.ToolResult{Status: status, Output: out + fmt.Sprintf("\n[exit %d, cwd %s]", res.State.Status, res.State.Cwd), Truncated: res.Truncated}, res.State.Status
 }
 
 func (w *workspace) read(a readArgs) types.ToolResult {

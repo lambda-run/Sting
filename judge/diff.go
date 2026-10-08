@@ -2,9 +2,9 @@ package judge
 
 import (
 	"bytes"
+	"fmt"
 	"hash/maphash"
-
-	"github.com/lambda-run/Sting/types"
+	"strings"
 )
 
 // AddedLine is one line present in the new version of a file and absent
@@ -16,13 +16,38 @@ type AddedLine struct {
 }
 
 // maxEdit bounds the Myers search (edit distance after trimming the common
-// prefix and suffix). Beyond it every remaining new line counts as added:
-// the scan over-reports rather than misses.
+// prefix and suffix). Beyond it the whole differing middle counts as
+// replaced: the scan over-reports rather than misses.
 const maxEdit = 1000
 
-// maxDiffBytes bounds the files diffed line by line; larger files are
-// scanned whole.
+// maxDiffBytes bounds the files diffed line by line; larger files count as
+// entirely replaced.
 const maxDiffBytes = 8 << 20
+
+// diffContext is the number of unchanged lines around each hunk.
+const diffContext = 3
+
+// lineDiff is a line-level edit script: del[i] marks old line i removed,
+// ins[j] marks new line j inserted; the unmarked lines of both sides pair
+// up in order (a longest common subsequence).
+type lineDiff struct {
+	a, b     [][]byte
+	del, ins []bool
+}
+
+// diffLines diffs old against new. A nil old means the file is new.
+func diffLines(old, new []byte) lineDiff {
+	d := lineDiff{a: splitLines(old), b: splitLines(new)}
+	d.del = make([]bool, len(d.a))
+	d.ins = make([]bool, len(d.b))
+	if len(old)+len(new) > maxDiffBytes {
+		markAll(d.del, 0, len(d.a))
+		markAll(d.ins, 0, len(d.b))
+		return d
+	}
+	myers(d.a, d.b, d.del, d.ins)
+	return d
+}
 
 // Added returns the lines of new that a minimal line diff from old marks
 // as inserted. Binary content (a NUL byte in the first 8 KiB) yields none.
@@ -30,41 +55,97 @@ func Added(path string, old, new []byte) []AddedLine {
 	if binary(new) {
 		return nil
 	}
-	b := splitLines(new)
-	if old == nil || len(old)+len(new) > maxDiffBytes {
-		return collect(path, b, allIndices(len(b)))
-	}
-	a := splitLines(old)
-	return collect(path, b, insertedLines(a, b))
+	return diffLines(old, new).added(path)
 }
 
-// AddedFrom computes the added lines of every added or modified entry of
-// a sandbox change list. readOld returns the lower (pre-agent) content,
-// readNew the sandbox content; either returns nil data and nil error for
-// entries that are not regular files, which are skipped.
-func AddedFrom(changes []types.Change, readOld, readNew func(path string) ([]byte, error)) ([]AddedLine, error) {
+func (d lineDiff) added(path string) []AddedLine {
 	var out []AddedLine
-	for _, c := range changes {
-		if c.Op != types.ChangeAdd && c.Op != types.ChangeModify {
+	for j, in := range d.ins {
+		if in {
+			out = append(out, AddedLine{Path: path, Line: j + 1, Text: string(d.b[j])})
+		}
+	}
+	return out
+}
+
+// Unified renders old -> new as a unified diff with three lines of
+// context ("--- /dev/null" for a new file).
+func Unified(path string, old, new []byte) string {
+	return diffLines(old, new).unified(path, old == nil)
+}
+
+type diffLine struct {
+	op   byte // ' ', '-', '+'
+	a, b int  // 0-based line numbers before the line (old and new side)
+	text []byte
+}
+
+func (d lineDiff) unified(path string, created bool) string {
+	var lines []diffLine
+	i, j := 0, 0
+	for i < len(d.a) || j < len(d.b) {
+		switch {
+		case i < len(d.a) && d.del[i]:
+			lines = append(lines, diffLine{'-', i, j, d.a[i]})
+			i++
+		case j < len(d.b) && d.ins[j]:
+			lines = append(lines, diffLine{'+', i, j, d.b[j]})
+			j++
+		default:
+			lines = append(lines, diffLine{' ', i, j, d.a[i]})
+			i++
+			j++
+		}
+	}
+	var out strings.Builder
+	from := "a/" + path
+	if created {
+		from = "/dev/null"
+	}
+	fmt.Fprintf(&out, "--- %s\n+++ b/%s\n", from, path)
+	for k := 0; k < len(lines); {
+		if lines[k].op == ' ' {
+			k++
 			continue
 		}
-		data, err := readNew(c.Path)
-		if err != nil {
-			return nil, err
-		}
-		if data == nil {
-			continue
-		}
-		var old []byte
-		if c.Op == types.ChangeModify {
-			old, err = readOld(c.Path)
-			if err != nil {
-				return nil, err
+		start := max(k-diffContext, 0)
+		end := k // one past the last changed line of the hunk
+		for e := k; e < len(lines) && e < end+2*diffContext+1; e++ {
+			if lines[e].op != ' ' {
+				end = e + 1
 			}
 		}
-		out = append(out, Added(c.Path, old, data)...)
+		stop := min(end+diffContext, len(lines))
+		oldN, newN := 0, 0
+		for _, l := range lines[start:stop] {
+			if l.op != '+' {
+				oldN++
+			}
+			if l.op != '-' {
+				newN++
+			}
+		}
+		fmt.Fprintf(&out, "@@ -%s +%s @@\n", hunkRange(lines[start].a, oldN), hunkRange(lines[start].b, newN))
+		for _, l := range lines[start:stop] {
+			out.WriteByte(l.op)
+			out.Write(l.text)
+			out.WriteByte('\n')
+		}
+		k = stop
 	}
-	return out, nil
+	return out.String()
+}
+
+// hunkRange formats a unified-diff range: start is the 0-based line before
+// which the hunk begins; an empty range names the line before it.
+func hunkRange(start, n int) string {
+	if n == 0 {
+		return fmt.Sprintf("%d,0", start)
+	}
+	if n == 1 {
+		return fmt.Sprintf("%d", start+1)
+	}
+	return fmt.Sprintf("%d,%d", start+1, n)
 }
 
 func binary(data []byte) bool {
@@ -73,22 +154,6 @@ func binary(data []byte) bool {
 		head = head[:8192]
 	}
 	return bytes.IndexByte(head, 0) >= 0
-}
-
-func collect(path string, lines [][]byte, idx []int) []AddedLine {
-	out := make([]AddedLine, 0, len(idx))
-	for _, i := range idx {
-		out = append(out, AddedLine{Path: path, Line: i + 1, Text: string(lines[i])})
-	}
-	return out
-}
-
-func allIndices(n int) []int {
-	idx := make([]int, n)
-	for i := range n {
-		idx[i] = i
-	}
-	return idx
 }
 
 // splitLines splits on '\n'; a trailing newline does not start a new line.
@@ -103,11 +168,17 @@ func splitLines(data []byte) [][]byte {
 	return lines
 }
 
-// insertedLines returns the indices of b's lines that are not part of a
-// longest common subsequence with a (Myers, "An O(ND) Difference Algorithm
-// and Its Variations", 1986: greedy forward search with one V snapshot per
-// edit step, then a backtrack).
-func insertedLines(a, b [][]byte) []int {
+func markAll(marks []bool, from, to int) {
+	for i := from; i < to; i++ {
+		marks[i] = true
+	}
+}
+
+// myers marks in del/ins the lines of a and b outside a longest common
+// subsequence (Myers, "An O(ND) Difference Algorithm and Its Variations",
+// 1986: greedy forward search with one V snapshot per edit step, then a
+// backtrack).
+func myers(a, b [][]byte, del, ins []bool) {
 	seed := maphash.MakeSeed()
 	ha := hashLines(seed, a)
 	hb := hashLines(seed, b)
@@ -122,23 +193,19 @@ func insertedLines(a, b [][]byte) []int {
 		suf++
 	}
 	n, m := len(a)-pre-suf, len(b)-pre-suf
-	if m == 0 {
-		return nil
-	}
-	if n == 0 {
-		return rangeFrom(pre, m)
+	if n == 0 || m == 0 {
+		markAll(del, pre, pre+n)
+		markAll(ins, pre, pre+m)
+		return
 	}
 	ea := func(i, j int) bool { return eq(pre+i, pre+j) }
 
-	max := n + m
-	if max > maxEdit {
-		max = maxEdit
-	}
-	off := max
-	v := make([]int, 2*max+2)
+	limit := min(n+m, maxEdit)
+	off := limit
+	v := make([]int, 2*limit+2)
 	var trace [][]int
 	found := -1
-	for d := 0; d <= max && found < 0; d++ {
+	for d := 0; d <= limit && found < 0; d++ {
 		snap := make([]int, 2*d+1)
 		copy(snap, v[off-d:off+d+1])
 		trace = append(trace, snap)
@@ -162,10 +229,10 @@ func insertedLines(a, b [][]byte) []int {
 		}
 	}
 	if found < 0 {
-		return rangeFrom(pre, m)
+		markAll(del, pre, pre+n)
+		markAll(ins, pre, pre+m)
+		return
 	}
-
-	var ins []int
 	x, y := n, m
 	for d := found; d > 0; d-- {
 		prev := trace[d] // V after step d-1: snapshot of k in [-d, d] at index k+d
@@ -184,22 +251,12 @@ func insertedLines(a, b [][]byte) []int {
 			y--
 		}
 		if pk == k+1 {
-			ins = append(ins, pre+y-1)
+			ins[pre+y-1] = true
+		} else {
+			del[pre+x-1] = true
 		}
 		x, y = px, py
 	}
-	for i, j := 0, len(ins)-1; i < j; i, j = i+1, j-1 {
-		ins[i], ins[j] = ins[j], ins[i]
-	}
-	return ins
-}
-
-func rangeFrom(start, n int) []int {
-	idx := make([]int, n)
-	for i := range n {
-		idx[i] = start + i
-	}
-	return idx
 }
 
 func hashLines(seed maphash.Seed, lines [][]byte) []uint64 {

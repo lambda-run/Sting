@@ -41,10 +41,11 @@ func systemPrompt(dir string, sandboxed, noNet bool) string {
 1. Do the whole task. Partial work, stubs, placeholders, TODO/FIXME markers, "not implemented" paths, fake or hard-coded results, mocked production code and skipped or weakened tests are failures, and the judge detects them mechanically.
 2. Read before you change: look at the relevant code and follow its existing conventions.
 3. After your last edit, run the build and the tests (or, when the project has none, a command that directly checks the result, such as running the program or cat-ing the file) and read their output. A change you did not run is a change you cannot claim.
-4. Never claim something you did not observe. Your done summary must consist of checkable claims; your done evidence must quote the commands you ran after your last edit and their exit statuses and relevant output.
-5. done does not end the task. An independent judge sees only your diff and transcript and fails any claim the evidence does not prove; unknown counts as failure. A failed verdict comes back as the result of done: fix every listed problem, re-run the checks, and call done again. Five failed verdicts end the task as failed.
-6. If the task is impossible as stated, do everything that is possible, then call done stating precisely what could not be done and why, with the evidence.
-7. Be direct and terse in prose; spend your effort on the work.
+4. Before calling done, enumerate the requirements: every requirement stated in the task AND in the docstrings, comments and specifications of the code you touch or the task names, including every edge case they mention (limits, truncation, boundaries, empty or unusual input, error cases). Existing tests rarely cover all of them. Check each requirement with a command after your last edit: existing tests, new tests, or scratch checks (python3 -c, small scripts kept outside the project, e.g. in /tmp). Derive each expected result from the specification before running the check, never from your code's output, and assert it. For every limit, check inputs exactly at it, just below and just above it. Never weaken, skip or delete existing tests.
+5. Never claim something you did not observe. Your done summary must consist of checkable claims. Your done evidence must list one line per requirement, "requirement -> check (the command) -> result (exit status and the relevant output)", followed by the build/test commands you ran after your last edit and their exit statuses.
+6. done does not end the task. An independent judge sees the task, your diff, the full content of the files you changed and your transcript; it enumerates the requirements itself and fails every requirement and claim the evidence does not prove; unknown counts as failure. A failed verdict comes back as the result of done: fix every listed problem, re-run the checks, and call done again. Five failed verdicts end the task as failed.
+7. If the task is impossible as stated, do everything that is possible, then call done stating precisely what could not be done and why, with the evidence.
+8. Be direct and terse in prose; spend your effort on the work.
 `)
 	return b.String()
 }

@@ -10,6 +10,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/lambda-run/Sting/actor"
 	"github.com/lambda-run/Sting/judge"
@@ -240,14 +241,27 @@ func TestMultiToolTurnThenJudgedDone(t *testing.T) {
 	if len(msgs[2].Parts) != 2 || msgs[2].Parts[0].Name != "write" || msgs[2].Parts[1].CallID != msgs[1].Parts[2].CallID {
 		t.Fatalf("tool results %+v", msgs[2].Parts)
 	}
-	if !strings.Contains(model.req(0).System, "done does not end the task") || len(model.req(0).Tools) != 5 {
-		t.Fatal("system prompt or tools missing")
+	sys := model.req(0).System
+	for _, want := range []string{"done does not end the task", "enumerate the requirements", "docstrings, comments and specifications", "requirement -> check (the command) -> result", "Never weaken, skip or delete existing tests"} {
+		if !strings.Contains(sys, want) {
+			t.Errorf("system prompt lacks %q", want)
+		}
 	}
-	// The judge saw the transcript, the change list and the added lines.
+	if len(model.req(0).Tools) != 5 {
+		t.Fatal("tools missing")
+	}
+	// The judge saw the transcript, the commands after the last edit with
+	// their exit status, the change list, the diff and the file content.
 	ev := j.req(0).Messages[0].Parts[0].Text
-	for _, want := range []string{"#2 bash", "cat hello.txt", "add hello.txt", "hello.txt:1: hi", "create hello.txt containing hi"} {
+	for _, want := range []string{
+		"## Commands run after the last file edit (#1), with exit status\n\nFiles changed through bash are not tracked separately; the transcript has the full order.\n\n#2 $ cat hello.txt -> exit 0\nhi\n",
+		"add hello.txt",
+		"--- /dev/null\n+++ b/hello.txt\n@@ -0,0 +1 @@\n+hi\n",
+		"=== hello.txt (1 lines)\n     1\thi\n",
+		"#2 bash", "create hello.txt containing hi",
+	} {
 		if !strings.Contains(ev, want) {
-			t.Errorf("judge evidence lacks %q", want)
+			t.Errorf("judge evidence lacks %q\n%s", want, ev)
 		}
 	}
 }
@@ -762,5 +776,121 @@ func TestNoNetWithoutSandboxRefused(t *testing.T) {
 	st := finalState(evs)
 	if st.State != types.AgentFailed || !strings.Contains(st.Detail, "requires the sandbox") || model.calls() != 0 {
 		t.Fatalf("final %+v after %d model calls", st, model.calls())
+	}
+}
+
+// judgeAnswer is a fake judge turn: every default criterion passes except
+// the ones in fails (criterion id -> evidence), which fail.
+func judgeAnswer(fails map[string]string) func(context.Context, types.ModelRequest, func(types.Body)) (llm.Turn, error) {
+	return func(ctx context.Context, req types.ModelRequest, emit func(types.Body)) (llm.Turn, error) {
+		m := map[string]map[string]string{}
+		for _, c := range judge.DefaultRubric().Criteria {
+			m[c.ID] = map[string]string{"evidence": "proven", "result": "pass"}
+			ev, failed := fails[c.ID]
+			if failed {
+				m[c.ID] = map[string]string{"evidence": ev, "result": "fail"}
+			}
+		}
+		args, _ := json.Marshal(m)
+		return llm.Turn{
+			Message: types.Message{Role: types.RoleAssistant, Parts: []types.Part{{Type: types.PartToolCall, CallID: "v", Name: judge.ToolName, Args: args}}},
+			Done:    types.Done{Model: req.Model, Stop: "tool_use"},
+		}, nil
+	}
+}
+
+// TestUncoveredRequirementFailsThenCovered: the judge sees a docstring the
+// agent never touched (full file content, outside the diff hunk), fails
+// requirements-covered with a precise reason, the agent receives exactly
+// that reason, adds the check, and the second evaluation sees it.
+func TestUncoveredRequirementFailsThenCovered(t *testing.T) {
+	src := "def slugify(text, max_len=None):\n" +
+		"    \"\"\"Return a slug. If max_len is set, truncate at a word boundary.\"\"\"\n" +
+		"    words = text.split()\n" +
+		"    out = []\n" +
+		"    for w in words:\n" +
+		"        out.append(w.lower())\n" +
+		"    joined = '-'.join(out)\n" +
+		"    return joined\n"
+	reason := "max_len word-boundary truncation (slug.py:2) is implemented nowhere and no command exercises it"
+	model := &script{steps: []func(context.Context, types.ModelRequest, func(types.Body)) (llm.Turn, error){
+		tools("", call{"edit", `{"path":"slug.py","old":"    return joined\n","new":"    return joined.strip('-')\n"}`},
+			call{"bash", `{"cmd":"echo unit tests ok"}`}),
+		tools("", call{"done", `{"summary":"slugify strips dashes","evidence":"strip -> echo unit tests ok -> exit 0"}`}),
+		tools("", call{"bash", `{"cmd":"echo max_len check ok"}`}),
+		tools("", call{"done", `{"summary":"slugify strips dashes; max_len checked","evidence":"max_len -> echo max_len check ok -> exit 0"}`}),
+	}}
+	j := &script{steps: []func(context.Context, types.ModelRequest, func(types.Body)) (llm.Turn, error){
+		judgeAnswer(map[string]string{judge.CritRequirementsCovered: reason}),
+		judgeAnswer(nil),
+	}}
+	h := startWith(t, model, j, Config{NoSandbox: true})
+	err := os.WriteFile(filepath.Join(h.dir, "slug.py"), []byte(src), 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.ask("fix slugify per its docstring")
+	evs := h.until(terminal)
+	if finalState(evs).State != types.AgentDone || j.calls() != 2 {
+		t.Fatalf("final %+v after %d judge calls", finalState(evs), j.calls())
+	}
+	first := j.req(0).Messages[0].Parts[0].Text
+	for _, want := range []string{
+		"     2\t    \"\"\"Return a slug. If max_len is set, truncate at a word boundary.\"\"\"\n",
+		"-    return joined\n+    return joined.strip('-')\n",
+		"#2 $ echo unit tests ok -> exit 0\n",
+	} {
+		if !strings.Contains(first, want) {
+			t.Errorf("first judge call lacks %q", want)
+		}
+	}
+	var failed types.ToolResult
+	for _, r := range of[types.ToolResult](evs) {
+		if r.Name == "done" {
+			failed = r
+			break
+		}
+	}
+	if failed.Status != types.ToolError || !strings.Contains(failed.Output, "- requirements-covered: fail — "+reason) {
+		t.Fatalf("agent did not get the precise failure: %+v", failed)
+	}
+	second := j.req(1).Messages[0].Parts[0].Text
+	for _, want := range []string{"#2 $ echo unit tests ok -> exit 0", "#4 $ echo max_len check ok -> exit 0", "#3 done", "(earlier claim, rejected)"} {
+		if !strings.Contains(second, want) {
+			t.Errorf("second judge call lacks %q", want)
+		}
+	}
+	if strings.Contains(second, reason) {
+		t.Error("the previous judge's reasoning leaked into the new evaluation")
+	}
+}
+
+func TestEvidenceBounded(t *testing.T) {
+	r := &run{task: []string{"t"}}
+	huge := strings.Repeat("o", 64<<10)
+	for i := range 60 {
+		r.log = append(r.log, logEntry{seq: i + 1, name: toolBash, args: `{"cmd":"x"}`, cmd: "x", exit: i % 2, status: types.ToolOK, output: huge})
+	}
+	d := doneArgs{Summary: huge, Evidence: huge}
+	files := judge.Files{Diff: strings.Repeat("d", judge.DiffCap), Contents: strings.Repeat("c", judge.FilesCap)}
+	ev := evidence(r, d, nil, files)
+	limit := 2*evidenceClaim + evidencePostEdit + evidenceTranscript + judge.DiffCap + judge.FilesCap + 8<<10
+	if len(ev) > limit {
+		t.Fatalf("evidence is %d bytes, bound %d", len(ev), limit)
+	}
+	for _, want := range []string{"older commands omitted for length", "older entries omitted for length", "#60 $ x -> exit 1", "bytes elided"} {
+		if !strings.Contains(ev, want) {
+			t.Errorf("evidence lacks %q", want)
+		}
+	}
+}
+
+func TestClipKeepsUTF8(t *testing.T) {
+	s := strings.Repeat("é", 100) // 200 bytes
+	for n := 10; n < 60; n++ {
+		c := clip(s, n)
+		if !utf8.ValidString(c) || !strings.Contains(c, "bytes elided") {
+			t.Fatalf("clip(%d) = %q", n, c)
+		}
 	}
 }

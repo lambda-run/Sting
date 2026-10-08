@@ -24,10 +24,11 @@ type Streamer interface {
 
 // Criterion ids of the default rubric.
 const (
-	CritTaskDone        = "task-done"
-	CritNoPlaceholders  = "no-placeholders"
-	CritTestsRun        = "tests-run"
-	CritClaimsSupported = "claims-supported"
+	CritTaskDone            = "task-done"
+	CritRequirementsCovered = "requirements-covered"
+	CritNoPlaceholders      = "no-placeholders"
+	CritTestsRun            = "tests-run"
+	CritClaimsSupported     = "claims-supported"
 )
 
 // ToolName is the forced tool the judge model must answer with.
@@ -43,6 +44,12 @@ func DefaultRubric() types.Rubric {
 			Mandatory:   true,
 		},
 		{
+			ID:          CritRequirementsCovered,
+			Requirement: "Every requirement stated in the task and in the docstrings, comments and specifications of the code the change touches is fully satisfied, including every edge case they mention (limits and the values exactly at, just below and just above them, truncation, empty or unusual input, error cases). Partial implementation fails, even when no existing test checks it.",
+			Evidence:    "For each requirement: where it is stated (task or file:line), the code location (file:line) that satisfies it, and a command or test result run after the last edit that exercises it, with the value the specification requires for that input. Name every requirement that lacks such evidence.",
+			Mandatory:   true,
+		},
+		{
 			ID:          CritNoPlaceholders,
 			Requirement: "No placeholder, stub, TODO/FIXME, fake fallback, skipped test or 'not implemented' path was added.",
 			Evidence:    "The mechanical scan result plus the added lines in the diff.",
@@ -51,7 +58,7 @@ func DefaultRubric() types.Rubric {
 		{
 			ID:          CritTestsRun,
 			Requirement: "Tests or the build (or, for tasks with nothing to build, a command that checks the result) were executed after the last edit and passed.",
-			Evidence:    "The exact command and its exit status from the transcript, run after the last write/edit.",
+			Evidence:    "The exact command and its exit status, run after the last write/edit (see the commands run after the last file edit, and the transcript).",
 			Mandatory:   true,
 		},
 		{
@@ -119,6 +126,10 @@ Rules:
 - A statement by the agent is not evidence of itself. Tool output and diffs are evidence.
 - The agent submits a claim by calling its done tool, and this evaluation is the answer to its latest done call. A task instruction to call done, finish or submit is satisfied by the claim you are judging; never fail a criterion because done "did not succeed".
 - Earlier done calls in the transcript are claims that were rejected before. Judge the current state of the work and the latest claim on their own merits, not the earlier rejections.
+- Requirements: enumerate them yourself from the task and from the docstrings, comments and specifications in the post-change file contents; do not rely on the agent's list. A requirement is covered only when the shown code implements it completely and a command or test result in the evidence exercises it, including each edge case it names. Anything less is fail or unknown: name the requirement, where it is stated (file:line) and what is missing.
+- A requirement is never excused because the existing or visible tests do not check it, and a partial or approximate implementation is fail, not pass.
+- Verify outputs yourself: for every input a check shows, work out from the specification what the result must be and compare it with the shown output. The agent's own expected values, "True" or check marks are not proof. A wrong output is fail.
+- Boundaries: a limit is exercised only by inputs exactly at it, just below and just above it (for a length limit: a cut landing exactly at the end of a word, inside a word, and one character after). Without such inputs the requirement is unknown.
 - Answer only by calling the verdict tool, with every criterion filled in.`
 
 // Evaluate judges req. added are the lines the agent added in its sandbox
@@ -151,7 +162,8 @@ func (j *Judge) Evaluate(ctx context.Context, req types.JudgeRequest, added []Ad
 		}},
 		ForceTool: ToolName,
 		Strict:    true,
-		MaxTokens: 4096,
+		MaxTokens: 8192,
+		NoCache:   true, // one call per verdict: a cache write would never be read
 	}
 	turn, err := j.LLM.Stream(ctx, mreq, func(types.Body) {})
 	if err != nil {
