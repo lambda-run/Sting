@@ -19,11 +19,14 @@ import (
 	"testing"
 	"time"
 	"unsafe"
+
+	"github.com/lambda-run/Sting/judge"
 )
 
 // fakeAnthropic is a local Messages API speaking SSE: prose gets a text
-// answer plus a `done` call, the judge's forced tool call gets an all-pass
-// verdict, and a prompt containing "slow" streams for a long time.
+// answer plus a `done` call, the verifier's forced tool call gets no
+// checks, the judge's an all-pass verdict, and a prompt containing "slow"
+// streams for a long time.
 func fakeAnthropic(t *testing.T) *httptest.Server {
 	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/v1/messages" || r.Header.Get("x-api-key") != "test-key" {
@@ -76,6 +79,11 @@ func fakeAnthropic(t *testing.T) *httptest.Server {
 		finish := func(stop string) {
 			send("message_delta", map[string]any{"type": "message_delta", "delta": map[string]any{"stop_reason": stop}, "usage": map[string]any{"output_tokens": 20}})
 			send("message_stop", map[string]any{"type": "message_stop"})
+		}
+		if req.ToolChoice != nil && req.ToolChoice.Name == judge.VerifierTool {
+			tool(req.ToolChoice.Name, map[string]any{"checks": []any{}})
+			finish("tool_use")
+			return
 		}
 		if req.ToolChoice != nil && req.ToolChoice.Name != "" {
 			// Judge: every criterion of the schema passes.
@@ -337,28 +345,65 @@ func TestServeAndAttach(t *testing.T) {
 	serveLog.waitFor(t, 0, "serving session t1", 5*time.Second)
 	time.Sleep(300 * time.Millisecond)
 
-	m, s := openTestPTY(t, 30, 100)
-	defer m.Close()
-	att := exec.Command(bin, "attach", "t1")
-	att.Env = env
-	att.Stdin, att.Stdout, att.Stderr = s, s, s
-	att.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Setctty: true, Ctty: 0}
-	err = att.Start()
-	if err != nil {
-		t.Fatal(err)
+	attach := func() (*os.File, *ttyLog, chan error) {
+		m, s := openTestPTY(t, 30, 100)
+		t.Cleanup(func() { m.Close() })
+		att := exec.Command(bin, "attach", "t1")
+		att.Env = env
+		att.Stdin, att.Stdout, att.Stderr = s, s, s
+		att.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Setctty: true, Ctty: 0}
+		err := att.Start()
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.Close()
+		t.Cleanup(func() { att.Process.Kill() })
+		done := make(chan error, 1)
+		go func() { done <- att.Wait() }()
+		log := &ttyLog{}
+		go io.Copy(log, m)
+		return m, log, done
 	}
-	s.Close()
-	defer att.Process.Kill()
-	attDone := make(chan error, 1)
-	go func() { attDone <- att.Wait() }()
-	log := &ttyLog{}
-	go io.Copy(log, m)
+	m, log, attDone := attach()
 	base := filepath.Base(project)
-	mark := log.waitFor(t, 0, "attached to t1", 5*time.Second)
+	mark := log.waitFor(t, 0, "attached to t1 ("+project+") as human:tester;", 5*time.Second)
 	mark = log.waitFor(t, mark, base+" $ ", 5*time.Second)
+	// The model comes from the session's session.state.
+	log.waitFor(t, 0, "│ anthropic/claude-test │", 5*time.Second)
 
+	// A second terminal of the same user gets its own principal, and each
+	// terminal shows the lines the other one submits.
+	m2, log2, att2Done := attach()
+	mark2 := log2.waitFor(t, 0, "as human:tester#2; members: human:tester,", 5*time.Second)
+	mark2 = log2.waitFor(t, mark2, base+" $ ", 5*time.Second)
 	m.Write([]byte("echo from-attach\r"))
 	mark = log.waitFor(t, mark, "from-attach\r\n", 5*time.Second)
+	mark2 = log2.waitFor(t, mark2, "human:tester "+base+" $ echo from-attach\r\n", 5*time.Second)
+	mark2 = log2.waitFor(t, mark2, "from-attach\r\n", 5*time.Second)
+	m.Write([]byte("alias greet='echo hello-from-alias'\r"))
+	mark = log.waitFor(t, mark, base+" $ ", 5*time.Second)
+	// The second terminal classifies with the session's aliases.
+	m2.Write([]byte("greet"))
+	mark2 = log2.waitFor(t, mark2, base+" $ greet", 5*time.Second)
+	m2.Write([]byte("\r"))
+	mark2 = log2.waitFor(t, mark2, "hello-from-alias\r\n", 5*time.Second)
+	mark = log.waitFor(t, mark, "human:tester#2 "+base+" $ greet\r\n", 5*time.Second)
+	mark = log.waitFor(t, mark, "hello-from-alias\r\n", 5*time.Second)
+	m2.Write([]byte("/diff\r"))
+	mark2 = log2.waitFor(t, mark2, "[main] no changes", 5*time.Second)
+	mark = log.waitFor(t, mark, "human:tester#2 "+base+" / /diff\r\n", 5*time.Second)
+	mark = log.waitFor(t, mark, "[main] no changes", 5*time.Second)
+	m2.Write([]byte("\x04"))
+	select {
+	case err := <-att2Done:
+		if err != nil {
+			t.Fatalf("second attach exit: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("second attach did not detach on Ctrl-D")
+	}
+	mark = log.waitFor(t, mark, "[human:tester#2 left]", 5*time.Second)
+
 	m.Write([]byte("cd /tmp\r"))
 	mark = log.waitFor(t, mark, "tmp $ ", 5*time.Second)
 	m.Write([]byte("for i in 1 2\r"))

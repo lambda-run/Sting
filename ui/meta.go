@@ -50,11 +50,9 @@ const helpText = `Sting: valid bash runs in your shell; anything else goes to th
 /hook pop SLOT | /hook list
 Hotkeys: F1-F10 and Alt-1..Alt-0 fire the top action of their slot.`
 
-// say prints a notice locally, or publishes it for remote members.
+// say publishes a notice: every member's terminal shows it.
 func (a *app) say(text string) {
-	if a.scr != nil {
-		a.scr.block(text, "")
-	}
+	a.publish(types.Notice{Text: text})
 }
 
 func (a *app) fail(code, msg string) {
@@ -68,10 +66,13 @@ func (a *app) agentArg(args []string) (string, []string) {
 	return DefaultAgent, args
 }
 
-func (a *app) meta(name string, args []string, principal string) {
+// meta runs a meta-command entered by principal as operation op.
+func (a *app) meta(name string, args []string, principal string, op types.ID) {
 	switch name {
 	case "help":
-		a.say(helpText)
+		if a.scr != nil {
+			a.scr.block(helpText, "")
+		}
 	case "quit":
 		a.publishAs(principal, "", types.Control{Action: types.ControlQuit})
 		a.quit(0)
@@ -97,17 +98,16 @@ func (a *app) meta(name string, args []string, principal string) {
 		a.cancelAgent(ag)
 	case "diff":
 		ag, _ := a.agentArg(args)
-		op := types.NewID()
 		if a.view != nil {
 			a.view.diffOps[op] = true
 		}
 		a.send(ag, op, principal, types.DiffRequest{Agent: ag})
 	case "apply":
 		ag, paths := a.agentArg(args)
-		a.send(ag, types.NewID(), principal, types.Apply{Agent: ag, Paths: paths})
+		a.send(ag, op, principal, types.Apply{Agent: ag, Paths: paths})
 	case "judge":
 		ag, _ := a.agentArg(args)
-		a.send(ag, types.NewID(), principal, types.JudgeRequest{})
+		a.send(ag, op, principal, types.JudgeRequest{})
 	case "model":
 		if len(args) != 1 {
 			a.say("model: " + a.model)
@@ -119,10 +119,7 @@ func (a *app) meta(name string, args []string, principal string) {
 			return
 		}
 		a.model = args[0]
-		a.track.model = a.model
-		if a.scr != nil {
-			a.scr.setStatus(a.track.status())
-		}
+		a.publishState(false)
 		a.say("model: " + a.model)
 	case "login":
 		if len(args) != 1 || (args[0] != "claude" && args[0] != "codex") {
@@ -246,7 +243,7 @@ func (a *app) fire(slot int, trigger string, act hooks.Action) {
 func (a *app) builtin(name, principal string) {
 	switch name {
 	case "help", "diff", "apply", "judge", "agents", "stop":
-		a.meta(name, nil, principal)
+		a.meta(name, nil, principal, types.NewID())
 	case "spawn":
 		task := ""
 		if a.ed != nil {

@@ -27,6 +27,10 @@ const (
 	dim   = "\x1b[2m"
 	bold  = "\x1b[1m"
 	reset = "\x1b[0m"
+
+	// maxIgnoredShown bounds the ignored changes listed by name (the
+	// terminal's /diff uses the same bound).
+	maxIgnoredShown = 10
 )
 
 func runAsk(args []string) int {
@@ -163,13 +167,32 @@ func runAsk(args []string) int {
 		}
 		fmt.Println(")")
 	}
-	fmt.Printf("changes (%d):\n", len(changes.Entries))
+	var kept, ignored []types.Change
 	for _, c := range changes.Entries {
+		if c.Ignored {
+			ignored = append(ignored, c)
+		} else {
+			kept = append(kept, c)
+		}
+	}
+	fmt.Printf("changes (%d):\n", len(kept))
+	for _, c := range kept {
 		fmt.Printf("  %-6s %s", c.Op, c.Path)
 		if c.Size > 0 {
 			fmt.Printf(" (%d bytes)", c.Size)
 		}
 		fmt.Println()
+	}
+	if len(ignored) > 0 {
+		fmt.Printf("%signored, not applied (%d):\n", dim, len(ignored))
+		for i, c := range ignored {
+			if i == maxIgnoredShown {
+				fmt.Printf("  … %d more\n", len(ignored)-i)
+				break
+			}
+			fmt.Printf("  %-6s %s\n", c.Op, c.Path)
+		}
+		fmt.Print(reset)
 	}
 	if applied != nil {
 		fmt.Printf("applied %d changes to %s\n", applied.Count, applied.Dest)

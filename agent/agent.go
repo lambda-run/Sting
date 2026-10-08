@@ -954,7 +954,7 @@ func (w *workspace) remember(rel string) {
 }
 
 // diff lists changes: the sandbox's upper layer, or (without a sandbox)
-// the files the file tools changed.
+// the files the file tools changed; both with ignored changes marked.
 func (w *workspace) diff() ([]types.Change, error) {
 	if w.sb != nil {
 		return w.sb.Diff()
@@ -980,15 +980,22 @@ func (w *workspace) diff() ([]types.Change, error) {
 			out = append(out, types.Change{Path: p, Op: types.ChangeModify, Size: int64(len(now))})
 		}
 	}
+	sandbox.MarkIgnored(w.dir, out, nil)
 	return out, nil
 }
 
-// changes returns the change list and what the judge sees of it (added
-// lines, diff, post-change contents).
+// changes returns the change list the judge sees (ignored changes left
+// out) and what it sees of it (added lines, diff, post-change contents).
 func (w *workspace) changes() ([]types.Change, judge.Files, error) {
-	ch, err := w.diff()
+	all, err := w.diff()
 	if err != nil {
 		return nil, judge.Files{}, err
+	}
+	var ch []types.Change
+	for _, c := range all {
+		if !c.Ignored {
+			ch = append(ch, c)
+		}
 	}
 	readNew := func(p string) ([]byte, error) { return regular(w.root, p) }
 	readOld := func(p string) ([]byte, error) {

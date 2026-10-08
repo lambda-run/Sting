@@ -193,7 +193,8 @@ func (w *workspace) restoreOriginals(tb *sandbox.Sandbox) error {
 }
 
 // snapshot fingerprints a sandbox's changes: op, size and, for regular
-// files, a content hash per path.
+// files, a content hash per path. Ignored changes (tool caches a check may
+// leave behind) are not project files and are left out.
 func snapshot(sb *sandbox.Sandbox) (map[string]string, error) {
 	changes, err := sb.Diff()
 	if err != nil {
@@ -205,6 +206,9 @@ func snapshot(sb *sandbox.Sandbox) (map[string]string, error) {
 	}
 	snap := make(map[string]string, len(changes))
 	for _, c := range changes {
+		if c.Ignored {
+			continue
+		}
 		v := fmt.Sprintf("%s %d", c.Op, c.Size)
 		data, err := regular(root, c.Path)
 		if err != nil && !errors.Is(err, fs.ErrNotExist) {

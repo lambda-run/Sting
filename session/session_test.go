@@ -19,8 +19,9 @@ import (
 	"github.com/lambda-run/Sting/types"
 )
 
-// start serves a session in a temp dir with a recording "ui" actor.
-func start(t *testing.T) (*actor.System, string, chan types.Envelope) {
+// start serves a session in a temp dir with a recording "ui" actor; local
+// is the in-process terminal's principal ("" = headless).
+func start(t *testing.T, local ...string) (*actor.System, string, chan types.Envelope) {
 	t.Helper()
 	sys := actor.NewSystem()
 	got := make(chan types.Envelope, 64)
@@ -37,7 +38,7 @@ func start(t *testing.T) (*actor.System, string, chan types.Envelope) {
 	path := filepath.Join(dir, "s", "test.sock")
 	ctx, cancel := context.WithCancel(context.Background())
 	served := make(chan error, 1)
-	go func() { served <- Serve(ctx, sys, path, "test", "/work") }()
+	go func() { served <- Serve(ctx, sys, path, "test", "/work", strings.Join(local, "")) }()
 	t.Cleanup(func() {
 		cancel()
 		err := <-served
@@ -114,6 +115,47 @@ func TestHandshakeMembersAndBroadcast(t *testing.T) {
 	left := next(t, a, types.KindMember).Body.(types.MemberEvent)
 	if left.Member.Principal != "agent:bob" || left.Joined {
 		t.Fatalf("leave event %+v", left)
+	}
+}
+
+// A principal already in the session (a member or the local terminal) gets
+// the first free "#N" suffix; the assigned one stamps everything sent.
+func TestDuplicatePrincipalsGetSuffix(t *testing.T) {
+	_, path, got := start(t, "human:ana")
+	a, wa := dial(t, path, "human:ana")
+	if wa.Principal != "human:ana#2" || len(wa.Members) != 2 || wa.Members[0] != (types.Member{Principal: "human:ana", Client: "sting/tty"}) {
+		t.Fatalf("first welcome %+v", wa)
+	}
+	_, wb := dial(t, path, "human:ana")
+	if wb.Principal != "human:ana#3" {
+		t.Fatalf("second welcome principal %q", wb.Principal)
+	}
+	_, wc := dial(t, path, "human:bob")
+	if wc.Principal != "human:bob" {
+		t.Fatalf("free principal changed to %q", wc.Principal)
+	}
+	err := a.Send(types.New(types.Address{Actor: "human:ana"}, types.Address{}, "", types.Input{Text: "ls"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for env := range got {
+		if env.Kind == types.KindInput {
+			if env.Principal != "human:ana#2" || env.From.Actor != "human:ana#2" {
+				t.Fatalf("input stamped %q from %q", env.Principal, env.From.Actor)
+			}
+			break
+		}
+	}
+	a.Close()
+	// After ana#2 leaves its suffix is free again.
+	_, wd := dial(t, path, "human:ana")
+	deadline := time.Now().Add(5 * time.Second)
+	for wd.Principal != "human:ana#2" && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+		_, wd = dial(t, path, "human:ana")
+	}
+	if wd.Principal != "human:ana#2" {
+		t.Fatalf("freed suffix not reused: %q", wd.Principal)
 	}
 }
 

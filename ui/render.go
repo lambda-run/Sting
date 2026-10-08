@@ -8,6 +8,8 @@ package ui
 
 import (
 	"encoding/json"
+	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -45,7 +47,7 @@ type screen struct {
 	rowOK    bool   // row is complete (false after raw bytes or a resize)
 	prev     rune   // last rune on the row (for term.Width's VS16 rule)
 	statusOn bool   // scroll region set and status row owned by us
-	status   string
+	status   []statusSeg
 	syncOpen bool
 }
 
@@ -102,15 +104,15 @@ func (s *screen) passthrough(on bool) {
 
 func (s *screen) drawStatus() {
 	if s.statusOn {
-		s.w.Set(term.DrawStatus(s.w.Bytes(), s.rows, s.cols, s.status))
+		s.w.Set(term.DrawStatus(s.w.Bytes(), s.rows, s.cols, fitStatus(s.status, s.cols-1)))
 	}
 }
 
-func (s *screen) setStatus(text string) {
-	if text == s.status {
+func (s *screen) setStatus(segs []statusSeg) {
+	if slices.Equal(segs, s.status) {
 		return
 	}
-	s.status = text
+	s.status = segs
 	s.drawStatus()
 }
 
@@ -337,10 +339,11 @@ func cut(t string, n int) string {
 // view renders session events on a screen.
 type view struct {
 	scr       *screen
-	self      string // our principal: our own inputs are already on screen
-	fgAgent   string // agent whose stream is shown in full
+	track     *tracker // the session's cwd, shown in other members' lines
+	self      string   // our principal: our own inputs are already on screen
+	fgAgent   string   // agent whose stream is shown in full
 	lastDelta types.Channel
-	diffOps   map[types.ID]bool // sandbox.diff requests we asked to see
+	diffOps   map[types.ID]bool // operations of /diff lines whose changes are shown
 }
 
 func toolArgs(call types.ToolCall) string {
@@ -411,6 +414,8 @@ func (v *view) render(env types.Envelope) {
 		v.changes(b)
 	case types.Applied:
 		s.line("["+b.Agent+"] applied "+strconv.Itoa(b.Count)+" change(s) to "+b.Dest, sgrGreen)
+	case types.Notice:
+		s.block(b.Text, "")
 	case types.Error:
 		s.line("error: "+b.Code+": "+b.Message, sgrRed)
 	case types.AgentState:
@@ -437,11 +442,43 @@ func (v *view) render(env types.Envelope) {
 		}
 		s.line("["+b.Member.Principal+verb+"]", sgrDim)
 	case types.Routed:
+		if b.Reason == types.ReasonMeta {
+			name, _, _ := parseMeta(b.Text)
+			if name == "diff" {
+				v.diffOps[env.Op] = true
+			}
+		}
 		if env.Principal == v.self || env.Principal == "" {
 			return
 		}
-		s.line("["+env.Principal+"] "+b.Text, sgrDim)
+		v.memberLine(env.Principal, b)
 	}
+}
+
+// routeMark is the prompt indicator of a route and its color: $ shell, ?
+// llm, … more, / meta-command.
+func routeMark(r types.Routed) (string, string) {
+	switch {
+	case r.Reason == types.ReasonMeta:
+		return "/", sgrBold
+	case r.Route == types.RouteLLM:
+		return "?", "\x1b[35m"
+	case r.Route == types.RouteMore:
+		return "…", "\x1b[33m"
+	}
+	return "$", sgrGreen
+}
+
+// memberLine records a line another member submitted the way their prompt
+// showed it: "<principal> <cwd> <indicator> <text>", the principal dim.
+func (v *view) memberLine(principal string, r types.Routed) {
+	s := v.scr
+	mark, color := routeMark(r)
+	s.lineStart()
+	s.text(principal+" ", sgrDim)
+	s.text(filepath.Base(v.track.cwd)+" "+mark+" ", color)
+	s.text(r.Text, "")
+	s.lineStart()
 }
 
 func slotName(n int) string {
@@ -465,15 +502,37 @@ func (v *view) verdict(who string, b types.Verdict) {
 	}
 }
 
+// maxIgnoredShown bounds the ignored changes /diff lists by name.
+const maxIgnoredShown = 10
+
 func (v *view) changes(b types.Changes) {
 	s := v.scr
 	if len(b.Entries) == 0 {
 		s.line("["+b.Agent+"] no changes", sgrDim)
 		return
 	}
-	s.line("["+b.Agent+"] "+strconv.Itoa(len(b.Entries))+" change(s):", "")
+	kept := applicable(b.Entries)
+	head := "[" + b.Agent + "] " + strconv.Itoa(kept) + " change(s)"
+	if kept < len(b.Entries) {
+		head += ", " + strconv.Itoa(len(b.Entries)-kept) + " ignored"
+	}
+	s.line(head+":", "")
+	marks := map[types.ChangeOp]string{types.ChangeAdd: "A", types.ChangeModify: "M", types.ChangeDelete: "D", types.ChangeOpaque: "R"}
 	for _, c := range b.Entries {
-		mark := map[types.ChangeOp]string{types.ChangeAdd: "A", types.ChangeModify: "M", types.ChangeDelete: "D", types.ChangeOpaque: "R"}[c.Op]
-		s.line("  "+mark+" "+c.Path, "")
+		if !c.Ignored {
+			s.line("  "+marks[c.Op]+" "+c.Path, "")
+		}
+	}
+	shown := 0
+	for _, c := range b.Entries {
+		if !c.Ignored {
+			continue
+		}
+		if shown == maxIgnoredShown {
+			s.line("  … "+strconv.Itoa(len(b.Entries)-kept-shown)+" more ignored", sgrDim)
+			break
+		}
+		s.line("  "+marks[c.Op]+" "+c.Path, sgrDim)
+		shown++
 	}
 }

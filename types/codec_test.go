@@ -54,6 +54,8 @@ func samples() []Envelope {
 		HookStack{Slot: 5, Actions: []string{"shell:make test", "llm:why did it fail"}},
 		Control{Action: ControlCancel, Target: string(op)},
 		Error{Code: "rate_limited", Message: "429 from provider", Retryable: true},
+		Notice{Text: "main  idle  0 change(s)\na1  done  3 change(s)\n"},
+		Routed{Text: "/diff a1", Route: RouteNone, Reason: ReasonMeta},
 	}
 	out := make([]Envelope, 0, len(bodies))
 	for i, b := range bodies {

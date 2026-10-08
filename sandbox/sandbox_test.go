@@ -275,6 +275,103 @@ func TestApplySelectedPaths(t *testing.T) {
 	}
 }
 
+// gitRepo makes dir a git work tree with the given .gitignore files and
+// tracked files, committed.
+func gitRepo(t *testing.T, dir string, files map[string]string, tracked ...string) {
+	t.Helper()
+	for p, body := range files {
+		os.MkdirAll(filepath.Dir(filepath.Join(dir, p)), 0o755)
+		err := os.WriteFile(filepath.Join(dir, p), []byte(body), 0o644)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, args := range [][]string{{"init", "-q"}, append([]string{"add", "-f"}, tracked...), {"-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "init"}} {
+		out, err := exec.Command("git", append([]string{"-C", dir}, args...)...).CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+}
+
+func ignoredPaths(changes []types.Change) map[string]bool {
+	m := map[string]bool{}
+	for _, c := range changes {
+		m[c.Path] = c.Ignored
+	}
+	return m
+}
+
+// Diff marks what the project's ignore rules and the tool-cache list
+// exclude; Apply without paths skips those, with paths applies them.
+func TestIgnoredChanges(t *testing.T) {
+	_, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("git not installed")
+	}
+	lower := t.TempDir()
+	gitRepo(t, lower, map[string]string{
+		".gitignore":     "*.log\nbuild/\n",
+		"sub/.gitignore": "gen/\n",
+		"keep.log":       "tracked\n",
+		"src.py":         "x = 1\n",
+	}, ".gitignore", "sub/.gitignore", "keep.log", "src.py")
+	s := newSandbox(t, lower, Options{SizeBytes: 16 << 20})
+	run(t, s, `echo y >> src.py; echo more >> keep.log; echo l > new.log; mkdir -p build/o sub/gen __pycache__ pkg/.pytest_cache/v node_modules/.cache/x
+echo o > build/o/a.o; echo g > sub/gen/f; echo c > __pycache__/src.cpython-311.pyc; echo p > pkg/.pytest_cache/v/n; echo m > node_modules/.cache/x/m
+echo n > notes.txt; echo c > .coverage; echo q > pkg/mod.pyc`)
+	changes, err := s.Diff()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]bool{
+		"src.py": false, "keep.log": false, "notes.txt": false, "pkg": false, "node_modules": false, "sub/gen": true, "sub/gen/f": true,
+		"new.log": true, "build": true, "build/o": true, "build/o/a.o": true, "__pycache__": true, "__pycache__/src.cpython-311.pyc": true,
+		"pkg/.pytest_cache": true, "pkg/.pytest_cache/v": true, "pkg/.pytest_cache/v/n": true, ".coverage": true, "pkg/mod.pyc": true,
+		"node_modules/.cache": true, "node_modules/.cache/x": true, "node_modules/.cache/x/m": true,
+	}
+	got := ignoredPaths(changes)
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("ignored marks\n got %v\nwant %v", got, want)
+	}
+	n, err := s.Apply(nil, "")
+	if err != nil || n != 5 {
+		t.Fatalf("apply all: n=%d err=%v", n, err)
+	}
+	for _, p := range []string{"new.log", "build", "__pycache__", ".coverage", "sub/gen"} {
+		_, err = os.Lstat(filepath.Join(lower, p))
+		if !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("ignored %s applied: %v", p, err)
+		}
+	}
+	n, err = s.Apply([]string{"new.log", "build"}, "")
+	if err != nil || n != 4 {
+		t.Fatalf("explicit ignored paths: n=%d err=%v", n, err)
+	}
+	b, err := os.ReadFile(filepath.Join(lower, "build/o/a.o"))
+	if err != nil || string(b) != "o\n" {
+		t.Fatalf("build/o/a.o: %q %v", b, err)
+	}
+}
+
+// Outside a git work tree, or without git, only the cache list applies.
+func TestIgnoredWithoutGit(t *testing.T) {
+	lower := t.TempDir()
+	s := newSandbox(t, lower, Options{SizeBytes: 16 << 20})
+	run(t, s, `echo l > a.log; mkdir __pycache__; echo c > __pycache__/a.pyc`)
+	want := map[string]bool{"a.log": false, "__pycache__": true, "__pycache__/a.pyc": true}
+	changes, err := s.Diff()
+	if err != nil || !reflect.DeepEqual(ignoredPaths(changes), want) {
+		t.Fatalf("no repo: %v %v", ignoredPaths(changes), err)
+	}
+	gitRepo(t, lower, map[string]string{".gitignore": "*.log\n"}, ".gitignore")
+	t.Setenv("PATH", t.TempDir()) // git cannot be found
+	changes, err = s.Diff()
+	if err != nil || !reflect.DeepEqual(ignoredPaths(changes), want) {
+		t.Fatalf("no git: %v %v", ignoredPaths(changes), err)
+	}
+}
+
 // umask reads the umask the sandboxed bash used when creating directories.
 func umask() fs.FileMode {
 	m := syscall.Umask(0)

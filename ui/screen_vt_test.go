@@ -89,7 +89,7 @@ func runScenario(t *testing.T, width func(prev, r rune) int) (*vt, string) {
 	w := term.NewWriter(v)
 	ed := term.NewEditor(nil)
 	scr := newScreen(w, vtRows, vtCols, ed, func() (string, string) { return sgrGreen, "p $ " })
-	view := &view{scr: scr, fgAgent: "main", diffOps: map[types.ID]bool{}}
+	view := &view{scr: scr, track: newTracker("s", "", "/p"), fgAgent: "main", diffOps: map[types.ID]bool{}}
 	frame := func() {
 		scr.settle()
 		w.Flush()
@@ -108,7 +108,7 @@ func runScenario(t *testing.T, width func(prev, r rune) int) (*vt, string) {
 			text.WriteString(s.delta)
 		}
 		if s.status != "" {
-			scr.setStatus(s.status)
+			scr.setStatus([]statusSeg{{text: s.status}})
 		}
 		if s.typed != "" {
 			ed.SetText(s.typed)
@@ -192,7 +192,7 @@ func checkScreen(t *testing.T, v *vt, text, typed string) {
 			t.Fatalf("stray text on row %d: %q\n%s", i, lines[i], v.dump())
 		}
 	}
-	if strings.TrimSpace(status) != "" && !strings.HasPrefix(status, "main:thinking") {
+	if strings.TrimSpace(status) != "" && !strings.HasPrefix(status, " main:thinking") {
 		t.Fatalf("status row %q\n%s", status, v.dump())
 	}
 }

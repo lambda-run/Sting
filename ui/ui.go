@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -83,6 +84,9 @@ type app struct {
 	typed    []string          // lines typed during a stream, run after it
 	agentSeq int
 	agents   []string
+
+	state     types.SessionState // last session.state published
+	stateSent bool
 
 	exit int
 	done bool
@@ -189,12 +193,17 @@ func (a *app) setup() error {
 		return err
 	}
 	sock := session.SocketPath(a.session)
+	local := ""
+	if o.Terminal {
+		local = o.Principal
+	}
 	go func() {
-		err := session.Serve(a.ctx, a.sys, sock, a.session, o.Dir)
+		err := session.Serve(a.ctx, a.sys, sock, a.session, o.Dir, local)
 		if err != nil && a.ctx.Err() == nil {
 			a.publish(types.Error{Code: "session", Message: err.Error()})
 		}
 	}()
+	a.publishState(true)
 
 	if o.Terminal {
 		hist, err := term.LoadHistory(firstNonEmpty(o.HistoryPath, term.HistoryPath()))
@@ -204,7 +213,7 @@ func (a *app) setup() error {
 		a.ed = term.NewEditor(hist)
 		a.w = term.NewWriter(os.Stdout)
 		a.scr = newScreen(a.w, int(rows), int(cols), a.ed, a.prompt)
-		a.view = &view{scr: a.scr, self: o.Principal, fgAgent: DefaultAgent, diffOps: map[types.ID]bool{}}
+		a.view = &view{scr: a.scr, track: a.track, self: o.Principal, fgAgent: DefaultAgent, diffOps: map[types.ID]bool{}}
 		a.raw.OnRestore(func() {
 			os.Stdout.WriteString(string(term.ResetScrollRegion(nil, a.scr.rows)) + pasteOff + sgrReset + "\r\n")
 		})
@@ -216,7 +225,7 @@ func (a *app) setup() error {
 		if len(banner) > 0 {
 			a.scr.raw(banner)
 		}
-		a.scr.status = a.track.status()
+		a.scr.status = a.track.segments()
 		a.scr.begin()
 		a.scr.redraw()
 		a.scr.settle()
@@ -530,7 +539,7 @@ func (a *app) submitLocal(text string, force types.Route) {
 	if ok {
 		a.scr.submitted()
 		a.ed.Accept(text)
-		a.meta(name, args, a.opts.Principal)
+		a.metaLine(text, name, args, a.opts.Principal, types.NewID())
 		a.afterSubmit()
 		return
 	}
@@ -612,6 +621,7 @@ func (a *app) ptyOut(b []byte) {
 
 func (a *app) shellDone(st shell.State) {
 	a.env.Update(classify.State{Cwd: st.Cwd, Path: st.Path, Functions: st.Functions, Aliases: st.Aliases})
+	a.publishState(false)
 	j := a.running
 	a.running = nil
 	a.publish(types.ShellDone{Status: st.Status, Cwd: st.Cwd})
@@ -719,7 +729,7 @@ func (a *app) event(env types.Envelope) {
 		}
 	}
 	if a.track.observe(env) && a.scr != nil {
-		a.scr.setStatus(a.track.status())
+		a.scr.setStatus(a.track.segments())
 	}
 	if a.view != nil {
 		a.view.render(env)
@@ -751,6 +761,10 @@ func (a *app) event(env types.Envelope) {
 		if b.Action == types.ControlQuit {
 			a.quit(0)
 		}
+	case types.MemberEvent:
+		if b.Joined {
+			a.publishState(true)
+		}
 	}
 	if a.scr != nil && a.running == nil && !a.done {
 		// During a stream the editor only shows once something is typed,
@@ -773,12 +787,32 @@ func (a *app) drainTyped() {
 func (a *app) submitText(text, principal string) {
 	name, args, ok := parseMeta(text)
 	if ok {
-		a.meta(name, args, principal)
+		a.metaLine(text, name, args, principal, types.NewID())
 		return
 	}
 	r := classify.Classify(types.Input{Text: text}, a.env)
 	a.publishAs(principal, "", r)
 	a.dispatch(r, principal, false)
+}
+
+// metaLine publishes a meta-command line, so every member sees who typed
+// it, and runs it as operation op.
+func (a *app) metaLine(text, name string, args []string, principal string, op types.ID) {
+	a.publishAs(principal, op, types.Routed{Text: text, Route: types.RouteNone, Reason: types.ReasonMeta})
+	a.meta(name, args, principal, op)
+}
+
+// publishState publishes session.state when it differs from the last one
+// published, or always when force (a member joined and needs it).
+func (a *app) publishState(force bool) {
+	st := a.sh.State()
+	s := types.SessionState{Model: a.model, Cwd: st.Cwd, Path: st.Path, Functions: st.Functions, Aliases: st.Aliases}
+	if !force && a.stateSent && s.Model == a.state.Model && s.Cwd == a.state.Cwd && s.Path == a.state.Path &&
+		slices.Equal(s.Functions, a.state.Functions) && slices.Equal(s.Aliases, a.state.Aliases) {
+		return
+	}
+	a.state, a.stateSent = s, true
+	a.publish(s)
 }
 
 // ---- remote members (and agents) via the "ui" actor ----
@@ -792,7 +826,7 @@ func (a *app) remote(env types.Envelope) {
 	case types.Input:
 		name, args, ok := parseMeta(b.Text)
 		if ok {
-			a.meta(name, args, p)
+			a.metaLine(b.Text, name, args, p, env.Op)
 			return
 		}
 		r := classify.Classify(b, a.env)

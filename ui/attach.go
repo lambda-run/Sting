@@ -95,23 +95,28 @@ func Attach(path, principal, version string) (int, error) {
 		return 1, err
 	}
 	defer raw.Restore()
+	if welcome.Principal != "" {
+		principal = welcome.Principal
+	}
 	t := &attach{cl: cl, self: principal, raw: raw}
+	// The session's own classifier state arrives in session.state right
+	// after the join; until then classify with this process's PATH.
 	t.env = classify.NewHostEnv(classify.State{Cwd: welcome.Cwd, Path: os.Getenv("PATH")})
 	t.track = newTracker(welcome.Session, "", welcome.Cwd)
 	t.ed = term.NewEditor(nil)
 	t.w = term.NewWriter(os.Stdout)
 	t.scr = newScreen(t.w, int(rows), int(cols), t.ed, t.prompt)
-	t.view = &view{scr: t.scr, self: principal, fgAgent: DefaultAgent, diffOps: map[types.ID]bool{}}
+	t.view = &view{scr: t.scr, track: t.track, self: principal, fgAgent: DefaultAgent, diffOps: map[types.ID]bool{}}
 	raw.OnRestore(func() {
 		os.Stdout.WriteString(string(term.ResetScrollRegion(nil, t.scr.rows)) + pasteOff + sgrReset + "\r\n")
 	})
-	t.scr.status = t.track.status()
+	t.scr.status = t.track.segments()
 	t.scr.begin()
 	names := make([]string, len(welcome.Members))
 	for i, m := range welcome.Members {
 		names[i] = m.Principal
 	}
-	t.scr.line("attached to "+welcome.Session+" ("+welcome.Cwd+"): "+strings.Join(names, ", "), sgrDim)
+	t.scr.line("attached to "+welcome.Session+" ("+welcome.Cwd+") as "+principal+"; members: "+strings.Join(names, ", "), sgrDim)
 	t.scr.redraw()
 	t.scr.settle()
 	t.w.Flush()
@@ -280,7 +285,7 @@ func (t *attach) key(k term.Key, code int) int {
 
 func (t *attach) event(env types.Envelope, code int) int {
 	if t.track.observe(env) {
-		t.scr.setStatus(t.track.status())
+		t.scr.setStatus(t.track.segments())
 	}
 	switch b := env.Body.(type) {
 	case types.Routed:
@@ -301,9 +306,10 @@ func (t *attach) event(env types.Envelope, code int) int {
 		t.scr.raw(b.Data)
 	case types.ShellDone:
 		t.busy = false
-		t.env.Update(classify.State{Cwd: b.Cwd, Path: os.Getenv("PATH")})
 		t.scr.put(sgrReset)
 		t.scr.lineStart()
+	case types.SessionState:
+		t.env.Update(classify.State{Cwd: b.Cwd, Path: b.Path, Functions: b.Functions, Aliases: b.Aliases})
 	case types.Control:
 		if b.Action == types.ControlQuit {
 			t.scr.line("session ended by "+env.Principal, sgrDim)

@@ -116,6 +116,7 @@ type server struct {
 	sys     *actor.System
 	session string
 	cwd     string
+	local   string // principal of the in-process terminal; "" when headless
 	owner   uint32
 	userNS  string // readlink /proc/self/ns/user
 	self    types.Address
@@ -125,11 +126,13 @@ type server struct {
 	wg      sync.WaitGroup
 }
 
-// Serve hosts session on a Unix socket at path until ctx is done. The
-// socket directory is created 0700 (an existing one must be a directory
-// owned by this uid with no group/other access); a stale socket is
-// replaced, a live one is an error.
-func Serve(ctx context.Context, sys *actor.System, path string, session string, cwd string) error {
+// Serve hosts session on a Unix socket at path until ctx is done. local is
+// the principal of the terminal running in this process ("" when there is
+// none): it is listed as a member and counts as taken when principals are
+// assigned. The socket directory is created 0700 (an existing one must be
+// a directory owned by this uid with no group/other access); a stale
+// socket is replaced, a live one is an error.
+func Serve(ctx context.Context, sys *actor.System, path, session, cwd, local string) error {
 	ownNS, err := UserNamespace(os.Getpid())
 	if err != nil {
 		return err
@@ -142,6 +145,7 @@ func Serve(ctx context.Context, sys *actor.System, path string, session string, 
 		sys:     sys,
 		session: session,
 		cwd:     cwd,
+		local:   local,
 		owner:   uint32(os.Getuid()),
 		userNS:  ownNS,
 		self:    types.Address{Actor: "session"},
@@ -281,19 +285,22 @@ func (s *server) handle(conn *net.UnixConn) {
 	}
 	conn.SetReadDeadline(time.Time{})
 
+	s.mu.Lock()
 	m := &member{
-		info: types.Member{Principal: hello.Principal, Client: hello.Client},
+		info: types.Member{Principal: s.unique(hello.Principal), Client: hello.Client},
 		conn: conn,
 		q:    make(chan types.Envelope, queueLen),
 		kick: make(chan struct{}),
 	}
-	s.mu.Lock()
-	members := make([]types.Member, 0, len(s.members)+1)
+	members := make([]types.Member, 0, len(s.members)+2)
+	if s.local != "" {
+		members = append(members, types.Member{Principal: s.local, Client: "sting/tty"})
+	}
 	for x := range s.members {
 		members = append(members, x.info)
 	}
 	members = append(members, m.info)
-	welcome := types.New(s.self, types.Address{Actor: hello.Principal}, first.Op, types.Welcome{Session: s.session, Cwd: s.cwd, Members: members})
+	welcome := types.New(s.self, types.Address{Actor: m.info.Principal}, first.Op, types.Welcome{Session: s.session, Cwd: s.cwd, Members: members, Principal: m.info.Principal})
 	welcome.Cause = first.ID
 	m.q <- welcome
 	s.members[m] = struct{}{}
@@ -312,6 +319,27 @@ func (s *server) handle(conn *net.UnixConn) {
 	delete(s.members, m)
 	s.mu.Unlock()
 	s.sys.Publish(types.New(s.self, types.Address{}, "", types.MemberEvent{Member: m.info, Joined: false}))
+}
+
+// unique returns p, or p#N with the smallest N ≥ 2 that neither a member
+// nor the local terminal uses. Callers hold s.mu.
+func (s *server) unique(p string) string {
+	taken := func(q string) bool {
+		if q == s.local {
+			return true
+		}
+		for m := range s.members {
+			if m.info.Principal == q {
+				return true
+			}
+		}
+		return false
+	}
+	q := p
+	for n := 2; taken(q); n++ {
+		q = p + "#" + strconv.Itoa(n)
+	}
+	return q
 }
 
 // read routes the member's envelopes until EOF or disconnect.
@@ -507,6 +535,9 @@ func Dial(path string, hello types.Hello) (*Client, types.Welcome, error) {
 	}
 	w, ok := env.Body.(types.Welcome)
 	if ok {
+		if w.Principal != "" {
+			c.self = types.Address{Actor: w.Principal}
+		}
 		return c, w, nil
 	}
 	conn.Close()

@@ -91,7 +91,11 @@ func runSandbox(args []string) int {
 		return 1
 	}
 	for _, c := range changes {
-		fmt.Fprintf(os.Stderr, "%s %s\n", c.Op, c.Path)
+		if c.Ignored {
+			fmt.Fprintf(os.Stderr, "%s %s (ignored)\n", c.Op, c.Path)
+		} else {
+			fmt.Fprintf(os.Stderr, "%s %s\n", c.Op, c.Path)
+		}
 	}
 	if *apply {
 		n, err := sb.Apply(nil, "")

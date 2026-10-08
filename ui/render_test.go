@@ -99,7 +99,7 @@ func TestCutAndParseMeta(t *testing.T) {
 
 func TestViewRendering(t *testing.T) {
 	scr, out, _ := testScreen(60)
-	v := &view{scr: scr, self: "human:me", fgAgent: "main", diffOps: map[types.ID]bool{}}
+	v := &view{scr: scr, track: newTracker("s1", "m", "/home/x/proj"), self: "human:me", fgAgent: "main", diffOps: map[types.ID]bool{}}
 	from := func(actor string, body types.Body) types.Envelope {
 		return types.New(types.Address{Actor: actor}, types.Address{}, "op1", body)
 	}
@@ -113,39 +113,106 @@ func TestViewRendering(t *testing.T) {
 	own.Principal = "human:me"
 	v.render(own)
 	other := from("ui", types.Routed{Text: "make", Route: types.RouteShell})
-	other.Principal = "human:bob"
+	other.Principal = "human:me#2"
 	v.render(other)
+	asked := from("ui", types.Routed{Text: "why?", Route: types.RouteLLM})
+	asked.Principal = "human:me#2"
+	v.render(asked)
 	flush(scr)
 	got := out.b.String()
-	for _, want := range []string{sgrDim + "hmm" + sgrReset, "\r\nanswer", "⏺ bash go test ./...", "  ⎿ ok, 2 lines", "[human:bob] make"} {
+	for _, want := range []string{sgrDim + "hmm" + sgrReset, "\r\nanswer", "⏺ bash go test ./...", "  ⎿ ok, 2 lines",
+		sgrDim + "human:me#2 " + sgrReset + sgrGreen + "proj $ " + sgrReset + "make" + sgrReset + "\r\n",
+		sgrDim + "human:me#2 " + sgrReset + "\x1b[35m" + "proj ? " + sgrReset + "why?" + sgrReset + "\r\n"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("missing %q in %q", want, got)
 		}
 	}
-	for _, unwanted := range []string{"background agent text", "change(s)", "] ls"} {
+	for _, unwanted := range []string{"background agent text", "change(s)", "human:me "} {
 		if strings.Contains(got, unwanted) {
 			t.Errorf("unexpected %q in %q", unwanted, got)
 		}
 	}
+	// Another member's /diff: its line shows, and the answer carrying the
+	// line's operation is listed, ignored changes dim after the others.
 	out.b.Reset()
-	v.diffOps["op2"] = true
-	env := types.New(types.Address{Actor: "main"}, types.Address{}, "op2", types.Changes{Agent: "main", Entries: []types.Change{{Path: "x", Op: types.ChangeAdd}, {Path: "y", Op: types.ChangeDelete}}})
-	v.render(env)
+	diff := types.New(types.Address{Actor: "ui"}, types.Address{}, "op2", types.Routed{Text: "/diff", Route: types.RouteNone, Reason: types.ReasonMeta})
+	diff.Principal = "human:me#2"
+	v.render(diff)
+	entries := []types.Change{{Path: "x", Op: types.ChangeAdd}, {Path: "y", Op: types.ChangeDelete}}
+	for i := range 12 {
+		entries = append(entries, types.Change{Path: "__pycache__/m" + itoa(i) + ".pyc", Op: types.ChangeAdd, Ignored: true})
+	}
+	v.render(types.New(types.Address{Actor: "main"}, types.Address{}, "op2", types.Changes{Agent: "main", Entries: entries}))
+	v.render(from("ui", types.Notice{Text: "main  idle  2 change(s)\n"}))
 	flush(scr)
-	if !strings.Contains(out.b.String(), "[main] 2 change(s):") || !strings.Contains(out.b.String(), "  D y") {
-		t.Fatalf("requested diff: %q", out.b.String())
+	got = out.b.String()
+	for _, want := range []string{sgrBold + "proj / " + sgrReset + "/diff", "[main] 2 change(s), 12 ignored:\r\n  A x\r\n  D y\r\n",
+		sgrDim + "  A __pycache__/m9.pyc" + sgrReset, sgrDim + "  … 2 more ignored" + sgrReset, "main  idle  2 change(s)\r\n"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("missing %q in %q", want, got)
+		}
+	}
+	if strings.Contains(got, "m10.pyc") {
+		t.Errorf("more than %d ignored changes listed: %q", maxIgnoredShown, got)
 	}
 }
 
-func TestTrackerStatus(t *testing.T) {
+func TestTrackerSegments(t *testing.T) {
 	tr := newTracker("s1", "anthropic/claude-test", "/home/x/proj")
-	tr.observe(types.New(types.Address{Actor: "main"}, types.Address{}, "", types.AgentState{Agent: "main", State: types.AgentThinking}))
-	tr.observe(types.New(types.Address{Actor: "main"}, types.Address{}, "", types.TokenRate{OutMilliPS: 42500, InMilliPS: 1000, TotalIn: 12345, TotalOut: 678}))
-	tr.observe(types.New(types.Address{Actor: "main"}, types.Address{}, "", types.Changes{Agent: "main", Entries: make([]types.Change, 3)}))
-	st := tr.status()
-	for _, want := range []string{"sting s1", "main:thinking", "42.5 tok/s out", "Σ 12.3k in 678 out", "Δ 3 changes", "proj"} {
-		if !strings.Contains(st, want) {
-			t.Errorf("status %q lacks %q", st, want)
+	ev := func(actor string, b types.Body) bool {
+		return tr.observe(types.New(types.Address{Actor: actor}, types.Address{}, "", b))
+	}
+	ev("main", types.AgentState{Agent: "main", State: types.AgentThinking})
+	ev("tokens", types.TokenRate{OutMilliPS: 42500, InMilliPS: 1000, TotalIn: 12345, TotalOut: 678, ActiveCalls: 1})
+	ev("main", types.Changes{Agent: "main", Entries: []types.Change{{Path: "a.py", Op: types.ChangeModify}, {Path: "__pycache__/a.pyc", Op: types.ChangeAdd, Ignored: true}, {Path: "b.py", Op: types.ChangeAdd}}})
+	got := fitStatus(tr.segments(), 1000)
+	if got != " sting s1 │ anthropic/claude-test │ main:thinking │ 42.5 tok/s out, 1.0 in │ Σ 12.3k in 678 out │ Δ 2 changes │ proj" {
+		t.Fatalf("active status %q", got)
+	}
+	// The final sample after the last call keeps the totals, not a rate.
+	ev("tokens", types.TokenRate{TotalIn: 12345, TotalOut: 700})
+	got = fitStatus(tr.segments(), 1000)
+	if got != " sting s1 │ anthropic/claude-test │ main:thinking │ Σ 12.3k in 700 out │ Δ 2 changes │ proj" {
+		t.Fatalf("idle status %q", got)
+	}
+	// session.state carries the model and the shell's cwd.
+	if !ev("ui", types.SessionState{Model: "openai/gpt-5.5", Cwd: "/tmp"}) || ev("ui", types.SessionState{Model: "openai/gpt-5.5", Cwd: "/tmp"}) {
+		t.Fatal("session.state must change the status once")
+	}
+	got = fitStatus(tr.segments(), 1000)
+	if !strings.Contains(got, "│ openai/gpt-5.5 │") || !strings.HasSuffix(got, "│ tmp") {
+		t.Fatalf("status after session.state %q", got)
+	}
+}
+
+// Narrowing the status drops whole segments in the spec's order (cwd,
+// model, Σ, rate, Δ, agents); the session segment is only ever cut.
+func TestFitStatusDropsWholeSegments(t *testing.T) {
+	segs := []statusSeg{{"sting s1", 0}, {"anthropic/claude-test", 2}, {"main:thinking a1:done", 6}, {"42.5 tok/s out, 1.0 in", 4}, {"Σ 12.3k in 678 out", 3}, {"Δ 2 changes", 5}, {"proj", 1}}
+	want := []string{
+		" sting s1 │ anthropic/claude-test │ main:thinking a1:done │ 42.5 tok/s out, 1.0 in │ Σ 12.3k in 678 out │ Δ 2 changes │ proj",
+		" sting s1 │ anthropic/claude-test │ main:thinking a1:done │ 42.5 tok/s out, 1.0 in │ Σ 12.3k in 678 out │ Δ 2 changes",
+		" sting s1 │ main:thinking a1:done │ 42.5 tok/s out, 1.0 in │ Σ 12.3k in 678 out │ Δ 2 changes",
+		" sting s1 │ main:thinking a1:done │ 42.5 tok/s out, 1.0 in │ Δ 2 changes",
+		" sting s1 │ main:thinking a1:done │ Δ 2 changes",
+		" sting s1 │ main:thinking a1:done",
+		" sting s1",
+	}
+	for i, w := range want {
+		width := term.StringWidth(w)
+		got := fitStatus(segs, width)
+		if got != w {
+			t.Errorf("width %d: %q, want %q", width, got, w)
 		}
+		if i+1 < len(want) {
+			got = fitStatus(segs, width-1)
+			if got != want[i+1] {
+				t.Errorf("width %d: %q, want %q", width-1, got, want[i+1])
+			}
+		}
+	}
+	got := fitStatus(segs, 6)
+	if got != " stin…" {
+		t.Errorf("width 6: %q", got)
 	}
 }

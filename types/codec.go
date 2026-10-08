@@ -211,6 +211,8 @@ func deref(b Body) Body {
 		return *v
 	case *Error:
 		return *v
+	case *Notice:
+		return *v
 	}
 	panic(fmt.Sprintf("types: deref missing case for %T", b))
 }

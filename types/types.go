@@ -77,6 +77,7 @@ const (
 	KindHookStack  Kind = "hook.stack" // a hotkey slot's stack changed
 	KindControl    Kind = "control"    // control lane: never dropped, never queued behind work
 	KindError      Kind = "error"
+	KindNotice     Kind = "notice" // session -> all: informational output of a meta-command
 )
 
 // ---- session / multiplayer ----
@@ -144,6 +145,7 @@ const (
 	ReasonProse       Reason = "prose"        // resolved command with English function-word arguments
 	ReasonQuestion    Reason = "question"     // last word ends in '?' and matches no file
 	ReasonResolved    Reason = "resolved"     // every command word resolved
+	ReasonMeta        Reason = "meta"         // a meta-command line, published by the UI; classify never returns it
 )
 
 type Input struct {
@@ -489,6 +491,12 @@ type Error struct {
 	Retryable bool   `json:"retryable,omitempty"`
 }
 
+// Notice is informational text a meta-command printed (`/agents`,
+// `/model`, `/hook list`); every terminal shows it.
+type Notice struct {
+	Text string `json:"text"`
+}
+
 func (Hello) Kind() Kind        { return KindHello }
 func (Welcome) Kind() Kind      { return KindWelcome }
 func (MemberEvent) Kind() Kind  { return KindMember }
@@ -520,6 +528,7 @@ func (HookFire) Kind() Kind     { return KindHookFire }
 func (HookStack) Kind() Kind    { return KindHookStack }
 func (Control) Kind() Kind      { return KindControl }
 func (Error) Kind() Kind        { return KindError }
+func (Notice) Kind() Kind       { return KindNotice }
 
 // bodyOf maps a Kind to a fresh payload for decoding. Every Kind above has
 // exactly one entry; codec_test.go enforces it.
@@ -555,4 +564,5 @@ var bodyOf = map[Kind]func() Body{
 	KindHookStack:  func() Body { return &HookStack{} },
 	KindControl:    func() Body { return &Control{} },
 	KindError:      func() Body { return &Error{} },
+	KindNotice:     func() Body { return &Notice{} },
 }

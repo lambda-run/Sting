@@ -282,7 +282,8 @@ func TestExecTimeoutRestarts(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
 	defer cancel()
 	start := time.Now()
-	res, err := s.Exec(ctx, "echo started; sleep 30", 0)
+	// An odd duration, so pgrep below cannot match other processes on the host.
+	res, err := s.Exec(ctx, "echo started; sleep 29.317", 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -294,7 +295,7 @@ func TestExecTimeoutRestarts(t *testing.T) {
 		t.Fatalf("timeout+restart took %v", el)
 	}
 	// The sleep must be gone (process group killed).
-	out, err := exec(s, "pgrep -f 'sleep 30' || echo none")
+	out, err := exec(s, "pgrep -f 'sleep 29.317' || echo none")
 	if err != nil || !strings.Contains(out, "none") {
 		t.Fatalf("sleep survived: %q %v", out, err)
 	}

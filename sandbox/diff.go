@@ -34,6 +34,7 @@ const opaqueXattr = "user.overlay.opaque"
 //     permission bits: modify;
 //   - other file types (fifos, sockets, devices) are not reported.
 //
+// Changes the project ignores (MarkIgnored) are listed with Ignored set.
 // Diff and Apply keep working after the sandbox's processes died (the
 // layers live as long as the Sandbox holds them), until Close.
 func (s *Sandbox) Diff() ([]types.Change, error) {
@@ -47,11 +48,13 @@ func (s *Sandbox) Diff() ([]types.Change, error) {
 
 func (s *Sandbox) diff() ([]types.Change, error) {
 	var out []types.Change
-	err := s.walk("", false, &out)
+	dirs := map[string]bool{}
+	err := s.walk("", false, &out, dirs)
 	if err != nil {
 		return nil, fmt.Errorf("sandbox: diff: %w", err)
 	}
 	slices.SortFunc(out, func(a, b types.Change) int { return cmp.Compare(a.Path, b.Path) })
+	MarkIgnored(s.lower, out, dirs)
 	return out, nil
 }
 
@@ -63,9 +66,10 @@ func (s *Sandbox) mergedPath(rel string) string {
 	return "/proc/self/fd/" + strconv.Itoa(s.merged) + "/" + rel
 }
 
-// walk lists upper/rel. hidden means the lower layer is hidden here (inside
-// an opaque directory), so everything is new.
-func (s *Sandbox) walk(rel string, hidden bool, out *[]types.Change) error {
+// walk lists upper/rel, recording which changes are directories in dirs.
+// hidden means the lower layer is hidden here (inside an opaque
+// directory), so everything is new.
+func (s *Sandbox) walk(rel string, hidden bool, out *[]types.Change, dirs map[string]bool) error {
 	f, err := os.Open(s.upperPath(rel))
 	if err != nil {
 		return err
@@ -110,7 +114,8 @@ func (s *Sandbox) walk(rel string, hidden bool, out *[]types.Change) error {
 			case uint32(st.Mode)&0o7777 != unixMode(lowerSt.Mode()):
 				*out = append(*out, types.Change{Path: p, Op: types.ChangeModify})
 			}
-			err = s.walk(p, hidden || opaque, out)
+			dirs[p] = true
+			err = s.walk(p, hidden || opaque, out, dirs)
 			if err != nil {
 				return err
 			}
@@ -143,12 +148,13 @@ func unixMode(m fs.FileMode) uint32 {
 
 // Apply replays the sandbox's changes onto dest (empty = Lower) and returns
 // how many changes it applied. paths selects changes at or below the given
-// relative paths (none = everything); parent directories that only exist
-// in the sandbox are created as needed. Order (spec/protocol.md section 9):
-// deletes deepest-first, opaque directories emptied, directories created,
-// files and symlinks written to a temporary name in their directory and
-// renamed into place, then directory modes set deepest-first (so a
-// read-only directory does not block its own contents).
+// relative paths, ignored ones included; none selects every change that is
+// not ignored. Parent directories that only exist in the sandbox are
+// created as needed. Order (spec/protocol.md section 9): deletes
+// deepest-first, opaque directories emptied, directories created, files
+// and symlinks written to a temporary name in their directory and renamed
+// into place, then directory modes set deepest-first (so a read-only
+// directory does not block its own contents).
 func (s *Sandbox) Apply(paths []string, dest string) (int, error) {
 	if dest == "" {
 		dest = s.lower
@@ -172,7 +178,7 @@ func (s *Sandbox) Apply(paths []string, dest string) (int, error) {
 	}
 	var changes []types.Change
 	for _, c := range all {
-		if selected(c.Path, sel) {
+		if selected(c.Path, sel) && (len(sel) > 0 || !c.Ignored) {
 			changes = append(changes, c)
 		}
 	}
