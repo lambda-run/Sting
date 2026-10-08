@@ -33,8 +33,8 @@ void st_system_free(st_system *s);
 st_loop *st_system_loop(st_system *s);
 
 /* state is passed to the handler via st_actor_state(). */
-st_actor *st_spawn(st_system *s, const char *name, st_receive_fn fn, st_stop_fn stop, void *state,
-		   const st_actor_opts *opts);
+st_actor *st_actor_spawn(st_system *s, const char *name, st_receive_fn fn, st_stop_fn stop,
+			 void *state, const st_actor_opts *opts);
 void *st_actor_state(st_actor *a);
 st_address st_actor_address(st_actor *a); /* name + current incarnation (borrowed name) */
 st_system *st_actor_system(st_actor *a);
