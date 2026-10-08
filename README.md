@@ -23,7 +23,7 @@ Both implementations follow [spec/](spec/README.md) and are checked against the 
 - **Rendering.** Direct TTY writes, no TUI framework: one `write(2)` per flush (≤ 8 ms or 16 KiB), synchronized output, Unicode 14 cell widths, explicit row breaks, status line with agents and live token burn rate.
 - **Agents.** Tool loop (`bash`, `read`, `write`, `edit`, `done`) over Anthropic Messages, OpenAI Responses and the ChatGPT/Codex backend, using API keys or existing Claude/Codex subscription logins. `/spawn N task` runs agents in parallel.
 - **RAM sandboxes.** Rootless user + mount + PID namespaces; the project is an overlay with a tmpfs upper layer at its real path; `$HOME`, `/tmp`, `/var/tmp`, `/dev/shm` writes stay in RAM; the rest is read-only; no capabilities, `no_new_privs`, hidden runtime dir, optional `--no-net`. `/diff` lists changes, `/apply` dumps them to disk.
-- **Completion is judged, not claimed.** `done` triggers a mechanical placeholder scan of the added lines plus a separate model call whose rubric criteria are compiled into a strict JSON Schema (typed constraints); unknown counts as fail; five failed verdicts stop the agent.
+- **Completion is judged, not claimed.** `done` triggers: a mechanical placeholder scan of the added lines; a verifier model call that writes checks from the task and the original docstrings only, which the harness runs against the code before and after the change in throwaway sandboxes (fixed / regressed / still-failing / stable); and a separate rubric call whose criteria are compiled into a strict JSON Schema (typed constraints) and that sees the changed files, the diff, the post-edit commands and the check results. Unknown counts as fail; five failed verdicts stop the agent.
 - **Actors and multiplayer.** Bounded mailboxes (count and bytes), a control lane that stop/cancel always get through, incarnation fencing, bounded restarts. `sting serve` / `sting attach` share one session over a Unix socket; peers from other uids or user namespaces are refused.
 - **Hooks.** Ten hotkey slots (F1–F10, Alt-1..Alt-0), each a stack of `builtin:`, `shell:` or `llm:` actions, plus event hooks such as `shell.fail`.
 - **Token routing.** `sting proxy` serves `/v1/messages` and `/v1/responses` with subscription credentials injected, round-robin across accounts, per-request usage log.
@@ -50,8 +50,25 @@ Subcommands: `classify`, `ast`, `ask` (headless agent task), `llm` (one model tu
 | SSE stream (local fixture) | 0.76 M tok/s | 4.3 M tok/s |
 | peak RSS over the bench | 22.8 MB | 5.8 MB |
 
-Interactive `sting` idle RSS: Go 9.2 MB; C 1.4 MB after it releases unused code pages (2.2 MB before that; glibc alone is 1.5 MB). Live TLS model calls raise both (Go ~17 MB peak, C ~8 MB with OpenSSL loaded). The sub-2 MB target is met by the idle C terminal only.
+Interactive `sting` idle RSS after settling: Go 9.4 MB; C 1.5 MB (it releases unused code pages after 2 s idle; glibc alone is 1.5 MB). A live TLS model call raises the peak (Go 17.4 MB, C 8.3 MB with OpenSSL loaded). The sub-2 MB target is met by the idle C terminal only.
+
+## Against other harnesses
+
+[bench/harnesses/REPORT.md](bench/harnesses/REPORT.md): 5 small Python tasks × 3 runs, `claude-haiku-4-5` for every harness, every model call through a fresh `sting proxy` (one token ledger), success = visible and hidden tests passing on disk afterwards.
+
+| Harness | Passed | Proxy tokens / passed task | Wall s / passed task | Peak tree PSS (median) |
+| --- | ---: | ---: | ---: | ---: |
+| Sting Go, judge v3 | 14/15 | 411,806 | 199.0 | 34.2 MiB |
+| Sting C, judge v3 | 13/15 | 355,543 | 192.3 | 24.5 MiB |
+| Sting Go, judge v1 | 12/15 | 142,391 | 77.6 | 19.1 MiB |
+| NAC (direct) | 12/15 | 145,463 | 45.5 | 116.8 MiB |
+| Hermes | 11/15 | 124,957 | 46.5 | 187.2 MiB |
+| Sting C, judge v1 | 10/15 | 152,355 | 86.3 | 8.9 MiB |
+| NAC (orchestrator) | 10/15 | 500,216 | 181.6 | 126.9 MiB |
+| RLM | 4/15 | 735,596 | 305.4 | 68.3 MiB |
+
+Judge v1 passed 3 (Go) and 5 (C) runs that failed the hidden tests; v3's differential spec checks cut that to 0 and 2 at roughly 2.5–3× the tokens. An intermediate v2 gate that could not discard defective checks fell to 6/15 and stays in the report as a negative result. Wall times include a shared, heavily loaded host.
 
 ## Not done yet
 
-macOS/Metal front end, Wasm/browser build, ZFS-in-RAM backend, cross-harness benchmark results against Hermes, RLM and NAC (in progress), and the full-fidelity language layer for languages other than Bash described in the prior designs.
+macOS/Metal front end, Wasm/browser build, ZFS-in-RAM backend, and the full-fidelity language layer for languages other than Bash described in the prior designs. "TMC's MetalX" from todo.md could not be identified (candidates in [reference/todo/README.md](reference/todo/README.md)); "NAC" is taken to be `arcee-ai/nac`.
