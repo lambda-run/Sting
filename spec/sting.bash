@@ -23,12 +23,17 @@ __sting_report() {
 	printf '%d\037%s\037%s\037%s\037%s\0' "$1" "$PWD" "$PATH" "${__sting_f[*]}" "${__sting_a[*]}" >&"$__sting_out"
 }
 
+# Sets $? to $1, so each command sees the previous command's status.
+__sting_status() { return "$1"; }
+
 __sting_loop() {
-	local __sting_cmd
-	__sting_report "${1:-0}"
+	local __sting_cmd __sting_last=${1:-0}
+	__sting_report "$__sting_last"
 	while IFS= read -r -d '' -u "$__sting_in" __sting_cmd; do
+		__sting_status "$__sting_last"
 		eval "$__sting_cmd" {__sting_in}<&- {__sting_out}>&-
-		__sting_report "$?"
+		__sting_last=$?
+		__sting_report "$__sting_last"
 	done
 	exit 0
 }
