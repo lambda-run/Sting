@@ -197,7 +197,9 @@ func (a *anthropicStream) request(base string, cred *auth.Credential) (*h1.Reque
 		}
 		body.Tools = append(body.Tools, aTool{Name: t.Name, Description: t.Description, InputSchema: schema, Strict: r.Strict})
 	}
-	placeBreakpoints(&body)
+	if !r.NoCache {
+		placeBreakpoints(&body)
+	}
 	if forced {
 		if canForce {
 			// api-messages.md:1358-1406: {type:"tool", name}.

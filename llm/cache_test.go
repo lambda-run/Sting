@@ -76,6 +76,13 @@ func TestGoldenCacheBodies(t *testing.T) {
 	golden(t, "anthropic_apikey_turn1.json", anthropicBody(t, conversation("anthropic/claude-haiku-4-5", 1), auth.KindAPIKey))
 	golden(t, "anthropic_apikey_turn3.json", anthropicBody(t, conversation("anthropic/claude-haiku-4-5", 3), auth.KindAPIKey))
 	golden(t, "anthropic_oauth_turn2.json", anthropicBody(t, conversation("anthropic/claude-haiku-4-5", 2), auth.KindOAuth))
+	nc := conversation("anthropic/claude-haiku-4-5", 2)
+	nc.NoCache = true
+	ncBody := anthropicBody(t, nc, auth.KindOAuth)
+	if bytes.Contains(ncBody, []byte("cache_control")) {
+		t.Fatalf("NoCache body has markers: %s", ncBody)
+	}
+	golden(t, "anthropic_oauth_nocache_turn2.json", ncBody)
 	for _, codex := range []bool{false, true} {
 		req := conversation("openai/gpt-5.5", 2)
 		req.Messages[1].Parts[0].CallID = "rs_1" // an OpenAI reasoning item
@@ -94,6 +101,15 @@ func TestGoldenCacheBodies(t *testing.T) {
 		}
 		if !codex && hr.Header.Get("session-id") != "" {
 			t.Fatal("session-id sent to api.openai.com")
+		}
+		req.NoCache = true
+		o = &openaiStream{req: req, model: "gpt-5.5", codex: codex}
+		hr, err = o.request("https://example.invalid", &auth.Credential{Provider: auth.OpenAI, Kind: kind, Token: "tok", AccountID: "acct"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if bytes.Contains(hr.Body, []byte("prompt_cache_key")) || hr.Header.Get("session-id") != "" {
+			t.Fatalf("NoCache request carries cache routing: %s %v", hr.Body, hr.Header)
 		}
 	}
 }

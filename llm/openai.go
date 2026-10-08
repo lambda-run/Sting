@@ -102,7 +102,9 @@ func (o *openaiStream) request(base string, cred *auth.Credential) (*h1.Request,
 	// (PIM api/openai-codex-responses.ts:1519; OMP ai/src/providers/
 	// openai-codex/request-transformer.ts:416-417, :542-544).
 	body.Include = []string{"reasoning.encrypted_content"}
-	body.PromptCacheKey = PromptCacheKey(r)
+	if !r.NoCache {
+		body.PromptCacheKey = PromptCacheKey(r)
+	}
 	if o.codex {
 		// The Codex backend rejects output caps (OMP request-transformer.ts:
 		// 546-547; CDX codex-api/src/common.rs:279-305 has no such field) and
