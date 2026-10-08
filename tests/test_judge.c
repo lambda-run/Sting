@@ -6,6 +6,8 @@
 #include "sting/judge.h"
 #include "sting/loop.h"
 
+#include "fake_server.h"
+
 #include <errno.h>
 #include <netinet/in.h>
 #include <pthread.h>
@@ -457,9 +459,393 @@ static void test_collect(void)
 	const char *p = strstr(c, "=== d/f0.txt");
 	const char *q = p ? strstr(p + 1, "=== ") : NULL;
 	CHECK(p && q && (size_t)(q - p) <= ST_JUDGE_FILE_CAP + 256);
+	/* what the verifier sees: pre-change content of modified files, added
+	 * paths, the post-change surface */
+	CHECK(f.pre.p && strstr(f.pre.p, "=== a/slug.py (3 lines)\n     1\tdef slugify(text, max_len=None):\n"));
+	CHECK(f.pre.p && !strstr(f.pre.p, "# done") && !strstr(f.pre.p, "big.txt"));
+	CHECK(f.n_new == 7 && !strcmp(f.new_paths[0], "b/big.txt") && !strcmp(f.new_paths[1], "d/f0.txt"));
+	CHECK(f.surface.p && strstr(f.surface.p, "=== a/slug.py\n     1\tdef slugify(text, max_len=None):\n"));
 	st_judge_files_free(&f);
 	free(big);
 	free(xs);
+}
+
+/* ---- specification checks ---- */
+
+static char *sdup(const char *s)
+{
+	return s ? st_xstrndup(s, strlen(s)) : NULL;
+}
+
+static st_check mk_check(const char *id, const char *req, const char *cmd, const char *deriv,
+			 int64_t exit_status, const char *expect)
+{
+	return (st_check){sdup(id), sdup(req), sdup(cmd), sdup(deriv), exit_status, sdup(expect),
+			  expect ? strlen(expect) : 0};
+}
+
+static st_check_outcome mk_run(st_check_status s, int exit_status, const char *out,
+			       const char *err, const char *note)
+{
+	return (st_check_outcome){s, exit_status, sdup(out), out ? strlen(out) : 0,
+				  sdup(err), err ? strlen(err) : 0, sdup(note)};
+}
+
+static char *rep(const char *s, size_t times)
+{
+	size_t n;
+	return repeat(s, times, &n);
+}
+
+static void test_bound_checks(void)
+{
+	size_t n = ST_JUDGE_MAX_CHECKS + 2;
+	st_check *in = st_xcalloc(n, sizeof *in);
+	for (size_t i = 0; i < n; i++)
+		in[i] = mk_check("dup", "r", "true", "", 0, NULL);
+	free(in[1].command);
+	in[1].command = sdup(" ");
+	free(in[2].command);
+	in[2].command = rep("x", ST_JUDGE_MAX_CHECK_COMMAND + 1);
+	in[3].expect_stdout = rep("y", ST_JUDGE_MAX_CHECK_EXPECT + 1);
+	in[3].expect_n = ST_JUDGE_MAX_CHECK_EXPECT + 1;
+	free(in[4].requirement);
+	in[4].requirement = rep("\xc3\xa9", 300);
+	st_check *ok;
+	st_check_result *bad;
+	size_t n_ok, n_bad;
+	st_judge_bound_checks(in, n, &ok, &n_ok, &bad, &n_bad);
+	CHECK(n_ok == ST_JUDGE_MAX_CHECKS - 3 && n_bad == 5);
+	if (n_ok >= 2 && n_bad >= 4) {
+		CHECK(!strcmp(ok[0].id, "c1") && !strcmp(ok[1].id, "c5"));
+		CHECK(!strcmp(bad[0].check.id, "c2") && !strcmp(bad[3].check.id, "c25"));
+		CHECK(strstr(bad[1].post.note, "command longer than") != NULL);
+		CHECK(strstr(bad[3].pre.note, "beyond the limit of 24") != NULL);
+		CHECK(bad[0].cls == ST_CLASS_INVALID && bad[0].pre.status == ST_CHECK_INVALID &&
+		      bad[0].post.status == ST_CHECK_INVALID && !strcmp(bad[0].pre.note, "empty command"));
+		CHECK(strlen(ok[1].requirement) <= 400 + 32);
+		/* clipped on a character boundary: no lone continuation byte */
+		const char *m = strstr(ok[1].requirement, "… [");
+		CHECK(m && ((m - ok[1].requirement) % 2) == 0);
+	}
+	st_checks_free(ok, n_ok);
+	st_check_results_free(bad, n_bad);
+}
+
+static void test_compare(void)
+{
+	st_check c = mk_check("c", "", "", "", 0, "'hello world'");
+	struct {
+		int exit;
+		const char *out;
+		bool truncated;
+		st_check_status status;
+		const char *note;
+	} cases[] = {
+		{0, "'hello world'\n", false, ST_CHECK_PASS, ""},
+		{0, "'hello world'", false, ST_CHECK_PASS, ""},
+		{0, "'hello'\n", false, ST_CHECK_FAIL, "stdout differs"},
+		{1, "'hello world'\n", false, ST_CHECK_FAIL, "exit 1, expected 0"},
+		{0, "'hello world'\n", true, ST_CHECK_FAIL, "stdout exceeds the output cap"},
+		{2, "x", false, ST_CHECK_FAIL, "exit 2, expected 0; stdout differs"},
+	};
+	for (size_t i = 0; i < ST_ARRAY_LEN(cases); i++) {
+		char note[128];
+		st_check_status s = st_judge_compare(&c, cases[i].exit, cases[i].out, strlen(cases[i].out),
+						     cases[i].truncated, note, sizeof note);
+		CHECK(s == cases[i].status && !strcmp(note, cases[i].note));
+	}
+	st_check d = mk_check("d", "", "", "", 3, NULL);
+	char note[128];
+	CHECK(st_judge_compare(&d, 3, "anything", 8, false, note, sizeof note) == ST_CHECK_PASS);
+	st_check *both = st_xcalloc(2, sizeof *both);
+	both[0] = c;
+	both[1] = d;
+	st_checks_free(both, 2);
+}
+
+static void test_classify(void)
+{
+	st_check_outcome pass = {.status = ST_CHECK_PASS}, fail = {.status = ST_CHECK_FAIL},
+			 inv = {.status = ST_CHECK_INVALID}, nr = {.status = ST_CHECK_NOT_RUN};
+	struct {
+		const st_check_outcome *pre, *post;
+		st_check_class want;
+	} cases[] = {
+		{&fail, &pass, ST_CLASS_FIXED},        {&pass, &pass, ST_CLASS_STABLE},
+		{&pass, &fail, ST_CLASS_REGRESSED},    {&fail, &fail, ST_CLASS_STILL_FAILING},
+		{&inv, &pass, ST_CLASS_INVALID},       {&pass, &inv, ST_CLASS_INVALID},
+		{&nr, &pass, ST_CLASS_NOT_RUN},        {&fail, &nr, ST_CLASS_NOT_RUN},
+		{&nr, &inv, ST_CLASS_INVALID},
+	};
+	for (size_t i = 0; i < ST_ARRAY_LEN(cases); i++)
+		CHECK(st_judge_classify(cases[i].pre, cases[i].post) == cases[i].want);
+	CHECK(!strcmp(st_judge_check_class_name(ST_CLASS_STILL_FAILING), "still-failing"));
+	CHECK(!strcmp(st_judge_check_class_name(ST_CLASS_NOT_RUN), "not-run"));
+}
+
+static void test_render_checks(void)
+{
+	st_check_result *r = st_xcalloc(5, sizeof *r);
+	r[0] = (st_check_result){mk_check("c1", "short text", "echo a", "", 0, NULL),
+				 mk_run(ST_CHECK_PASS, 0, "'a'\n", NULL, NULL),
+				 mk_run(ST_CHECK_PASS, 0, "'a'\n", NULL, NULL), ST_CLASS_STABLE};
+	r[1] = (st_check_result){
+		mk_check("c2", "boundary", "python3 -c 'print(1)'", "11 chars, so 2", 0, "2"),
+		mk_run(ST_CHECK_FAIL, 0, "0\n", NULL, "stdout differs"),
+		mk_run(ST_CHECK_FAIL, 0, "1\n", "warn\n", "stdout differs"), ST_CLASS_STILL_FAILING};
+	r[2] = (st_check_result){mk_check("c3", "", "touch x", "", 0, NULL),
+				 mk_run(ST_CHECK_PASS, 0, "'a'\n", NULL, NULL),
+				 mk_run(ST_CHECK_INVALID, -1, NULL, NULL, "the check changed project files (x)"),
+				 ST_CLASS_INVALID};
+	r[3] = (st_check_result){mk_check("c4", "lower", "echo b", "", 0, "b"),
+				 mk_run(ST_CHECK_PASS, 0, "b\n", NULL, NULL),
+				 mk_run(ST_CHECK_FAIL, 1, "", NULL, "exit 1, expected 0; stdout differs"),
+				 ST_CLASS_REGRESSED};
+	r[4] = (st_check_result){mk_check("c5", "new", "echo c", "", 0, NULL),
+				 mk_run(ST_CHECK_FAIL, 1, NULL, NULL, NULL),
+				 mk_run(ST_CHECK_PASS, 0, "'a'\n", NULL, NULL), ST_CLASS_FIXED};
+	st_buf ev = {0};
+	st_judge_render_checks(r, 5, NULL, &ev);
+	const char *e = ev.p ? ev.p : "";
+	const char *still = strstr(e, "### c2 STILL-FAILING — boundary\n$ python3 -c 'print(1)'\nderivation: 11 chars, so 2\nexpected: exit 0, stdout \"2\"\npre :     fail, exit 0, stdout \"0\\n\" (stdout differs)\npost:     fail, exit 0, stdout \"1\\n\", stderr \"warn\\n\" (stdout differs)\n");
+	const char *regressed = strstr(e, "### c4 REGRESSED — lower");
+	const char *invalid = strstr(e, "### c3 INVALID");
+	const char *fixed = strstr(e, "c5 FIXED — new — $ echo c\n");
+	const char *stable = strstr(e, "c1 STABLE — short text — $ echo a\n");
+	CHECK(regressed && still && invalid && fixed && stable);
+	CHECK(regressed < still && still < invalid && invalid < fixed && fixed < stable);
+	CHECK(strstr(e, "post:     invalid (the check changed project files (x))\n") != NULL);
+	CHECK(strstr(e, "5 checks: 1 regressed, 1 still-failing, 1 invalid, 0 not-run, 1 fixed, 1 stable.") != NULL);
+	if (!regressed || !still || !fixed || !stable)
+		fprintf(stderr, "evidence:\n%s\n", e);
+	st_buf ag = {0};
+	st_judge_check_failures(r, 5, &ag);
+	const char *a = ag.p ? ag.p : "";
+	const char *a4 = strstr(a, "### c4 REGRESSED"), *a2 = strstr(a, "### c2 STILL-FAILING");
+	CHECK(a4 && a2 && a4 < a2);
+	CHECK(!strstr(a, "c1 ") && !strstr(a, "c3") && !strstr(a, "c5"));
+	CHECK(strstr(a, "check <id> is defective because") != NULL);
+	st_buf_reset(&ag);
+	st_judge_check_failures(r, 1, &ag);
+	st_judge_check_failures(r + 4, 1, &ag);
+	CHECK(ag.n == 0); /* stable and fixed checks render nothing for the agent */
+	st_buf_reset(&ev);
+	st_judge_render_checks(NULL, 0, "no sandbox", &ev);
+	CHECK(ev.p && strstr(ev.p, "Not run: no sandbox"));
+	st_buf_reset(&ev);
+	st_judge_render_checks(NULL, 0, NULL, &ev);
+	CHECK(ev.p && strstr(ev.p, "0 checks: 0 regressed") && strstr(ev.p, "The verifier wrote no checks."));
+	st_check_results_free(r, 5);
+	/* bounded */
+	st_check_result *many = st_xcalloc(24, sizeof *many);
+	for (int i = 0; i < 24; i++) {
+		char id[16];
+		snprintf(id, sizeof id, "c%d", i);
+		char *x = rep("x", 4000), *d = rep("d", 4000), *y = rep("y", 4000), *z = rep("z", 4000),
+		     *w = rep("e", 4000);
+		many[i] = (st_check_result){mk_check(id, "", x, d, 0, y),
+					    mk_run(ST_CHECK_FAIL, 0, z, w, NULL),
+					    mk_run(ST_CHECK_FAIL, 0, z, w, NULL), ST_CLASS_STILL_FAILING};
+		free(x);
+		free(d);
+		free(y);
+		free(z);
+		free(w);
+	}
+	st_buf_reset(&ev);
+	st_buf_reset(&ag);
+	st_judge_render_checks(many, 24, NULL, &ev);
+	st_judge_check_failures(many, 24, &ag);
+	CHECK(ev.n <= (32 << 10) + 2048 && ag.n <= (16 << 10) + 2048);
+	CHECK(strstr(ev.p, "detail omitted, the 32 KiB budget is used up]") != NULL);
+	CHECK(strstr(ag.p, "STILL-FAILING: detail omitted for length]") != NULL);
+	st_check_results_free(many, 24);
+	st_buf_free(&ev);
+	st_buf_free(&ag);
+}
+
+/* Same input as Go TestSurface. */
+static void test_surface(void)
+{
+	const char *src = "import re\n"
+			  "def slugify(text, sep=\"-\",\n"
+			  "            max_len=None):\n"
+			  "    \"\"\"Doc.\"\"\"\n"
+			  "    return re.sub('x', sep, text)\n"
+			  "class Cache:\n"
+			  "    def get(self, key):\n"
+			  "        return self.d[key]\n"
+			  "func Parse(s string) (int, error) {\n"
+			  "\treturn 0, nil\n"
+			  "}\n"
+			  "static int count(const char *s) {\n"
+			  "    if (s) return 1;\n"
+			  "    parser.add_argument('--json', action='store_true')\n"
+			  "if __name__ == \"__main__\":\n"
+			  "    main()\n";
+	st_buf b = {0};
+	st_judge_surface(&b, "m.py", src, strlen(src));
+	const char *got = b.p ? b.p : "";
+	static const char *const want[] = {
+		"=== m.py\n",
+		"     2\tdef slugify(text, sep=\"-\",\n     3\t            max_len=None):\n",
+		"class Cache:",
+		"def get(self, key):",
+		"func Parse(s string) (int, error) {",
+		"static int count(const char *s) {",
+		"add_argument('--json'",
+		"__name__",
+	};
+	for (size_t i = 0; i < ST_ARRAY_LEN(want); i++)
+		CHECK(strstr(got, want[i]) != NULL);
+	static const char *const body[] = {"re.sub", "self.d[key]", "return 0, nil", "if (s)", "main()"};
+	for (size_t i = 0; i < ST_ARRAY_LEN(body); i++)
+		CHECK(!strstr(got, body[i]));
+	st_buf_reset(&b);
+	st_judge_surface(&b, "none.txt", "just text\n", 10);
+	CHECK(b.n == 0);
+	/* C-style rules: control keywords and lone identifiers are not
+	 * declarations */
+	const char *c = "if (x) {\nreturn (y);\nf(\nint main(void)\n";
+	st_judge_surface(&b, "c.c", c, strlen(c));
+	CHECK(b.p && !strstr(b.p, "if (x)") && !strstr(b.p, "return (y)") && !strstr(b.p, "     3\tf(") &&
+	      strstr(b.p, "     4\tint main(void)\n"));
+	st_buf_free(&b);
+}
+
+/* ---- the verifier request against a fake Anthropic server ---- */
+
+static char *sse_ok(const char *tool, const char *args)
+{
+	st_buf d = {0}, b = {0};
+	st_json_put_cstr(&d, args);
+	st_buf_printf(&b,
+		      "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"m\",\"usage\":{\"input_tokens\":7,\"output_tokens\":1}}}\n\n"
+		      "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"v\",\"name\":\"%s\",\"input\":{}}}\n\n"
+		      "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":%s}}\n\n"
+		      "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n"
+		      "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":9}}\n\n"
+		      "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+		      tool, d.p);
+	st_buf r = {0};
+	st_buf_printf(&r, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+		      b.n, b.p);
+	st_buf_free(&d);
+	st_buf_free(&b);
+	return r.p;
+}
+
+struct vres {
+	st_loop *loop;
+	int calls;
+	size_t n_ok, n_bad;
+	bool null_first, hi_second;
+	char err[600];
+	int64_t out_tokens;
+};
+
+static void verified(void *ud, const st_check *ok, size_t n_ok, const st_check_result *bad,
+		     size_t n_bad, const st_done *done, const char *err)
+{
+	struct vres *v = ud;
+	v->calls++;
+	v->n_ok = n_ok;
+	v->n_bad = n_bad;
+	v->null_first = n_ok > 0 && !ok[0].expect_stdout;
+	v->hi_second = n_ok > 1 && ok[1].expect_stdout && !strcmp(ok[1].expect_stdout, "hi");
+	snprintf(v->err, sizeof v->err, "%s", err ? err : "");
+	v->out_tokens = done ? done->usage.output_tokens : -1;
+	st_loop_stop(v->loop);
+}
+
+static void stop_loop(st_loop *l, void *ud)
+{
+	st_loop_stop(l);
+}
+
+static void test_spec_checks_request(void)
+{
+	st_buf s = {0};
+	st_judge_verifier_schema(&s);
+	st_arena *a = st_arena_new(4096);
+	CHECK(st_json_parse(a, s.p, s.n) != NULL);
+	static const char *const banned[] = {"maxItems", "maxLength", "minLength", "minimum", "maximum"};
+	for (size_t i = 0; i < ST_ARRAY_LEN(banned); i++)
+		CHECK(!strstr(s.p, banned[i])); /* strict tool schemas reject them */
+	st_arena_free(a);
+	st_buf_free(&s);
+	static const char *const sys[] = {"runs every check twice",
+					  "Never run the project's test suite or any test runner",
+					  "print(repr(m.f(...)))", "just below it and just above it"};
+	for (size_t i = 0; i < ST_ARRAY_LEN(sys); i++)
+		CHECK(strstr(st_judge_verifier_system, sys[i]) != NULL);
+	static const char *const jsys[] = {"regressed (passed before the change, fails after)",
+					   "still-failing (fails before and after)",
+					   "Never fail the agent solely because of a defective check",
+					   "Address every dispute by check id"};
+	for (size_t i = 0; i < ST_ARRAY_LEN(jsys); i++)
+		CHECK(strstr(st_judge_system, jsys[i]) != NULL);
+
+	char *ok = sse_ok("spec_checks",
+			  "{\"checks\":[{\"id\":\"a\",\"requirement\":\"r\",\"command\":\"true\",\"derivation\":\"\",\"expect_exit\":0,\"expect_stdout\":null},"
+			  "{\"id\":\"b\",\"requirement\":\"r\",\"command\":\"echo hi\",\"derivation\":\"\",\"expect_exit\":0,\"expect_stdout\":\"hi\"}]}");
+	char *none = sse_ok("other", "{}");
+	fake_server srv = {.nresp = 2};
+	srv.resp[0] = FS(ok, 0, 0, false);
+	srv.resp[1] = FS(none, 0, 0, false);
+	CHECK(fs_start(&srv) == 0);
+	char url[64];
+	snprintf(url, sizeof url, "http://127.0.0.1:%d", srv.port);
+	setenv("STING_ANTHROPIC_BASE_URL", url, 1);
+	setenv("STING_ANTHROPIC_API_KEY", "k", 1);
+	st_judge_files f = {0};
+	st_buf_puts(&f.pre, "=== a.py (1 lines)\n     1\t\"\"\"spec\"\"\"\n");
+	st_buf_puts(&f.surface, "=== a.py\n     3\tdef f(x):\n");
+	f.new_paths = st_xcalloc(1, sizeof *f.new_paths);
+	f.new_paths[0] = sdup("b.py");
+	f.n_new = 1;
+	st_loop *l = st_loop_new();
+	struct vres v = {.loop = l};
+	st_verifier_call *c = st_judge_spec_checks(l, "anthropic/m", "do it", 5, "/proj", &f, verified, &v);
+	CHECK(c != NULL);
+	st_loop_timer(l, 10LL * 1000000000, stop_loop, NULL);
+	st_loop_run(l);
+	CHECK(v.calls == 1 && !v.err[0] && v.n_ok == 2 && v.n_bad == 0 && v.null_first && v.hi_second);
+	CHECK(v.out_tokens == 9);
+	const char *req = srv.req[0] ? srv.req[0] : "";
+	CHECK(strstr(req, "\"tool_choice\":{\"type\":\"tool\",\"name\":\"spec_checks\"}") != NULL);
+	CHECK(strstr(req, "\"strict\":true") && !strstr(req, "cache_control"));
+	CHECK(strstr(req, "You write executable specification checks") != NULL);
+	CHECK(strstr(req, "Record the specification checks the harness will run on the project before and after the change.") != NULL);
+	static const char *const prompt[] = {"do it", "/proj (every command runs here)",
+					     "\\\"\\\"\\\"spec\\\"\\\"\\\"", "b.py", "def f(x):"};
+	for (size_t i = 0; i < ST_ARRAY_LEN(prompt); i++)
+		CHECK(strstr(req, prompt[i]) != NULL);
+	/* a missing tool call is an error */
+	v = (struct vres){.loop = l};
+	c = st_judge_spec_checks(l, "anthropic/m", "do it", 5, "/proj", &f, verified, &v);
+	CHECK(c != NULL);
+	st_loop_run(l);
+	CHECK(v.calls == 1 && strstr(v.err, "verifier returned no spec_checks call"));
+	/* no model: refused up front */
+	CHECK(st_judge_spec_checks(l, "", "x", 1, "/p", &f, verified, &v) == NULL);
+	/* parse: bad shapes are errors, null fields are empty */
+	st_check *pc;
+	size_t pn;
+	static const char *const good = "{\"checks\":[{\"id\":null,\"expect_exit\":3}]}";
+	CHECK(st_judge_parse_checks(good, strlen(good), &pc, &pn) == 0);
+	CHECK(pn == 1 && !strcmp(pc[0].command, "") && pc[0].expect_exit == 3 && !pc[0].expect_stdout);
+	st_checks_free(pc, pn);
+	static const char *const bad[] = {"{\"checks\":[{\"expect_exit\":1.5}]}", "[1]",
+					  "{\"checks\":3}", "{\"checks\":[{\"command\":2}]}"};
+	for (size_t i = 0; i < ST_ARRAY_LEN(bad); i++)
+		CHECK(st_judge_parse_checks(bad[i], strlen(bad[i]), &pc, &pn) < 0);
+	st_loop_free(l);
+	fs_stop(&srv);
+	free(ok);
+	free(none);
+	st_judge_files_free(&f);
 }
 
 int main(void)
@@ -472,6 +858,12 @@ int main(void)
 	test_decide();
 	test_unified();
 	test_collect();
+	test_bound_checks();
+	test_compare();
+	test_classify();
+	test_render_checks();
+	test_surface();
+	test_spec_checks_request();
 	if (failures) {
 		fprintf(stderr, "test_judge: %d failure(s)\n", failures);
 		return 1;

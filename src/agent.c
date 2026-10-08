@@ -31,6 +31,7 @@
 
 #include "cmd.h"
 #include "sting/json.h"
+#include "sting/http.h"
 #include "sting/judge.h"
 #include "sting/llm.h"
 #include "sting/loop.h"
@@ -115,7 +116,7 @@ static const st_tool_spec tool_specs[] = {
 	   "of the task and of the docstrings/comments of the code you touched, and checks each requirement and claim against the evidence. A failed verdict comes back as this tool's result; fix every listed problem and call done again."),
 	 T("{\"type\":\"object\",\"properties\":{"
 	   "\"summary\":{\"type\":\"string\",\"minLength\":1,\"description\":\"what was done, as checkable claims\"},"
-	   "\"evidence\":{\"type\":\"string\",\"minLength\":1,\"description\":\"one line per requirement (from the task and from the docstrings/comments of the touched code): requirement -> check command -> result (exit status/output); then the build/tests run after your last edit with their exit statuses\"}"
+	   "\"evidence\":{\"type\":\"string\",\"minLength\":1,\"description\":\"one line per requirement (from the task and from the docstrings/comments of the touched code): requirement -> check command -> result (exit status/output); then the build/tests run after your last edit with their exit statuses; then, for any defective verifier check, \\\"check <id> is defective because …\\\" with the command output that proves it\"}"
 	   "},\"required\":[\"summary\",\"evidence\"],\"additionalProperties\":false}")},
 };
 
@@ -412,10 +413,11 @@ static int open_beneath(int root, const char *rel, int flags, mode_t mode)
 }
 
 /* Up to MAX_FILE bytes of a regular file below root: 1 read, 0 not a
- * regular file or absent, -1 error (errno). */
+ * regular file or absent, -1 error (errno). O_NONBLOCK: a FIFO is opened
+ * (and skipped) without waiting for a writer. */
 static int read_rel(int root, const char *rel, st_buf *out, size_t cap)
 {
-	int fd = open_beneath(root, rel, O_RDONLY | O_NOFOLLOW, 0);
+	int fd = open_beneath(root, rel, O_RDONLY | O_NOFOLLOW | O_NONBLOCK, 0);
 	if (fd < 0)
 		return errno == ENOENT || errno == ELOOP ? 0 : -1;
 	struct stat st;
@@ -619,6 +621,696 @@ static pid_t ws_spawn(void *ud, char *const argv[], char *const envp[], const ch
 	return pid;
 }
 
+/* ================================================= specification checks */
+
+/* Go agent/checks.go: the verifier's checks run against the agent's
+ * result, each in a fresh pipe shell inside a throwaway sandbox without
+ * network. A check that changes project files is invalid and the
+ * throwaway is rebuilt, so later checks never see its writes; the agent's
+ * own sandbox is only read (its changes are replayed into the throwaway). */
+
+#define CHECK_STDERR "/tmp/.sting-check.stderr" /* the throwaway's private /tmp */
+#define CHECK_STDERR_WAIT_NS 5000000000LL
+
+/* ".ddd" with trailing zeros removed, "" for 0 (Go Duration fractions). */
+static void frac_digits(char *out, size_t cap, uint64_t f, int digits)
+{
+	out[0] = '\0';
+	if (!f)
+		return;
+	char d[24];
+	snprintf(d, sizeof d, "%0*llu", digits, (unsigned long long)f);
+	size_t n = strlen(d);
+	while (n && d[n - 1] == '0')
+		n--;
+	d[n] = '\0';
+	snprintf(out, cap, ".%s", d);
+}
+
+/* Go time.Duration.String ("20s", "2m0s", "300ms"). */
+static void go_duration(char *out, size_t cap, int64_t d)
+{
+	uint64_t u = d < 0 ? (uint64_t)0 - (uint64_t)d : (uint64_t)d;
+	const char *sign = d < 0 ? "-" : "";
+	char frac[32];
+	if (!u) {
+		snprintf(out, cap, "0s");
+	} else if (u < 1000) {
+		snprintf(out, cap, "%s%lluns", sign, (unsigned long long)u);
+	} else if (u < 1000000000ULL) {
+		bool micro = u < 1000000;
+		uint64_t unit = micro ? 1000 : 1000000;
+		frac_digits(frac, sizeof frac, u % unit, micro ? 3 : 6);
+		snprintf(out, cap, "%s%llu%s%s", sign, (unsigned long long)(u / unit), frac,
+			 micro ? "µs" : "ms");
+	} else {
+		frac_digits(frac, sizeof frac, u % 1000000000ULL, 9);
+		unsigned long long s = u / 1000000000ULL, h = s / 3600, m = s / 60 % 60;
+		s %= 60;
+		if (h)
+			snprintf(out, cap, "%s%lluh%llum%llu%ss", sign, h, m, s, frac);
+		else if (m)
+			snprintf(out, cap, "%s%llum%llu%ss", sign, m, s, frac);
+		else
+			snprintf(out, cap, "%s%llu%ss", sign, s, frac);
+	}
+}
+
+/* A command's output within limit bytes: head and tail, the middle elided
+ * and marked, cut on UTF-8 boundaries (Go shell capture). */
+struct capture {
+	st_buf head;
+	char *tail; /* ring of limit - limit/2 bytes */
+	size_t tn, start, total, limit;
+};
+
+static void cap_init(struct capture *c, size_t limit)
+{
+	*c = (struct capture){.limit = limit};
+	c->tail = st_xmalloc(limit - limit / 2);
+}
+
+static void cap_free(struct capture *c)
+{
+	st_buf_free(&c->head);
+	free(c->tail);
+	*c = (struct capture){0};
+}
+
+static void cap_add(struct capture *c, const char *b, size_t n)
+{
+	c->total += n;
+	size_t hcap = c->limit / 2, tcap = c->limit - hcap;
+	if (c->head.n < hcap) {
+		size_t k = hcap - c->head.n < n ? hcap - c->head.n : n;
+		st_buf_put(&c->head, b, k);
+		b += k;
+		n -= k;
+	}
+	while (n) {
+		if (c->tn < tcap) {
+			size_t k = tcap - c->tn < n ? tcap - c->tn : n;
+			memcpy(c->tail + c->tn, b, k);
+			c->tn += k;
+			b += k;
+			n -= k;
+			continue;
+		}
+		if (n >= tcap) {
+			memcpy(c->tail, b + n - tcap, tcap);
+			c->start = 0;
+			return;
+		}
+		for (size_t i = 0; i < n; i++) {
+			c->tail[c->start] = b[i];
+			c->start = (c->start + 1) % tcap;
+		}
+		return;
+	}
+}
+
+/* utf8.FullRune on p[0..n) (n > 0, p[0] a rune start). */
+static bool full_rune(const unsigned char *p, size_t n)
+{
+	unsigned char c = p[0];
+	size_t need = c < 0x80 ? 1 : c >= 0xc2 && c < 0xe0 ? 2 : c >= 0xe0 && c < 0xf0 ? 3 : c >= 0xf0 && c < 0xf5 ? 4 : 1;
+	if (n >= need)
+		return true;
+	unsigned char lo = c == 0xe0 ? 0xa0 : c == 0xf0 ? 0x90 : 0x80;
+	unsigned char hi = c == 0xed ? 0x9f : c == 0xf4 ? 0x8f : 0xbf;
+	if (n > 1 && (p[1] < lo || p[1] > hi))
+		return true;
+	if (n > 2 && (p[2] < 0x80 || p[2] > 0xbf))
+		return true;
+	return false;
+}
+
+/* Returns whether the output was cut. */
+static bool cap_bytes(const struct capture *c, st_buf *out)
+{
+	st_buf t = {0};
+	st_buf_put(&t, c->tail + c->start, c->tn - c->start);
+	st_buf_put(&t, c->tail, c->start);
+	const char *h = c->head.p ? c->head.p : "";
+	size_t hn = c->head.n;
+	if (c->total <= c->limit) {
+		st_buf_put(out, h, hn);
+		st_buf_put(out, t.p, t.n);
+		st_buf_free(&t);
+		return false;
+	}
+	/* cutRuneEnd: drop a trailing incomplete sequence */
+	for (size_t i = hn; i > 0 && i + 4 > hn; i--) {
+		const unsigned char *p = (const unsigned char *)h + i - 1;
+		if ((*p & 0xc0) != 0x80) {
+			if (!full_rune(p, hn - (i - 1)))
+				hn = i - 1;
+			break;
+		}
+	}
+	size_t ts = 0;
+	while (ts < t.n && ((unsigned char)t.p[ts] & 0xc0) == 0x80)
+		ts++;
+	st_buf_put(out, h, hn);
+	st_buf_printf(out, "\n[… %zu bytes elided …]\n", c->total - hn - (t.n - ts));
+	st_buf_put(out, t.p + ts, t.n - ts);
+	st_buf_free(&t);
+	return true;
+}
+
+/* A sandbox's changes fingerprinted: "op size[ sha256]" per path, sorted. */
+struct snap {
+	char **path, **val;
+	size_t n;
+};
+
+static void snap_free(struct snap *s)
+{
+	for (size_t i = 0; i < s->n; i++) {
+		free(s->path[i]);
+		free(s->val[i]);
+	}
+	free(s->path);
+	free(s->val);
+	*s = (struct snap){0};
+}
+
+static int snapshot(st_sandbox *sb, int root, struct snap *s)
+{
+	*s = (struct snap){0};
+	st_change *ch;
+	size_t n;
+	if (st_sandbox_diff(sb, &ch, &n) < 0)
+		return -1;
+	s->path = st_xcalloc(n ? n : 1, sizeof *s->path);
+	s->val = st_xcalloc(n ? n : 1, sizeof *s->val);
+	st_buf data = {0};
+	int rc = 0;
+	for (size_t i = 0; i < n && rc == 0; i++) {
+		st_buf v = {0};
+		st_buf_printf(&v, "%.*s %lld", (int)ch[i].op.n, ch[i].op.p, (long long)ch[i].size);
+		int r = read_rel(root, ch[i].path.p, &data, ST_JUDGE_MAX_FILE);
+		uint8_t h[32];
+		if (r < 0) {
+			st_seterr("%s: %s", ch[i].path.p, strerror(errno));
+			rc = -1;
+		} else if (r == 1 && st_sha256(data.p, data.n, h) < 0) {
+			rc = -1;
+		} else if (r == 1) {
+			st_buf_putc(&v, ' ');
+			for (size_t k = 0; k < sizeof h; k++)
+				st_buf_printf(&v, "%02x", h[k]);
+		}
+		s->path[s->n] = st_xstrndup(ch[i].path.p, ch[i].path.n);
+		s->val[s->n++] = v.p;
+	}
+	st_buf_free(&data);
+	st_changes_free(ch, n);
+	if (rc < 0)
+		snap_free(s);
+	return rc;
+}
+
+static const char *snap_get(const struct snap *s, const char *path)
+{
+	for (size_t i = 0; i < s->n; i++)
+		if (!strcmp(s->path[i], path))
+			return s->val[i];
+	return NULL;
+}
+
+static bool snap_equal(const struct snap *a, const struct snap *b)
+{
+	if (a->n != b->n)
+		return false;
+	for (size_t i = 0; i < a->n; i++)
+		if (strcmp(a->path[i], b->path[i]) || strcmp(a->val[i], b->val[i]))
+			return false;
+	return true;
+}
+
+static int path_cmp(const void *a, const void *b)
+{
+	return strcmp(*(const char *const *)a, *(const char *const *)b);
+}
+
+/* The paths whose fingerprint changed, sorted, at most five named. */
+static void changed_paths(st_buf *out, const struct snap *before, const struct snap *after)
+{
+	const char **p = st_xcalloc(before->n + after->n + 1, sizeof *p);
+	size_t n = 0;
+	for (size_t i = 0; i < after->n; i++) {
+		const char *v = snap_get(before, after->path[i]);
+		if (!v || strcmp(v, after->val[i]))
+			p[n++] = after->path[i];
+	}
+	for (size_t i = 0; i < before->n; i++)
+		if (!snap_get(after, before->path[i]))
+			p[n++] = before->path[i];
+	qsort(p, n, sizeof *p, path_cmp);
+	for (size_t i = 0; i < n && i < 5; i++) {
+		if (i)
+			st_buf_puts(out, ", ");
+		st_buf_puts(out, p[i]);
+	}
+	if (n > 5)
+		st_buf_printf(out, ", … %zu more", n - 5);
+	free(p);
+}
+
+enum check_stage { CK_START, CK_CMD, CK_STDERR, CK_OVER };
+
+struct st_check_run {
+	st_loop *loop;
+	char *dir;
+	st_check_tree_fn tree;
+	void *tree_ud;
+	int64_t timeout, deadline;
+	st_check *checks;
+	st_check_outcome *runs;
+	size_t n, i;
+	st_sandbox *tb; /* the throwaway */
+	int tb_root;    /* O_PATH: the project as the throwaway sees it */
+	struct snap base;
+	st_shell *sh;
+	enum check_stage stage;
+	struct capture out;
+	st_buf err;
+	uint64_t timer; /* the current stage's deadline */
+	uint64_t next;  /* zero-delay step (shells are not freed in their callbacks) */
+	char budget_s[32]; /* the budget as Go prints it */
+	st_check_run_cb cb;
+	void *ud;
+};
+
+static void set_note(st_check_outcome *o, const char *fmt, ...) ST_PRINTF(2, 3);
+static void set_note(st_check_outcome *o, const char *fmt, ...)
+{
+	st_buf b = {0};
+	va_list ap;
+	va_start(ap, fmt);
+	int n = vsnprintf(NULL, 0, fmt, ap);
+	va_end(ap);
+	st_buf_grow(&b, (size_t)n + 1);
+	va_start(ap, fmt);
+	vsnprintf(b.p, (size_t)n + 1, fmt, ap);
+	va_end(ap);
+	free(o->note);
+	o->note = b.p;
+}
+
+static void throwaway_free(struct st_check_run *r)
+{
+	if (r->tb_root >= 0)
+		close(r->tb_root);
+	r->tb_root = -1;
+	st_sandbox_free(r->tb);
+	r->tb = NULL;
+	snap_free(&r->base);
+}
+
+/* A sandbox over the project made into the tree to test, and the
+ * fingerprint of its changes. */
+static int throwaway(struct st_check_run *r)
+{
+	st_sandbox_opts o = {.no_net = true};
+	r->tb = st_sandbox_new(r->dir, &o);
+	if (!r->tb)
+		return -1;
+	char view[PATH_MAX + 64];
+	snprintf(view, sizeof view, "/proc/%d/root%s", (int)st_sandbox_init_pid(r->tb),
+		 st_sandbox_lower(r->tb));
+	r->tb_root = open(view, O_PATH | O_DIRECTORY | O_CLOEXEC);
+	if (r->tb_root < 0) {
+		st_seterr("%s: %s", view, strerror(errno));
+		throwaway_free(r);
+		return -1;
+	}
+	if ((r->tree && r->tree(r->tree_ud, r->tb_root, view) < 0) ||
+	    snapshot(r->tb, r->tb_root, &r->base) < 0) {
+		throwaway_free(r);
+		return -1;
+	}
+	return 0;
+}
+
+/* st_spawn_fn for check shells: the environment minus the harness's API
+ * keys, with PYTHONDONTWRITEBYTECODE=1, inside the throwaway. */
+static pid_t check_spawn(void *ud, char *const argv[], char *const envp[], const char *dir,
+			 const int *fds, int n_fds, bool setsid_, bool ctty)
+{
+	struct st_check_run *r = ud;
+	static const char pyc[] = "PYTHONDONTWRITEBYTECODE=";
+	size_t n = 0;
+	for (char *const *e = envp; *e; e++)
+		n++;
+	char **env = st_xcalloc(n + 2, sizeof *env);
+	size_t k = 0;
+	for (char *const *e = envp; *e; e++)
+		if (!is_secret(*e) && strncmp(*e, pyc, sizeof pyc - 1) != 0)
+			env[k++] = *e;
+	env[k] = (char *)"PYTHONDONTWRITEBYTECODE=1";
+	pid_t pid = st_sandbox_spawn(r->tb, argv, env, dir, fds, n_fds, setsid_, ctty);
+	free(env);
+	return pid;
+}
+
+static void ck_start(struct st_check_run *r);
+
+static void ck_deliver(struct st_check_run *r)
+{
+	throwaway_free(r);
+	cap_free(&r->out);
+	st_buf_free(&r->err);
+	free(r->dir);
+	st_checks_free(r->checks, r->n);
+	st_check_run_cb cb = r->cb;
+	void *ud = r->ud;
+	st_check_outcome *runs = r->runs;
+	size_t n = r->n;
+	free(r);
+	cb(ud, runs, n);
+}
+
+static void ck_take_stdout(struct st_check_run *r)
+{
+	st_check_outcome *o = &r->runs[r->i];
+	st_buf b = {0};
+	cap_bytes(&r->out, &b);
+	free(o->out);
+	o->out = b.p ? b.p : xdup("");
+	o->out_n = b.n;
+}
+
+/* The current run is over: its shell goes; a check that changed project
+ * files is invalid (its output discarded) and the throwaway is rebuilt. */
+static void ck_finish(struct st_check_run *r)
+{
+	if (r->timer)
+		st_loop_cancel_timer(r->loop, r->timer);
+	if (r->next)
+		st_loop_cancel_timer(r->loop, r->next);
+	r->timer = r->next = 0;
+	r->stage = CK_OVER;
+	if (r->sh)
+		st_shell_free(r->sh);
+	r->sh = NULL;
+	st_check_outcome *o = &r->runs[r->i];
+	struct snap after;
+	int rc = snapshot(r->tb, r->tb_root, &after);
+	if (rc == 0 && snap_equal(&after, &r->base)) {
+		snap_free(&after);
+		r->i++;
+		ck_start(r);
+		return;
+	}
+	st_buf paths = {0};
+	if (rc < 0)
+		st_buf_printf(&paths, "could not list changes: %s", st_errmsg());
+	else
+		changed_paths(&paths, &r->base, &after);
+	st_check_outcome_free(o);
+	*o = (st_check_outcome){.status = ST_CHECK_INVALID, .exit = -1};
+	set_note(o, "the check changed project files (%s); its result is discarded",
+		 paths.p ? paths.p : "");
+	st_buf_free(&paths);
+	snap_free(&after);
+	throwaway_free(r);
+	if (throwaway(r) < 0) {
+		for (size_t j = r->i + 1; j < r->n; j++)
+			set_note(&r->runs[j], "throwaway sandbox: %s", st_errmsg());
+		ck_deliver(r);
+		return;
+	}
+	r->i++;
+	ck_start(r);
+}
+
+static void ck_finish_cb(st_loop *l, void *ud)
+{
+	struct st_check_run *r = ud;
+	r->next = 0;
+	ck_finish(r);
+}
+
+/* From a shell callback: finish on the next loop turn. */
+static void ck_later(struct st_check_run *r)
+{
+	r->stage = CK_OVER;
+	if (r->timer)
+		st_loop_cancel_timer(r->loop, r->timer);
+	r->timer = 0;
+	if (!r->next)
+		r->next = st_loop_timer(r->loop, 0, ck_finish_cb, r);
+}
+
+static void ck_timer(st_loop *l, void *ud)
+{
+	struct st_check_run *r = ud;
+	r->timer = 0;
+	st_check_outcome *o = &r->runs[r->i];
+	if (r->stage == CK_START || r->stage == CK_CMD) {
+		ck_take_stdout(r);
+		if (st_mono_ns() >= r->deadline) {
+			set_note(o, "stopped: the %s budget for all checks was used up", r->budget_s);
+		} else {
+			char d[64];
+			go_duration(d, sizeof d, r->timeout);
+			o->status = ST_CHECK_FAIL;
+			set_note(o, "timed out after %s", d);
+		}
+	}
+	ck_finish(r);
+}
+
+static void ck_output(void *ud, const char *data, size_t n)
+{
+	struct st_check_run *r = ud;
+	if (r->stage == CK_CMD) {
+		cap_add(&r->out, data, n);
+	} else if (r->stage == CK_STDERR) {
+		size_t room = ST_AGENT_CHECK_STDERR_CAP + 256 - r->err.n;
+		st_buf_put(&r->err, data, n < room ? n : room);
+	}
+}
+
+static void ck_done(void *ud, const st_shell_state *st)
+{
+	struct st_check_run *r = ud;
+	const st_check *c = &r->checks[r->i];
+	st_check_outcome *o = &r->runs[r->i];
+	if (r->stage == CK_START) {
+		/* A subshell, so `exit` ends the check rather than the shell; the
+		 * newline ends a trailing comment in the command; stderr goes to
+		 * a file so stdout can be compared on its own. */
+		st_buf cmd = {0};
+		st_buf_printf(&cmd, "( %s\n) 2>" CHECK_STDERR, c->command);
+		r->stage = CK_CMD;
+		int rc = st_shell_run(r->sh, cmd.p);
+		st_buf_free(&cmd);
+		if (rc < 0) {
+			set_note(o, "check shell: %s", st_errmsg());
+			ck_later(r);
+		}
+		return;
+	}
+	if (r->stage == CK_CMD) {
+		ck_take_stdout(r);
+		o->exit = st->status;
+		char note[256];
+		o->status = st_judge_compare(c, o->exit, o->out, o->out_n, r->out.total > r->out.limit,
+					     note, sizeof note);
+		if (note[0])
+			set_note(o, "%s", note);
+		if (r->timer)
+			st_loop_cancel_timer(r->loop, r->timer);
+		r->timer = 0;
+		int64_t left = r->deadline - st_mono_ns();
+		char head[64];
+		snprintf(head, sizeof head, "head -c %d " CHECK_STDERR, ST_AGENT_CHECK_STDERR_CAP);
+		r->stage = CK_STDERR;
+		if (left <= 0 || st_shell_run(r->sh, head) < 0) {
+			ck_later(r);
+			return;
+		}
+		r->timer = st_loop_timer(r->loop, left < CHECK_STDERR_WAIT_NS ? left : CHECK_STDERR_WAIT_NS,
+					 ck_timer, r);
+		return;
+	}
+	if (r->stage == CK_STDERR) {
+		free(o->err);
+		o->err = st_xstrndup(r->err.p ? r->err.p : "", r->err.n);
+		o->err_n = r->err.n;
+		ck_later(r);
+	}
+}
+
+static void ck_exit(void *ud, int status)
+{
+	struct st_check_run *r = ud;
+	if (r->stage == CK_START || r->stage == CK_CMD) {
+		ck_take_stdout(r);
+		set_note(&r->runs[r->i], "check shell: shell: exited");
+	}
+	if (r->stage != CK_OVER)
+		ck_later(r);
+}
+
+/* Start run i (or, past the budget, mark the rest not run). */
+static void ck_start(struct st_check_run *r)
+{
+	if (r->i >= r->n) {
+		ck_deliver(r);
+		return;
+	}
+	int64_t left = r->deadline - st_mono_ns();
+	if (left <= 0) {
+		for (size_t j = r->i; j < r->n; j++)
+			set_note(&r->runs[j], "the %s budget for all checks was used up", r->budget_s);
+		ck_deliver(r);
+		return;
+	}
+	cap_free(&r->out);
+	cap_init(&r->out, ST_AGENT_CHECK_OUTPUT_CAP);
+	st_buf_reset(&r->err);
+	r->stage = CK_START;
+	st_shell_opts o = {.pty = false, .dir = r->dir, .no_user_rc = true, .spawn = check_spawn,
+			   .spawn_ud = r, .ud = r, .on_output = ck_output, .on_done = ck_done,
+			   .on_exit = ck_exit};
+	r->sh = st_shell_start(r->loop, &o);
+	if (!r->sh) {
+		set_note(&r->runs[r->i], "check shell: %s", st_errmsg());
+		ck_finish(r);
+		return;
+	}
+	r->timer = st_loop_timer(r->loop, left < r->timeout ? left : r->timeout, ck_timer, r);
+}
+
+static void ck_begin(st_loop *l, void *ud)
+{
+	struct st_check_run *r = ud;
+	r->next = 0;
+	if (!r->n) {
+		ck_deliver(r);
+		return;
+	}
+	if (throwaway(r) < 0) {
+		for (size_t j = 0; j < r->n; j++)
+			set_note(&r->runs[j], "throwaway sandbox: %s", st_errmsg());
+		ck_deliver(r);
+		return;
+	}
+	ck_start(r);
+}
+
+st_check_run *st_agent_run_checks(st_loop *loop, const char *dir, const st_check *checks, size_t n,
+				  st_check_tree_fn tree, void *tree_ud, int64_t timeout_ns,
+				  int64_t budget_ns, st_check_run_cb cb, void *ud)
+{
+	struct st_check_run *r = st_xcalloc(1, sizeof *r);
+	r->loop = loop;
+	r->dir = xdup(dir);
+	r->tree = tree;
+	r->tree_ud = tree_ud;
+	r->timeout = timeout_ns;
+	r->deadline = st_mono_ns() + budget_ns;
+	go_duration(r->budget_s, sizeof r->budget_s, budget_ns);
+	r->tb_root = -1;
+	r->stage = CK_OVER;
+	r->n = n;
+	r->checks = st_xcalloc(n ? n : 1, sizeof *r->checks);
+	r->runs = st_xcalloc(n ? n : 1, sizeof *r->runs);
+	for (size_t i = 0; i < n; i++) {
+		st_check_copy(&r->checks[i], &checks[i]);
+		r->runs[i] = (st_check_outcome){.status = ST_CHECK_NOT_RUN, .exit = -1};
+	}
+	r->cb = cb;
+	r->ud = ud;
+	r->next = st_loop_timer(loop, 0, ck_begin, r);
+	return r;
+}
+
+void st_check_run_cancel(st_check_run *r)
+{
+	if (!r)
+		return;
+	if (r->timer)
+		st_loop_cancel_timer(r->loop, r->timer);
+	if (r->next)
+		st_loop_cancel_timer(r->loop, r->next);
+	if (r->sh)
+		st_shell_free(r->sh);
+	throwaway_free(r);
+	cap_free(&r->out);
+	st_buf_free(&r->err);
+	st_checks_free(r->checks, r->n);
+	for (size_t i = 0; i < r->n; i++)
+		st_check_outcome_free(&r->runs[i]);
+	free(r->runs);
+	free(r->dir);
+	free(r);
+}
+
+/* ---- the trees the checks run on ---- */
+
+/* Post-change tree with the agent's sandbox: its changes replayed. */
+static int tree_apply(void *ud, int root, const char *view)
+{
+	return st_sandbox_apply(ud, NULL, 0, view) < 0 ? -1 : 0;
+}
+
+/* Pre-change tree without the agent's sandbox: the remembered original of
+ * every file the file tools changed written back (files they created
+ * removed); changes made through bash cannot be undone. */
+static int tree_restore(void *ud, int root, const char *view)
+{
+	const struct ws *w = ud;
+	for (size_t i = 0; i < w->nt; i++) {
+		const struct touched *t = &w->t[i];
+		int rc;
+		if (!t->data) {
+			const char *slash = strrchr(t->rel, '/');
+			int dir = root;
+			if (slash) {
+				char *parent = st_xstrndup(t->rel, (size_t)(slash - t->rel));
+				dir = open_beneath(root, parent, O_PATH | O_DIRECTORY, 0);
+				free(parent);
+			}
+			const char *base = slash ? slash + 1 : t->rel;
+			rc = dir < 0 ? -1 : unlinkat(dir, base, 0);
+			if (rc < 0 && errno == EISDIR)
+				rc = unlinkat(dir, base, AT_REMOVEDIR);
+			if (rc < 0 && errno == ENOENT)
+				rc = 0;
+			int e = errno;
+			if (dir >= 0 && dir != root)
+				close(dir);
+			errno = e;
+		} else {
+			int fd = open_beneath(root, t->rel, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0644);
+			rc = fd < 0 ? -1 : 0;
+			for (size_t off = 0; rc == 0 && off < t->n;) {
+				ssize_t k = write(fd, t->data + off, t->n - off);
+				if (k < 0 && errno == EINTR)
+					continue;
+				if (k < 0)
+					rc = -1;
+				else
+					off += (size_t)k;
+			}
+			int e = errno;
+			if (fd >= 0)
+				close(fd);
+			errno = e;
+		}
+		if (rc < 0) {
+			st_seterr("restore %s: %s", t->rel, strerror(errno));
+			return -1;
+		}
+	}
+	return 0;
+}
+
 /* ================================================================ agent */
 
 struct logent {
@@ -640,6 +1332,33 @@ struct callctx {
 
 enum phase { PH_IDLE, PH_START, PH_TURN, PH_TOOLS, PH_RETRY };
 
+/* A task's verifier checks, and their runs on the pre-change tree, kept
+ * while the verifier's input (key: its prompt) is unchanged, so repeated
+ * done calls are measured against the same checks and neither the
+ * verifier nor the pre-change runs are paid for again. */
+struct check_cache {
+	bool set;
+	st_buf key;
+	st_check *checks;
+	size_t n;
+	st_check_result *bad;
+	size_t n_bad;
+	st_check_outcome *pre; /* NULL until the pre-change runs completed */
+};
+
+static void cache_clear(struct check_cache *c)
+{
+	st_buf_free(&c->key);
+	for (size_t i = 0; c->pre && i < c->n; i++)
+		st_check_outcome_free(&c->pre[i]);
+	free(c->pre);
+	st_checks_free(c->checks, c->n);
+	st_check_results_free(c->bad, c->n_bad);
+	*c = (struct check_cache){0};
+}
+
+struct vjob;
+
 struct run {
 	char *op, *model;
 	st_buf task; /* every text of the task, "\n\n"-joined */
@@ -653,7 +1372,8 @@ struct run {
 	enum phase phase;
 	/* the turn in flight */
 	struct callctx *llm;
-	st_judge_call *judge;
+	struct vjob *job; /* the claim being evaluated */
+	struct check_cache checks;
 	st_arena *turn; /* the turn's tool calls */
 	st_part *calls;
 	size_t n_calls, next;
@@ -694,7 +1414,7 @@ struct agent {
 /* An on-demand judge call (judge.req). */
 struct ondemand {
 	struct agent *a;
-	st_judge_call *j;
+	struct vjob *j;
 	char *op;
 	struct ondemand *next;
 };
@@ -824,7 +1544,7 @@ static void system_prompt(st_buf *b, const char *dir, bool sandboxed, bool no_ne
 		    "3. After your last edit, run the build and the tests (or, when the project has none, a command that directly checks the result, such as running the program or cat-ing the file) and read their output. A change you did not run is a change you cannot claim.\n"
 		    "4. Before calling done, enumerate the requirements: every requirement stated in the task AND in the docstrings, comments and specifications of the code you touch or the task names, including every edge case they mention (limits, truncation, boundaries, empty or unusual input, error cases). Existing tests rarely cover all of them. Check each requirement with a command after your last edit: existing tests, new tests, or scratch checks (python3 -c, small scripts kept outside the project, e.g. in /tmp). Derive each expected result from the specification before running the check, never from your code's output, and assert it. For every limit, check inputs exactly at it, just below and just above it. Never weaken, skip or delete existing tests.\n"
 		    "5. Never claim something you did not observe. Your done summary must consist of checkable claims. Your done evidence must list one line per requirement, \"requirement -> check (the command) -> result (exit status and the relevant output)\", followed by the build/test commands you ran after your last edit and their exit statuses.\n"
-		    "6. done does not end the task. An independent judge sees the task, your diff, the full content of the files you changed and your transcript; it enumerates the requirements itself and fails every requirement and claim the evidence does not prove; unknown counts as failure. A failed verdict comes back as the result of done: fix every listed problem, re-run the checks, and call done again. Five failed verdicts end the task as failed.\n"
+		    "6. done does not end the task. An independent judge sees the task, your diff, the full content of the files you changed and your transcript; it enumerates the requirements itself and fails every requirement and claim the evidence does not prove; unknown counts as failure. Before the judge decides, a separate verifier writes checks from the task and the original documentation alone, and the harness runs each of them on the project before and after your change. A failed verdict comes back as the result of done, with every check that still fails (expected output, and actual output before and after your change). Fix the code; or, if a check is defective (its expected value contradicts the specification, or its command depends on a tool's output layout or stream, the environment or timing), write \"check <id> is defective because …\" in done.evidence together with a command output that proves it. Then re-run your checks and call done again. Five failed verdicts end the task as failed.\n"
 		    "7. If the task is impossible as stated, do everything that is possible, then call done stating precisely what could not be done and why, with the evidence.\n"
 		    "8. Be direct and terse in prose; spend your effort on the work.\n");
 }
@@ -945,6 +1665,7 @@ static void run_free(struct run *r)
 	free(r->log);
 	free(r->claim_summary);
 	free(r->claim_evidence);
+	cache_clear(&r->checks);
 	st_arena_free(r->turn);
 	free(r->end_detail);
 	st_buf_free(&r->head);
@@ -1552,12 +2273,326 @@ static void sh_exit(void *ud, int status)
 		bash_end(a, "error", -1, "\n[shell exited with status %d; restarted]", status);
 }
 
+/* ---- verdicts: specification checks, then the rubric call ---- */
+
+static void evidence_claim(st_buf *b, const struct run *r);
+static void evidence_rest(st_buf *b, const struct run *r, const st_change *ch, size_t n,
+			  const st_judge_files *files);
+
+static st_check_result *results_dup(const st_check_result *s, size_t n)
+{
+	st_check_result *d = st_xcalloc(n ? n : 1, sizeof *d);
+	for (size_t i = 0; i < n; i++)
+		st_check_result_copy(&d[i], &s[i]);
+	return d;
+}
+
+static st_check_outcome *outcomes_dup(const st_check_outcome *s, size_t n)
+{
+	st_check_outcome *d = st_xcalloc(n ? n : 1, sizeof *d);
+	for (size_t i = 0; i < n; i++)
+		st_check_outcome_copy(&d[i], &s[i]);
+	return d;
+}
+
+static void outcomes_free(st_check_outcome *o, size_t n)
+{
+	for (size_t i = 0; o && i < n; i++)
+		st_check_outcome_free(&o[i]);
+	free(o);
+}
+
+/* Once, with the verdict (v NULL and err set on failure) and the check
+ * results (valid during the call). */
+typedef void (*vjob_cb)(void *ud, const st_verdict *v, const st_check_result *res, size_t n,
+			const char *err);
+
+/* One evaluation of a claim (Go agent.verdict): unless the evidence is
+ * given, the verifier's checks (written, or reused from the cache while its
+ * input is unchanged) run on the pre-change tree (reused from the cache
+ * too) and on the post-change tree, concurrently; their section goes into
+ * the evidence right after the claim; then the rubric call. */
+struct vjob {
+	struct agent *a;
+	struct check_cache *cache; /* NULL: no caching */
+	char *model;
+	st_arena *arena; /* the rubric */
+	st_rubric rubric;
+	st_buf task, head, rest, key;
+	st_judge_files files;
+	st_verifier_call *ver;
+	st_check *checks;
+	size_t n_checks;
+	st_check_run *pre_run, *post_run;
+	st_check_outcome *pre, *post;
+	st_judge_call *judge;
+	st_check_result *res, *bad; /* results; the verifier's invalid checks until they join */
+	size_t n_res, n_bad;
+	vjob_cb cb;
+	void *ud;
+};
+
+static void vjob_free(struct vjob *j)
+{
+	free(j->model);
+	st_arena_free(j->arena);
+	st_buf_free(&j->task);
+	st_buf_free(&j->head);
+	st_buf_free(&j->rest);
+	st_buf_free(&j->key);
+	st_judge_files_free(&j->files);
+	st_checks_free(j->checks, j->n_checks);
+	outcomes_free(j->pre, j->n_checks);
+	outcomes_free(j->post, j->n_checks);
+	st_check_results_free(j->res, j->n_res);
+	st_check_results_free(j->bad, j->n_bad);
+	free(j);
+}
+
+static void vjob_fail(struct vjob *j, const char *err)
+{
+	j->cb(j->ud, NULL, NULL, 0, err);
+	vjob_free(j);
+}
+
+static void vjob_judged(void *ud, const st_verdict *v, const st_done *done, const char *err)
+{
+	struct vjob *j = ud;
+	j->judge = NULL;
+	meter_end(j->a->meter, done ? &done->usage : NULL);
+	if (err) {
+		vjob_fail(j, err);
+		return;
+	}
+	j->cb(j->ud, v, j->res, j->n_res, NULL);
+	vjob_free(j);
+}
+
+static int vjob_evaluate(struct vjob *j, const char *ev, size_t n)
+{
+	st_judge_request req = {j->rubric, {j->task.p, j->task.n}, {(char *)ev, n}};
+	meter_begin(j->a->meter);
+	j->judge = st_judge_evaluate(j->a->loop, j->model, &req, &j->files.added, vjob_judged, j);
+	if (!j->judge) {
+		meter_end(j->a->meter, NULL);
+		return -1;
+	}
+	return 0;
+}
+
+/* Evaluate with the claim, section (may be empty) and the rest. */
+static int vjob_evaluate_with(struct vjob *j, const st_buf *section)
+{
+	st_buf ev = {0};
+	st_buf_put(&ev, j->head.p ? j->head.p : "", j->head.n);
+	st_buf_put(&ev, section->p ? section->p : "", section->n);
+	st_buf_put(&ev, j->rest.p ? j->rest.p : "", j->rest.n);
+	int rc = vjob_evaluate(j, ev.p, ev.n);
+	st_buf_free(&ev);
+	return rc;
+}
+
+/* Both trees done: pair the runs, classify, and judge. */
+static void vjob_runs_done(struct vjob *j)
+{
+	if (j->pre_run || j->post_run)
+		return;
+	size_t n = j->n_checks;
+	j->n_res = n + j->n_bad;
+	j->res = st_xcalloc(j->n_res ? j->n_res : 1, sizeof *j->res);
+	for (size_t i = 0; i < n; i++) {
+		st_check_result *r = &j->res[i];
+		r->check = j->checks[i];
+		r->pre = j->pre[i];
+		r->post = j->post[i];
+		r->cls = st_judge_classify(&r->pre, &r->post);
+	}
+	if (j->n_bad)
+		memcpy(j->res + n, j->bad, j->n_bad * sizeof *j->res);
+	/* moved into res */
+	free(j->checks);
+	free(j->pre);
+	free(j->post);
+	free(j->bad);
+	j->checks = NULL;
+	j->pre = j->post = NULL;
+	j->bad = NULL;
+	j->n_checks = j->n_bad = 0;
+	st_buf section = {0};
+	st_judge_render_checks(j->res, j->n_res, NULL, &section);
+	int rc = vjob_evaluate_with(j, &section);
+	st_buf_free(&section);
+	if (rc < 0) {
+		char m[600];
+		snprintf(m, sizeof m, "%s", st_errmsg());
+		vjob_fail(j, m);
+	}
+}
+
+static void vjob_pre_done(void *ud, st_check_outcome *runs, size_t n)
+{
+	struct vjob *j = ud;
+	j->pre_run = NULL;
+	j->pre = runs;
+	if (j->cache && j->cache->set && !j->cache->pre) {
+		j->cache->pre = outcomes_dup(runs, n);
+	}
+	vjob_runs_done(j);
+}
+
+static void vjob_post_done(void *ud, st_check_outcome *runs, size_t n)
+{
+	struct vjob *j = ud;
+	j->post_run = NULL;
+	j->post = runs;
+	vjob_runs_done(j);
+}
+
+/* Run the checks on both trees (pre: the cached runs when given). With the
+ * agent's sandbox the pre-change tree is the lower layer as it is and the
+ * post-change tree has the agent's changes replayed; without it the
+ * project already holds the agent's work and the pre-change tree gets the
+ * originals restored. */
+static void vjob_run(struct vjob *j, const st_check *checks, size_t n,
+		     const st_check_outcome *cached_pre)
+{
+	struct ws *w = j->a->ws;
+	j->n_checks = n;
+	j->checks = st_xcalloc(n ? n : 1, sizeof *j->checks);
+	for (size_t i = 0; i < n; i++)
+		st_check_copy(&j->checks[i], &checks[i]);
+	if (cached_pre)
+		j->pre = outcomes_dup(cached_pre, n);
+	else
+		j->pre_run = st_agent_run_checks(j->a->loop, w->dir, checks, n,
+						 w->sb ? NULL : tree_restore, w,
+						 ST_AGENT_CHECK_TIMEOUT_NS, ST_AGENT_CHECKS_BUDGET_NS,
+						 vjob_pre_done, j);
+	j->post_run = st_agent_run_checks(j->a->loop, w->dir, checks, n, w->sb ? tree_apply : NULL,
+					  w->sb, ST_AGENT_CHECK_TIMEOUT_NS, ST_AGENT_CHECKS_BUDGET_NS,
+					  vjob_post_done, j);
+}
+
+static void vjob_verified(void *ud, const st_check *ok, size_t n_ok, const st_check_result *bad,
+			  size_t n_bad, const st_done *done, const char *err)
+{
+	struct vjob *j = ud;
+	j->ver = NULL;
+	meter_end(j->a->meter, done ? &done->usage : NULL);
+	if (err) {
+		vjob_fail(j, err);
+		return;
+	}
+	if (j->cache) {
+		cache_clear(j->cache);
+		st_buf_put(&j->cache->key, j->key.p, j->key.n);
+		j->cache->checks = st_xcalloc(n_ok ? n_ok : 1, sizeof *j->cache->checks);
+		for (size_t i = 0; i < n_ok; i++)
+			st_check_copy(&j->cache->checks[i], &ok[i]);
+		j->cache->n = n_ok;
+		j->cache->bad = results_dup(bad, n_bad);
+		j->cache->n_bad = n_bad;
+		j->cache->set = true;
+	}
+	j->bad = results_dup(bad, n_bad);
+	j->n_bad = n_bad;
+	vjob_run(j, ok, n_ok, NULL);
+}
+
+/* Start evaluating a claim. evidence non-empty: used as is, no checks;
+ * otherwise built from r, the changes and the check results. files is
+ * taken over (zeroed). NULL with st_err when nothing could start. */
+static struct vjob *vjob_start(struct agent *a, struct check_cache *cache, const char *model,
+			       const st_rubric *rubric, st_str task, st_str evidence,
+			       const struct run *r, const st_change *ch, size_t n,
+			       st_judge_files *files, vjob_cb cb, void *ud)
+{
+	struct vjob *j = st_xcalloc(1, sizeof *j);
+	j->a = a;
+	j->cache = cache;
+	j->model = xdup(model ? model : "");
+	j->arena = st_arena_new(4096);
+	j->rubric = st_judge_rubric_copy(j->arena, rubric);
+	st_buf_put(&j->task, task.p ? task.p : "", task.n);
+	j->files = *files;
+	*files = (st_judge_files){0};
+	j->cb = cb;
+	j->ud = ud;
+	int rc = 0;
+	st_buf section = {0};
+	bool hit = false;
+	for (size_t i = 0; i < j->files.added.n && !hit; i++)
+		hit = st_judge_match(j->files.added.v[i].text, j->files.added.v[i].text_n) != NULL;
+	if (evidence.n) {
+		rc = vjob_evaluate(j, evidence.p, evidence.n);
+		goto out;
+	}
+	evidence_claim(&j->head, r);
+	evidence_rest(&j->rest, r, ch, n, &j->files);
+	if (hit) {
+		/* a mechanical failure ends the evaluation without any model
+		 * call, so the checks would be wasted */
+		rc = vjob_evaluate_with(j, &section);
+		goto out;
+	}
+	if (st_sandbox_supported() < 0) {
+		char why[700];
+		snprintf(why, sizeof why, "a throwaway sandbox cannot be created on this host: %s",
+			 st_errmsg());
+		st_judge_render_checks(NULL, 0, why, &section);
+		rc = vjob_evaluate_with(j, &section);
+		goto out;
+	}
+	st_judge_verifier_prompt(j->task.p ? j->task.p : "", j->task.n, a->ws->dir, &j->files,
+				 &j->key);
+	if (cache && cache->set && cache->key.n == j->key.n &&
+	    (!j->key.n || !memcmp(cache->key.p, j->key.p, j->key.n))) {
+		j->bad = results_dup(cache->bad, cache->n_bad);
+		j->n_bad = cache->n_bad;
+		vjob_run(j, cache->checks, cache->n, cache->pre);
+		goto out;
+	}
+	meter_begin(a->meter);
+	j->ver = st_judge_spec_checks(a->loop, j->model, j->task.p ? j->task.p : "", j->task.n,
+				      a->ws->dir, &j->files, vjob_verified, j);
+	if (!j->ver) {
+		meter_end(a->meter, NULL);
+		rc = -1;
+	}
+out:
+	st_buf_free(&section);
+	if (rc < 0) {
+		vjob_free(j);
+		return NULL;
+	}
+	return j;
+}
+
+/* Stop a job without its callback. abort: the actor is stopping (no
+ * meter sample). */
+static void vjob_cancel(struct vjob *j, bool abort)
+{
+	if (!j)
+		return;
+	if (j->ver || j->judge) {
+		if (j->ver)
+			st_verifier_cancel(j->ver);
+		if (j->judge)
+			st_judge_cancel(j->judge);
+		if (abort)
+			meter_abort(j->a->meter);
+		else
+			meter_end(j->a->meter, NULL);
+	}
+	st_check_run_cancel(j->pre_run);
+	st_check_run_cancel(j->post_run);
+	vjob_free(j);
+}
+
 /* ---- done: the completion gate ---- */
 
-static void evidence(st_buf *b, const struct run *r, const st_change *ch, size_t n,
-		     const st_judge_files *files);
-
-static void verdict_result(struct agent *a, const st_verdict *v, const char *err)
+static void verdict_result(struct agent *a, const st_verdict *v, const st_check_result *res,
+			   size_t n_res, const char *err)
 {
 	struct run *r = a->cur;
 	r->failures++;
@@ -1580,12 +2615,20 @@ static void verdict_result(struct agent *a, const st_verdict *v, const char *err
 		r->end_detail = xdup("verdict passed");
 		return;
 	}
-	st_buf f = {0};
-	st_judge_failures(v, &f);
-	complete_toolf(a, "error",
-		       "verdict: FAIL (%d of %d failed verdicts allowed). The task is not complete. Fix every item below, re-run the build/tests after your last edit, and call done again with the new evidence:\n%s",
-		       r->failures, ST_AGENT_MAX_VERDICTS, f.p ? f.p : "");
-	st_buf_free(&f);
+	st_buf out = {0};
+	st_buf_printf(&out,
+		      "verdict: FAIL (%d of %d failed verdicts allowed). The task is not complete. Fix every item below, re-run the build/tests after your last edit, and call done again with the new evidence:\n",
+		      r->failures, ST_AGENT_MAX_VERDICTS);
+	st_judge_failures(v, &out);
+	st_buf failed = {0};
+	st_judge_check_failures(res, n_res, &failed);
+	if (failed.n) {
+		st_buf_putc(&out, '\n');
+		st_buf_put(&out, failed.p, failed.n);
+	}
+	st_buf_free(&failed);
+	complete_tool(a, "error", out.p, out.n, false);
+	st_buf_free(&out);
 	if (r->failures >= ST_AGENT_MAX_VERDICTS) {
 		char d[64];
 		snprintf(d, sizeof d, "%d failed verdicts", r->failures);
@@ -1594,13 +2637,13 @@ static void verdict_result(struct agent *a, const st_verdict *v, const char *err
 	}
 }
 
-static void judge_cb(void *ud, const st_verdict *v, const st_done *done, const char *err)
+static void done_judged(void *ud, const st_verdict *v, const st_check_result *res, size_t n,
+			const char *err)
 {
 	struct agent *a = ud;
 	struct run *r = a->cur;
-	r->judge = NULL;
-	meter_end(a->meter, done ? &done->usage : NULL);
-	verdict_result(a, v, err);
+	r->job = NULL;
+	verdict_result(a, v, res, n, err);
 	r->phase = PH_TOOLS;
 	kick(a);
 }
@@ -1619,7 +2662,7 @@ static void tool_done(struct agent *a, const st_json *args)
 	if (ws_changes(a->ws, &ch, &n, &files) < 0) {
 		char m[600];
 		snprintf(m, sizeof m, "%s", st_errmsg());
-		verdict_result(a, NULL, m);
+		verdict_result(a, NULL, NULL, 0, m);
 		st_judge_files_free(&files);
 		return;
 	}
@@ -1627,21 +2670,16 @@ static void tool_done(struct agent *a, const st_json *args)
 		st_arena *ar = st_arena_new(4096);
 		st_verdict v;
 		st_judge_mechanical(&files.added, ar, &v);
-		verdict_result(a, &v, NULL);
+		verdict_result(a, &v, NULL, 0, NULL);
 		st_arena_free(ar);
 	} else {
-		st_buf ev = {0};
-		evidence(&ev, r, ch, n, &files);
-		st_judge_request req = {*st_judge_default_rubric(), {r->task.p, r->task.n}, {ev.p, ev.n}};
-		meter_begin(a->meter);
-		r->judge = st_judge_evaluate(a->loop, a->judge_model ? a->judge_model : r->model, &req,
-					     &files.added, judge_cb, a);
-		st_buf_free(&ev);
-		if (!r->judge) {
-			meter_end(a->meter, NULL);
+		r->job = vjob_start(a, &r->checks, a->judge_model ? a->judge_model : r->model,
+				    st_judge_default_rubric(), (st_str){r->task.p, r->task.n},
+				    (st_str){0}, r, ch, n, &files, done_judged, a);
+		if (!r->job) {
 			char m[600];
 			snprintf(m, sizeof m, "%s", st_errmsg());
-			verdict_result(a, NULL, m);
+			verdict_result(a, NULL, NULL, 0, m);
 		}
 	}
 	st_changes_free(ch, n);
@@ -1701,12 +2739,13 @@ static void write_newest(st_buf *b, entries *e, size_t budget, const char *what)
 	*e = (entries){0};
 }
 
-/* What the judge may see, most decisive first: the claim, the commands run
- * after the last file edit with their exit statuses, the change list, the
- * diff, the post-change content of the changed text files, and the
- * transcript (Go agent.evidence: same sections, texts and bounds). */
-static void evidence(st_buf *b, const struct run *r, const st_change *ch, size_t n,
-		     const st_judge_files *files)
+/* What the judge may see, most decisive first: the claim, the
+ * specification-check section (judge.h st_judge_render_checks, inserted
+ * between evidence_claim and evidence_rest), the commands run after the
+ * last file edit with their exit statuses, the change list, the diff, the
+ * post-change content of the changed text files, and the transcript (Go
+ * agent.evidence: same sections, texts and bounds). */
+static void evidence_claim(st_buf *b, const struct run *r)
 {
 	const char *sum = r->claim_summary ? r->claim_summary : "";
 	const char *evd = r->claim_evidence ? r->claim_evidence : "";
@@ -1715,7 +2754,11 @@ static void evidence(st_buf *b, const struct run *r, const st_change *ch, size_t
 	st_buf_puts(b, "\n\nevidence:\n");
 	clip(b, evd, strlen(evd), EVIDENCE_CLAIM);
 	st_buf_puts(b, "\n\n");
+}
 
+static void evidence_rest(st_buf *b, const struct run *r, const st_change *ch, size_t n,
+			  const st_judge_files *files)
+{
 	int last_edit = 0;
 	for (size_t i = 0; i < r->n_log; i++)
 		if ((!strcmp(r->log[i].name, "write") || !strcmp(r->log[i].name, "edit")) &&
@@ -1968,7 +3011,7 @@ static void run_tools(struct agent *a)
 			tool_edit(a, args);
 		} else {
 			tool_done(a, args);
-			async = r->judge != NULL;
+			async = r->job != NULL;
 		}
 		st_arena_free(ar);
 		if (async)
@@ -2023,7 +3066,7 @@ static void step(st_loop *l, void *ud)
 		start_turn(a);
 		break;
 	case PH_TOOLS:
-		if (!r->bash && !r->judge)
+		if (!r->bash && !r->job)
 			run_tools(a);
 		break;
 	case PH_IDLE:
@@ -2065,10 +3108,9 @@ static void cancel(struct agent *a, const st_control *b)
 		bash_end(a, "cancelled", -1, "\n[cancelled by the user; shell restarted]");
 		return;
 	}
-	if (r->judge) {
-		st_judge_cancel(r->judge);
-		r->judge = NULL;
-		meter_end(a->meter, NULL);
+	if (r->job) {
+		vjob_cancel(r->job, false);
+		r->job = NULL;
 		complete_toolf(a, "cancelled", "cancelled while judging");
 		r->end = "cancelled";
 		r->phase = PH_TOOLS;
@@ -2109,11 +3151,11 @@ static void apply(struct agent *a, const char *op, const st_apply *b)
 	free(dest);
 }
 
-static void ondemand_cb(void *ud, const st_verdict *v, const st_done *done, const char *err)
+static void ondemand_cb(void *ud, const st_verdict *v, const st_check_result *res, size_t n_res,
+			const char *err)
 {
 	struct ondemand *o = ud;
 	struct agent *a = o->a;
-	meter_end(a->meter, done ? &done->usage : NULL);
 	if (err)
 		emit_error(a, o->op, "judge", err, false);
 	else
@@ -2164,20 +3206,12 @@ static void judge_on_demand(struct agent *a, const char *op, const st_judge_requ
 			q.rubric = *st_judge_default_rubric();
 		if (!q.task.n)
 			q.task = (st_str){last->task.p, last->task.n};
-		st_buf ev = {0};
-		if (!q.evidence.n) {
-			evidence(&ev, last, ch, n, &files);
-			q.evidence = (st_str){ev.p, ev.n};
-		}
 		struct ondemand *o = st_xcalloc(1, sizeof *o);
 		o->a = a;
 		o->op = xdup(op);
-		meter_begin(a->meter);
-		o->j = st_judge_evaluate(a->loop, a->judge_model ? a->judge_model : a->model, &q, &files.added,
-					 ondemand_cb, o);
-		st_buf_free(&ev);
+		o->j = vjob_start(a, NULL, a->judge_model ? a->judge_model : a->model, &q.rubric, q.task,
+				  q.evidence, last, ch, n, &files, ondemand_cb, o);
 		if (!o->j) {
-			meter_end(a->meter, NULL);
 			emit_error(a, op, "judge", st_errmsg(), false);
 			free(o->op);
 			free(o);
@@ -2240,18 +3274,16 @@ static void stop(st_actor *self)
 		}
 		if (r->phase == PH_RETRY)
 			st_loop_cancel_timer(a->loop, r->retry_timer);
-		if (r->judge) {
-			st_judge_cancel(r->judge);
-			meter_abort(a->meter);
-		}
+		if (r->job)
+			vjob_cancel(r->job, true);
+		r->job = NULL;
 		if (r->bash_timer)
 			st_loop_cancel_timer(a->loop, r->bash_timer);
 	}
 	while (a->ods) {
 		struct ondemand *o = a->ods;
 		a->ods = o->next;
-		st_judge_cancel(o->j);
-		meter_abort(a->meter);
+		vjob_cancel(o->j, true);
 		free(o->op);
 		free(o);
 	}

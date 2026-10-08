@@ -15,7 +15,9 @@
  *
  * Tools: bash, read, write, edit, done - validated against their JSON
  * Schemas before anything runs. `done` never ends the task by itself: the
- * judge (judge.h) decides; a failed verdict goes back to the model as the
+ * judge (judge.h) decides, after a separate verifier call has written
+ * specification checks that run against the result in a throwaway sandbox;
+ * a failed verdict (with the failing checks) goes back to the model as the
  * tool result; five failed verdicts end the task in state failed.
  */
 #ifndef STING_AGENT_H
@@ -26,6 +28,9 @@
 #include <stdint.h>
 
 #include "sting/actor.h"
+#include "sting/judge.h"
+#include "sting/loop.h"
+#include "sting/sandbox.h"
 #include "sting/types.h"
 
 #define ST_AGENT_OUTPUT_CAP (64 << 10) /* per tool result: head and tail kept */
@@ -51,5 +56,39 @@ const st_tool_spec *st_agent_tools(size_t *n);
 /* Check a call's arguments against its tool schema: 0, or -1 with every
  * violation (joined by "; ") in st_err. */
 int st_agent_validate(const char *tool, const char *args, size_t n);
+
+/* ---- specification checks (Go agent/checks.go) ---- */
+
+/* Runner bounds: each run of a check gets ST_AGENT_CHECK_TIMEOUT_NS and
+ * keeps at most ST_AGENT_CHECK_OUTPUT_CAP bytes of stdout (head and tail)
+ * and ST_AGENT_CHECK_STDERR_CAP of stderr; all runs on one tree share
+ * ST_AGENT_CHECKS_BUDGET_NS (the pre-change and post-change trees each
+ * have their own budget and run concurrently). */
+#define ST_AGENT_CHECK_TIMEOUT_NS (20LL * 1000000000)
+#define ST_AGENT_CHECKS_BUDGET_NS (120LL * 1000000000)
+#define ST_AGENT_CHECK_OUTPUT_CAP (4 << 10)
+#define ST_AGENT_CHECK_STDERR_CAP (1 << 10)
+
+typedef struct st_check_run st_check_run;
+/* runs[0..n): one run per check, in order; owned by the callee (free
+ * each with st_check_outcome_free, then the array). */
+typedef void (*st_check_run_cb)(void *ud, st_check_outcome *runs, size_t n);
+/* Turns a fresh throwaway into the tree to test: root is an O_PATH fd of
+ * the project inside it, view the host path of the same directory. 0, or
+ * -1 with st_err. */
+typedef int (*st_check_tree_fn)(void *ud, int root, const char *view);
+
+/* Run checks[0..n) (copied) on one tree of dir: each in a fresh
+ * non-interactive pipe shell (no user rc, harness API keys removed,
+ * PYTHONDONTWRITEBYTECODE=1) started in dir inside a throwaway sandbox
+ * without network over dir, prepared by tree (NULL: dir as it is). A check
+ * that changes project files is invalid and the throwaway is rebuilt.
+ * timeout_ns bounds one run, budget_ns all of them. cb runs exactly once
+ * unless cancelled, never from inside this call. */
+st_check_run *st_agent_run_checks(st_loop *loop, const char *dir, const st_check *checks, size_t n,
+				  st_check_tree_fn tree, void *tree_ud, int64_t timeout_ns,
+				  int64_t budget_ns, st_check_run_cb cb, void *ud);
+/* Stop a run: processes and the throwaway go; cb is not called. */
+void st_check_run_cancel(st_check_run *r);
 
 #endif

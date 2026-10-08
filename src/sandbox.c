@@ -397,6 +397,38 @@ pid_t st_sandbox_init_pid(const st_sandbox *sb)
 	return sb->init;
 }
 
+int st_sandbox_supported(void)
+{
+	static int state; /* 0 unknown, 1 yes, -1 no */
+	static char why[512];
+	if (!state) {
+		char dir[] = "/tmp/sting-probe-XXXXXX";
+		const char *tmp = getenv("TMPDIR");
+		char path[PATH_MAX];
+		snprintf(path, sizeof path, "%s/sting-probe-XXXXXX", tmp && tmp[0] ? tmp : "/tmp");
+		char *d = mkdtemp(path);
+		if (!d)
+			d = mkdtemp(dir);
+		if (!d) {
+			snprintf(why, sizeof why, "sandbox: %s", strerror(errno));
+			state = -1;
+		} else {
+			st_sandbox_opts o = {.size_bytes = 1 << 20};
+			st_sandbox *sb = st_sandbox_new(d, &o);
+			state = sb ? 1 : -1;
+			if (!sb)
+				snprintf(why, sizeof why, "%s", st_errmsg());
+			st_sandbox_free(sb);
+			rmdir(d);
+		}
+	}
+	if (state < 0) {
+		st_seterr("%s", why);
+		return -1;
+	}
+	return 0;
+}
+
 /* Killing PID 1 of the sandbox kills every process in its PID namespace
  * (pid_namespaces(7)); the tmpfs and overlays go with the last reference
  * to the mount namespace. Never blocks: init is not sting's child. */
@@ -1468,7 +1500,8 @@ long st_sandbox_apply(st_sandbox *sb, const char *const *paths, size_t n_paths, 
 		}
 	}
 	/* 5. directory modes, deepest first */
-	qsort(fx.v, fx.n, sizeof *fx.v, fixup_cmp);
+	if (fx.n)
+		qsort(fx.v, fx.n, sizeof *fx.v, fixup_cmp);
 	for (size_t i = 0; i < fx.n; i++) {
 		if (fchmodat(dfd, fx.v[i].path, fx.v[i].mode, AT_SYMLINK_NOFOLLOW) < 0 &&
 		    (errno != EOPNOTSUPP || fchmodat(dfd, fx.v[i].path, fx.v[i].mode, 0) < 0)) {

@@ -24,6 +24,10 @@ typedef struct {
 st_sandbox *st_sandbox_new(const char *lower, const st_sandbox_opts *opts);
 const char *st_sandbox_lower(const st_sandbox *sb);
 pid_t st_sandbox_init_pid(const st_sandbox *sb);
+/* Whether this host can create sandboxes, by building (and destroying) one
+ * over an empty temporary directory once per process: 0, or -1 with the
+ * (cached) reason in st_err. */
+int st_sandbox_supported(void);
 
 /* Same signature as st_spawn_fn (shell.h): starts a process inside the
  * sandbox's namespaces. ud is the st_sandbox. */

@@ -35,6 +35,9 @@ static int failures;
 
 #define MAX_SCRIPT 32
 
+/* Verifier requests (tool spec_checks) do not consume scripted responses:
+ * they are recorded in vreqs and answered with the checks in `checks` (a
+ * JSON array, NULL = none). */
 static struct {
 	pthread_mutex_t mu;
 	int fd, port;
@@ -42,7 +45,12 @@ static struct {
 	size_t n_responses, next;
 	st_buf requests[MAX_SCRIPT];
 	size_t n_requests;
+	char *checks;
+	st_buf vreqs[MAX_SCRIPT];
+	size_t n_vreqs;
 } srv = {.mu = PTHREAD_MUTEX_INITIALIZER};
+
+static char *verifier_response(void);
 
 static void serve_one(int c)
 {
@@ -72,12 +80,20 @@ static void serve_one(int c)
 		return;
 	}
 	pthread_mutex_lock(&srv.mu);
-	size_t idx = srv.next++;
-	if (srv.n_requests < MAX_SCRIPT) {
-		st_buf *b = &srv.requests[srv.n_requests++];
-		st_buf_put(b, req.p + head, req.n - head);
+	const char *body = NULL;
+	char *vbody = NULL;
+	if (strstr(req.p + head, "\"name\":\"spec_checks\"")) {
+		if (srv.n_vreqs < MAX_SCRIPT)
+			st_buf_put(&srv.vreqs[srv.n_vreqs++], req.p + head, req.n - head);
+		body = vbody = verifier_response();
+	} else {
+		size_t idx = srv.next++;
+		if (srv.n_requests < MAX_SCRIPT) {
+			st_buf *b = &srv.requests[srv.n_requests++];
+			st_buf_put(b, req.p + head, req.n - head);
+		}
+		body = idx < srv.n_responses ? srv.responses[idx] : NULL;
 	}
-	const char *body = idx < srv.n_responses ? srv.responses[idx] : NULL;
 	pthread_mutex_unlock(&srv.mu);
 	st_buf_free(&req);
 	if (!body) {
@@ -97,6 +113,7 @@ static void serve_one(int c)
 		w = write(c, body, strlen(body));
 	}
 	(void)w;
+	free(vbody);
 	close(c);
 }
 
@@ -137,7 +154,11 @@ static void script_reset(void)
 		free(srv.responses[i]);
 	for (size_t i = 0; i < srv.n_requests; i++)
 		st_buf_free(&srv.requests[i]);
-	srv.n_responses = srv.next = srv.n_requests = 0;
+	for (size_t i = 0; i < srv.n_vreqs; i++)
+		st_buf_free(&srv.vreqs[i]);
+	free(srv.checks);
+	srv.checks = NULL;
+	srv.n_responses = srv.next = srv.n_requests = srv.n_vreqs = 0;
 	pthread_mutex_unlock(&srv.mu);
 }
 
@@ -196,16 +217,34 @@ static void turn_tool(turn *t, const char *id, const char *name, const char *arg
 	t->index++;
 }
 
-static void turn_end(turn *t, const char *stop)
+static char *turn_body(turn *t, const char *stop)
 {
 	st_buf d = {0};
 	st_buf_printf(&d, "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"%s\"},\"usage\":{\"output_tokens\":50}}", stop);
 	ev(t, "message_delta", d.p);
 	ev(t, "message_stop", "{\"type\":\"message_stop\"}");
 	st_buf_free(&d);
+	return t->b.p;
+}
+
+static void turn_end(turn *t, const char *stop)
+{
+	char *body = turn_body(t, stop);
 	pthread_mutex_lock(&srv.mu);
-	srv.responses[srv.n_responses++] = t->b.p;
+	srv.responses[srv.n_responses++] = body;
 	pthread_mutex_unlock(&srv.mu);
+}
+
+/* Called with srv.mu held. */
+static char *verifier_response(void)
+{
+	st_buf args = {0};
+	st_buf_printf(&args, "{\"checks\":%s}", srv.checks ? srv.checks : "[]");
+	turn t;
+	turn_begin(&t);
+	turn_tool(&t, "toolu_s", "spec_checks", args.p);
+	st_buf_free(&args);
+	return turn_body(&t, "tool_use");
 }
 
 /* One scripted turn with a single tool call. */
@@ -262,6 +301,19 @@ static void script_hang(void)
 static const char *request(size_t i)
 {
 	return i < srv.n_requests && srv.requests[i].p ? srv.requests[i].p : "";
+}
+
+static const char *vrequest(size_t i)
+{
+	return i < srv.n_vreqs && srv.vreqs[i].p ? srv.vreqs[i].p : "";
+}
+
+static void set_checks(const char *json)
+{
+	pthread_mutex_lock(&srv.mu);
+	free(srv.checks);
+	srv.checks = st_xstrndup(json, strlen(json));
+	pthread_mutex_unlock(&srv.mu);
 }
 
 /* ======================================================== agent harness */
@@ -784,6 +836,337 @@ static void test_timeout_and_cap(void)
 	harness_free(&h);
 }
 
+/* ---- specification checks ---- */
+
+static void put_check(st_buf *b, const char *id, const char *req, const char *cmd,
+		      const char *derivation, int expect_exit, const char *expect)
+{
+	st_buf_puts(b, b->n > 1 ? ",{\"id\":" : "{\"id\":");
+	st_json_put_cstr(b, id);
+	st_buf_puts(b, ",\"requirement\":");
+	st_json_put_cstr(b, req);
+	st_buf_puts(b, ",\"command\":");
+	st_json_put_cstr(b, cmd);
+	st_buf_puts(b, ",\"derivation\":");
+	st_json_put_cstr(b, derivation);
+	st_buf_printf(b, ",\"expect_exit\":%d,\"expect_stdout\":", expect_exit);
+	if (expect)
+		st_json_put_cstr(b, expect);
+	else
+		st_buf_puts(b, "null");
+	st_buf_putc(b, '}');
+}
+
+static char *edit_args(const char *path, const char *old, const char *nw)
+{
+	st_buf b = {0};
+	st_buf_puts(&b, "{\"path\":");
+	st_json_put_cstr(&b, path);
+	st_buf_puts(&b, ",\"old\":");
+	st_json_put_cstr(&b, old);
+	st_buf_puts(&b, ",\"new\":");
+	st_json_put_cstr(&b, nw);
+	st_buf_putc(&b, '}');
+	return b.p;
+}
+
+/* The span of the log from the n-th occurrence of needle (0-based) to the
+ * next one. */
+static bool nth_has(const char *hay, const char *needle, int n, const char *what)
+{
+	const char *p = hay;
+	for (int i = 0; p && i <= n; i++) {
+		p = strstr(p, needle);
+		if (p && i < n)
+			p++;
+	}
+	if (!p)
+		return false;
+	const char *end = strstr(p + 1, needle);
+	const char *w = strstr(p, what);
+	return w && (!end || w < end);
+}
+
+/* The verifier's checks (written from the docstring) run before and after
+ * the change. The first, buggy change leaves one requirement unmet
+ * (still-failing) and breaks one that the original code met (regressed);
+ * the agent gets both with pre/post outputs, fixes the code and disputes a
+ * defective check, which stays still-failing and does not block a passing
+ * verdict: the judge, not the code, decides. The same checks are reused
+ * (one verifier call), and checks that write into the project are
+ * discarded without reaching the agent's sandbox (Go
+ * TestSpecChecksDifferential). */
+static void test_spec_checks(void)
+{
+	if (st_sandbox_supported() < 0 || system("command -v python3 >/dev/null 2>&1") != 0) {
+		fprintf(stderr, "test_agent: spec checks skipped (no sandbox or no python3)\n");
+		return;
+	}
+	make_project();
+	const char *stub =
+		"def cut(text, n):\n"
+		"    \"\"\"Return text cut to at most n characters at a space; a cut exactly at the end of a word keeps that word.\"\"\"\n"
+		"    return text\n";
+	const char *buggy = "    head = text[:n]\n    i = head.rfind(' ')\n    return head[:i] if i > 0 else head\n";
+	const char *fixed = "    if len(text) <= n:\n        return text\n    if text[n] == ' ':\n        return text[:n]\n    i = text[:n].rfind(' ')\n    return text[:i] if i > 0 else text[:n]\n";
+	char path[600];
+	snprintf(path, sizeof path, "%s/wrap.py", project);
+	FILE *f = fopen(path, "w");
+	fputs(stub, f);
+	fclose(f);
+	script_reset();
+	char *e1 = edit_args("wrap.py", "    return text\n", buggy);
+	char *e2 = edit_args("wrap.py", buggy, fixed);
+	script_tool("edit", e1);
+	script_tool("done", "{\"summary\":\"cut implemented\",\"evidence\":\"looks right\"}");
+	script_verdict_req("pass", "c1 still fails and c2 regressed");
+	script_tool("edit", e2);
+	script_tool("done", "{\"summary\":\"cut fixed\",\"evidence\":\"c1 and c2 pass; check c5 is defective because print(1) can never print 2\"}");
+	script_verdict("pass");
+	free(e1);
+	free(e2);
+	st_buf checks = {0};
+	st_buf_putc(&checks, '[');
+	put_check(&checks, "x", "a cut exactly at the end of a word keeps that word",
+		  "python3 -c 'from wrap import cut; print(repr(cut(\"hello world test\", 11)))'",
+		  "11 chars end at 'world'", 0, "'hello world'");
+	put_check(&checks, "y", "short text unchanged",
+		  "python3 -c 'from wrap import cut; print(repr(cut(\"hello world\", 20)))'", "", 0,
+		  "'hello world'");
+	put_check(&checks, "z", "writes", "touch inproject.txt; echo ok", "", 0, "ok");
+	st_buf long_cmd = {0};
+	st_buf_puts(&long_cmd, "echo ");
+	for (int i = 0; i < ST_JUDGE_MAX_CHECK_COMMAND; i++)
+		st_buf_putc(&long_cmd, 'a');
+	put_check(&checks, "w", "too long", long_cmd.p, "", 0, NULL);
+	put_check(&checks, "d", "defective", "python3 -c 'print(1)'", "", 0, "2");
+	st_buf_putc(&checks, ']');
+	set_checks(checks.p);
+	st_buf_free(&checks);
+	st_buf_free(&long_cmd);
+	st_agent_config cfg = base_cfg;
+	cfg.dir = project;
+	harness h;
+	run_task(&h, &cfg, "implement cut per its docstring");
+	run_loop(&h);
+	CHECK(!strcmp(h.final, "done"));
+	CHECK(srv.n_requests == 6); /* 4 agent turns, 2 judge calls */
+	CHECK(srv.n_vreqs == 1);    /* the second claim reused the checks */
+	/* the verifier saw the docstring and the signature, not the body */
+	const char *vp = vrequest(0);
+	CHECK(strstr(vp, "a cut exactly at the end of a word keeps that word") != NULL);
+	CHECK(strstr(vp, "     1\\tdef cut(text, n):") != NULL);
+	CHECK(!strstr(vp, "rfind"));
+	CHECK(strstr(vp, "runs every check twice") != NULL);
+	/* a strict, forced, uncached call */
+	CHECK(strstr(vp, "\"tool_choice\":{\"type\":\"tool\",\"name\":\"spec_checks\"}") != NULL);
+	CHECK(strstr(vp, "\"strict\":true") && !strstr(vp, "cache_control"));
+	/* two verdicts: the first failed, the second passed */
+	CHECK(count(h.log.p, "\"kind\":\"judge.verdict\"") == 2);
+	CHECK(nth_has(h.log.p, "\"kind\":\"judge.verdict\"", 0, "\"pass\":false"));
+	CHECK(nth_has(h.log.p, "\"kind\":\"judge.verdict\"", 1, "\"pass\":true"));
+	/* the first done result: both runs of the failing checks */
+	const char *first = request(3);
+	static const char *const want_first[] = {
+		"### c2 REGRESSED — short text unchanged",
+		"pre :     pass, exit 0, stdout \\\"'hello world'\\\\n\\\"",
+		"post:     fail, exit 0, stdout \\\"'hello'\\\\n\\\" (stdout differs)",
+		"### c1 STILL-FAILING — a cut exactly at the end of a word keeps that word",
+		"derivation: 11 chars end at 'world'",
+		"pre :     fail, exit 0, stdout \\\"'hello world test'\\\\n\\\" (stdout differs)",
+		"check <id> is defective because",
+	};
+	for (size_t i = 0; i < ST_ARRAY_LEN(want_first); i++) {
+		CHECK(strstr(first, want_first[i]) != NULL);
+		if (!strstr(first, want_first[i]))
+			fprintf(stderr, "first done result lacks %s\n", want_first[i]);
+	}
+	const char *reg = strstr(first, "### c2 REGRESSED"), *still = strstr(first, "### c1 STILL-FAILING");
+	CHECK(reg && still && reg < still); /* regressed checks come first */
+	/* the judge's evidence, right after the claim */
+	const char *ev = request(2);
+	static const char *const want_ev[] = {
+		"## Specification checks",
+		"5 checks: 1 regressed, 2 still-failing, 2 invalid, 0 not-run, 0 fixed, 0 stable.",
+		"### c3 INVALID",
+		"changed project files (inproject.txt)",
+		"### c4 INVALID",
+	};
+	for (size_t i = 0; i < ST_ARRAY_LEN(want_ev); i++)
+		CHECK(strstr(ev, want_ev[i]) != NULL);
+	const char *claim = strstr(ev, "## Completion claim (done)");
+	const char *sec = strstr(ev, "## Specification checks");
+	const char *cmds = strstr(ev, "## Commands run after the last file edit");
+	CHECK(claim && sec && cmds && claim < sec && sec < cmds);
+	const char *ev2 = request(5);
+	static const char *const want_ev2[] = {
+		"5 checks: 0 regressed, 1 still-failing, 2 invalid, 0 not-run, 1 fixed, 1 stable.",
+		"### c5 STILL-FAILING", "c1 FIXED", "c2 STABLE", "check c5 is defective because",
+	};
+	for (size_t i = 0; i < ST_ARRAY_LEN(want_ev2); i++)
+		CHECK(strstr(ev2, want_ev2[i]) != NULL);
+	/* the agent's sandbox holds only its own change */
+	CHECK(!logged(&h, "inproject.txt"));
+	CHECK(logged(&h, "\"entries\":[{\"path\":\"wrap.py\",\"op\":\"modify\""));
+	snprintf(path, sizeof path, "%s/inproject.txt", project);
+	CHECK(access(path, F_OK) != 0);
+	harness_free(&h);
+}
+
+/* The pre-change tree shows the project before the agent's change, the
+ * post-change tree after it, with and without the agent's own sandbox;
+ * restoring the originals never touches the real files (Go
+ * TestPreTreeShowsOriginal). */
+static void test_pre_tree(void)
+{
+	if (st_sandbox_supported() < 0)
+		return;
+	for (int no_sandbox = 0; no_sandbox <= 1; no_sandbox++) {
+		make_project();
+		char path[600];
+		snprintf(path, sizeof path, "%s/f.txt", project);
+		FILE *f = fopen(path, "w");
+		fputs("old\n", f);
+		fclose(f);
+		script_reset();
+		script_tool("write", "{\"path\":\"f.txt\",\"content\":\"new\\n\"}");
+		script_tool("write", "{\"path\":\"g.txt\",\"content\":\"added\\n\"}");
+		script_tool("done", "{\"summary\":\"s\",\"evidence\":\"e\"}");
+		script_verdict("pass");
+		st_buf checks = {0};
+		st_buf_putc(&checks, '[');
+		put_check(&checks, "c1", "trees", "cat f.txt; ls g.txt 2>/dev/null || echo no-g", "", 0,
+			  "unmatched");
+		st_buf_putc(&checks, ']');
+		set_checks(checks.p);
+		st_buf_free(&checks);
+		st_agent_config cfg = base_cfg;
+		cfg.dir = project;
+		cfg.no_sandbox = no_sandbox;
+		harness h;
+		run_task(&h, &cfg, "write the files");
+		run_loop(&h);
+		CHECK(!strcmp(h.final, "done"));
+		const char *ev = request(3);
+		bool pre = strstr(ev, "pre :     fail, exit 0, stdout \\\"old\\\\nno-g\\\\n\\\"") != NULL;
+		bool post = strstr(ev, "post:     fail, exit 0, stdout \\\"new\\\\ng.txt\\\\n\\\"") != NULL;
+		CHECK(pre && post);
+		if (!pre || !post)
+			fprintf(stderr, "no_sandbox=%d: %.600s\n", no_sandbox,
+				strstr(ev, "### c1") ? strstr(ev, "### c1") : ev);
+		harness_free(&h);
+		char data[64] = "";
+		f = fopen(path, "r");
+		if (f) {
+			size_t k = fread(data, 1, sizeof data - 1, f);
+			data[k] = '\0';
+			fclose(f);
+		}
+		CHECK(!strcmp(data, no_sandbox ? "new\n" : "old\n"));
+	}
+}
+
+static st_check_outcome *run_res;
+static size_t run_n;
+
+static void run_done(void *ud, st_check_outcome *runs, size_t n)
+{
+	run_res = runs;
+	run_n = n;
+	st_loop_stop(ud);
+}
+
+static void runs_free(void)
+{
+	for (size_t i = 0; run_res && i < run_n; i++)
+		st_check_outcome_free(&run_res[i]);
+	free(run_res);
+	run_res = NULL;
+}
+
+static int apply_tree(void *ud, int root, const char *view)
+{
+	return st_sandbox_apply(ud, NULL, 0, view) < 0 ? -1 : 0;
+}
+
+static void run_checks(st_loop *l, st_sandbox *sb, const st_check *c, size_t n, int64_t timeout,
+		       int64_t budget)
+{
+	run_res = NULL;
+	st_agent_run_checks(l, st_sandbox_lower(sb), c, n, apply_tree, sb, timeout, budget, run_done,
+			    l);
+	st_loop_timer(l, 30LL * 1000000000, deadline, NULL);
+	st_loop_run(l);
+}
+
+/* Per-run timeout and per-tree budget (Go TestRunChecksTimeoutsAndBudget). */
+static void test_run_checks(void)
+{
+	if (st_sandbox_supported() < 0) {
+		fprintf(stderr, "test_agent: check runner skipped: %s\n", st_errmsg());
+		return;
+	}
+	make_project();
+	st_sandbox *sb = st_sandbox_new(project, NULL);
+	CHECK(sb != NULL);
+	if (!sb)
+		return;
+	char x[] = "x", c1[] = "c1", c2[] = "c2", c3[] = "c3", c4[] = "c4", e[] = "";
+	char k1[] = "echo x; echo err >&2", k2[] = "exit 3", k3[] = "sleep 5", k4[] = "echo y";
+	st_check checks[] = {
+		{c1, e, k1, e, 0, x, 1},
+		{c2, e, k2, e, 3, NULL, 0},
+		{c3, e, k3, e, 0, NULL, 0},
+		{c4, e, k4, e, 0, x, 1},
+	};
+	st_loop *l = st_loop_new();
+	/* per-run timeout: the sleeper fails, the others still run */
+	run_checks(l, sb, checks, 4, 300000000LL, 60LL * 1000000000);
+	CHECK(run_res && run_n == 4);
+	if (run_res && run_n == 4) {
+		st_check_status want[] = {ST_CHECK_PASS, ST_CHECK_PASS, ST_CHECK_FAIL, ST_CHECK_FAIL};
+		for (size_t i = 0; i < 4; i++) {
+			CHECK(run_res[i].status == want[i]);
+			if (run_res[i].status != want[i])
+				fprintf(stderr, "c%zu: %s (%s)\n", i + 1,
+					st_judge_check_status_name(run_res[i].status),
+					run_res[i].note ? run_res[i].note : "");
+		}
+		CHECK(run_res[0].err && !strcmp(run_res[0].err, "err\n"));
+		CHECK(run_res[0].out && !strcmp(run_res[0].out, "x\n") && run_res[1].exit == 3);
+		CHECK(run_res[2].note && !strcmp(run_res[2].note, "timed out after 300ms"));
+		CHECK(run_res[3].note && !strcmp(run_res[3].note, "stdout differs"));
+	}
+	runs_free();
+	/* total budget: the sleeper is stopped by it and nothing after runs */
+	run_checks(l, sb, checks, 4, 60LL * 1000000000, 1000000000LL);
+	CHECK(run_res && run_n == 4);
+	if (run_res && run_n == 4) {
+		CHECK(run_res[0].status == ST_CHECK_PASS && run_res[1].status == ST_CHECK_PASS);
+		for (size_t i = 2; i < 4; i++)
+			CHECK(run_res[i].status == ST_CHECK_NOT_RUN && run_res[i].note &&
+			      strstr(run_res[i].note, "budget"));
+		CHECK(!strcmp(run_res[2].note ? run_res[2].note : "",
+			      "stopped: the 1s budget for all checks was used up"));
+		CHECK(!strcmp(run_res[3].note ? run_res[3].note : "",
+			      "the 1s budget for all checks was used up"));
+	}
+	runs_free();
+	/* no checks: nothing is built, the callback still comes */
+	run_checks(l, sb, NULL, 0, 1000000000LL, 1000000000LL);
+	CHECK(run_res && run_n == 0);
+	runs_free();
+	st_change *ch;
+	size_t nch;
+	CHECK(st_sandbox_diff(sb, &ch, &nch) == 0 && nch == 0); /* only read */
+	st_changes_free(ch, nch);
+	st_sandbox_free(sb);
+	int64_t until = st_mono_ns() + 3000000000LL;
+	st_loop_timer(l, 0, drain_check, &until);
+	st_loop_run(l);
+	st_loop_free(l);
+}
+
 int main(int argc, char **argv)
 {
 	if (argc > 1 && !strcmp(argv[1], "__sandbox-init"))
@@ -808,6 +1191,9 @@ int main(int argc, char **argv)
 	test_no_net();
 	test_requirements();
 	test_evidence_bounded();
+	test_run_checks();
+	test_spec_checks();
+	test_pre_tree();
 	script_reset();
 	char cmd[700];
 	snprintf(cmd, sizeof cmd, "rm -rf %s", root);
