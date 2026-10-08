@@ -1,0 +1,10 @@
+sting-layer-v1
+kind scripts
+base 0d5c0d5c0d5c0d5c0d5c0d5c0d5c0d5c0d5c0d5c0d5c0d5c0d5c0d5c0d5c0d5c
+
+l 0777 - - bin/ls /bin/busybox
+w 0000 - - etc/motd
+f 0640 5 2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824 etc/shadow
+f 0644 0 e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 lib/apk/db/lock
+d 0700 - - root
+o 0755 - - var/cache/apk

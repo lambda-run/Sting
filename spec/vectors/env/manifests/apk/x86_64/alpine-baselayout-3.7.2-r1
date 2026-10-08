@@ -1,0 +1,183 @@
+sting-pkg-v1
+source alpine
+name alpine-baselayout
+version 3.7.2-r1
+arch x86_64
+identity Q18Pz9wvTaBYr2RzvEXE6rYpFiJbI=
+datahash 81d092dea3b087fd094bc1c5406fbeb5a7f98f658a1d7dbd36bf4bb86e2d85c0
+index C:Q18Pz9wvTaBYr2RzvEXE6rYpFiJbI=
+index P:alpine-baselayout
+index V:3.7.2-r1
+index A:x86_64
+index S:8281
+index I:6552
+index T:Alpine%20base%20dir%20structure%20and%20init%20scripts
+index U:https://gitlab.alpinelinux.org/alpine/aports/-/tree/master/main/alpine-baselayout
+index L:GPL-2.0-only
+index o:alpine-baselayout
+index m:Natanael%20Copa%20<ncopa@alpinelinux.org>
+index t:1774381254
+index c:60a7585bbab2fa0f762504eb617dbca90216e31f
+index D:alpine-baselayout-data=3.7.2-r1%20/bin/sh
+pkginfo replaces_priority%20=%201000
+script pre-install 28ecff91a36f438ca26bc8cc08d857863378aa94eab399a1f413e52501b86f85 56
+script post-install dd30b63bfbe4f7d8085f57840e15b84015b3518d6f282a3e0924f73a61000016 453
+script pre-upgrade 3f35fa5402d397389f366e8934ba0f800a017a149f4281dc8c22762419e47e10 944
+script post-upgrade dd30b63bfbe4f7d8085f57840e15b84015b3518d6f282a3e0924f73a61000016 453
+tar d root root 0 0 - dev
+tar d root root 0 0 - dev/pts
+tar d root root 0 0 - dev/shm
+tar d root root 0 0 - etc
+tar d root root 0 0 - etc/crontabs
+tar f root root 0 0 bdf9356a9516238c8b2468613517749098b17ef6 etc/crontabs/root
+tar d root root 0 0 - etc/modprobe.d
+tar f root root 0 0 5946e1e930583552bb7b863eb94bcbb3feef8aa9 etc/modprobe.d/aliases.conf
+tar f root root 0 0 68e17cb818f5e3678b5ca07e5b203b29751599d1 etc/modprobe.d/blacklist.conf
+tar f root root 0 0 a676b2fe78e7ea897d702b2c2fb2a2659f1eb657 etc/modprobe.d/i386.conf
+tar d root root 0 0 - etc/modules-load.d
+tar f root root 0 0 48b912f610627546cfc30af0f974745a1bf7c30f etc/motd
+tar d root root 0 0 - etc/network
+tar d root root 0 0 - etc/network/if-down.d
+tar d root root 0 0 - etc/network/if-post-down.d
+tar d root root 0 0 - etc/network/if-pre-up.d
+tar d root root 0 0 - etc/network/if-up.d
+tar d root root 0 0 - etc/opt
+tar d root root 0 0 - etc/periodic
+tar d root root 0 0 - etc/periodic/15min
+tar d root root 0 0 - etc/periodic/daily
+tar d root root 0 0 - etc/periodic/hourly
+tar d root root 0 0 - etc/periodic/monthly
+tar d root root 0 0 - etc/periodic/weekly
+tar d root root 0 0 - etc/profile.d
+tar f root root 0 0 96adbd950ccf992085295990f9bbe667f0cf4c4e etc/profile.d/20locale.sh
+tar f root root 0 0 df9396b02cf3be70767e6171eb691baa6d40c759 etc/profile.d/README
+tar f root root 0 0 d5733d99d7b5676f6d58c19a3a47a8bc3fe6e2e5 etc/profile.d/color_prompt.sh.disabled
+tar d root root 0 0 - etc/sysctl.d
+tar d root root 0 0 - home
+tar d root root 0 0 - lib
+tar d root root 0 0 - lib/firmware
+tar d root root 0 0 - lib/modules-load.d
+tar d root root 0 0 - lib/sysctl.d
+tar d root root 0 0 - media
+tar d root root 0 0 - media/cdrom
+tar d root root 0 0 - media/floppy
+tar d root root 0 0 - media/usb
+tar d root root 0 0 - mnt
+tar d root root 0 0 - opt
+tar d root root 0 0 - proc
+tar d root root 0 0 - root
+tar d root root 0 0 - run
+tar d root root 0 0 - run/lock
+tar d root root 0 0 - sbin
+tar d root root 0 0 - srv
+tar d root root 0 0 - sys
+tar d root root 0 0 - tmp
+tar d root root 0 0 - usr
+tar d root root 0 0 - usr/bin
+tar d root root 0 0 - usr/lib
+tar d root root 0 0 - usr/lib/modules-load.d
+tar d root root 0 0 - usr/lib/sysctl.d
+tar f root root 0 0 1e9125cd6d7112098a7c446d4f2ee8a269a7aba7 usr/lib/sysctl.d/00-alpine.conf
+tar d root root 0 0 - usr/local
+tar d root root 0 0 - usr/local/bin
+tar d root root 0 0 - usr/local/lib
+tar d root root 0 0 - usr/local/share
+tar d root root 0 0 - usr/sbin
+tar d root root 0 0 - usr/share
+tar d root root 0 0 - usr/share/misc
+tar d root root 0 0 - var
+tar d root root 0 0 - var/cache
+tar d root root 0 0 - var/cache/misc
+tar d root root 0 0 - var/empty
+tar d root root 0 0 - var/lib
+tar d root root 0 0 - var/lib/misc
+tar d root root 0 0 - var/local
+tar l root root 0 0 025291ccd636b4be551c252e948fcef067f77fe6 var/lock
+tar d root root 0 0 - var/log
+tar d root root 0 0 - var/mail
+tar d root root 0 0 - var/opt
+tar l root root 0 0 ed8b1fc6c9098a75ae6772684529bd30c617cf57 var/run
+tar d root root 0 0 - var/spool
+tar d root root 0 0 - var/spool/cron
+tar l root root 0 0 52b8f6f96093b309859731255e374b545e0b43eb var/spool/cron/crontabs
+tar l root root 0 0 523019f1bf857ef825d749116c008a3ad160653c var/spool/mail
+tar d root root 0 0 - var/tmp
+
+d 0755 - - dev
+d 0755 - - dev/pts
+d 0755 - - dev/shm
+d 0755 - - etc
+d 0755 - - etc/crontabs
+f 0600 283 575d810a9fae5f2f0671c9b2c0ce973e46c7207fbe5cb8d1b0d1836a6a0470e3 etc/crontabs/root
+d 0755 - - etc/modprobe.d
+f 0644 1545 3ebaba946f213670170c7d69949f690a3854553bd0b1560f1d980cba4c83a942 etc/modprobe.d/aliases.conf
+f 0644 2247 0e9ab848289bfb20b9b066d05c8b1383a7c92b97ff8072a50806054b5d3fd739 etc/modprobe.d/blacklist.conf
+f 0644 122 6c46c4cbfb8b7594f19eb94801a350fa2221ae9ac5239a8819d15555caa76ae8 etc/modprobe.d/i386.conf
+d 0755 - - etc/modules-load.d
+f 0644 284 ff044e9be5daa2eee2d3d10a4da72e5477e4c24c16f1792de2c91dae844c0e30 etc/motd
+d 0755 - - etc/network
+d 0755 - - etc/network/if-down.d
+d 0755 - - etc/network/if-post-down.d
+d 0755 - - etc/network/if-pre-up.d
+d 0755 - - etc/network/if-up.d
+d 0755 - - etc/opt
+d 0755 - - etc/periodic
+d 0755 - - etc/periodic/15min
+d 0755 - - etc/periodic/daily
+d 0755 - - etc/periodic/hourly
+d 0755 - - etc/periodic/monthly
+d 0755 - - etc/periodic/weekly
+d 0755 - - etc/profile.d
+f 0644 97 284a6ef56ab97a13a777c6b01ae14f2cc3d2b7a29c19e750e622e70cc3c73186 etc/profile.d/20locale.sh
+f 0644 249 b73284f27fe2da9ae1902b1fe9596c3ffc61a154e2805a034184f0468f8b09b0 etc/profile.d/README
+f 0644 447 ba24425c6864a5d17fa0fdaf914c4d21419e47c4d62080c33830af059fe46617 etc/profile.d/color_prompt.sh.disabled
+d 0755 - - etc/sysctl.d
+d 0755 - - home
+d 0755 - - lib
+d 0755 - - lib/firmware
+d 0755 - - lib/modules-load.d
+d 0755 - - lib/sysctl.d
+d 0755 - - media
+d 0755 - - media/cdrom
+d 0755 - - media/floppy
+d 0755 - - media/usb
+d 0755 - - mnt
+d 0755 - - opt
+d 0755 - - proc
+d 0700 - - root
+d 0755 - - run
+d 0755 - - run/lock
+d 0755 - - sbin
+d 0755 - - srv
+d 0755 - - sys
+d 1777 - - tmp
+d 0755 - - usr
+d 0755 - - usr/bin
+d 0755 - - usr/lib
+d 0755 - - usr/lib/modules-load.d
+d 0755 - - usr/lib/sysctl.d
+f 0644 1278 ee169bea2cb6859420b55ca7a9c23fb68b50adc1d26c951f904dec9e8f767380 usr/lib/sysctl.d/00-alpine.conf
+d 0755 - - usr/local
+d 0755 - - usr/local/bin
+d 0755 - - usr/local/lib
+d 0755 - - usr/local/share
+d 0755 - - usr/sbin
+d 0755 - - usr/share
+d 0755 - - usr/share/misc
+d 0755 - - var
+d 0755 - - var/cache
+d 0755 - - var/cache/misc
+d 0555 - - var/empty
+d 0755 - - var/lib
+d 0755 - - var/lib/misc
+d 0755 - - var/local
+l 0777 - - var/lock ../run/lock
+d 0755 - - var/log
+d 0755 - - var/mail
+d 0755 - - var/opt
+l 0777 - - var/run ../run
+d 0755 - - var/spool
+d 0755 - - var/spool/cron
+l 0777 - - var/spool/cron/crontabs ../../../etc/crontabs
+l 0777 - - var/spool/mail ../mail
+d 1777 - - var/tmp

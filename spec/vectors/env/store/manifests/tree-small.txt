@@ -1,0 +1,13 @@
+sting-tree-v1
+
+d 0755 - - bin
+f 0755 5 2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824 bin/busybox
+l 0777 - - bin/sh busybox
+d 0755 - - etc
+f 0644 5 486ea46224d1bb4fb680f34f7c9ad96a8f24ec88be73ea8e5a6c65260e9cb8a7 etc/hostname
+d 1777 - - tmp
+d 0755 - - usr
+d 0755 - - usr/bin
+f 4711 5 2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824 usr/bin/sudo
+d 2755 - - var
+f 0000 0 e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 var/empty

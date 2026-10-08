@@ -1,0 +1,13 @@
+sting-pkg-v1
+source nix
+path /nix/store/syd87l2rxw8cbsxmxl853h0r6pdwhwjr-curl-7.82.0-bin
+narhash sha256:1b4sb93wp679q4zx9k1ignby1yna3z7c4c2ri3wphylbc2dwsys0
+narsize 196040
+reference 0jqd0rlxzra1rs38rdxl43yh6rxchgc6-curl-7.82.0
+reference 6w8g7njm4mck5dmjxws0z1xnrxvl81xa-glibc-2.34-115
+reference j5jxw3iy7bbz4a57fh9g2xm2gxmyal8h-zlib-1.2.12
+reference yxvjs9drzsphm9pcf42a4byzj1kb9m7k-openssl-1.1.1n
+
+d 0555 - - nix/store/syd87l2rxw8cbsxmxl853h0r6pdwhwjr-curl-7.82.0-bin
+d 0555 - - nix/store/syd87l2rxw8cbsxmxl853h0r6pdwhwjr-curl-7.82.0-bin/bin
+f 0555 195560 df1108e08042281db755309c810d91c3c78e48e76fce0676aa92c8c049f16b11 nix/store/syd87l2rxw8cbsxmxl853h0r6pdwhwjr-curl-7.82.0-bin/bin/curl

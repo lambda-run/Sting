@@ -1,0 +1,7 @@
+@USER@:2:1: error: env.repositories: expected array, got string
+@USER@:3:1: error: env.packages[1]: expected string, got integer
+@USER@:3:1: error: env.packages[2]: expected string, got boolean
+@USER@:4:1: error: env.nix_keys[0]: expected string, got array
+@USER@:5:1: error: env.host_paths: expected array, got string
+@USER@:6:1: error: env.keep: expected integer, got string
+@USER@:7:1: error: env.index_ttl: expected integer, got float
