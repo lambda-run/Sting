@@ -25,11 +25,11 @@ Sting is a terminal that also has an AI coding assistant built in. You don't swi
 2. When the agent says it's finished, a separate **judge** checks the work, for example by running tests before and after the change. If the work doesn't pass, the agent keeps going.
 3. Type **`/diff`** to see what changed. When you're happy, **`/apply`** copies the changes into your project. Until then, nothing on your disk changes.
 
-### Work together
+### Use one session from several terminals
 
-![You start a session with sting serve; teammates and other terminals join with sting attach and share one shell and its agents.](docs/img/share-session.svg)
+![You start a session with sting serve; your other terminals, including ssh logins as the same user, join with sting attach and share one shell and its agents.](docs/img/share-session.svg)
 
-Start a shared session with `sting serve --session demo`. Others join from their own terminals with `sting attach demo`. Everyone sees the same screen and can type, and each line shows who typed it.
+Start a shared session with `sting serve --session demo`, then join it from any other terminal with `sting attach demo`: a second window, a tmux pane, or an ssh login to the same machine. Only your own user account can join; Sting refuses other users. Every terminal sees the same screen and can type, and each line shows which terminal typed it.
 
 ### Try it
 
