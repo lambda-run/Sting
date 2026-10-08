@@ -1,0 +1,1 @@
+Fix the bug in `textkit/slug.py`: `slugify()` must follow the specification in its docstring (it currently fails to collapse repeated separators and drops non-ASCII letters).
