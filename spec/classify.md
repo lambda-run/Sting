@@ -44,7 +44,7 @@ First matching rule wins.
 3. **Comment.** Parses with zero statements and at least one comment: `llm`/`comment`.
 4. **Incomplete.**
    1. Unclosed quote whose opening quote (the error position) is directly preceded and directly followed by ASCII letters (`it's`, `don't`, `they're`): `llm`/`contraction`, detail = the whitespace-delimited token containing that quote.
-   2. Reparse with `RecoverErrors(16)` and collect command words from the returned file, which is used even when the reparse still reports an error (an unclosed here-document stays an error after recovery). The first command word that does not resolve: `llm`/`unresolved`, detail = its value.
+   2. Reparse with `RecoverErrors(16)` and collect command words from the returned file, which is used even when the reparse still reports an error. When the parse error is `unclosed here-document`, the reparse reads the input only up to the end of the line containing the error position (the line with the heredoc operator); bash reads the rest as the body. The first command word that does not resolve: `llm`/`unresolved`, detail = its value.
    3. The recovered file has at least one statement: `more`/`incomplete`.
    4. Otherwise `llm`/`syntax_error`.
 5. **Syntax error** (any other parse failure): `llm`/`syntax_error`, detail = parser message.
