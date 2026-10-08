@@ -46,27 +46,28 @@ type Body interface{ Kind() Kind }
 type Kind string
 
 const (
-	KindHello      Kind = "hello"       // client -> session: identify
-	KindWelcome    Kind = "welcome"     // session -> client: accepted
-	KindMember     Kind = "member"      // session -> all: someone joined or left
-	KindInput      Kind = "input"       // any principal submits a line
-	KindRoute      Kind = "route"       // classifier decision for an input
-	KindShellRun   Kind = "shell.run"   // run a command in the interactive shell
-	KindShellStart Kind = "shell.start" // shell accepted the command; PTY now owns the keyboard
-	KindPTYInput   Kind = "pty.in"      // raw bytes for the shell's PTY
-	KindPTYOutput  Kind = "pty.out"     // raw bytes the shell's PTY produced
-	KindResize     Kind = "pty.resize"  // terminal size changed
-	KindShellDone  Kind = "shell.done"  // command finished
-	KindAsk        Kind = "agent.ask"   // send text to an agent
-	KindSpawn      Kind = "agent.spawn" // start N agents on one task
-	KindAgentState Kind = "agent.state" // agent lifecycle change
-	KindDelta      Kind = "llm.delta"   // streamed model text
-	KindToolCall   Kind = "llm.tool"    // complete, validated tool request
-	KindToolResult Kind = "tool.result" // tool outcome fed back to the model
-	KindDone       Kind = "llm.done"    // model turn finished, with usage
-	KindOpState    Kind = "op.state"    // operation lifecycle milestone
-	KindTokenRate  Kind = "tokens"      // periodic burn-rate sample
-	KindJudgeReq   Kind = "judge.req"   // evaluate a completion claim
+	KindHello      Kind = "hello"         // client -> session: identify
+	KindWelcome    Kind = "welcome"       // session -> client: accepted
+	KindMember     Kind = "member"        // session -> all: someone joined or left
+	KindSession    Kind = "session.state" // session -> all: model and shell state every terminal renders
+	KindInput      Kind = "input"         // any principal submits a line
+	KindRoute      Kind = "route"         // classifier decision for an input
+	KindShellRun   Kind = "shell.run"     // run a command in the interactive shell
+	KindShellStart Kind = "shell.start"   // shell accepted the command; PTY now owns the keyboard
+	KindPTYInput   Kind = "pty.in"        // raw bytes for the shell's PTY
+	KindPTYOutput  Kind = "pty.out"       // raw bytes the shell's PTY produced
+	KindResize     Kind = "pty.resize"    // terminal size changed
+	KindShellDone  Kind = "shell.done"    // command finished
+	KindAsk        Kind = "agent.ask"     // send text to an agent
+	KindSpawn      Kind = "agent.spawn"   // start N agents on one task
+	KindAgentState Kind = "agent.state"   // agent lifecycle change
+	KindDelta      Kind = "llm.delta"     // streamed model text
+	KindToolCall   Kind = "llm.tool"      // complete, validated tool request
+	KindToolResult Kind = "tool.result"   // tool outcome fed back to the model
+	KindDone       Kind = "llm.done"      // model turn finished, with usage
+	KindOpState    Kind = "op.state"      // operation lifecycle milestone
+	KindTokenRate  Kind = "tokens"        // periodic burn-rate sample
+	KindJudgeReq   Kind = "judge.req"     // evaluate a completion claim
 	KindVerdict    Kind = "judge.verdict"
 	KindDiff       Kind = "sandbox.diff"    // list an agent's uncommitted changes
 	KindChanges    Kind = "sandbox.changes" // the change list
@@ -94,14 +95,27 @@ type Hello struct {
 }
 
 type Welcome struct {
-	Session string   `json:"session"`
-	Cwd     string   `json:"cwd"`
-	Members []Member `json:"members"`
+	Session   string   `json:"session"`
+	Cwd       string   `json:"cwd"`
+	Members   []Member `json:"members"`
+	Principal string   `json:"principal"` // the principal assigned to this connection, unique in the session
 }
 
 type MemberEvent struct {
 	Member Member `json:"member"`
 	Joined bool   `json:"joined"`
+}
+
+// SessionState is the session-wide state every member's terminal renders:
+// the status bar's model and the route indicator's classifier environment.
+// The session sends it to each member right after Welcome and broadcasts it
+// whenever any field changes.
+type SessionState struct {
+	Model     string   `json:"model"` // default model for new tasks
+	Cwd       string   `json:"cwd"`   // the interactive shell's cwd
+	Path      string   `json:"path"`  // the interactive shell's $PATH
+	Functions []string `json:"functions,omitempty"`
+	Aliases   []string `json:"aliases,omitempty"`
 }
 
 // ---- input routing (the inverted terminal) ----
@@ -408,9 +422,10 @@ const (
 )
 
 type Change struct {
-	Path string   `json:"path"` // relative to the sandbox root
-	Op   ChangeOp `json:"op"`
-	Size int64    `json:"size,omitempty"`
+	Path    string   `json:"path"` // relative to the sandbox root
+	Op      ChangeOp `json:"op"`
+	Size    int64    `json:"size,omitempty"`
+	Ignored bool     `json:"ignored,omitempty"` // matches the project's ignore rules: listed, not applied unless named
 }
 
 type DiffRequest struct {
@@ -477,6 +492,7 @@ type Error struct {
 func (Hello) Kind() Kind        { return KindHello }
 func (Welcome) Kind() Kind      { return KindWelcome }
 func (MemberEvent) Kind() Kind  { return KindMember }
+func (SessionState) Kind() Kind { return KindSession }
 func (Input) Kind() Kind        { return KindInput }
 func (Routed) Kind() Kind       { return KindRoute }
 func (ShellRun) Kind() Kind     { return KindShellRun }
@@ -511,6 +527,7 @@ var bodyOf = map[Kind]func() Body{
 	KindHello:      func() Body { return &Hello{} },
 	KindWelcome:    func() Body { return &Welcome{} },
 	KindMember:     func() Body { return &MemberEvent{} },
+	KindSession:    func() Body { return &SessionState{} },
 	KindInput:      func() Body { return &Input{} },
 	KindRoute:      func() Body { return &Routed{} },
 	KindShellRun:   func() Body { return &ShellRun{} },

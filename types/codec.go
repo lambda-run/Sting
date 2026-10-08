@@ -155,6 +155,8 @@ func deref(b Body) Body {
 		return *v
 	case *MemberEvent:
 		return *v
+	case *SessionState:
+		return *v
 	case *Input:
 		return *v
 	case *Routed:

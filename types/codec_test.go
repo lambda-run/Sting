@@ -22,8 +22,10 @@ func samples() []Envelope {
 	op := ID("0000000000000001deadbeef")
 	bodies := []Body{
 		Hello{Principal: "human:ana", Client: "sting/tty", Version: "0.1.0"},
-		Welcome{Session: "s1", Cwd: "/home/ana/proj", Members: []Member{{Principal: "human:ana", Client: "sting/tty"}, {Principal: "agent:a1", Client: "sting/agent"}}},
+		Welcome{Session: "s1", Cwd: "/home/ana/proj", Members: []Member{{Principal: "human:ana", Client: "sting/tty"}, {Principal: "agent:a1", Client: "sting/agent"}}, Principal: "human:ana#2"},
 		MemberEvent{Member: Member{Principal: "agent:a1", Client: "sting/agent"}, Joined: true},
+		SessionState{Model: "anthropic/claude-haiku-4-5", Cwd: "/home/ana/proj", Path: "/usr/local/bin:/usr/bin:/bin", Functions: []string{"gco", "mkcd"}, Aliases: []string{"ll"}},
+		SessionState{Model: "openai/gpt-5.5", Cwd: "/", Path: ""},
 		Input{Text: "make the <tests> pass & \"exit\" 0 — ok?"},
 		Input{Text: "ls -la", Force: RouteShell},
 		Routed{Text: "fix it", Route: RouteLLM, Reason: ReasonUnresolved, Detail: "fix", Commands: []string{"fix"}},
@@ -45,7 +47,7 @@ func samples() []Envelope {
 		JudgeRequest{Rubric: Rubric{Name: "complete", Criteria: []Criterion{{ID: "no-stubs", Requirement: "no placeholder code", Evidence: "diff hunks", Mandatory: true}}}, Task: "t", Evidence: "e"},
 		Verdict{Rubric: "complete", Pass: false, Criteria: []CriterionResult{{ID: "no-stubs", Result: TriFail, Evidence: "main.go:12 TODO"}}},
 		DiffRequest{Agent: "a1"},
-		Changes{Agent: "a1", Entries: []Change{{Path: "src/a.go", Op: ChangeModify, Size: 120}, {Path: "old.txt", Op: ChangeDelete}}},
+		Changes{Agent: "a1", Entries: []Change{{Path: "src/a.go", Op: ChangeModify, Size: 120}, {Path: "old.txt", Op: ChangeDelete}, {Path: "__pycache__/a.cpython-311.pyc", Op: ChangeAdd, Size: 260, Ignored: true}}},
 		Apply{Agent: "a1", Paths: []string{"src/a.go"}},
 		Applied{Agent: "a1", Count: 1, Dest: "/home/ana/proj"},
 		HookFire{Slot: 3, Trigger: "F3", Action: "builtin:diff"},
