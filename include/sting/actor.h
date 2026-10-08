@@ -41,6 +41,9 @@ st_system *st_actor_system(st_actor *a);
 /* Report a handler failure: restarts per opts or stops the actor. */
 void st_actor_fail(st_actor *a, const char *why);
 void st_actor_stop(st_actor *a);
+/* Answer env, whose kind the actor does not handle, with error{unsupported}
+ * to its sender (spec/protocol.md section 2); errors are never answered. */
+void st_actor_unsupported(st_actor *a, const st_envelope *env);
 
 /* Deliver env to env->to.actor. Control kinds use the control lane.
  * Returns 0, or -1 with st_err "full", "stale", "no actor" or "failed"

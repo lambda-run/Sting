@@ -442,6 +442,196 @@ static size_t count(const char *hay, const char *needle)
 
 static const st_agent_config base_cfg = {.name = "ag", .model = "anthropic/fake-model"};
 
+/* ---- spec/vectors/behaviour/agent.jsonl ---- */
+
+static void script_verdict_all(const char *r)
+{
+	char args[600];
+	snprintf(args, sizeof args,
+		 "{\"task-done\":{\"evidence\":\"e\",\"result\":\"%s\"},"
+		 "\"requirements-covered\":{\"evidence\":\"e\",\"result\":\"%s\"},"
+		 "\"no-placeholders\":{\"evidence\":\"e\",\"result\":\"%s\"},"
+		 "\"tests-run\":{\"evidence\":\"e\",\"result\":\"%s\"},"
+		 "\"claims-supported\":{\"evidence\":\"e\",\"result\":\"%s\"}}",
+		 r, r, r, r, r);
+	turn t;
+	turn_begin(&t);
+	turn_tool(&t, "toolu_v", "verdict", args);
+	turn_end(&t, "tool_use");
+}
+
+static char *slurp(const char *path, size_t *n)
+{
+	FILE *f = fopen(path, "rb");
+	if (!f)
+		return NULL;
+	st_buf b = {0};
+	char chunk[4096];
+	size_t k;
+	while ((k = fread(chunk, 1, sizeof chunk, f)) > 0)
+		st_buf_put(&b, chunk, k);
+	fclose(f);
+	*n = b.n;
+	if (!b.p)
+		return calloc(1, 1);
+	return b.p;
+}
+
+static bool write_file(const char *rel, const char *data, size_t n)
+{
+	char p[1100];
+	snprintf(p, sizeof p, "%s/%s", project, rel);
+	FILE *f = fopen(p, "w");
+	if (!f)
+		return false;
+	bool ok = fwrite(data, 1, n, f) == n;
+	return fclose(f) == 0 && ok;
+}
+
+#define VCHECK(name, c)                                                                    \
+	do {                                                                               \
+		if (!(c)) {                                                                \
+			fprintf(stderr, "%s:%d: vector %s: CHECK(%s) failed\n", __FILE__, __LINE__, \
+				name, #c);                                                 \
+			failures++;                                                        \
+		}                                                                          \
+	} while (0)
+
+static void run_vector(const st_json *v)
+{
+	const char *name = st_json_get_str(v, "name");
+	make_project();
+	char p[1100];
+	snprintf(p, sizeof p, "%s/README", project);
+	unlink(p);
+	script_reset();
+	for (const st_json *s = st_json_get(v, "script")->child; s; s = s->next) {
+		const char *verdict = st_json_get_str(s, "verdict");
+		if (verdict) {
+			script_verdict_all(verdict);
+			continue;
+		}
+		const st_json *a = st_json_get(s, "args");
+		char *args = strndup(a->raw, a->raw_n);
+		script_tool(st_json_get_str(s, "tool"), args);
+		free(args);
+	}
+	const st_json *files = st_json_get(v, "files");
+	for (const st_json *f = files ? files->child : NULL; f; f = f->next)
+		VCHECK(name, write_file(f->key, f->s, f->n));
+	st_agent_config cfg = base_cfg;
+	cfg.dir = project;
+	st_config conf = *st_config_current();
+	conf.sandbox.enabled = false;
+	cfg.conf = &conf;
+	harness h;
+	run_task(&h, &cfg, st_json_get_str(v, "task"));
+	run_loop(&h);
+	const st_json *ex = st_json_get(v, "expect");
+	VCHECK(name, !strcmp(h.final, st_json_get_str(ex, "state")));
+	const char *detail = st_json_get_str(ex, "detail");
+	VCHECK(name, !detail || logged(&h, detail));
+	/* what the agent published, in the vector's notation */
+	st_buf tools = {0}, verdicts = {0}, want_tools = {0}, want_verdicts = {0};
+	st_arena *ar = st_arena_new(1 << 16);
+	for (char *line = h.log.p; line && *line;) {
+		char *nl = strchr(line, '\n');
+		size_t n = nl ? (size_t)(nl - line) : strlen(line);
+		const st_json *env = st_json_parse(ar, line, n);
+		const char *kind = env ? st_json_get_str(env, "kind") : NULL;
+		const st_json *body = env ? st_json_get(env, "body") : NULL;
+		if (kind && !strcmp(kind, st_kind_names[ST_KIND_TOOL_RESULT]))
+			st_buf_printf(&tools, "%s/%s ", st_json_get_str(body, "name"), st_json_get_str(body, "status"));
+		if (kind && !strcmp(kind, st_kind_names[ST_KIND_VERDICT]))
+			st_buf_puts(&verdicts, st_json_true(st_json_get(body, "pass")) ? "pass " : "fail ");
+		line = nl ? nl + 1 : line + n;
+	}
+	for (const st_json *t = st_json_get(ex, "tools")->child; t; t = t->next)
+		st_buf_printf(&want_tools, "%s/%s ", t->child->s, t->child->next->s);
+	for (const st_json *t = st_json_get(ex, "verdicts")->child; t; t = t->next)
+		st_buf_puts(&want_verdicts, st_json_true(t) ? "pass " : "fail ");
+	VCHECK(name, !strcmp(tools.p ? tools.p : "", want_tools.p ? want_tools.p : ""));
+	VCHECK(name, !strcmp(verdicts.p ? verdicts.p : "", want_verdicts.p ? want_verdicts.p : ""));
+	if (tools.p && want_tools.p && strcmp(tools.p, want_tools.p))
+		fprintf(stderr, "  tools: got %s want %s\n", tools.p, want_tools.p);
+	const st_json *after = st_json_get(ex, "files");
+	for (const st_json *f = after ? after->child : NULL; f; f = f->next) {
+		snprintf(p, sizeof p, "%s/%s", project, f->key);
+		size_t n = 0;
+		char *data = slurp(p, &n);
+		VCHECK(name, data && n == f->n && !memcmp(data, f->s, n));
+		free(data);
+	}
+	const st_json *absent = st_json_get(ex, "absent");
+	for (const st_json *f = absent ? absent->child : NULL; f; f = f->next) {
+		snprintf(p, sizeof p, "%s/%s", project, f->s);
+		VCHECK(name, access(p, F_OK) != 0);
+	}
+	st_arena_free(ar);
+	st_buf_free(&tools);
+	st_buf_free(&verdicts);
+	st_buf_free(&want_tools);
+	st_buf_free(&want_verdicts);
+	harness_free(&h);
+}
+
+static void test_behaviour_vectors(void)
+{
+	size_t n = 0;
+	char *data = slurp("spec/vectors/behaviour/agent.jsonl", &n);
+	CHECK(data != NULL);
+	if (!data)
+		return;
+	st_arena *ar = st_arena_new(1 << 16);
+	int count = 0;
+	for (char *line = data; *line;) {
+		char *nl = strchr(line, '\n');
+		size_t len = nl ? (size_t)(nl - line) : strlen(line);
+		if (len) {
+			const st_json *v = st_json_parse(ar, line, len);
+			CHECK(v != NULL);
+			if (v) {
+				run_vector(v);
+				count++;
+			}
+		}
+		line = nl ? nl + 1 : line + len;
+	}
+	printf("behaviour vectors: %d run\n", count);
+	st_arena_free(ar);
+	free(data);
+}
+
+/* ---- a kind the agent does not handle is answered, not dropped ---- */
+static void on_unsupported(void *ud, const st_envelope *env)
+{
+	harness *h = ud;
+	if (env->kind == ST_KIND_ERROR && env->body.error.code.n == 11 &&
+	    !memcmp(env->body.error.code.p, "unsupported", 11)) {
+		snprintf(h->final, sizeof h->final, "unsupported");
+		st_loop_stop(h->loop);
+	}
+}
+
+static void test_unsupported(void)
+{
+	harness h;
+	memset(&h, 0, sizeof h);
+	h.loop = st_loop_new();
+	h.sys = st_system_new(h.loop);
+	st_subscribe(h.sys, 1 << 10, on_unsupported, NULL, &h);
+	st_actor *a = st_agent_spawn(h.sys, &base_cfg);
+	CHECK(a != NULL);
+	h.addr = st_actor_address(a);
+	st_notice n = {{"hi", 2}};
+	CHECK(st_send(h.sys, st_envelope_new((st_address){{"test", 4}, 0}, h.addr, NULL, ST_KIND_NOTICE,
+					      &n)) == 0);
+	st_loop_timer(h.loop, 10LL * 1000000000, deadline, NULL);
+	run_loop(&h);
+	CHECK(!strcmp(h.final, "unsupported"));
+	harness_free(&h);
+}
+
 /* ---- tool turns, sandbox, judge pass, apply ---- */
 static void test_tool_turns(void)
 {
@@ -1278,6 +1468,8 @@ int main(int argc, char **argv)
 	test_judge_fail_pass();
 	test_five_failures();
 	test_config_keys();
+	test_unsupported();
+	test_behaviour_vectors();
 	test_nudges();
 	test_cancel();
 	test_timeout_and_cap();
