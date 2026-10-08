@@ -36,8 +36,9 @@ func runAsk(args []string) int {
 	noJudge := fs.Bool("no-judge", false, "skip the rubric model call: done is checked mechanically only")
 	apply := fs.Bool("apply", false, "dump the sandbox to disk when the task passes")
 	noSandbox := fs.Bool("no-sandbox", false, "run directly on --dir (writes hit the disk immediately)")
+	noNet := fs.Bool("no-net", false, "no network for the agent: own network namespace (also cuts off the host's abstract Unix sockets)")
 	fs.Usage = func() {
-		fmt.Fprintln(fs.Output(), `usage: sting ask [--model provider/model] [--dir D] [--no-judge] [--apply] [--no-sandbox] "task"`)
+		fmt.Fprintln(fs.Output(), `usage: sting ask [--model provider/model] [--dir D] [--no-judge] [--apply] [--no-sandbox] [--no-net] "task"`)
 		fs.PrintDefaults()
 	}
 	err := fs.Parse(args)
@@ -53,10 +54,14 @@ func runAsk(args []string) int {
 		fmt.Fprintln(os.Stderr, "sting ask: --apply needs the sandbox (without it changes are already on disk)")
 		return 2
 	}
+	if *noNet && *noSandbox {
+		fmt.Fprintln(os.Stderr, "sting ask: --no-net needs the sandbox")
+		return 2
+	}
 
 	began := time.Now()
 	client := llm.NewClient(auth.NewResolver())
-	cfg := agent.Config{Name: "ask", Model: *model, Dir: *dir, LLM: client, NoSandbox: *noSandbox}
+	cfg := agent.Config{Name: "ask", Model: *model, Dir: *dir, LLM: client, NoSandbox: *noSandbox, NoNet: *noNet}
 	if !*noJudge {
 		cfg.Judge = &judge.Judge{LLM: client, Model: *model}
 	}

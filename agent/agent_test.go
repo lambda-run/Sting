@@ -107,12 +107,18 @@ type harness struct {
 
 func start(t *testing.T, model *script, j *script, noSandbox bool) *harness {
 	t.Helper()
+	return startWith(t, model, j, Config{NoSandbox: noSandbox})
+}
+
+// startWith spawns agent a1 over a temp dir; cfg supplies the flags.
+func startWith(t *testing.T, model *script, j *script, cfg Config) *harness {
+	t.Helper()
 	dir := t.TempDir()
 	sys := actor.NewSystem()
 	t.Cleanup(sys.Close)
 	events, cancel := sys.Subscribe(4096, func() { t.Error("test subscriber overflowed") })
 	t.Cleanup(cancel)
-	cfg := Config{Name: "a1", Model: "anthropic/test-model", Dir: dir, LLM: model, NoSandbox: noSandbox}
+	cfg.Name, cfg.Model, cfg.Dir, cfg.LLM = "a1", "anthropic/test-model", dir, model
 	if j != nil {
 		cfg.Judge = &judge.Judge{LLM: j, Model: "anthropic/judge-model"}
 	}
@@ -705,5 +711,56 @@ func TestPausedIdleAgentHoldsNewAsk(t *testing.T) {
 	st := evs[len(evs)-1].Body.(types.AgentState)
 	if st.State != types.AgentDone {
 		t.Fatalf("resume while idle republished %+v", st)
+	}
+}
+
+// netProbe opens a TCP connection to a public DNS server from the agent
+// shell; exit 0 means the agent has network.
+const netProbe = `{"cmd":"timeout 5 bash -c 'exec 3<>/dev/tcp/1.1.1.1/53' && echo NET_OK","timeout_s":30}`
+
+func probeNet(t *testing.T, cfg Config) types.ToolResult {
+	t.Helper()
+	model := &script{steps: []func(context.Context, types.ModelRequest, func(types.Body)) (llm.Turn, error){
+		tools("", call{"bash", netProbe}),
+		tools("", call{"done", `{"summary":"s","evidence":"e"}`}),
+	}}
+	h := startWith(t, model, nil, cfg)
+	h.ask("probe the network")
+	evs := h.until(terminal)
+	if finalState(evs).State != types.AgentDone {
+		t.Fatalf("final %+v", finalState(evs))
+	}
+	if cfg.NoNet && !strings.Contains(model.req(0).System, "You have NO network") {
+		t.Fatal("system prompt does not tell the model it has no network")
+	}
+	return of[types.ToolResult](evs)[0]
+}
+
+func TestNoNetAgentHasNoNetwork(t *testing.T) {
+	err := sandbox.Supported()
+	if err != nil {
+		t.Skipf("sandbox unsupported here: %v", err)
+	}
+	off := probeNet(t, Config{NoNet: true})
+	if off.Status != types.ToolError || strings.Contains(off.Output, "NET_OK") {
+		t.Fatalf("NoNet agent reached the network: %+v", off)
+	}
+	on := probeNet(t, Config{})
+	if on.Status != types.ToolOK {
+		t.Skipf("host appears offline (default sandbox probe failed): %s", on.Output)
+	}
+	if !strings.Contains(on.Output, "NET_OK") {
+		t.Fatalf("default agent probe %+v", on)
+	}
+}
+
+func TestNoNetWithoutSandboxRefused(t *testing.T) {
+	model := &script{}
+	h := startWith(t, model, nil, Config{NoNet: true, NoSandbox: true})
+	h.ask("x")
+	evs := h.until(terminal)
+	st := finalState(evs)
+	if st.State != types.AgentFailed || !strings.Contains(st.Detail, "requires the sandbox") || model.calls() != 0 {
+		t.Fatalf("final %+v after %d model calls", st, model.calls())
 	}
 }

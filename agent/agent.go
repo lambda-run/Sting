@@ -38,6 +38,7 @@ type Config struct {
 	LLM       judge.Streamer
 	Judge     *judge.Judge
 	NoSandbox bool // run directly on Dir (writes hit the disk)
+	NoNet     bool // sandbox without network (own network namespace); needs the sandbox
 }
 
 const (
@@ -486,7 +487,7 @@ func errorBody(err error) types.Error {
 func (a *agent) call(ctx context.Context, r *run, ws *workspace) (llm.Turn, error) {
 	req := types.ModelRequest{
 		Model:     r.model,
-		System:    systemPrompt(ws.dir, ws.sb != nil),
+		System:    systemPrompt(ws.dir, ws.sb != nil, a.cfg.NoNet),
 		Messages:  a.conv,
 		Tools:     Tools(),
 		MaxTokens: maxTokens,
@@ -747,7 +748,7 @@ func (a *agent) workspace() (*workspace, error) {
 	if ws != nil {
 		return ws, nil
 	}
-	ws, err := newWorkspace(a.cfg.Dir, a.cfg.NoSandbox)
+	ws, err := newWorkspace(a.cfg.Dir, a.cfg.NoSandbox, a.cfg.NoNet)
 	if err != nil {
 		return nil, err
 	}
@@ -774,7 +775,10 @@ type workspace struct {
 	touched map[string][]byte // no sandbox: original content of files the file tools changed (nil = absent)
 }
 
-func newWorkspace(dir string, noSandbox bool) (*workspace, error) {
+func newWorkspace(dir string, noSandbox, noNet bool) (*workspace, error) {
+	if noSandbox && noNet {
+		return nil, errors.New("no network requires the sandbox: NoNet and NoSandbox cannot be combined")
+	}
 	if dir == "" {
 		dir = "."
 	}
@@ -791,7 +795,7 @@ func newWorkspace(dir string, noSandbox bool) (*workspace, error) {
 		}
 		ws.touched = map[string][]byte{}
 	} else {
-		ws.sb, err = sandbox.New(abs, sandbox.Options{})
+		ws.sb, err = sandbox.New(abs, sandbox.Options{NoNet: noNet})
 		if err != nil {
 			return nil, err
 		}

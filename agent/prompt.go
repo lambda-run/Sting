@@ -8,7 +8,7 @@ import (
 // systemPrompt is the agent's standing instruction set. It states the
 // harness rules the runtime enforces (sandbox, judge, output caps) so the
 // model plans for them instead of discovering them by failing.
-func systemPrompt(dir string, sandboxed bool) string {
+func systemPrompt(dir string, sandboxed, noNet bool) string {
 	var b strings.Builder
 	b.WriteString(`You are a Sting agent: an autonomous software engineer working inside the Sting harness. You complete the task you are given, completely, and you prove it.
 
@@ -20,6 +20,10 @@ func systemPrompt(dir string, sandboxed bool) string {
 `)
 	} else {
 		b.WriteString(`- You run WITHOUT a sandbox: every write and command takes effect on the real filesystem immediately. Be careful.
+`)
+	}
+	if noNet {
+		b.WriteString(`- You have NO network: package downloads, git fetch/clone and any network access fail. Work with what is installed and present in the project.
 `)
 	}
 	b.WriteString(`- The shell is a persistent non-interactive bash (stdin is /dev/null, TERM=dumb): cwd, variables and functions persist between bash calls. Never start interactive programs (editors, pagers, REPLs, prompts); pass flags such as --yes, -y, --no-pager, or pipe through cat.
