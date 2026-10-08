@@ -1280,6 +1280,8 @@ typedef struct app {
 	bool started;
 	bool ready;                /* setup finished: the terminal and the shell are up */
 	st_envelope **early;       /* member envelopes that arrived while the shell started */
+	size_t n_early_bus;
+	st_envelope **early_bus;   /* bus events published meanwhile, drawn once set up */
 	size_t n_early;
 	st_buf startup;
 
@@ -2243,8 +2245,13 @@ static void on_bus(void *ud, const st_envelope *env)
 {
 	app *a = ud;
 	trim_kick();
-	if (!a->ready)
-		return; /* the shell is still starting; nothing is drawn yet */
+	if (!a->ready) {
+		/* The shell is still starting and nothing is drawn yet: keep the
+		 * event for after setup, as Go's buffered subscription does. */
+		a->early_bus = st_xrealloc(a->early_bus, (a->n_early_bus + 1) * sizeof *a->early_bus);
+		a->early_bus[a->n_early_bus++] = st_envelope_clone(env);
+		return;
+	}
 	if (str_is(env->from.actor, "ui") &&
 	    (env->kind == ST_KIND_PTY_OUTPUT || env->kind == ST_KIND_SHELL_START || env->kind == ST_KIND_SHELL_DONE))
 		return; /* drawn locally already */
@@ -2593,6 +2600,13 @@ static int app_setup(app *a, const run_opts *o)
 	trim_loop = a->loop;
 	trim_kick();
 	a->ready = true;
+	for (size_t i = 0; i < a->n_early_bus; i++) {
+		on_bus(a, a->early_bus[i]);
+		st_envelope_destroy(a->early_bus[i]);
+	}
+	free(a->early_bus);
+	a->early_bus = NULL;
+	a->n_early_bus = 0;
 	for (size_t i = 0; i < a->n_early; i++) {
 		ui_handle(a, a->early[i]);
 		st_envelope_destroy(a->early[i]);
@@ -2668,6 +2682,9 @@ static void app_teardown(app *a)
 	for (size_t i = 0; i < a->n_early; i++)
 		st_envelope_destroy(a->early[i]);
 	free(a->early);
+	for (size_t i = 0; i < a->n_early_bus; i++)
+		st_envelope_destroy(a->early_bus[i]);
+	free(a->early_bus);
 	free(a->last_cmd);
 	st_buf_free(&a->last_out);
 	st_buf_free(&a->startup);
