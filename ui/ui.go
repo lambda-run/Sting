@@ -563,7 +563,12 @@ func (a *app) afterSubmit() {
 func (a *app) dispatch(r types.Routed, principal string, hook bool) {
 	switch r.Route {
 	case types.RouteShell:
-		a.queue = append(a.queue, job{cmd: r.Text, principal: principal, hook: hook})
+		cmd := r.Text
+		if r.Reason == types.ReasonForced {
+			// spec/classify.md rule 1: the "$ " prefix only forces the route.
+			cmd = strings.TrimPrefix(cmd, "$ ")
+		}
+		a.queue = append(a.queue, job{cmd: cmd, principal: principal, hook: hook})
 		a.nextJob()
 	case types.RouteLLM:
 		a.ask(DefaultAgent, r.Text, principal, "")
