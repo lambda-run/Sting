@@ -8,3 +8,9 @@ import _ "embed"
 //
 //go:embed sting.bash
 var StingBash string
+
+// DefaultConfig is spec/default-config.toml: the configuration defaults and
+// the template `sting config init` writes.
+//
+//go:embed default-config.toml
+var DefaultConfig string
