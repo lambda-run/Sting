@@ -146,7 +146,6 @@ size_t st_utf8_encode(uint32_t r, char out[4]);
 
 /* ---- line editor (src/editor.c) ---- */
 
-#define ST_HISTORY_MAX 1000
 #define ST_KILL_RING 8
 
 typedef enum {
@@ -166,7 +165,8 @@ typedef const char *(*st_ed_route_fn)(void *ud, const char *text, size_t n);
 
 typedef struct st_editor st_editor;
 
-/* history_path NULL = no persistent history. */
+/* history_path NULL = no persistent history. Keeps history.size entries
+ * of the current configuration (config.h); 0 keeps none. */
 st_editor *st_editor_new(const char *history_path, st_ed_route_fn route, void *ud);
 void st_editor_free(st_editor *e);
 /* Prompt text (e.g. "proj $ ") drawn in style (an SGR sequence or ""). */

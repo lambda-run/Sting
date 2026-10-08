@@ -45,6 +45,7 @@
  * :882-884).
  */
 #include "sting/sandbox.h"
+#include "sting/config.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -118,8 +119,9 @@ static int write_file(const char *path, const char *s)
 	return 0;
 }
 
-/* Half of MemAvailable, the default tmpfs cap (spec section 9). */
-static int64_t default_size(void)
+/* pct percent of MemAvailable, the tmpfs cap when no byte size is given
+ * (spec section 9, sandbox.size in spec/config.md). */
+static int64_t mem_share(int pct)
 {
 	FILE *f = fopen("/proc/meminfo", "re");
 	if (!f) {
@@ -136,7 +138,7 @@ static int64_t default_size(void)
 		st_seterr("sandbox: MemAvailable missing from /proc/meminfo");
 		return -1;
 	}
-	return (int64_t)kb * 1024 / 2;
+	return (int64_t)kb * 1024 / 100 * pct; /* Go: kb*1024/100*N */
 }
 
 static ssize_t read_full(int fd, void *p, size_t n)
@@ -269,6 +271,7 @@ static int write_maps(pid_t pid)
 st_sandbox *st_sandbox_new(const char *lower, const st_sandbox_opts *opts)
 {
 	int64_t size_bytes = opts ? opts->size_bytes : 0;
+	int pct = opts && opts->size_percent ? opts->size_percent : 50;
 	bool no_net = opts && opts->no_net;
 	char *abs = realpath(lower, NULL);
 	if (!abs) {
@@ -282,9 +285,9 @@ st_sandbox *st_sandbox_new(const char *lower, const st_sandbox_opts *opts)
 		st_seterr("sandbox: %s: not a directory", abs);
 	else if (!strcmp(abs, "/"))
 		st_seterr("sandbox: cannot overlay the root directory");
-	else if (size_bytes < 0)
-		st_seterr("sandbox: negative size");
-	else if (size_bytes == 0 && (size_bytes = default_size()) < 0) {
+	else if (size_bytes < 0 || pct < 1 || pct > 100)
+		st_seterr("sandbox: invalid size");
+	else if (size_bytes == 0 && (size_bytes = mem_share(pct)) < 0) {
 		/* st_err set */
 	} else if ((en = readlink("/proc/self/exe", exe, sizeof exe - 1)) < 0)
 		st_seterr("sandbox: /proc/self/exe: %s", strerror(errno));
@@ -1735,44 +1738,30 @@ out:
 
 /* ------------------------------------------------------------ command */
 
-static int parse_size(const char *s, int64_t *out)
+static void sandbox_usage(const st_config *c)
 {
-	char *end;
-	errno = 0;
-	long long v = strtoll(s, &end, 10);
-	if (errno || v <= 0 || end == s)
-		return -1;
-	int shift = 0;
-	const char *units = "kmgt";
-	const char *u = *end ? strchr(units, *end | 0x20) : NULL;
-	if (u) {
-		shift = 10 * (int)(u - units + 1);
-		end++;
-	}
-	if (*end || v > (INT64_MAX >> shift))
-		return -1;
-	*out = (int64_t)v << shift;
-	return 0;
-}
-
-static void sandbox_usage(void)
-{
-	fputs("usage: sting sandbox [--dir D] [--size S] [--apply] [--no-net] -- cmd [args...]\n"
-	      "  -apply\n"
-	      "    \twrite the changes to the directory after the command exits\n"
-	      "  -dir string\n"
-	      "    \tdirectory to overlay (default: current directory)\n"
-	      "  -no-net\n"
-	      "    \tno network: own network namespace (also cuts off the host's abstract Unix sockets)\n"
-	      "  -size string\n"
-	      "    \ttmpfs cap: bytes or a k/m/g/t suffix, 1024-based (default: 50% of MemAvailable)\n",
-	      stderr);
+	fprintf(stderr,
+		"usage: sting sandbox [--dir D] [--size S] [--apply] [--no-net] -- cmd [args...]\n"
+		"  -apply\n"
+		"    \twrite the changes to the directory after the command exits\n"
+		"  -dir string\n"
+		"    \tdirectory to overlay (default: current directory)\n"
+		"  -no-net\n"
+		"    \tno network: own network namespace (also cuts off the host's abstract Unix sockets)\n"
+		"  -size string\n"
+		"    \ttmpfs cap: N%% of MemAvailable, or bytes with an optional k, M, G or T suffix, "
+		"1024-based (default \"%s\")\n",
+		c->sandbox.size);
 }
 
 int cmd_sandbox(int argc, char **argv)
 {
 	const char *dir = ".";
-	st_sandbox_opts opts = {0};
+	/* sandbox.size and sandbox.network, under the flags (spec/config.md) */
+	const st_config *conf = st_config_current();
+	st_sandbox_opts opts = {.size_bytes = conf->sandbox.size_bytes,
+				.size_percent = conf->sandbox.size_percent,
+				.no_net = !conf->sandbox.network};
 	bool apply = false;
 	int i = 1;
 	/* Flags as Go's flag package takes them: -x or --x, values as
@@ -1790,13 +1779,13 @@ int cmd_sandbox(int argc, char **argv)
 		if (takes && !val) {
 			if (i + 1 >= argc) {
 				fprintf(stderr, "flag needs an argument: -%.*s\n", (int)nl, name);
-				sandbox_usage();
+				sandbox_usage(conf);
 				return 2;
 			}
 			val = argv[++i];
 		}
 		if ((nl == 1 && name[0] == 'h') || (nl == 4 && !strncmp(name, "help", 4))) {
-			sandbox_usage();
+			sandbox_usage(conf);
 			return 2;
 		} else if (nl == 5 && !strncmp(name, "apply", 5) && !val) {
 			apply = true;
@@ -1805,18 +1794,24 @@ int cmd_sandbox(int argc, char **argv)
 		} else if (nl == 3 && !strncmp(name, "dir", 3)) {
 			dir = val;
 		} else if (nl == 4 && !strncmp(name, "size", 4)) {
-			if (parse_size(val, &opts.size_bytes) < 0) {
-				fprintf(stderr, "sting sandbox: bad size %s (bytes or k/m/g/t suffix)\n", val);
+			if (st_config_parse_size(val, &opts.size_bytes, &opts.size_percent) < 0) {
+				st_buf q = {0};
+				st_config_quote(&q, val, strlen(val));
+				fprintf(stderr,
+					"sting sandbox: --size: %s is not a size (N%%, or bytes with an optional k, M, G "
+					"or T suffix)\n",
+					q.p);
+				st_buf_free(&q);
 				return 2;
 			}
 		} else {
 			fprintf(stderr, "flag provided but not defined: -%.*s\n", (int)nl, name);
-			sandbox_usage();
+			sandbox_usage(conf);
 			return 2;
 		}
 	}
 	if (i >= argc) {
-		sandbox_usage();
+		sandbox_usage(conf);
 		return 2;
 	}
 	st_sandbox *sb = st_sandbox_new(dir, &opts);

@@ -6,8 +6,10 @@
  * (write end), fd 5 = the rcfile. The bootstrap spec/sting.bash is embedded
  * at build time (build/gen/sting_bash.h), written to a memfd (or an
  * unlinked 0600 temp file) and started as `bash --rcfile /proc/self/fd/5
- * -i`; the rc closes fds 3-5 itself, so nothing leaks into user commands,
- * and it works inside RAM sandboxes (spec/shell.md "Process setup").
+ * -i`, or for login sessions and --norc as `[-]bash --posix -i` with
+ * ENV=/proc/self/fd/5; the rc closes fds 3-5 itself, so nothing leaks into
+ * user commands, and it works inside RAM sandboxes (spec/shell.md
+ * "Process setup", "Startup files").
  */
 #include "sting/shell.h"
 #include "sting/base.h"
@@ -15,6 +17,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <pwd.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -130,7 +133,9 @@ static pid_t host_spawn(void *ud, char *const argv[], char *const envp[], const 
 			goto fail;
 		if (dir && chdir(dir) < 0)
 			goto fail;
-		execvpe(argv[0], argv, envp);
+		/* "-bash" is bash started as a login shell (argv[0] with a
+		 * leading dash, as login(1) does): the program is "bash". */
+		execvpe(argv[0][0] == '-' ? argv[0] + 1 : argv[0], argv, envp);
 	fail:;
 		int e = errno;
 		ssize_t w = write(ep[1], &e, sizeof e);
@@ -183,22 +188,66 @@ static bool has_key(const char *e, const char *key)
 	return !strncmp(e, key, n) && e[n] == '=';
 }
 
+/* STING_INJECT values, by startup mode (sting.bash). */
+static const char *const inject_name[] = {
+	[ST_STARTUP_NORC] = "norc",
+	[ST_STARTUP_LOGIN] = "login",
+	[ST_STARTUP_LOGIN_NOPROFILE] = "login-noprofile",
+};
+
+static char *env_var(const char *name, const char *value)
+{
+	size_t n = strlen(name), m = strlen(value);
+	char *s = st_xmalloc(n + m + 2);
+	memcpy(s, name, n);
+	s[n] = '=';
+	memcpy(s + n + 1, value, m + 1);
+	return s;
+}
+
+/* The home directory bash would use: $HOME, else the passwd entry. */
+static const char *home_dir(void)
+{
+	const char *h = getenv("HOME");
+	if (h && *h)
+		return h;
+	struct passwd *pw = getpwuid(getuid());
+	return pw && pw->pw_dir ? pw->pw_dir : "";
+}
+
 /* environ plus STING=1 and STING_NONCE (nonce_var), and STING_NO_USER_RC=1
  * plus TERM=dumb for agent shells (spec/shell.md). Interactive shells keep
- * the caller's TERM. The strings are borrowed; free only the array. */
-static char **build_env(const st_shell_opts *o, char *nonce_var)
+ * the caller's TERM and get the startup-file variables sting.bash reads
+ * (spec/shell.md "Startup files"): STING_RCFILE for --rcfile; for the posix
+ * ENV injection ENV=/proc/self/fd/5, STING_INJECT, the caller's ENV as
+ * STING_ORIG_ENV and, when HISTFILE is unset, HISTFILE=$HOME/.bash_history
+ * with STING_UNEXPORT_HISTFILE=1. Strings from environ are borrowed; the
+ * ones built here go to own[] (at most 4, NULL-filled): the caller frees
+ * them and the returned array. */
+static char **build_env(const st_shell_opts *o, char *nonce_var, char **own)
 {
 	size_t n = 0;
 	for (char **e = environ; *e; e++)
 		n++;
-	char **env = st_xcalloc(n + 5, sizeof *env);
-	size_t k = 0;
+	char **env = st_xcalloc(n + 11, sizeof *env);
+	size_t k = 0, nown = 0;
 	bool agent = !o->pty;
+	bool inject = o->pty && o->startup != ST_STARTUP_RC;
+	const char *orig_env = NULL;
+	bool histfile = false;
 	for (char **e = environ; *e; e++) {
-		if (has_key(*e, "STING") || has_key(*e, "STING_NONCE") || has_key(*e, "STING_NO_USER_RC"))
+		if (has_key(*e, "STING") || has_key(*e, "STING_NONCE") || has_key(*e, "STING_NO_USER_RC") ||
+		    has_key(*e, "STING_INJECT") || has_key(*e, "STING_RCFILE") || has_key(*e, "STING_ORIG_ENV") ||
+		    has_key(*e, "STING_UNEXPORT_HISTFILE"))
 			continue;
 		if (agent && has_key(*e, "TERM"))
 			continue;
+		if (inject && has_key(*e, "ENV")) {
+			orig_env = *e + 4;
+			continue;
+		}
+		if (has_key(*e, "HISTFILE"))
+			histfile = true;
 		env[k++] = *e;
 	}
 	env[k++] = "STING=1";
@@ -207,6 +256,21 @@ static char **build_env(const st_shell_opts *o, char *nonce_var)
 		env[k++] = "STING_NO_USER_RC=1";
 	if (agent)
 		env[k++] = "TERM=dumb";
+	if (o->pty && o->startup == ST_STARTUP_RC && o->rcfile)
+		env[k++] = own[nown++] = env_var("STING_RCFILE", o->rcfile);
+	if (inject) {
+		env[k++] = "ENV=/proc/self/fd/5";
+		env[k++] = own[nown++] = env_var("STING_INJECT", inject_name[o->startup]);
+		if (orig_env)
+			env[k++] = own[nown++] = env_var("STING_ORIG_ENV", orig_env);
+		if (!histfile) {
+			const char *h = home_dir();
+			char *v = st_xmalloc(strlen(h) + sizeof "HISTFILE=/.bash_history");
+			sprintf(v, "HISTFILE=%s/.bash_history", h);
+			env[k++] = own[nown++] = v;
+			env[k++] = "STING_UNEXPORT_HISTFILE=1";
+		}
+	}
 	env[k] = NULL;
 	return env;
 }
@@ -530,6 +594,17 @@ st_shell *st_shell_start(st_loop *loop, const st_shell_opts *opts)
 	int child_out = -1, cmdp[2] = {-1, -1}, statep[2] = {-1, -1}, devnull = -1;
 	char nonce_var[32];
 
+	/* Agent shells (and no_user_rc ones) never read the user's files. */
+	if (!sh->o.pty || sh->o.no_user_rc) {
+		sh->o.startup = ST_STARTUP_RC;
+		sh->o.rcfile = NULL;
+	}
+	if (sh->o.startup != ST_STARTUP_RC && sh->o.spawn) {
+		st_seterr("shell: login and --norc startup need the host spawner");
+		free(sh);
+		return NULL;
+	}
+
 	unsigned char rnd[8];
 	if (getrandom(rnd, sizeof rnd, 0) != (ssize_t)sizeof rnd) {
 		st_seterr("getrandom: %s", strerror(errno));
@@ -592,12 +667,23 @@ st_shell *st_shell_start(st_loop *loop, const st_shell_opts *opts)
 	rc = make_rc();
 	if (rc < 0)
 		goto fail;
-	char **env = build_env(&sh->o, nonce_var);
-	char *argv[] = {"bash", "--rcfile", "/proc/self/fd/5", "-i", NULL};
+	/* spec/shell.md "Startup files": a login bash never reads --rcfile, so
+	 * login sessions and --norc start in posix mode, which reads only $ENV
+	 * (build_env points it at fd 5); sting.bash leaves posix mode again. */
+	char *own[4] = {0};
+	char **env = build_env(&sh->o, nonce_var, own);
+	char *rc_argv[] = {"bash", "--rcfile", "/proc/self/fd/5", "-i", NULL};
+	char *posix_argv[] = {"bash", "--posix", "-i", NULL};
+	char *login_argv[] = {"-bash", "--posix", "-i", NULL};
+	char **argv = sh->o.startup == ST_STARTUP_RC     ? rc_argv
+		      : sh->o.startup == ST_STARTUP_NORC ? posix_argv
+							 : login_argv;
 	int fds[6] = {sh->o.pty ? child_out : devnull, child_out, child_out, cmdp[0], statep[1], rc};
 	st_spawn_fn spawn = sh->o.spawn ? sh->o.spawn : host_spawn;
 	pid_t pid = spawn(sh->o.spawn_ud, argv, env, sh->o.dir, fds, 6, true, sh->o.pty);
 	free(env);
+	for (int i = 0; i < 4; i++)
+		free(own[i]);
 	close_fd(&child_out);
 	close_fd(&devnull);
 	close_fd(&cmdp[0]);
@@ -647,7 +733,7 @@ fail:
 
 int st_shell_run(st_shell *sh, const char *cmd)
 {
-	if (sh->exited) {
+	if (sh->exited || sh->cmd_fd < 0) {
 		st_seterr("shell: exited");
 		return -1;
 	}
@@ -720,6 +806,15 @@ int st_shell_interrupt(st_shell *sh)
 bool st_shell_busy(const st_shell *sh)
 {
 	return sh->busy;
+}
+
+void st_shell_close_input(st_shell *sh)
+{
+	if (sh->cmd_fd < 0)
+		return;
+	st_loop_del_fd(sh->loop, sh->cmd_fd);
+	close_fd(&sh->cmd_fd);
+	sh->cmdq.n = 0;
 }
 
 int st_shell_take_typeahead(st_shell *sh, st_buf *out)

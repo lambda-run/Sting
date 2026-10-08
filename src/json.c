@@ -514,7 +514,8 @@ void st_json_put_str(st_buf *b, const char *s, size_t n)
 		i += adv;
 		run = i;
 	}
-	st_buf_put(b, s + run, n - run);
+	if (n > run) /* s may be NULL when n is 0 */
+		st_buf_put(b, s + run, n - run);
 	st_buf_putc(b, '"');
 }
 

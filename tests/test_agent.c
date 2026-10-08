@@ -1,8 +1,10 @@
 /* test_agent.c - the agent actor end to end against a fake Anthropic
- * server (STING_ANTHROPIC_BASE_URL): tool turns in a real RAM sandbox,
+ * server (providers.anthropic.base_url): tool turns in a real RAM sandbox,
  * schema validation, the judge gate (fail -> pass, mechanical placeholder
- * scan, five failures), nudges, cancellation, apply, `tokens` events. */
+ * scan, five failures), the configuration's agent/judge/sandbox keys,
+ * nudges, cancellation, apply, `tokens` events. */
 #include "sting/actor.h"
+#include "sting/config.h"
 #include "sting/agent.h"
 #include "sting/base.h"
 #include "sting/json.h"
@@ -141,9 +143,14 @@ static void server_start(void)
 	pthread_t t;
 	pthread_create(&t, NULL, server, NULL);
 	pthread_detach(t);
-	char url[64];
+	/* every agent of the test reads this configuration unless it is given
+	 * a copy with changed keys */
+	static char url[64];
+	static st_config conf;
 	snprintf(url, sizeof url, "http://127.0.0.1:%d", srv.port);
-	setenv("STING_ANTHROPIC_BASE_URL", url, 1);
+	conf = *st_config_current();
+	conf.providers.anthropic = url;
+	st_config_set_current(&conf);
 	setenv("STING_ANTHROPIC_API_KEY", "test-key", 1);
 }
 
@@ -540,7 +547,9 @@ static void test_invalid_args(void)
 	script_tool("done", "{\"summary\":\"nothing\",\"evidence\":\"none\"}");
 	st_agent_config cfg = base_cfg;
 	cfg.dir = project;
-	cfg.no_judge = true;
+	st_config conf = *st_config_current();
+	conf.judge.enabled = false;
+	cfg.conf = &conf;
 	harness h;
 	run_task(&h, &cfg, "try bad calls");
 	run_loop(&h);
@@ -615,6 +624,42 @@ static void test_five_failures(void)
 	harness_free(&h);
 }
 
+/* ---- agent.max_tokens, agent.bash_timeout, judge.model,
+ * judge.spec_checks and judge.max_failures (spec/config.md) ---- */
+static void test_config_keys(void)
+{
+	make_project();
+	script_reset();
+	script_tool("bash", "{\"cmd\":\"sleep 5\"}");
+	for (int i = 0; i < 2; i++) {
+		script_tool("done", "{\"summary\":\"s\",\"evidence\":\"e\"}");
+		script_verdict("fail");
+	}
+	st_config conf = *st_config_current();
+	conf.agent.max_tokens = 777;
+	conf.agent.bash_timeout = 1;
+	conf.judge.model = "anthropic/judge-x";
+	conf.judge.spec_checks = false;
+	conf.judge.max_failures = 2;
+	st_agent_config cfg = base_cfg;
+	cfg.dir = project;
+	cfg.conf = &conf;
+	size_t vreqs = srv.n_vreqs;
+	harness h;
+	run_task(&h, &cfg, "anything");
+	run_loop(&h);
+	CHECK(!strcmp(h.final, "failed"));
+	CHECK(logged(&h, "\"detail\":\"2 failed verdicts\""));
+	CHECK(srv.n_requests == 5); /* 3 agent turns, 2 rubric calls */
+	CHECK(srv.n_vreqs == vreqs); /* no verifier call */
+	CHECK(strstr(request(0), "\"max_tokens\":777") && strstr(request(0), "\"model\":\"fake-model\""));
+	CHECK(strstr(request(0), "timeout_s, default 1 s, max 1800 s") != NULL);
+	CHECK(strstr(request(1), "[timed out after 1s; shell restarted in ") != NULL);
+	CHECK(strstr(request(2), "\"model\":\"judge-x\"") != NULL);
+	CHECK(strstr(request(3), "verdict: FAIL (1 of 2 failed verdicts allowed)") != NULL);
+	harness_free(&h);
+}
+
 /* ---- tool-less turns get nudged; the fourth in a row fails ---- */
 static void test_nudges(void)
 {
@@ -674,8 +719,10 @@ static void test_no_sandbox(void)
 	script_tool("done", "{\"summary\":\"s\",\"evidence\":\"e\"}");
 	st_agent_config cfg = base_cfg;
 	cfg.dir = project;
-	cfg.no_sandbox = true;
-	cfg.no_judge = true;
+	st_config conf = *st_config_current();
+	conf.sandbox.enabled = false;
+	conf.judge.enabled = false;
+	cfg.conf = &conf;
 	harness h;
 	run_task(&h, &cfg, "edit");
 	run_loop(&h);
@@ -707,8 +754,10 @@ static bool net_probe(bool no_net)
 	script_tool("done", "{\"summary\":\"s\",\"evidence\":\"e\"}");
 	st_agent_config cfg = base_cfg;
 	cfg.dir = project;
-	cfg.no_judge = true;
-	cfg.no_net = no_net;
+	st_config conf = *st_config_current();
+	conf.judge.enabled = false;
+	conf.sandbox.network = !no_net;
+	cfg.conf = &conf;
 	harness h;
 	run_task(&h, &cfg, "probe the network");
 	run_loop(&h);
@@ -839,8 +888,10 @@ static void test_no_net(void)
 	script_reset();
 	st_agent_config cfg = base_cfg;
 	cfg.dir = project;
-	cfg.no_net = true;
-	cfg.no_sandbox = true;
+	st_config conf = *st_config_current();
+	conf.sandbox.network = false;
+	conf.sandbox.enabled = false;
+	cfg.conf = &conf;
 	harness h;
 	run_task(&h, &cfg, "x");
 	run_loop(&h);
@@ -860,7 +911,9 @@ static void test_timeout_and_cap(void)
 	script_tool("done", "{\"summary\":\"s\",\"evidence\":\"e\"}");
 	st_agent_config cfg = base_cfg;
 	cfg.dir = project;
-	cfg.no_judge = true;
+	st_config conf = *st_config_current();
+	conf.judge.enabled = false;
+	cfg.conf = &conf;
 	harness h;
 	run_task(&h, &cfg, "slow");
 	run_loop(&h);
@@ -1079,7 +1132,9 @@ static void test_pre_tree(void)
 		st_buf_free(&checks);
 		st_agent_config cfg = base_cfg;
 		cfg.dir = project;
-		cfg.no_sandbox = no_sandbox;
+		st_config conf = *st_config_current();
+		conf.sandbox.enabled = !no_sandbox;
+		cfg.conf = &conf;
 		harness h;
 		run_task(&h, &cfg, "write the files");
 		run_loop(&h);
@@ -1222,6 +1277,7 @@ int main(int argc, char **argv)
 	test_invalid_args();
 	test_judge_fail_pass();
 	test_five_failures();
+	test_config_keys();
 	test_nudges();
 	test_cancel();
 	test_timeout_and_cap();

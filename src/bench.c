@@ -20,6 +20,7 @@
 
 #include "cmd.h"
 #include "sting/actor.h"
+#include "sting/config.h"
 #include "sting/bash.h"
 #include "sting/classify.h"
 #include "sting/json.h"
@@ -691,7 +692,10 @@ static int bench_stream(stream_stats *st)
 	 * fixture ignores, so no real credential is read. */
 	char url[64];
 	snprintf(url, sizeof url, "http://127.0.0.1:%d", ntohs(sa.sin_port));
-	setenv("STING_ANTHROPIC_BASE_URL", url, 1);
+	const st_config *prev = st_config_current();
+	st_config conf = *prev;
+	conf.providers.anthropic = url;
+	st_config_set_current(&conf);
 	setenv("STING_ANTHROPIC_API_KEY", "bench-fixture", 1);
 	stream_res r = {.loop = st_loop_new()};
 	st_part part = {.type = {"text", 4}, .text = {"stream", 6}};
@@ -705,6 +709,7 @@ static int bench_stream(stream_stats *st)
 		snprintf(r.err, sizeof r.err, "%s", st_errmsg());
 	else
 		st_loop_run(r.loop);
+	st_config_set_current(prev);
 	double el = (double)(st_mono_ns() - t0) / 1e9;
 	st_loop_free(r.loop);
 	shutdown(s.lfd, SHUT_RDWR);

@@ -5,9 +5,29 @@
 #ifndef STING_CMD_H
 #define STING_CMD_H
 
+#include <stdbool.h>
+
+#include "sting/config.h"
+
 #define ST_WEAK __attribute__((weak))
 
-ST_WEAK int cmd_shell(int argc, char **argv);    /* src/ui.c: interactive inverted terminal */
+/* Terminal options (spec/shell.md "Running as the user's shell"), parsed
+ * by main.c for `sting [options]` and `sting shell [options]`. */
+typedef struct {
+	const st_config_opts *globals; /* --config/--set, for the loader */
+	const char *session, *model;
+	bool no_sandbox, no_net;
+	bool login;             /* argv[0] starts with '-', or -l/--login */
+	bool norc, noprofile;
+	const char *rcfile;     /* --rcfile/--init-file FILE (the last one) */
+} st_terminal_opts;
+
+/* src/ui.c: runs the interactive inverted terminal; its exit status (2
+ * after printing a usage error such as --no-net with --no-sandbox), or -1
+ * with st_err when it could not start (terminal and signal mask restored,
+ * so main.c may exec bash instead: spec/shell.md rule 6). */
+ST_WEAK int st_terminal_run(const st_terminal_opts *o);
+ST_WEAK int cmd_config(int argc, char **argv);   /* src/config.c: sting config path|show|check|init */
 ST_WEAK int cmd_classify(int argc, char **argv); /* src/classify.c */
 ST_WEAK int cmd_ast(int argc, char **argv);      /* src/bash/json.c */
 ST_WEAK int cmd_proxy(int argc, char **argv);    /* src/proxy.c */

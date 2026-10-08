@@ -18,7 +18,8 @@
  * judge (judge.h) decides, after a separate verifier call has written
  * specification checks that run against the result in a throwaway sandbox;
  * a failed verdict (with the failing checks) goes back to the model as the
- * tool result; five failed verdicts end the task in state failed.
+ * tool result; judge.max_failures failed verdicts (spec/config.md) end the
+ * task in state failed.
  */
 #ifndef STING_AGENT_H
 #define STING_AGENT_H
@@ -28,23 +29,23 @@
 #include <stdint.h>
 
 #include "sting/actor.h"
+#include "sting/config.h"
 #include "sting/judge.h"
 #include "sting/loop.h"
 #include "sting/sandbox.h"
 #include "sting/types.h"
 
 #define ST_AGENT_OUTPUT_CAP (64 << 10) /* per tool result: head and tail kept */
-#define ST_AGENT_MAX_VERDICTS 5        /* failed verdicts before state failed */
 
+/* The agent's tunables come from the configuration: model (default),
+ * agent.max_tokens, agent.bash_timeout, judge.* and sandbox.*. A command's
+ * flags are applied to a copy of the configuration (spec/config.md layer
+ * 6) before it is passed here; everything is copied at spawn. */
 typedef struct {
-	const char *name;        /* actor name (default "agent") */
-	const char *model;       /* "anthropic/<id>" or "openai/<id>" */
-	const char *judge_model; /* NULL = model */
-	const char *dir;         /* project directory (default: cwd) */
-	bool no_judge;           /* done is accepted unjudged (sting ask --no-judge) */
-	bool no_sandbox;         /* run on the real filesystem (tests, explicit opt-out) */
-	bool no_net;             /* sandbox without network (needs the sandbox) */
-	int64_t sandbox_size;    /* 0 = 50% of MemAvailable */
+	const char *name;       /* actor name (default "agent") */
+	const char *model;      /* "anthropic/<id>" or "openai/<id>"; NULL = conf->model */
+	const char *dir;        /* project directory (default: cwd) */
+	const st_config *conf;  /* NULL = st_config_current() */
 } st_agent_config;
 
 /* Spawn the agent actor. The sandbox and shell are created on the first

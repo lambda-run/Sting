@@ -40,12 +40,9 @@
 
 extern char **environ;
 
-#define DEFAULT_MODEL "anthropic/claude-haiku-4-5"
 #define MAX_NUDGES 3          /* consecutive tool-less turns tolerated */
 #define MAX_RETRIES 3         /* retryable model errors per call */
 #define RETRY_BASE_NS 500000000LL
-#define MAX_TOKENS 16384      /* per model turn */
-#define DEFAULT_TIMEOUT 120   /* bash timeout_s */
 #define DEFAULT_LINES 2000    /* read limit */
 #define METER_PERIOD_NS 1000000000LL
 /* Evidence bounds (bytes); with the judge's diff (32 KiB) and content
@@ -89,7 +86,7 @@ static const st_tool_spec tool_specs[] = {
 	   "Use it to inspect, build, test and verify. The call fails with status cancelled after timeout_s and the shell is restarted."),
 	 T("{\"type\":\"object\",\"properties\":{"
 	   "\"cmd\":{\"type\":\"string\",\"minLength\":1,\"description\":\"bash command line\"},"
-	   "\"timeout_s\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":1800,\"description\":\"seconds before the command is killed (default 120)\"}"
+	   "\"timeout_s\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":1800,\"description\":\"seconds before the command is killed (default: the timeout the system prompt states)\"}"
 	   "},\"required\":[\"cmd\"],\"additionalProperties\":false}")},
 	{T("read"),
 	 T("Read a text file with line numbers (cat -n style). Paths are relative to the project root or absolute inside it."),
@@ -1408,9 +1405,11 @@ struct agent {
 	st_actor *self;
 	st_system *sys;
 	st_loop *loop;
-	char *name, *model, *judge_model, *dir;
-	bool no_judge, no_sandbox, no_net;
-	int64_t size;
+	char *name, *model, *judge_model, *dir; /* judge_model NULL = the task's model */
+	bool judge, spec_checks, sandbox, net;
+	int64_t size;     /* sandbox tmpfs bytes, 0 = size_pct of MemAvailable */
+	int size_pct;
+	int64_t max_tokens, bash_timeout, max_failures;
 	struct meter *meter;
 	struct ws *ws;
 	st_arena *conv_arena;
@@ -1529,7 +1528,7 @@ static void append_assistant(struct agent *a, const st_message *m)
 
 /* ---- system prompt (same text as Go agent/prompt.go) ---- */
 
-static void system_prompt(st_buf *b, const char *dir, bool sandboxed, bool no_net)
+static void system_prompt(st_buf *b, const char *dir, bool sandboxed, bool no_net, int64_t bash_timeout)
 {
 	st_buf_puts(b, "You are a Sting agent: an autonomous software engineer working inside the Sting harness. You complete the task you are given, completely, and you prove it.\n\n# Environment\n");
 	st_buf_printf(b, "- Project directory: %s. Relative tool paths resolve against it; the bash shell starts there.\n", dir);
@@ -1541,8 +1540,11 @@ static void system_prompt(st_buf *b, const char *dir, bool sandboxed, bool no_ne
 		st_buf_puts(b, "- You have NO network: package downloads, git fetch/clone and any network access fail. Work with what is installed and present in the project.\n");
 	st_buf_puts(b,
 		    "- The shell is a persistent non-interactive bash (stdin is /dev/null, TERM=dumb): cwd, variables and functions persist between bash calls. Never start interactive programs (editors, pagers, REPLs, prompts); pass flags such as --yes, -y, --no-pager, or pipe through cat.\n"
-		    "- Every tool output is capped at 64 KiB (head and tail kept). Filter large outputs yourself (grep, head, tail, wc).\n"
-		    "- bash commands have a timeout (timeout_s, default 120 s, max 1800 s); a timed-out command is killed and the shell restarted.\n"
+		    "- Every tool output is capped at 64 KiB (head and tail kept). Filter large outputs yourself (grep, head, tail, wc).\n");
+	st_buf_printf(b,
+		      "- bash commands have a timeout (timeout_s, default %lld s, max 1800 s); a timed-out command is killed and the shell restarted.\n",
+		      (long long)bash_timeout);
+	st_buf_puts(b,
 		    "\n"
 		    "# Tools\n"
 		    "- bash: run commands to explore, build, test and verify.\n"
@@ -1622,15 +1624,15 @@ static struct ws *ws_open(struct agent *a)
 		return NULL;
 	}
 	w->dir = abs;
-	if (a->no_sandbox && a->no_net) {
+	if (!a->sandbox && !a->net) {
 		st_seterr("no network requires the sandbox: NoNet and NoSandbox cannot be combined");
 		ws_free(w);
 		return NULL;
 	}
-	if (a->no_sandbox) {
+	if (!a->sandbox) {
 		w->view = xdup(abs);
 	} else {
-		st_sandbox_opts so = {.size_bytes = a->size, .no_net = a->no_net};
+		st_sandbox_opts so = {.size_bytes = a->size, .size_percent = a->size_pct, .no_net = !a->net};
 		w->sb = st_sandbox_new(abs, &so);
 		if (!w->sb) {
 			ws_free(w);
@@ -2226,7 +2228,7 @@ static void bash_send(struct agent *a)
 static void tool_bash(struct agent *a, const st_json *args)
 {
 	struct run *r = a->cur;
-	int64_t t = DEFAULT_TIMEOUT;
+	int64_t t = a->bash_timeout;
 	st_json_get_int(args, "timeout_s", &t);
 	r->bash_timeout = (int)t;
 	r->bash = true;
@@ -2549,9 +2551,10 @@ static struct vjob *vjob_start(struct agent *a, struct check_cache *cache, const
 	}
 	evidence_claim(&j->head, r);
 	evidence_rest(&j->rest, r, ch, n, &j->files);
-	if (hit) {
+	if (hit || !a->spec_checks) {
 		/* a mechanical failure ends the evaluation without any model
-		 * call, so the checks would be wasted */
+		 * call, so the checks would be wasted; judge.spec_checks = false
+		 * leaves them out (spec/config.md) */
 		rc = vjob_evaluate_with(j, &section);
 		goto out;
 	}
@@ -2620,8 +2623,8 @@ static void verdict_result(struct agent *a, const st_verdict *v, const st_check_
 		emit_error(a, r->op, "judge", err, false);
 		complete_toolf(a, "error",
 			       "the judge could not evaluate the claim (%s); this counts as failed verdict %d of %d. Call done again once the work is complete.",
-			       err, r->failures, ST_AGENT_MAX_VERDICTS);
-		if (r->failures >= ST_AGENT_MAX_VERDICTS) {
+			       err, r->failures, (int)a->max_failures);
+		if (r->failures >= a->max_failures) {
 			r->end = "failed";
 			r->end_detail = xdup("judge errors");
 		}
@@ -2638,7 +2641,7 @@ static void verdict_result(struct agent *a, const st_verdict *v, const st_check_
 	st_buf out = {0};
 	st_buf_printf(&out,
 		      "verdict: FAIL (%d of %d failed verdicts allowed). The task is not complete. Fix every item below, re-run the build/tests after your last edit, and call done again with the new evidence:\n",
-		      r->failures, ST_AGENT_MAX_VERDICTS);
+		      r->failures, (int)a->max_failures);
 	st_judge_failures(v, &out);
 	st_buf failed = {0};
 	st_judge_check_failures(res, n_res, &failed);
@@ -2649,7 +2652,7 @@ static void verdict_result(struct agent *a, const st_verdict *v, const st_check_
 	st_buf_free(&failed);
 	complete_tool(a, "error", out.p, out.n, false);
 	st_buf_free(&out);
-	if (r->failures >= ST_AGENT_MAX_VERDICTS) {
+	if (r->failures >= a->max_failures) {
 		char d[64];
 		snprintf(d, sizeof d, "%d failed verdicts", r->failures);
 		r->end = "failed";
@@ -2686,7 +2689,7 @@ static void tool_done(struct agent *a, const st_json *args)
 		st_judge_files_free(&files);
 		return;
 	}
-	if (a->no_judge) {
+	if (!a->judge) {
 		st_arena *ar = st_arena_new(4096);
 		st_verdict v;
 		st_judge_mechanical(&files.added, ar, &v);
@@ -2869,7 +2872,7 @@ static void start_turn(struct agent *a)
 	inject_pending(a, r);
 	emit_state(a, r->op, "thinking", NULL);
 	st_buf sys = {0};
-	system_prompt(&sys, a->ws->dir, a->ws->sb != NULL, a->no_net);
+	system_prompt(&sys, a->ws->dir, a->ws->sb != NULL, !a->net, a->bash_timeout);
 	size_t nt;
 	const st_tool_spec *tools = st_agent_tools(&nt);
 	st_model_request req = {
@@ -2879,7 +2882,7 @@ static void start_turn(struct agent *a)
 		.n_messages = a->n_conv,
 		.tools = (st_tool_spec *)tools,
 		.n_tools = nt,
-		.max_tokens = MAX_TOKENS,
+		.max_tokens = a->max_tokens,
 	};
 	struct callctx *c = st_xcalloc(1, sizeof *c);
 	c->a = a;
@@ -3142,7 +3145,7 @@ static void cancel(struct agent *a, const st_control *b)
 
 static void apply(struct agent *a, const char *op, const st_apply *b)
 {
-	if (a->no_sandbox) {
+	if (!a->sandbox) {
 		char m[300];
 		snprintf(m, sizeof m, "%s runs without a sandbox: its changes are already on disk", a->name);
 		emit_error(a, op, "no_sandbox", m, false);
@@ -3212,7 +3215,7 @@ static void judge_on_demand(struct agent *a, const char *op, const st_judge_requ
 		st_judge_files_free(&files);
 		return;
 	}
-	if (a->no_judge) {
+	if (!a->judge) {
 		st_arena *ar = st_arena_new(4096);
 		st_verdict v;
 		st_judge_mechanical(&files.added, ar, &v);
@@ -3331,13 +3334,19 @@ st_actor *st_agent_spawn(st_system *sys, const st_agent_config *cfg)
 	a->sys = sys;
 	a->loop = st_system_loop(sys);
 	a->name = xdup(cfg->name ? cfg->name : "agent");
-	a->model = xdup(cfg->model ? cfg->model : DEFAULT_MODEL);
-	a->judge_model = xdup(cfg->judge_model);
+	const st_config *conf = cfg->conf ? cfg->conf : st_config_current();
+	a->model = xdup(cfg->model ? cfg->model : conf->model);
+	a->judge_model = *conf->judge.model ? xdup(conf->judge.model) : NULL;
 	a->dir = xdup(cfg->dir);
-	a->no_judge = cfg->no_judge;
-	a->no_sandbox = cfg->no_sandbox;
-	a->size = cfg->sandbox_size;
-	a->no_net = cfg->no_net;
+	a->judge = conf->judge.enabled;
+	a->spec_checks = conf->judge.spec_checks;
+	a->max_failures = conf->judge.max_failures;
+	a->sandbox = conf->sandbox.enabled;
+	a->net = conf->sandbox.network;
+	a->size = conf->sandbox.size_bytes;
+	a->size_pct = conf->sandbox.size_percent;
+	a->max_tokens = conf->agent.max_tokens;
+	a->bash_timeout = conf->agent.bash_timeout;
 	a->conv_arena = st_arena_new(65536);
 	a->meter = meter_get(sys);
 	a->self = st_actor_spawn(sys, a->name, receive, stop, a, NULL);
@@ -3606,29 +3615,32 @@ static void drain_children(st_loop *l)
 	st_loop_run(l);
 }
 
-static void ask_usage(void)
+static void ask_usage(const char *model)
 {
-	fputs("usage: sting ask [--model provider/model] [--dir D] [--no-judge] [--apply] "
-	      "[--no-sandbox] [--no-net] \"task\"\n"
-	      "  -apply\n"
-	      "    \tdump the sandbox to disk when the task passes\n"
-	      "  -dir string\n"
-	      "    \tproject directory the sandbox overlays (default \".\")\n"
-	      "  -model string\n"
-	      "    \tmodel as provider/model (default \"" DEFAULT_MODEL "\")\n"
-	      "  -no-judge\n"
-	      "    \tskip the rubric model call: done is checked mechanically only\n"
-	      "  -no-net\n"
-	      "    \tno network for the agent: own network namespace (also cuts off the host's abstract Unix sockets)\n"
-	      "  -no-sandbox\n"
-	      "    \trun directly on --dir (writes hit the disk immediately)\n",
-	      stderr);
+	fprintf(stderr,
+		"usage: sting ask [--model provider/model] [--dir D] [--no-judge] [--apply] "
+		"[--no-sandbox] [--no-net] \"task\"\n"
+		"  -apply\n"
+		"    \tdump the sandbox to disk when the task passes\n"
+		"  -dir string\n"
+		"    \tproject directory the sandbox overlays (default \".\")\n"
+		"  -model string\n"
+		"    \tmodel as provider/model (default \"%s\")\n"
+		"  -no-judge\n"
+		"    \tskip the rubric model call: done is checked mechanically only\n"
+		"  -no-net\n"
+		"    \tno network for the agent: own network namespace (also cuts off the host's abstract Unix sockets)\n"
+		"  -no-sandbox\n"
+		"    \trun directly on --dir (writes hit the disk immediately)\n",
+		model);
 }
 
 int cmd_ask(int argc, char **argv)
 {
-	st_agent_config cfg = {.name = "ask", .model = DEFAULT_MODEL, .dir = "."};
-	bool apply = false;
+	/* the flags are the top configuration layer (spec/config.md) */
+	st_config conf = *st_config_current();
+	st_agent_config cfg = {.name = "ask", .dir = ".", .conf = &conf};
+	bool apply = false, no_sandbox = false, no_net = false;
 	st_buf task = {0};
 	int i = 1;
 	/* Flags as Go's flag package takes them: -x or --x, values as
@@ -3646,29 +3658,31 @@ int cmd_ask(int argc, char **argv)
 		if ((IS("model") || IS("dir")) && !val) {
 			if (i + 1 >= argc) {
 				fprintf(stderr, "flag needs an argument: -%.*s\n", (int)nl, name);
-				ask_usage();
+				ask_usage(conf.model);
 				return 2;
 			}
 			val = argv[++i];
 		}
 		if (IS("h") || IS("help")) {
-			ask_usage();
+			ask_usage(conf.model);
 			return 2;
 		} else if (IS("model")) {
-			cfg.model = val;
+			conf.model = val;
 		} else if (IS("dir")) {
 			cfg.dir = val;
 		} else if (IS("no-judge") && !val) {
-			cfg.no_judge = true;
+			conf.judge.enabled = false;
 		} else if (IS("apply") && !val) {
 			apply = true;
 		} else if (IS("no-sandbox") && !val) {
-			cfg.no_sandbox = true;
+			conf.sandbox.enabled = false;
+			no_sandbox = true;
 		} else if (IS("no-net") && !val) {
-			cfg.no_net = true;
+			conf.sandbox.network = false;
+			no_net = true;
 		} else {
 			fprintf(stderr, "flag provided but not defined: -%.*s\n", (int)nl, name);
-			ask_usage();
+			ask_usage(conf.model);
 			return 2;
 		}
 #undef IS
@@ -3680,16 +3694,16 @@ int cmd_ask(int argc, char **argv)
 	}
 	size_t ts = 0, tn = task.n ? st_trim_space(task.p, task.n, &ts) : 0; /* Go strings.TrimSpace */
 	if (!tn) {
-		ask_usage();
+		ask_usage(conf.model);
 		st_buf_free(&task);
 		return 2;
 	}
-	if (apply && cfg.no_sandbox) {
+	if (apply && !conf.sandbox.enabled) {
 		fprintf(stderr, "sting ask: --apply needs the sandbox (without it changes are already on disk)\n");
 		st_buf_free(&task);
 		return 2;
 	}
-	if (cfg.no_net && cfg.no_sandbox) {
+	if (no_net && no_sandbox) {
 		fprintf(stderr, "sting ask: --no-net needs the sandbox\n");
 		st_buf_free(&task);
 		return 2;
@@ -3706,7 +3720,7 @@ int cmd_ask(int argc, char **argv)
 	}
 	c.addr = st_actor_address(agent);
 	st_new_id(c.op);
-	st_ask ask_body = {{task.p + ts, tn}, {0}, S(cfg.model)};
+	st_ask ask_body = {{task.p + ts, tn}, {0}, S(conf.model)};
 	if (st_send(c.sys, st_envelope_new((st_address){S("cli"), 0}, c.addr, c.op, ST_KIND_ASK,
 					   &ask_body)) < 0) {
 		fprintf(stderr, "sting ask: %s\n", st_errmsg());

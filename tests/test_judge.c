@@ -3,6 +3,7 @@
  * against a fake Anthropic server (forced tool call). */
 #include "sting/base.h"
 #include "sting/json.h"
+#include "sting/config.h"
 #include "sting/judge.h"
 #include "sting/loop.h"
 
@@ -795,9 +796,12 @@ static void test_spec_checks_request(void)
 	srv.resp[0] = FS(ok, 0, 0, false);
 	srv.resp[1] = FS(none, 0, 0, false);
 	CHECK(fs_start(&srv) == 0);
-	char url[64];
+	static char url[64];
+	static st_config conf;
 	snprintf(url, sizeof url, "http://127.0.0.1:%d", srv.port);
-	setenv("STING_ANTHROPIC_BASE_URL", url, 1);
+	conf = *st_config_current();
+	conf.providers.anthropic = url;
+	st_config_set_current(&conf);
 	setenv("STING_ANTHROPIC_API_KEY", "k", 1);
 	st_judge_files f = {0};
 	st_buf_puts(&f.pre, "=== a.py (1 lines)\n     1\t\"\"\"spec\"\"\"\n");

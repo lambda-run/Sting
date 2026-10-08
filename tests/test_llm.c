@@ -5,6 +5,7 @@
  * errors, cancel, Codex OAuth headers, 401 -> refresh -> retry with atomic
  * write-back, expiry refresh, single-flight refresh, source priority. */
 #include "sting/auth.h"
+#include "sting/config.h"
 #include "sting/json.h"
 #include "sting/llm.h"
 #include "sting/loop.h"
@@ -108,11 +109,19 @@ static void reset_env(void)
 	CHECK(system(cmd) == 0);
 }
 
+/* $STING_*_BASE_URL reaches the adapters through the configuration's
+ * environment layer (spec/config.md): set it and reload. */
 static void set_base(const char *env, fake_server *s)
 {
+	static st_config *loaded;
 	char url[300];
 	snprintf(url, sizeof url, "http://127.0.0.1:%d/", s->port); /* trailing slash is trimmed */
 	setenv(env, url, 1);
+	st_config *c;
+	CHECK(st_config_load(NULL, &c) == 0 && c->n_diags == 0);
+	st_config_set_current(c);
+	st_config_free(loaded);
+	loaded = c;
 }
 
 static char *http_resp(const char *status, const char *extra, const char *ctype, const char *body)
@@ -935,7 +944,7 @@ static void test_proxy(void)
 	if (pid == 0) {
 		int devnull = open("/dev/null", O_WRONLY);
 		dup2(devnull, 1);
-		char *argv[] = {"proxy", "--listen", listen_arg, "--token", "sekret", "--concurrency", "2", NULL};
+		char *argv[] = {"proxy", "--listen", listen_arg, "--token", "sekret", "--per-account", "2", NULL};
 		_exit(cmd_proxy(7, argv));
 	}
 	CHECK(fs_run(&up) == 0);
@@ -1363,6 +1372,9 @@ int main(void)
 	snprintf(home, sizeof home, "/tmp/sting-test-llm-XXXXXX");
 	CHECK(mkdtemp(home) != NULL);
 	setenv("HOME", home, 1);
+	setenv("XDG_CONFIG_DIRS", home, 1); /* no system configuration */
+	unsetenv("STING_CONFIG");
+	unsetenv("STING_MODEL");
 	test_start_errors();
 	test_anthropic_stream();
 	test_anthropic_gating();

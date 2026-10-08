@@ -2,9 +2,9 @@
  * parsing rules and messages as worktrees/go/hooks/hooks.go. */
 #include "sting/hooks.h"
 #include "sting/base.h"
+#include "sting/config.h"
 
 #include <ctype.h>
-#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -14,8 +14,6 @@ const char *const st_hook_events[ST_HOOK_EVENTS] = {"shell.fail", "shell.done", 
 const char *const st_hook_builtins[8] = {"help", "diff", "apply", "judge", "agents", "stop", "spawn", "last-output"};
 
 static const char *const kind_names[] = {"builtin", "shell", "llm"};
-
-#define MAX_LINE (64u << 10) /* Go: bufio.Scanner buffer limit */
 
 struct stack {
 	st_action *v;
@@ -38,19 +36,15 @@ static void trim(const char **s, size_t *n)
 		(*n)--;
 }
 
-static int action_parse_n(const char *s, size_t n, st_action *out)
+int st_action_parse_n(const char *s, size_t n, st_action *out)
 {
 	trim(&s, &n);
 	const char *colon = memchr(s, ':', n);
-	if (!colon) {
-		st_seterr("hooks: action \"%.*s\" needs builtin:, shell: or llm:", (int)n, s);
-		return -1;
-	}
-	size_t kn = (size_t)(colon - s);
-	const char *arg = colon + 1;
-	size_t an = n - kn - 1;
+	size_t kn = colon ? (size_t)(colon - s) : 0;
+	const char *arg = colon ? colon + 1 : s;
+	size_t an = colon ? n - kn - 1 : 0;
 	trim(&arg, &an);
-	for (int k = 0; k < 3; k++) {
+	for (int k = 0; colon && k < 3; k++) {
 		if (strlen(kind_names[k]) != kn || memcmp(kind_names[k], s, kn))
 			continue;
 		if (k == ST_ACTION_BUILTIN) {
@@ -60,25 +54,26 @@ static int action_parse_n(const char *s, size_t n, st_action *out)
 					return 0;
 				}
 			}
-			st_seterr("hooks: unknown builtin \"%.*s\" (have help diff apply judge agents stop spawn "
-				  "last-output)",
-				  (int)an, arg);
+			st_buf q = {0};
+			st_config_quote(&q, arg, an);
+			st_seterr("unknown builtin %s", q.p);
+			st_buf_free(&q);
 			return -1;
 		}
 		if (!an) {
-			st_seterr("hooks: empty %s action", kind_names[k]);
+			st_seterr(k == ST_ACTION_SHELL ? "empty shell command" : "empty prompt");
 			return -1;
 		}
 		*out = (st_action){(st_action_kind)k, st_xstrndup(arg, an)};
 		return 0;
 	}
-	st_seterr("hooks: unknown action kind \"%.*s\"", (int)kn, s);
+	st_seterr("action must start with builtin:, shell: or llm:");
 	return -1;
 }
 
 int st_action_parse(const char *s, st_action *out)
 {
-	return action_parse_n(s, strlen(s), out);
+	return st_action_parse_n(s, strlen(s), out);
 }
 
 char *st_action_string(const st_action *a)
@@ -241,96 +236,24 @@ void st_hooks_free(st_hooks *h)
 	free(h);
 }
 
-st_hooks *st_hooks_defaults(void)
+/* The stacks of the [hooks] table. The loader validated every value; one
+ * that only fails here lost its tail to an embedded NUL (\u0000 in the
+ * TOML string) and cannot be represented, so it is left out. */
+static void push_all(st_hooks *h, st_hook_target t, const st_config_hook *ch)
 {
-	static const struct {
-		int slot;
-		const char *action;
-	} d[] = {{1, "builtin:help"},  {2, "builtin:diff"},  {3, "builtin:apply"},
-		 {4, "builtin:judge"}, {5, "builtin:agents"}, {6, ST_HOOK_DEFAULT_EXPLAIN},
-		 {10, "builtin:stop"}};
-	st_hooks *h = st_hooks_new();
-	for (size_t i = 0; i < ST_ARRAY_LEN(d); i++) {
+	for (size_t i = 0; ch->set && i < ch->n; i++) {
 		st_action a;
-		if (st_action_parse(d[i].action, &a) < 0)
-			st_die("hooks default: %s", st_errmsg());
-		st_hooks_push(h, (st_hook_target){d[i].slot, -1}, a);
+		if (st_action_parse(ch->v[i], &a) == 0)
+			st_hooks_push(h, t, a);
 	}
-	return h;
 }
 
-st_hooks *st_hooks_parse(const char *text, size_t n)
+st_hooks *st_hooks_from_config(const struct st_config *c)
 {
 	st_hooks *h = st_hooks_new();
-	size_t line = 0;
-	for (size_t at = 0; at < n;) {
-		const char *s = text + at;
-		const char *nl = memchr(s, '\n', n - at);
-		size_t len = nl ? (size_t)(nl - s) : n - at;
-		at += len + (nl ? 1 : 0);
-		line++;
-		if (len > MAX_LINE) {
-			st_seterr("hooks: line %zu: token too long", line);
-			st_hooks_free(h);
-			return NULL;
-		}
-		const char *t = s;
-		size_t tn = len;
-		trim(&t, &tn);
-		if (!tn || t[0] == '#')
-			continue;
-		const char *eq = memchr(t, '=', tn);
-		if (!eq) {
-			st_seterr("hooks: line %zu: want <trigger> = <action>", line);
-			st_hooks_free(h);
-			return NULL;
-		}
-		st_hook_target tg;
-		st_action a;
-		if (target_parse_n(t, (size_t)(eq - t), &tg) < 0 ||
-		    action_parse_n(eq + 1, tn - (size_t)(eq - t) - 1, &a) < 0) {
-			char msg[512];
-			snprintf(msg, sizeof msg, "%s", st_errmsg());
-			st_seterr("line %zu: %s", line, msg);
-			st_hooks_free(h);
-			return NULL;
-		}
-		st_hooks_push(h, tg, a);
-	}
-	return h;
-}
-
-char *st_hooks_default_path(void)
-{
-	const char *home = getenv("HOME");
-	st_buf b = {0};
-	st_buf_printf(&b, "%s/.config/sting/hooks", home ? home : "");
-	return b.p;
-}
-
-st_hooks *st_hooks_load(const char *path)
-{
-	FILE *f = fopen(path, "rb");
-	if (!f) {
-		if (errno == ENOENT)
-			return st_hooks_defaults();
-		st_seterr("hooks: %s: %s", path, strerror(errno));
-		return NULL;
-	}
-	st_buf b = {0};
-	char chunk[4096];
-	size_t r;
-	while ((r = fread(chunk, 1, sizeof chunk, f)) > 0) {
-		st_buf_put(&b, chunk, r);
-		if (b.n > (1u << 20)) {
-			fclose(f);
-			st_buf_free(&b);
-			st_seterr("hooks: %s: larger than 1 MiB", path);
-			return NULL;
-		}
-	}
-	fclose(f);
-	st_hooks *h = st_hooks_parse(b.p ? b.p : "", b.n);
-	st_buf_free(&b);
+	for (int s = 0; s < ST_HOOK_SLOTS; s++)
+		push_all(h, (st_hook_target){s + 1, -1}, &c->slots[s]);
+	for (int e = 0; e < ST_HOOK_EVENTS; e++)
+		push_all(h, (st_hook_target){0, e}, &c->events[e]);
 	return h;
 }

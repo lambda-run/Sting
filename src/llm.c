@@ -31,6 +31,7 @@
 
 #include "cmd.h"
 #include "sting/auth.h"
+#include "sting/config.h"
 #include "sting/http.h"
 #include "sting/json.h"
 
@@ -41,8 +42,6 @@
 #define MAX_ERR_BODY (64u << 10)
 #define MAX_EVENT (4u << 20)
 #define MAX_BLOCKS 4096
-
-#define DEFAULT_MODEL "anthropic/claude-haiku-4-5"
 
 /* api-messages.md:4397-4398 */
 #define ANTHROPIC_VERSION "2023-06-01"
@@ -335,17 +334,15 @@ static void copy_request(st_arena *a, st_model_request *d, const st_model_reques
 
 /* llm/llm.go: anthropicBase, openaiBase, codexBase (CDX model-provider-info/
  * src/lib.rs:80; "/responses" appended per codex-api/src/endpoint/
- * responses.rs:137-146). Overrides from the environment. */
+ * responses.rs:137-146). From the configuration's providers.*.base_url
+ * (spec/config.md; $STING_*_BASE_URL is its environment layer). */
 static void base_url(const char *which, char *out, size_t n)
 {
-	const char *env = !strcmp(which, "anthropic") ? "STING_ANTHROPIC_BASE_URL"
-			  : !strcmp(which, "openai")  ? "STING_OPENAI_BASE_URL"
-						      : "STING_CODEX_BASE_URL";
-	const char *def = !strcmp(which, "anthropic") ? "https://api.anthropic.com"
-			  : !strcmp(which, "openai")  ? "https://api.openai.com"
-						      : "https://chatgpt.com/backend-api/codex";
-	const char *v = getenv(env);
-	snprintf(out, n, "%s", v && *v ? v : def);
+	const st_config *c = st_config_current();
+	const char *v = !strcmp(which, "anthropic") ? c->providers.anthropic
+			: !strcmp(which, "openai")  ? c->providers.openai
+						    : c->providers.codex;
+	snprintf(out, n, "%s", v);
 	size_t l = strlen(out);
 	while (l && out[l - 1] == '/')
 		out[--l] = '\0';
@@ -1700,7 +1697,7 @@ static const char *flag_value(int argc, char **argv, int *i, const char *name)
 
 int cmd_llm(int argc, char **argv)
 {
-	const char *model = DEFAULT_MODEL, *system = "";
+	const char *model = st_config_current()->model, *system = "";
 	int64_t max_tokens = 1024;
 	bool json = false, thinking = false, rss = false;
 	st_buf prompt = {0};

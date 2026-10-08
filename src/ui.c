@@ -14,6 +14,7 @@
 #include "sting/agent.h"
 #include "sting/base.h"
 #include "sting/classify.h"
+#include "sting/config.h"
 #include "sting/hooks.h"
 #include "sting/json.h"
 #include "sting/loop.h"
@@ -39,7 +40,6 @@
 #include "cmd.h"
 
 #define DEFAULT_AGENT "main"
-#define DEFAULT_MODEL "anthropic/claude-haiku-4-5" /* Go llm.DefaultModel */
 #define MAX_SPAWN 16
 #define COL_UNKNOWN (-1)
 
@@ -117,15 +117,6 @@ static const char *base_name(const char *path)
 	if (s[1] == '\0')
 		return s == path ? "/" : s + 1; /* "/" only for the root itself */
 	return s + 1;
-}
-
-static bool valid_model(const char *m)
-{
-	const char *slash = strchr(m, '/');
-	if (!slash || !slash[1])
-		return false;
-	size_t pn = (size_t)(slash - m);
-	return (pn == 9 && !strncmp(m, "anthropic", 9)) || (pn == 6 && !strncmp(m, "openai", 6));
 }
 
 static const char *user_name(char *buf, size_t n)
@@ -1271,7 +1262,8 @@ typedef struct app {
 	st_host_env *env;
 	st_hooks *hooks;
 	char *model, *session, *principal, *dir;
-	bool terminal, no_sandbox;
+	bool terminal;
+	st_config conf; /* the configuration with the session's flags applied */
 	st_address self;
 	st_actor *ui;
 	uint64_t sub;
@@ -1294,6 +1286,8 @@ typedef struct app {
 	uint64_t esc_timer;
 	int sigfd;
 	bool raw;
+	sigset_t oldmask; /* before setup blocked the loop's signals */
+	bool masked;
 
 	struct job *queue, *queue_tail, *running;
 	bool typed_pt; /* keys went to the PTY during this command */
@@ -1313,6 +1307,8 @@ typedef struct app {
 
 	int exit;
 	bool done;
+	bool sh_exited; /* bash has exited (on_sh_exit) */
+	bool closing;   /* teardown waits for bash to finish ~/.bash_logout */
 } app;
 
 static void app_pub(app *a, const char *principal, const char *op, st_kind kind, const void *body)
@@ -1430,7 +1426,7 @@ static bool fg_take(app *a, st_str op)
 
 static int spawn_agent(app *a, const char *name)
 {
-	st_agent_config cfg = {.name = name, .model = a->model, .dir = a->dir, .no_sandbox = a->no_sandbox};
+	st_agent_config cfg = {.name = name, .model = a->model, .dir = a->dir, .conf = &a->conf};
 	if (!st_agent_spawn(a->sys, &cfg))
 		return -1;
 	a->agents = st_xrealloc(a->agents, (a->nagents + 1) * sizeof *a->agents);
@@ -1829,7 +1825,7 @@ static void meta(app *a, const char *name, char **args, size_t n, const char *pr
 			app_say(a, msg);
 			return;
 		}
-		if (!valid_model(args[0])) {
+		if (!st_config_valid_model(args[0])) {
 			snprintf(msg, sizeof msg, "model \"%s\" is not anthropic/<id> or openai/<id>", args[0]);
 			app_error(a, "model", msg);
 			return;
@@ -1899,6 +1895,8 @@ static void next_job(app *a)
 static void on_sh_output(void *ud, const char *p, size_t n)
 {
 	app *a = ud;
+	if (a->closing)
+		return; /* ~/.bash_logout after the screen is gone */
 	if (!a->started) {
 		st_buf_put(&a->startup, p, n); /* bashrc banner, shown once the screen is up */
 		return;
@@ -1963,6 +1961,7 @@ static void on_sh_done(void *ud, const st_shell_state *st)
 static void on_sh_exit(void *ud, int status)
 {
 	app *a = ud;
+	a->sh_exited = true;
 	app_quit(a, status);
 }
 
@@ -2461,7 +2460,9 @@ static void ui_receive(st_actor *self, const st_envelope *env0)
 
 typedef struct {
 	const char *session, *model;
-	bool terminal, no_sandbox;
+	bool terminal, no_sandbox, no_net;
+	st_shell_startup startup; /* the user's startup files (spec/shell.md) */
+	const char *rcfile;
 } run_opts;
 
 static void startup_timeout(st_loop *l, void *ud)
@@ -2482,19 +2483,10 @@ static int app_setup(app *a, const run_opts *o)
 	char pr[160];
 	snprintf(pr, sizeof pr, "human:%s", user_name(user, sizeof user));
 	a->principal = st_xstrndup(pr, strlen(pr));
-	const char *model = o->model && *o->model ? o->model : getenv("STING_MODEL");
-	if (!model || !*model)
-		model = DEFAULT_MODEL;
-	if (!valid_model(model)) {
-		st_seterr("model \"%s\" is not anthropic/<id> or openai/<id>", model);
-		return -1;
-	}
-	a->model = st_xstrndup(model, strlen(model));
-	char *hp = st_hooks_default_path();
-	a->hooks = st_hooks_load(hp);
-	free(hp);
-	if (!a->hooks)
-		return -1;
+	/* a->conf is the loaded configuration with the session flags applied
+	 * (app_run); its model is valid (the loader rejects anything else). */
+	a->model = st_xstrndup(a->conf.model, strlen(a->conf.model));
+	a->hooks = st_hooks_from_config(&a->conf);
 	if (o->session && *o->session) {
 		a->session = st_xstrndup(o->session, strlen(o->session));
 	} else {
@@ -2510,7 +2502,6 @@ static int app_setup(app *a, const run_opts *o)
 	a->track.cwd = st_xstrndup(a->dir, strlen(a->dir));
 	a->self = A("ui");
 	a->terminal = o->terminal;
-	a->no_sandbox = o->no_sandbox;
 
 	uint16_t rows = 24, cols = 80;
 	if (a->terminal) {
@@ -2531,7 +2522,8 @@ static int app_setup(app *a, const run_opts *o)
 		sigaddset(&set, SIGTERM);
 		sigaddset(&set, SIGHUP);
 	}
-	sigprocmask(SIG_BLOCK, &set, NULL);
+	sigprocmask(SIG_BLOCK, &set, &a->oldmask);
+	a->masked = true;
 	a->sigfd = signalfd(-1, &set, SFD_CLOEXEC | SFD_NONBLOCK);
 	if (a->sigfd >= 0)
 		st_loop_add_fd(a->loop, a->sigfd, ST_EV_READ, on_signal, a);
@@ -2560,8 +2552,9 @@ static int app_setup(app *a, const run_opts *o)
 	if (!a->sess)
 		app_error(a, "session", st_errmsg());
 	free(sock);
-	st_shell_opts so = {.pty = true, .dir = a->dir, .rows = rows, .cols = cols, .ud = a,
-			    .on_output = on_sh_output, .on_done = on_sh_done, .on_exit = on_sh_exit};
+	st_shell_opts so = {.pty = true, .dir = a->dir, .rows = rows, .cols = cols, .startup = o->startup,
+			    .rcfile = o->rcfile, .ud = a, .on_output = on_sh_output, .on_done = on_sh_done,
+			    .on_exit = on_sh_exit};
 	a->sh = st_shell_start(a->loop, &so);
 	if (!a->sh)
 		return -1;
@@ -2590,6 +2583,15 @@ static int app_setup(app *a, const run_opts *o)
 		st_loop_add_fd(a->loop, 0, ST_EV_READ, on_stdin, a);
 		if (a->startup.n)
 			scr_raw(&a->scr, a->startup.p, a->startup.n);
+		/* Configuration problems above the first prompt (spec/config.md
+		 * "Diagnostics"): errors red, warnings yellow. */
+		for (size_t i = 0; i < a->conf.n_diags; i++) {
+			const st_config_diag *d = &a->conf.diags[i];
+			st_buf b = {0};
+			st_buf_printf(&b, "%s\n", d->line);
+			scr_text(&a->scr, b.p, b.n, d->warning ? SGR_YELLOW : SGR_RED);
+			st_buf_free(&b);
+		}
 		trk_segments(&a->track, &a->scr.status);
 		scr_begin(&a->scr);
 		scr_redraw(&a->scr);
@@ -2637,9 +2639,23 @@ static void app_teardown(app *a)
 	if (a->sys)
 		st_system_free(a->sys);
 	if (a->sh) {
+		static bool tick;
+		/* An idle bash gets end of input, so it exits as it would at the
+		 * end of a terminal session and a login shell runs
+		 * ~/.bash_logout (spec/shell.md); its output is discarded, the
+		 * screen is gone. 2 s, then (or with a command running) hang up. */
+		if (a->started && !a->sh_exited && !st_shell_busy(a->sh)) {
+			a->closing = true;
+			st_shell_close_input(a->sh);
+			int64_t until = st_mono_ns() + 2000000000LL;
+			while (!a->sh_exited && st_mono_ns() < until) {
+				uint64_t t = st_loop_timer(a->loop, 20 * 1000000, startup_timeout, &tick);
+				st_loop_run(a->loop);
+				st_loop_cancel_timer(a->loop, t);
+			}
+		}
 		/* Hang bash up and let the loop reap it (SIGKILL after 2 s), so
 		 * nothing outlives the session and nothing is left unreaped. */
-		static bool tick;
 		pid_t pid = st_shell_pid(a->sh);
 		st_shell_free(a->sh);
 		a->sh = NULL;
@@ -2694,33 +2710,66 @@ static void app_teardown(app *a)
 	free(a->dir);
 }
 
-static int app_run(const run_opts *o)
+/* Loads the configuration (spec/config.md); NULL after printing a --set
+ * problem (the command exits 2). A headless session reports diagnostics on
+ * stderr, the terminal above its first prompt (app_setup). */
+static st_config *load_config(const st_config_opts *g, bool print_diags)
 {
+	st_config *c;
+	if (st_config_load(g, &c) < 0) {
+		fprintf(stderr, "sting: %s\n", st_errmsg());
+		return NULL;
+	}
+	if (print_diags)
+		st_config_print_diags(c, stderr, false);
+	return c;
+}
+
+/* Runs a session with the loaded configuration (freed here) plus the
+ * session's flags (the command-line layer). Its exit status, or -1 with
+ * st_err when it could not start (everything undone, including the signal
+ * mask, so the caller may exec bash instead: spec/shell.md rule 6). */
+static int app_run(const run_opts *o, st_config *loaded)
+{
+	st_config_set_current(loaded);
 	app a;
 	memset(&a, 0, sizeof a);
+	a.conf = *loaded;
+	if (o->model && *o->model)
+		a.conf.model = o->model;
+	if (o->no_sandbox)
+		a.conf.sandbox.enabled = false;
+	if (o->no_net)
+		a.conf.sandbox.network = false;
 	a.sigfd = -1;
 	a.loop = st_loop_new();
-	int rc = app_setup(&a, o);
-	if (rc < 0) {
+	int code;
+	if (app_setup(&a, o) < 0) {
 		char msg[600];
 		snprintf(msg, sizeof msg, "%s", st_errmsg());
 		app_teardown(&a);
 		st_loop_free(a.loop);
-		fprintf(stderr, "sting: %s\n", msg);
-		return 1;
+		if (a.masked)
+			sigprocmask(SIG_SETMASK, &a.oldmask, NULL);
+		st_seterr("%s", msg);
+		code = -1;
+	} else {
+		while (!a.done)
+			st_loop_run(a.loop);
+		code = a.exit;
+		app_teardown(&a);
+		trim_loop = NULL;
+		trim_timer = 0;
+		/* Let the killed shell/agents be reaped before the loop goes. */
+		st_loop_free(a.loop);
 	}
-	while (!a.done)
-		st_loop_run(a.loop);
-	int code = a.exit;
-	app_teardown(&a);
-	trim_loop = NULL;
-	trim_timer = 0;
-	/* Let the killed shell/agents be reaped before the loop goes. */
-	st_loop_free(a.loop);
+	st_config_set_current(NULL);
+	st_config_free(loaded);
 	return code;
 }
 
-/* --session NAME | --session=NAME | -session NAME, --model ..., --no-sandbox */
+/* sting serve: --session NAME | --session=NAME | -session NAME, --model ...,
+ * --no-sandbox, --no-net */
 static int parse_session_flags(int argc, char **argv, run_opts *o, const char *usage)
 {
 	for (int i = 1; i < argc; i++) {
@@ -2740,6 +2789,9 @@ static int parse_session_flags(int argc, char **argv, run_opts *o, const char *u
 		else if (nl == 10 && !strncmp(name, "no-sandbox", 10) && !eq) {
 			o->no_sandbox = true;
 			continue;
+		} else if (nl == 6 && !strncmp(name, "no-net", 6) && !eq) {
+			o->no_net = true;
+			continue;
 		} else if ((nl == 1 && name[0] == 'h') || (nl == 4 && !strncmp(name, "help", 4))) {
 			puts(usage);
 			return 0;
@@ -2757,34 +2809,61 @@ static int parse_session_flags(int argc, char **argv, run_opts *o, const char *u
 			return 2;
 		}
 	}
+	if (o->no_net && o->no_sandbox) {
+		fputs("sting serve: --no-net needs the sandbox\n", stderr);
+		return 2;
+	}
+	if (o->model && *o->model && !st_config_valid_model(o->model)) {
+		fprintf(stderr, "sting serve: --model: model \"%s\" is not anthropic/<id> or openai/<id>\n", o->model);
+		return 2;
+	}
 	return -1;
 }
 
-int cmd_shell(int argc, char **argv)
+/* spec/shell.md "Startup files": login wins over --norc, --norc over
+ * --rcfile; --noprofile only matters for a login session. */
+int st_terminal_run(const st_terminal_opts *t)
 {
-	run_opts o = {.terminal = true};
-	int rc = parse_session_flags(argc, argv, &o,
-				     "usage: sting [--session NAME] [--model provider/model] [--no-sandbox]\n"
-				     "Starts the inverted terminal and serves the session for `sting attach`.");
-	if (rc >= 0)
-		return rc;
-	return app_run(&o);
+	if (t->no_net && t->no_sandbox) {
+		fputs("sting: --no-net needs the sandbox\n", stderr);
+		return 2;
+	}
+	if (t->model && *t->model && !st_config_valid_model(t->model)) {
+		fprintf(stderr, "sting: --model: model \"%s\" is not anthropic/<id> or openai/<id>\n", t->model);
+		return 2;
+	}
+	run_opts o = {.terminal = true, .session = t->session, .model = t->model, .no_sandbox = t->no_sandbox,
+		      .no_net = t->no_net, .rcfile = t->rcfile};
+	if (t->login)
+		o.startup = t->noprofile ? ST_STARTUP_LOGIN_NOPROFILE : ST_STARTUP_LOGIN;
+	else if (t->norc)
+		o.startup = ST_STARTUP_NORC;
+	st_config *c = load_config(t->globals, false);
+	return c ? app_run(&o, c) : 2;
 }
 
 int cmd_serve(int argc, char **argv)
 {
 	run_opts o = {.terminal = false};
 	int rc = parse_session_flags(argc, argv, &o,
-				     "usage: sting serve [--session NAME] [--model provider/model] [--no-sandbox]\n"
+				     "usage: sting serve [--session NAME] [--model provider/model] [--no-sandbox] [--no-net]\n"
 				     "Runs the session without a terminal until SIGINT/SIGTERM, /quit or the shell exits.");
 	if (rc >= 0)
 		return rc;
+	st_config *c = load_config(st_config_options(), true);
+	if (!c)
+		return 2;
 	if (!o.session || !*o.session)
 		o.session = "default";
 	char *p = st_session_socket_path(o.session);
 	fprintf(stderr, "sting: serving session %s on %s\n", o.session, p);
 	free(p);
-	return app_run(&o);
+	rc = app_run(&o, c);
+	if (rc < 0) {
+		fprintf(stderr, "sting serve: %s\n", st_errmsg());
+		return 1;
+	}
+	return rc;
 }
 
 /* ---- sting attach: a remote terminal (Go attach.go) ---- */

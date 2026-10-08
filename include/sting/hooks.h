@@ -2,7 +2,8 @@
  * Implemented in src/hooks.c; mirrors worktrees/go/hooks/hooks.go.
  *
  * Ten slots (F1..F10, Alt-1..Alt-0), each a stack whose top action fires,
- * plus stacks for the event hooks. Configured from ~/.config/sting/hooks.
+ * plus stacks for the event hooks. Configured by the [hooks] table of the
+ * configuration (config.h, spec/config.md).
  */
 #ifndef STING_HOOKS_H
 #define STING_HOOKS_H
@@ -32,8 +33,11 @@ typedef struct {
 	int event;
 } st_hook_target;
 
-/* "builtin:<name>", "shell:<cmd>", "llm:<prompt>" (whitespace trimmed). */
+/* "builtin:<name>", "shell:<cmd>", "llm:<prompt>" (whitespace trimmed).
+ * -1 with st_err: `unknown builtin "<name>"`, `empty shell command`,
+ * `empty prompt` or `action must start with builtin:, shell: or llm:`. */
 int st_action_parse(const char *s, st_action *out);
+int st_action_parse_n(const char *s, size_t n, st_action *out);
 /* "<kind>:<arg>", malloc'd. */
 char *st_action_string(const st_action *a);
 void st_action_free(st_action *a);
@@ -50,14 +54,11 @@ char *st_hook_expand(const char *prompt, const char *last, size_t nlast);
 
 typedef struct st_hooks st_hooks;
 
-st_hooks *st_hooks_new(void);      /* empty */
-st_hooks *st_hooks_defaults(void); /* F1 help, F2 diff, F3 apply, F4 judge, F5 agents, F6 explain, F10 stop */
-/* "<trigger> = <action>" lines, '#' comments; NULL with st_err "line N: ..." */
-st_hooks *st_hooks_parse(const char *text, size_t n);
-/* Reads path; defaults when it does not exist. NULL with st_err. */
-st_hooks *st_hooks_load(const char *path);
-/* ~/.config/sting/hooks, malloc'd. */
-char *st_hooks_default_path(void);
+struct st_config;
+
+st_hooks *st_hooks_new(void); /* empty */
+/* The slot and event stacks of the configuration's [hooks] table. */
+st_hooks *st_hooks_from_config(const struct st_config *c);
 void st_hooks_free(st_hooks *h);
 
 /* Push takes ownership of a. */
@@ -67,9 +68,5 @@ int st_hooks_pop(st_hooks *h, st_hook_target t, st_action *out);
 const st_action *st_hooks_top(const st_hooks *h, st_hook_target t);
 /* Bottom first; borrowed until the next push/pop. */
 const st_action *st_hooks_stack(const st_hooks *h, st_hook_target t, size_t *n);
-
-/* The F6 default action. */
-#define ST_HOOK_DEFAULT_EXPLAIN \
-	"llm:Explain what happened in the last command and its output, and how to fix any problem:\n{last}"
 
 #endif

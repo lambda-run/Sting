@@ -1,11 +1,14 @@
 /* test_hooks.c - spec/protocol.md section 5: targets, actions, stacks,
- * config file parsing, defaults and {last} expansion. */
+ * the stacks built from the configuration's [hooks] table, and {last}
+ * expansion. */
 #include "sting/base.h"
+#include "sting/config.h"
 #include "sting/hooks.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 static int failures;
@@ -57,15 +60,25 @@ static void test_actions(void)
 	st_action_free(&a);
 	CHECK(st_action_parse("llm:why? a:b", &a) == 0 && a.kind == ST_ACTION_LLM && !strcmp(a.arg, "why? a:b"));
 	st_action_free(&a);
-	CHECK(st_action_parse("builtin:nope", &a) == -1 && strstr(st_errmsg(), "unknown builtin \"nope\""));
-	CHECK(st_action_parse("shell:   ", &a) == -1 && strstr(st_errmsg(), "empty shell action"));
-	CHECK(st_action_parse("run:x", &a) == -1 && strstr(st_errmsg(), "unknown action kind \"run\""));
-	CHECK(st_action_parse("plain", &a) == -1 && strstr(st_errmsg(), "needs builtin:"));
+	CHECK(st_action_parse("builtin:nope", &a) == -1 && !strcmp(st_errmsg(), "unknown builtin \"nope\""));
+	CHECK(st_action_parse("builtin:", &a) == -1 && !strcmp(st_errmsg(), "unknown builtin \"\""));
+	CHECK(st_action_parse("builtin:a\"b", &a) == -1 && !strcmp(st_errmsg(), "unknown builtin \"a\\\"b\""));
+	CHECK(st_action_parse("shell:   ", &a) == -1 && !strcmp(st_errmsg(), "empty shell command"));
+	CHECK(st_action_parse("llm:", &a) == -1 && !strcmp(st_errmsg(), "empty prompt"));
+	CHECK(st_action_parse("run:x", &a) == -1 &&
+	      !strcmp(st_errmsg(), "action must start with builtin:, shell: or llm:"));
+	CHECK(st_action_parse("plain", &a) == -1 &&
+	      !strcmp(st_errmsg(), "action must start with builtin:, shell: or llm:"));
+	/* length-based: the configuration hands over TOML strings */
+	CHECK(st_action_parse_n("shell:lsXX", 8, &a) == 0 && !strcmp(a.arg, "ls"));
+	st_action_free(&a);
 }
 
 static void test_stacks(void)
 {
-	st_hooks *h = st_hooks_defaults();
+	st_config *c = st_config_defaults();
+	st_hooks *h = st_hooks_from_config(c);
+	st_config_free(c);
 	st_hook_target f1 = {1, -1}, f6 = {6, -1}, f7 = {7, -1}, f10 = {10, -1}, ev = {0, 0};
 	CHECK(!strcmp(st_hooks_top(h, f1)->arg, "help"));
 	CHECK(st_hooks_top(h, f6)->kind == ST_ACTION_LLM && strstr(st_hooks_top(h, f6)->arg, "{last}"));
@@ -91,63 +104,58 @@ static void test_stacks(void)
 	st_hooks_free(h);
 }
 
-static void test_parse(void)
-{
-	const char *cfg = "# my hooks\n"
-			  "\n"
-			  "F1 = shell:make\n"
-			  "  alt-1 = builtin:diff   \n"
-			  "shell.fail = llm:fix {last}\n"
-			  "F12_IGNORED_NO";
-	st_hooks *h = st_hooks_parse(cfg, strlen(cfg));
-	CHECK(h == NULL && !strcmp(st_errmsg(), "hooks: line 6: want <trigger> = <action>"));
-	h = st_hooks_parse(cfg, strlen(cfg) - strlen("F12_IGNORED_NO"));
-	CHECK(h != NULL);
-	size_t n;
-	const st_action *st = st_hooks_stack(h, (st_hook_target){1, -1}, &n);
-	/* F1 and alt-1 are the same slot: pushed in file order. */
-	CHECK(n == 2 && !strcmp(st[0].arg, "make") && !strcmp(st[1].arg, "diff"));
-	CHECK(st_hooks_top(h, (st_hook_target){2, -1}) == NULL); /* a file replaces the defaults */
-	CHECK(!strcmp(st_hooks_top(h, (st_hook_target){0, 0})->arg, "fix {last}"));
-	st_hooks_free(h);
-	const char *bad = "F1 = shell:x\nF99 = builtin:help\n";
-	CHECK(st_hooks_parse(bad, strlen(bad)) == NULL && !strncmp(st_errmsg(), "line 2: hooks: unknown trigger", 30));
-	bad = "F2 = builtin:fly\n";
-	CHECK(st_hooks_parse(bad, strlen(bad)) == NULL && !strncmp(st_errmsg(), "line 1: hooks: unknown builtin", 30));
-	/* An action may contain '=': only the first one splits. */
-	const char *eq = "F3 = shell:x=1 env\n";
-	h = st_hooks_parse(eq, strlen(eq));
-	CHECK(h && !strcmp(st_hooks_top(h, (st_hook_target){3, -1})->arg, "x=1 env"));
-	st_hooks_free(h);
-}
-
-static void test_load(void)
+/* The [hooks] table through the loader: strings, arrays bottom to top,
+ * [] emptying a slot, event hooks, and an invalid action keeping the
+ * layer below. */
+static void test_from_config(void)
 {
 	char dir[] = "/tmp/sting-hooks-XXXXXX";
 	CHECK(mkdtemp(dir) != NULL);
+	setenv("XDG_CONFIG_HOME", dir, 1);
+	setenv("XDG_CONFIG_DIRS", dir, 1);
+	unsetenv("STING_CONFIG");
+	unsetenv("STING_MODEL");
+	unsetenv("STING_ANTHROPIC_BASE_URL");
+	unsetenv("STING_OPENAI_BASE_URL");
+	unsetenv("STING_CODEX_BASE_URL");
+	const char *sets[] = {"hooks.f1=[\"shell:make\", \"builtin:diff\"]", "hooks.f2=[]",
+			      "hooks.on.shell.fail=llm:fix {last}", "hooks.f7=shell:x=1 env"};
+	st_config_opts o = {.sets = sets, .n_sets = ST_ARRAY_LEN(sets)};
+	st_config *c;
+	CHECK(st_config_load(&o, &c) == 0);
+	CHECK(c->n_diags == 0);
+	st_hooks *h = st_hooks_from_config(c);
+	size_t n;
+	const st_action *st = st_hooks_stack(h, (st_hook_target){1, -1}, &n);
+	CHECK(n == 2 && !strcmp(st[0].arg, "make") && !strcmp(st[1].arg, "diff"));
+	CHECK(st_hooks_top(h, (st_hook_target){2, -1}) == NULL);
+	CHECK(!strcmp(st_hooks_top(h, (st_hook_target){3, -1})->arg, "apply")); /* default kept */
+	CHECK(!strcmp(st_hooks_top(h, (st_hook_target){0, 0})->arg, "fix {last}"));
+	CHECK(!strcmp(st_hooks_top(h, (st_hook_target){7, -1})->arg, "x=1 env"));
+	CHECK(st_hooks_top(h, (st_hook_target){0, 1}) == NULL);
+	st_hooks_free(h);
+	st_config_free(c);
+	/* an invalid element: the slot keeps the defaults' value */
 	char path[256];
-	snprintf(path, sizeof path, "%s/hooks", dir);
-	st_hooks *h = st_hooks_load(path); /* missing: defaults */
-	CHECK(h && !strcmp(st_hooks_top(h, (st_hook_target){4, -1})->arg, "judge"));
-	st_hooks_free(h);
+	snprintf(path, sizeof path, "%s/sting", dir);
+	mkdir(path, 0700);
+	snprintf(path, sizeof path, "%s/sting/config.toml", dir);
 	FILE *f = fopen(path, "w");
-	fputs("F4 = shell:true\n", f);
+	fputs("[hooks]\nf4 = [\"shell:true\", \"builtin:fly\"]\n", f);
 	fclose(f);
-	h = st_hooks_load(path);
-	CHECK(h && !strcmp(st_hooks_top(h, (st_hook_target){4, -1})->arg, "true"));
-	CHECK(st_hooks_top(h, (st_hook_target){1, -1}) == NULL);
+	CHECK(st_config_load(NULL, &c) == 0);
+	CHECK(c->n_diags == 2); /* the same file is the system and the user layer */
+	char want[400];
+	snprintf(want, sizeof want, "%s:2:1: error: hooks.f4[1]: unknown builtin \"fly\"", path);
+	CHECK(c->n_diags && !strcmp(c->diags[0].line, want));
+	h = st_hooks_from_config(c);
+	CHECK(!strcmp(st_hooks_top(h, (st_hook_target){4, -1})->arg, "judge"));
 	st_hooks_free(h);
+	st_config_free(c);
 	unlink(path);
+	snprintf(path, sizeof path, "%s/sting", dir);
+	rmdir(path);
 	rmdir(dir);
-	char *saved = getenv("HOME") ? strdup(getenv("HOME")) : NULL;
-	setenv("HOME", "/home/x", 1);
-	char *p = st_hooks_default_path();
-	CHECK(!strcmp(p, "/home/x/.config/sting/hooks"));
-	free(p);
-	if (saved) {
-		setenv("HOME", saved, 1);
-		free(saved);
-	}
 }
 
 static void test_expand(void)
@@ -180,8 +188,7 @@ int main(void)
 	test_targets();
 	test_actions();
 	test_stacks();
-	test_parse();
-	test_load();
+	test_from_config();
 	test_expand();
 	if (failures) {
 		fprintf(stderr, "test_hooks: %d failure(s)\n", failures);

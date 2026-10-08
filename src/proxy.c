@@ -14,13 +14,14 @@
  *
  * Bodies stream through unbuffered (backpressure pauses the upstream read).
  * Every credential source of a provider is an account; accounts are used
- * round-robin, at most --concurrency requests each, and an account that
- * answered 429 rests for its retry-after (or an exponential backoff). A 429
- * or 529 before anything was sent to the client is retried on the next
- * account (at most 3 times); a 401 on an OAuth account refreshes it once.
- * Loopback-only by default; another --listen address requires
- * `Authorization: Bearer <proxy token>` (--token or STING_PROXY_TOKEN, else
- * a random token printed at startup).
+ * round-robin, at most --per-account (proxy.per_account) requests each,
+ * and an account that answered 429 rests for its retry-after (or an
+ * exponential backoff). A 429 or 529 before anything was sent to the
+ * client is retried on the next account (at most 3 times); a 401 on an
+ * OAuth account refreshes it once. Loopback-only by default; another
+ * --listen (proxy.listen) address requires `Authorization: Bearer <proxy
+ * token>` (--token or STING_PROXY_TOKEN, else a random token printed at
+ * startup). Upstreams are the providers.*.base_url of the configuration.
  */
 #include <arpa/inet.h>
 #include <errno.h>
@@ -36,6 +37,7 @@
 
 #include "cmd.h"
 #include "sting/auth.h"
+#include "sting/config.h"
 #include "sting/http.h"
 #include "sting/json.h"
 #include "sting/loop.h"
@@ -984,10 +986,10 @@ static int patch_body(conn *c, bool oauth, st_buf *out)
 	return 0;
 }
 
-static void base(const char *env, const char *def, char *out, size_t n)
+/* providers.*.base_url (spec/config.md), without trailing slashes. */
+static void base(const char *url, char *out, size_t n)
 {
-	const char *v = getenv(env);
-	snprintf(out, n, "%s", v && *v ? v : def);
+	snprintf(out, n, "%s", url);
 	size_t l = strlen(out);
 	while (l && out[l - 1] == '/')
 		out[--l] = '\0';
@@ -998,14 +1000,15 @@ static void forward(conn *c)
 	bool oauth = st_cred_oauth(&c->cred);
 	char b[1024], url[3200];
 	const char *query = strchr(c->target, '?');
+	const st_config *cf = st_config_current();
 	if (c->provider == 0) {
-		base("STING_ANTHROPIC_BASE_URL", "https://api.anthropic.com", b, sizeof b);
+		base(cf->providers.anthropic, b, sizeof b);
 		snprintf(url, sizeof url, "%s/v1/messages%s", b, query ? query : "");
 	} else if (!oauth) {
-		base("STING_OPENAI_BASE_URL", "https://api.openai.com", b, sizeof b);
+		base(cf->providers.openai, b, sizeof b);
 		snprintf(url, sizeof url, "%s/v1/responses%s", b, query ? query : "");
 	} else {
-		base("STING_CODEX_BASE_URL", "https://chatgpt.com/backend-api/codex", b, sizeof b);
+		base(cf->providers.codex, b, sizeof b);
 		snprintf(url, sizeof url, "%s/responses%s", b, query ? query : "");
 	}
 	c->assemble = c->provider == 1 && oauth && !c->stream_req;
@@ -1445,30 +1448,38 @@ static bool loopback(const struct sockaddr *sa)
 
 int cmd_proxy(int argc, char **argv)
 {
-	const char *listen_addr = "127.0.0.1:8787", *token = getenv("STING_PROXY_TOKEN");
-	int concurrency = 4;
-	bool listen_given = false;
+	/* proxy.listen and proxy.per_account, under the flags (spec/config.md) */
+	const st_config *cf = st_config_current();
+	const char *listen_addr = cf->proxy.listen, *token = getenv("STING_PROXY_TOKEN");
+	int64_t concurrency = cf->proxy.per_account;
 	for (int i = 1; i < argc; i++) {
-		const char *a = argv[i];
+		const char *a = argv[i], *per = NULL;
 		if (!strcmp(a, "--listen") && i + 1 < argc)
-			listen_addr = argv[++i], listen_given = true;
+			listen_addr = argv[++i];
 		else if (!strncmp(a, "--listen=", 9))
-			listen_addr = a + 9, listen_given = true;
+			listen_addr = a + 9;
 		else if (!strcmp(a, "--token") && i + 1 < argc)
 			token = argv[++i];
 		else if (!strncmp(a, "--token=", 8))
 			token = a + 8;
-		else if (!strcmp(a, "--concurrency") && i + 1 < argc)
-			concurrency = atoi(argv[++i]);
-		else if (!strncmp(a, "--concurrency=", 14))
-			concurrency = atoi(a + 14);
+		else if (!strcmp(a, "--per-account") && i + 1 < argc)
+			per = argv[++i];
+		else if (!strncmp(a, "--per-account=", 14))
+			per = a + 14;
 		else {
-			fprintf(stderr, "usage: sting proxy [--listen host:port] [--token T] [--concurrency N]\n");
+			fprintf(stderr, "usage: sting proxy [--listen host:port] [--token T] [--per-account N]\n");
 			return 2;
 		}
+		if (per) {
+			char *end;
+			errno = 0;
+			concurrency = strtoll(per, &end, 10);
+			if (errno || end == per || *end || concurrency < 1 || concurrency > 64) {
+				fprintf(stderr, "sting proxy: --per-account: must be between 1 and 64, got %s\n", per);
+				return 2;
+			}
+		}
 	}
-	if (concurrency < 1)
-		concurrency = 1;
 	char host[256], port[16];
 	const char *colon = strrchr(listen_addr, ':');
 	if (!colon || colon == listen_addr || (size_t)(colon - listen_addr) >= sizeof host) {
@@ -1488,7 +1499,7 @@ int cmd_proxy(int argc, char **argv)
 		return 1;
 	}
 	proxy *p = st_xcalloc(1, sizeof *p);
-	p->concurrency = concurrency;
+	p->concurrency = (int)concurrency;
 	p->lfd = socket(ai->ai_family, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
 	int one = 1;
 	setsockopt(p->lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
@@ -1513,7 +1524,6 @@ int cmd_proxy(int argc, char **argv)
 			printf("proxy token (send as Authorization: Bearer <token>): %s\n", p->token);
 		}
 	}
-	(void)listen_given;
 	p->loop = st_loop_new();
 	st_loop_add_fd(p->loop, p->lfd, ST_EV_READ, on_accept, p);
 	printf("sting proxy listening on http://%s (POST /v1/messages, POST /v1/responses, GET /v1/usage, GET /v1/requests)\n",

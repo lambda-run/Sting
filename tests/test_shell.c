@@ -335,6 +335,217 @@ static void test_spawn_failure(void)
 	}
 }
 
+/* ---- startup files (spec/shell.md "Startup files") ---- */
+
+static void put_file(const char *dir, const char *name, const char *content)
+{
+	char p[512];
+	snprintf(p, sizeof p, "%s/%s", dir, name);
+	FILE *f = fopen(p, "w");
+	fputs(content, f);
+	fclose(f);
+}
+
+static void read_log(const char *home, st_buf *b)
+{
+	char p[512];
+	snprintf(p, sizeof p, "%s/log", home);
+	st_buf_reset(b);
+	FILE *f = fopen(p, "r");
+	if (f) {
+		char buf[4096];
+		size_t n = fread(buf, 1, sizeof buf, f);
+		st_buf_put(b, buf, n);
+		fclose(f);
+	}
+	st_buf_put(b, "", 1);
+	b->n--;
+	unlink(p);
+}
+
+/* Starts an interactive shell in mode s, runs probe, ends it through end of
+ * input (as /quit does) and returns the probe's output (CRLF from the PTY
+ * turned into LF) in out and the startup/logout files' log in log. */
+static void session(st_shell_startup s, const char *rcfile, const char *home, st_buf *out, st_buf *log)
+{
+	static const char probe[] =
+		"shopt -q login_shell && echo login=on || echo login=off; "
+		"shopt -oq posix && echo posix=on || echo posix=off; "
+		"shopt -q inherit_errexit && echo inherit_errexit=on || echo inherit_errexit=off; "
+		"echo \"ENV=${ENV-<unset>} exported=$(printenv ENV || echo no)\"; "
+		"echo \"HISTFILE=${HISTFILE-<unset>} exported=$(printenv HISTFILE || echo no)\"; "
+		"echo \"argv0=$0\"; "
+		"compgen -v STING_ | grep -v -x -e STING_NONCE || echo no-sting-vars; "
+		"echo log:; cat ~/log 2>/dev/null; rm -f ~/log";
+	struct t t;
+	memset(&t, 0, sizeof t);
+	t.loop = st_loop_new();
+	st_shell_opts o = {.pty = true, .dir = home, .startup = s, .rcfile = rcfile, .ud = &t,
+			   .on_output = on_output, .on_done = on_done, .on_exit = on_exit_};
+	t.sh = st_shell_start(t.loop, &o);
+	t.want = 1;
+	CHECK(t.sh && run_for(t.loop, 10000));
+	st_buf_reset(out);
+	if (t.sh && run(&t, probe) == 0) {
+		for (size_t i = 0; i < t.out.n; i++)
+			if (t.out.p[i] != '\r')
+				st_buf_put(out, t.out.p + i, 1);
+	}
+	st_buf_put(out, "", 1);
+	out->n--;
+	if (t.sh) {
+		st_shell_close_input(t.sh);
+		CHECK(run_for(t.loop, 5000) && t.exited);
+		CHECK(t.exited && t.exit_status == 0);
+	}
+	finish(&t);
+	read_log(home, log);
+}
+
+static pid_t never_spawn(void *ud, char *const argv[], char *const envp[], const char *dir, const int *fds,
+			 int n_fds, bool setsid_, bool setctty)
+{
+	return -1;
+}
+
+static void test_startup_files(void)
+{
+	char home[] = "/tmp/sting-home-XXXXXX";
+	CHECK(mkdtemp(home) != NULL);
+	put_file(home, ".bashrc", "echo bashrc >> ~/log\n");
+	put_file(home, "custom-rc", "echo custom-rc >> ~/log\n");
+	put_file(home, ".bash_profile", "echo bash_profile >> ~/log\n");
+	put_file(home, ".bash_login", "echo bash_login >> ~/log\n");
+	put_file(home, ".profile", "echo profile >> ~/log\n");
+	put_file(home, ".bash_logout", "echo bash_logout >> ~/log\n");
+	put_file(home, "orig-env", "echo orig-env-sourced >> ~/log\n");
+	char *old_home = getenv("HOME") ? strdup(getenv("HOME")) : NULL;
+	char *old_hist = getenv("HISTFILE") ? strdup(getenv("HISTFILE")) : NULL;
+	char *old_env = getenv("ENV") ? strdup(getenv("ENV")) : NULL;
+	setenv("HOME", home, 1);
+	unsetenv("HISTFILE");
+	unsetenv("ENV");
+	/* Stale injection variables from the caller never reach bash. */
+	setenv("STING_INJECT", "login", 1);
+	setenv("STING_RCFILE", "/nonexistent", 1);
+	st_buf out = {0}, log = {0}, want = {0};
+
+	/* Interactive: ~/.bashrc, no logout file, bash's own startup. */
+	session(ST_STARTUP_RC, NULL, home, &out, &log);
+	CHECK(strstr(out.p, "login=off\nposix=off\n"));
+	CHECK(strstr(out.p, "ENV=<unset> exported=no\n"));
+	CHECK(strstr(out.p, "HISTFILE=<unset> exported=no\n") || strstr(out.p, "/.bash_history exported=no\n"));
+	CHECK(strstr(out.p, "argv0=bash\n"));
+	CHECK(strstr(out.p, "no-sting-vars\nlog:\nbashrc\n"));
+	CHECK(!strcmp(log.p, ""));
+
+	/* --rcfile FILE replaces ~/.bashrc. */
+	session(ST_STARTUP_RC, "custom-rc", home, &out, &log);
+	CHECK(strstr(out.p, "no-sting-vars\nlog:\ncustom-rc\n"));
+
+	/* --norc: nothing, posix mode left, HISTFILE set but not exported. */
+	session(ST_STARTUP_NORC, NULL, home, &out, &log);
+	st_buf_reset(&want);
+	st_buf_printf(&want,
+		      "login=off\nposix=off\ninherit_errexit=off\nENV=<unset> exported=no\n"
+		      "HISTFILE=%s/.bash_history exported=no\nargv0=bash\nno-sting-vars\nlog:\n",
+		      home);
+	CHECK(!strcmp(out.p, want.p));
+	if (strcmp(out.p, want.p))
+		fprintf(stderr, "norc got:\n%s\nwant:\n%s\n", out.p, want.p);
+	CHECK(!strcmp(log.p, ""));
+
+	/* Login: the first of the profile files, ~/.bash_logout at the end. */
+	setenv("ENV", "orig-env", 1);
+	session(ST_STARTUP_LOGIN, "custom-rc", home, &out, &log);
+	st_buf_reset(&want);
+	st_buf_printf(&want,
+		      "login=on\nposix=off\ninherit_errexit=off\nENV=orig-env exported=orig-env\n"
+		      "HISTFILE=%s/.bash_history exported=no\nargv0=-bash\nno-sting-vars\nlog:\nbash_profile\n",
+		      home);
+	CHECK(!strcmp(out.p, want.p));
+	if (strcmp(out.p, want.p))
+		fprintf(stderr, "login got:\n%s\nwant:\n%s\n", out.p, want.p);
+	CHECK(!strcmp(log.p, "bash_logout\n"));
+	unsetenv("ENV");
+
+	/* An exported HISTFILE stays as it is. */
+	setenv("HISTFILE", "/tmp/sting-test-hist", 1);
+	session(ST_STARTUP_LOGIN, NULL, home, &out, &log);
+	CHECK(strstr(out.p, "HISTFILE=/tmp/sting-test-hist exported=/tmp/sting-test-hist\n"));
+	unsetenv("HISTFILE");
+
+	/* The chain moves on past missing files only. */
+	char p[512];
+	snprintf(p, sizeof p, "%s/.bash_profile", home);
+	unlink(p);
+	session(ST_STARTUP_LOGIN, NULL, home, &out, &log);
+	CHECK(strstr(out.p, "log:\nbash_login\n"));
+	snprintf(p, sizeof p, "%s/.bash_login", home);
+	unlink(p);
+	session(ST_STARTUP_LOGIN, NULL, home, &out, &log);
+	CHECK(strstr(out.p, "log:\nprofile\n"));
+	if (geteuid() != 0) {
+		/* Exists but unreadable: bash reports it and the chain stops. */
+		put_file(home, ".bash_login", "echo bash_login >> ~/log\n");
+		snprintf(p, sizeof p, "%s/.bash_login", home);
+		chmod(p, 0);
+		session(ST_STARTUP_LOGIN, NULL, home, &out, &log);
+		CHECK(strstr(out.p, "log:\n") && !strstr(out.p, "profile\n") && !strstr(out.p, "bash_login\n"));
+		unlink(p);
+	}
+
+	/* --noprofile: no profile files, still a login shell with logout. */
+	session(ST_STARTUP_LOGIN_NOPROFILE, NULL, home, &out, &log);
+	CHECK(strstr(out.p, "login=on\nposix=off\n"));
+	CHECK(strstr(out.p, "no-sting-vars\nlog:\n") && !strstr(out.p, "profile\n"));
+	CHECK(!strcmp(log.p, "bash_logout\n"));
+
+	/* Agent shells ignore the startup options: --rcfile, never the user's
+	 * files. */
+	struct t t;
+	memset(&t, 0, sizeof t);
+	t.loop = st_loop_new();
+	st_shell_opts ao = {.pty = false, .dir = home, .startup = ST_STARTUP_LOGIN, .rcfile = "custom-rc", .ud = &t,
+			    .on_output = on_output, .on_done = on_done, .on_exit = on_exit_};
+	t.sh = st_shell_start(t.loop, &ao);
+	t.want = 1;
+	CHECK(t.sh && run_for(t.loop, 5000));
+	if (t.sh)
+		CHECK(run(&t, "shopt -q login_shell && echo login; shopt -oq posix && echo posix; echo \"$0\"; "
+			      "cat ~/log 2>/dev/null | wc -l") == 0 &&
+		      !strcmp(t.out.p, "bash\n0\n"));
+	finish(&t);
+
+	/* Login modes need the host spawner (they exec "-bash"). */
+	st_loop *l = st_loop_new();
+	st_shell_opts bad = {.pty = true, .startup = ST_STARTUP_LOGIN, .spawn = never_spawn};
+	CHECK(st_shell_start(l, &bad) == NULL);
+	st_loop_free(l);
+
+	unsetenv("STING_INJECT");
+	unsetenv("STING_RCFILE");
+	if (old_home)
+		setenv("HOME", old_home, 1);
+	if (old_hist)
+		setenv("HISTFILE", old_hist, 1);
+	if (old_env)
+		setenv("ENV", old_env, 1);
+	free(old_home);
+	free(old_hist);
+	free(old_env);
+	st_buf_free(&out);
+	st_buf_free(&log);
+	st_buf_free(&want);
+	static const char *const files[] = {".bashrc", "custom-rc", ".profile", ".bash_logout", "orig-env",
+					    ".bash_history", ".sh_history"};
+	for (size_t i = 0; i < sizeof files / sizeof files[0]; i++) {
+		snprintf(p, sizeof p, "%s/%s", home, files[i]);
+		unlink(p);
+	}
+	CHECK(rmdir(home) == 0);
+}
+
 int main(void)
 {
 	signal(SIGPIPE, SIG_IGN);
@@ -345,6 +556,7 @@ int main(void)
 	test_free_in_callback();
 	test_user_rc();
 	test_spawn_failure();
+	test_startup_files();
 	if (failures) {
 		fprintf(stderr, "test_shell: %d failure(s)\n", failures);
 		return 1;

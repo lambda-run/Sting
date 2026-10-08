@@ -2,6 +2,7 @@
  * helpers and raw-mode restore. */
 #include "sting/base.h"
 #include "sting/loop.h"
+#include "sting/config.h"
 #include "sting/term.h"
 
 #include <fcntl.h>
@@ -310,28 +311,45 @@ static void test_editor(void)
 		escaped |= !strcmp(line, "echo 'a\\nb'\n");
 	fclose(f);
 	CHECK(escaped);
-	/* Bounded: 2500 entries keep the newest 1000; the file is compacted on load. */
+	/* Bounded by history.size (default 1000): 2500 entries keep the newest
+	 * 1000; the file is compacted on load. */
+	const size_t max = (size_t)st_config_current()->history.size;
+	CHECK(max == 1000);
 	for (int i = 0; i < 2500; i++) {
 		char t[32];
 		snprintf(t, sizeof t, "cmd %d", i);
 		st_editor_history_add(e, t, strlen(t));
 	}
-	CHECK(st_editor_history_len(e) == ST_HISTORY_MAX);
-	CHECK(!strcmp(st_editor_history_at(e, ST_HISTORY_MAX - 1), "cmd 2499"));
+	CHECK(st_editor_history_len(e) == max);
+	CHECK(!strcmp(st_editor_history_at(e, max - 1), "cmd 2499"));
 	st_editor_free(e);
 	e = st_editor_new(path, NULL, NULL);
-	CHECK(st_editor_history_len(e) == ST_HISTORY_MAX && !strcmp(st_editor_history_at(e, 0), "cmd 1500"));
+	CHECK(st_editor_history_len(e) == max && !strcmp(st_editor_history_at(e, 0), "cmd 1500"));
 	st_editor_free(e);
 	e = st_editor_new(path, NULL, NULL);
-	CHECK(st_editor_history_len(e) == ST_HISTORY_MAX);
+	CHECK(st_editor_history_len(e) == max);
 	f = fopen(path, "r");
 	int lines = 0;
 	while (fgets(line, sizeof line, f))
 		lines++;
 	fclose(f);
-	CHECK(lines == ST_HISTORY_MAX);
+	CHECK(lines == (int)max);
+	st_editor_free(e);
+	/* history.size = 3 keeps three; 0 keeps nothing and writes no file */
+	const st_config *saved = st_config_current();
+	st_config conf = *saved;
+	conf.history.size = 3;
+	st_config_set_current(&conf);
+	e = st_editor_new(path, NULL, NULL);
+	CHECK(st_editor_history_len(e) == 3 && !strcmp(st_editor_history_at(e, 2), "cmd 2499"));
 	st_editor_free(e);
 	unlink(path);
+	conf.history.size = 0;
+	e = st_editor_new(path, NULL, NULL);
+	st_editor_history_add(e, "ls", 2);
+	CHECK(st_editor_history_len(e) == 0 && access(path, F_OK) != 0);
+	st_editor_free(e);
+	st_config_set_current(saved);
 	char d1[300];
 	snprintf(d1, sizeof d1, "%s/state/sting", tmp);
 	rmdir(d1);

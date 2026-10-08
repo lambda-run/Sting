@@ -15,7 +15,8 @@
 typedef struct st_sandbox st_sandbox;
 
 typedef struct {
-	int64_t size_bytes; /* tmpfs cap; 0 = 50% of MemAvailable */
+	int64_t size_bytes; /* tmpfs cap; 0 = size_percent of MemAvailable */
+	int size_percent;   /* 1..100; 0 = 50 (spec/config.md sandbox.size) */
 	bool no_net;        /* own network namespace: no network, no abstract sockets */
 } st_sandbox_opts;
 

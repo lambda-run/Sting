@@ -30,11 +30,23 @@ typedef struct {
 typedef pid_t (*st_spawn_fn)(void *ud, char *const argv[], char *const envp[], const char *dir,
 			     const int *fds, int n_fds, bool setsid, bool setctty);
 
+/* Which startup files the interactive shell reads (spec/shell.md "Startup
+ * files"). Pipe and no_user_rc shells ignore it (and rcfile); the login
+ * and --norc modes need the host spawner (they exec "-bash"/--posix). */
+typedef enum {
+	ST_STARTUP_RC,               /* bash --rcfile: system bashrc, then rcfile or ~/.bashrc */
+	ST_STARTUP_NORC,             /* --norc: none */
+	ST_STARTUP_LOGIN,            /* -bash: /etc/profile, then the first ~/.bash_profile, ... */
+	ST_STARTUP_LOGIN_NOPROFILE,  /* -bash --noprofile: none */
+} st_shell_startup;
+
 typedef struct {
 	bool pty;               /* true: interactive PTY shell; false: agent pipe shell */
 	const char *dir;        /* starting directory */
 	uint16_t rows, cols;    /* PTY size */
 	bool no_user_rc;        /* set STING_NO_USER_RC=1 */
+	st_shell_startup startup;
+	const char *rcfile;     /* ST_STARTUP_RC: --rcfile/--init-file FILE, NULL = ~/.bashrc */
 	st_spawn_fn spawn;      /* NULL = fork/exec on the host */
 	void *spawn_ud;
 	void *ud;
@@ -52,6 +64,10 @@ int st_shell_write(st_shell *sh, const void *data, size_t n); /* PTY input (pass
 int st_shell_resize(st_shell *sh, uint16_t rows, uint16_t cols);
 int st_shell_interrupt(st_shell *sh);                         /* SIGINT foreground job */
 bool st_shell_busy(const st_shell *sh);
+/* Ends the command stream: bash reads end of input and runs `exit 0`, so a
+ * login shell runs ~/.bash_logout. on_exit follows once bash has exited
+ * (after the running command, if any). */
+void st_shell_close_input(st_shell *sh);
 /* Appends to out (and removes from the PTY) input that is queued on it but
  * was never read: keys typed during passthrough after the command stopped
  * reading, which would otherwise surface in the next program that reads

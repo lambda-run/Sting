@@ -30,6 +30,14 @@ build/gen/sting_bash.h: spec/sting.bash
 build/obj/shell.o: build/gen/sting_bash.h
 build/obj/shell.o: CFLAGS += -Ibuild/gen
 
+# spec/default-config.toml is embedded verbatim (spec/config.md); src/config.c
+# includes it.
+build/gen/default_config.h: spec/default-config.toml
+	@mkdir -p $(@D)
+	{ echo 'const unsigned char st_config_default_toml[] = {'; od -An -v -tx1 $< | sed 's/\([0-9a-f][0-9a-f]\)/0x\1,/g'; echo '};'; } > $@
+build/obj/config.o: build/gen/default_config.h
+build/obj/config.o: CFLAGS += -Ibuild/gen
+
 build/tests/%: tests/%.c $(LIBOBJ) $(wildcard tests/*.h)
 	@mkdir -p $(@D)
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $(filter %.c %.o,$^) $(LDLIBS)

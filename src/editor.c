@@ -8,6 +8,7 @@
  * status line below the scroll region survives.
  */
 #include "sting/term.h"
+#include "sting/config.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -27,7 +28,7 @@ struct st_editor {
 	void *ud;
 
 	char **hist; /* oldest first */
-	size_t nhist;
+	size_t nhist, hist_max; /* hist_max: history.size */
 	size_t hpos; /* == nhist: editing the new line */
 	st_buf saved;
 	char *hist_path;
@@ -100,7 +101,11 @@ static char *unescape(const char *s, size_t n)
 
 static void hist_push(st_editor *e, char *s)
 {
-	if (e->nhist == ST_HISTORY_MAX) {
+	if (!e->hist_max) {
+		free(s);
+		return;
+	}
+	if (e->nhist == e->hist_max) {
 		free(e->hist[0]);
 		memmove(e->hist, e->hist + 1, (e->nhist - 1) * sizeof *e->hist);
 		e->nhist--;
@@ -160,7 +165,7 @@ static void hist_load(st_editor *e)
 	}
 	free(line);
 	fclose(f);
-	if (lines > 2 * ST_HISTORY_MAX)
+	if (lines > 2 * e->hist_max)
 		hist_rewrite(e); /* keep the file bounded */
 }
 
@@ -174,7 +179,7 @@ static bool all_space(const char *s, size_t n)
 
 void st_editor_history_add(st_editor *e, const char *text, size_t n)
 {
-	if (!n || all_space(text, n) || text[0] == ' ')
+	if (!e->hist_max || !n || all_space(text, n) || text[0] == ' ')
 		return;
 	if (e->nhist && strlen(e->hist[e->nhist - 1]) == n && !memcmp(e->hist[e->nhist - 1], text, n))
 		return;
@@ -211,12 +216,14 @@ st_editor *st_editor_new(const char *history_path, st_ed_route_fn route, void *u
 	st_editor *e = st_xcalloc(1, sizeof *e);
 	e->route = route;
 	e->ud = ud;
-	e->hist = st_xcalloc(ST_HISTORY_MAX, sizeof *e->hist);
+	/* history.size (spec/config.md): 0 keeps no history at all */
+	e->hist_max = (size_t)st_config_current()->history.size;
+	e->hist = st_xcalloc(e->hist_max ? e->hist_max : 1, sizeof *e->hist);
 	e->prompt = st_xstrndup("$ ", 2);
 	e->style = st_xstrndup("", 0);
 	e->force = "";
 	st_buf_put(&e->buf, "", 0);
-	if (history_path) {
+	if (history_path && e->hist_max) {
 		e->hist_path = st_xstrndup(history_path, strlen(history_path));
 		hist_load(e);
 	}
