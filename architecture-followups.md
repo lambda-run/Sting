@@ -11,9 +11,9 @@ Design notes from an architecture review (2026-10), with what came of each once 
 
 Having the task goroutine send `task.finished` / `task.workspace` to its own actor puts those messages in the bounded mailbox. A full mailbox would drop the "finished" message and leave the agent `busy` forever. The lock guards a handful of fields, is held only briefly and is never nested. It is the simpler and safer design.
 
-## 3. A `host` package — open
+## 3. A `host` package — done (Go)
 
-`ui/host.go` (on `go`) holds the session-host logic, but it is still made of methods on the terminal `app`, and `sting serve` runs through `ui.Run` with no terminal. The host still owns the shell directly (see 1). Splitting it out means giving `ui` a narrow terminal interface that the host calls: passthrough on/off, raw PTY bytes, rendering of events, blocks of text, and the editor's typeahead. `meta.go` (builtins and hooks) and `event` have to be split along the same line.
+The session host is package `host` on `go`: the shell and its job queue, agents, hooks and meta-commands, remote members and `session.state`. `ui` drives it through the `host.Terminal` interface (passthrough, PTY output, rendering, prompt redraws, help, editor text), and `sting serve` runs `host.Run` without `ui`. The C port (`src/ui.c`) still has both in one file.
 
 ## 4. Shared behaviour tests across Go and C — done
 
