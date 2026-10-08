@@ -927,16 +927,20 @@ def cmd_compare(a):
         rows, _ = effective(load(files.split(",")))
         sets.append((label, [r for r in rows if r["harness"] == a.harness]))
     out = [f"### {a.harness}: overall\n",
-           "| version | cells | passed | success | judge PASS | judge PASS but hidden tests fail | timeouts "
+           "| version | cells | passed | success | judge PASS | judge PASS but hidden tests fail "
+           "| ended at judge FAIL cap | ended on model error | timeouts "
            "| median requests / run | median wall s | wall s / passed task | peak tree PSS MiB (median / max) |",
-           "|---|---|---|---|---|---|---|---|---|---|---|"]
+           "|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
     for label, rs in sets:
         ok = [r for r in rs if r.get("tests_pass")]
         jp = [r for r in rs if "verdict PASS" in str(r.get("outcome"))]
         pss = [r["peak_tree_pss_kb"] / 1024 for r in rs if r.get("peak_tree_pss_kb")]
         wall = sum(r.get("wall_s") or 0 for r in rs)
         out.append(f"| {label} | {len(rs)} | {len(ok)} | {100 * len(ok) / len(rs):.0f}% | {len(jp)} "
-                   f"| {sum(1 for r in jp if not r.get('tests_pass'))} | {sum(1 for r in rs if r.get('timed_out'))} "
+                   f"| {sum(1 for r in jp if not r.get('tests_pass'))} "
+                   f"| {sum(1 for r in rs if 'failed verdicts' in str(r.get('outcome')))} "
+                   f"| {sum(1 for r in rs if 'model call' in str(r.get('outcome')))} "
+                   f"| {sum(1 for r in rs if r.get('timed_out'))} "
                    f"| {fmt(statistics.median([r.get('requests', 0) for r in rs]), 0)} "
                    f"| {fmt(statistics.median([r.get('wall_s') or 0 for r in rs]))} "
                    f"| {fmt(wall / len(ok)) if ok else '–'} "
