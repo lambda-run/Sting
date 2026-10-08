@@ -1,0 +1,117 @@
+# Reference: running agents in RAM, Puppy-style, and agent environments
+
+Question studied: what is needed to run Sting's agents in RAM the way Puppy
+Linux loads itself into RAM with overlayfs, and how the same mechanism gives
+the harness reusable environments. `manifest.tsv` lists every source with its
+pinned commit or sha256; `fetch.sh` recreates `repos/`, `docs/` and `papers/`
+(they are not committed). Paths below are relative to this directory;
+kernel paths (`fs/`, `mm/`, `Documentation/`) are in `repos/torvalds__linux@v6.8/`.
+
+    ./reference/ram-env/fetch.sh
+
+| Topic | Items |
+|---|---|
+| Puppy Linux | woof-CE build system and initrd (E01); the wikka pages HowPuppyWorks, PupMode and PuppySave are in `reference/todo/docs` |
+| Other run-from-RAM systems | Tiny Core scripts (E02) and book (E15), Alpine mkinitfs (E03) and lbu (E12), Debian live-boot (E04), Porteus cheatcodes (E14) |
+| What the kernel allows without root | Linux v6.8, this host's kernel (E05); Ubuntu's user namespace restriction (E10, E11); systemd resource control and cgroup delegation (E16, E17); rootless cgroup v2 (E18) |
+| Agent and container environments | bubblewrap (E06), Apptainer (E07), fuse-overlayfs (E08), squashfuse (E09); Codex and Hermes are in `reference/todo`, Firecracker in `reference/go-plan` (branch `go`) |
+
+## How Puppy runs from RAM
+
+Paths in this section are in `repos/puppylinux-woof-CE__woof-CE/`. Puppy's initramfs script `initrd-progs/0initrd/init` (abbreviated `init`) does all of it, as root:
+
+1. Mounts one tmpfs with no size option, so the kernel default of 50% of RAM applies (`init:1017`).
+2. Copies each read-only `.sfs` image (`puppy`, `zdrv` modules, `fdrv` firmware, `adrv`/`ydrv`/`bdrv`) into that tmpfs, but only when RAM exceeds 1 GiB and free space covers the image plus 64 MiB (`init:431-460`). `pfix=ram`, `copy` and `nocopy` override the choice (`init:879-896`).
+3. Loop-mounts each image as squashfs and stacks them under a read-write tmpfs layer `pup_rw`, with aufs or with `overlay -o upperdir=/mnt/tmpfs/pup_rw,workdir=/mnt/tmpfs/pup_work,xino=on,metacopy=off` (`init:355-429,806-826`). Layer order, top first: `pup_rw`, adrv, ydrv, bdrv, puppy, devx, nlsx, docx, kbuild, fdrv, zdrv.
+4. Runs `switch_root` into the union and unmounts every partition it no longer needs, so the boot medium can be removed (`init:758-764,1386,1535`).
+
+`PUPMODE` decides where writes end up (`init:1157-1366`):
+
+| Mode | Where writes go |
+|---|---|
+| 5 | RAM only; discarded at shutdown |
+| 12 | Straight to the save file or folder |
+| 13 | RAM first. `snapmergepuppy` merges them into the save layer, which sits below the RAM layer, at shutdown or every `RAMSAVEINTERVAL` minutes (`woof-code/rootfs-skeleton/usr/sbin/pm13`, `save2flash`) |
+| 66 | A tarball unpacked into RAM at boot and re-tarred at shutdown |
+| 77 | Multisession disc folders, newest first |
+
+The merge copies new and changed files down. It recreates a whiteout only when the name exists in a lower layer, and it skips `/tmp`, `/dev`, caches and partial downloads. Its overlay version never frees RAM and ignores opaque directories (`woof-code/rootfs-skeleton/usr/sbin/snapmergepuppy.overlay`). When no swap exists, `rc.sysinit` sets up zram swap the size of RAM; when swap does exist, it grows the tmpfs (`woof-code/rootfs-skeleton/etc/rc.d/rc.sysinit:61-110,276-294`).
+
+## Other run-from-RAM systems
+
+| | Tiny Core | Alpine diskless | Debian live-boot | Porteus |
+|---|---|---|---|---|
+| Base in RAM | the whole OS is the initramfs; extensions are loop-mounted squashfs symlinked into `/`, or copied in (`copy2fs`) (`repos/tinycorelinux__Core-scripts/usr/bin/tce-load:82-143`) | packages from `/etc/apk/world` reinstalled into a tmpfs root at every boot (`repos/alpine__mkinitfs/initramfs-init.in:921-932,1104-1133`) | `toram` copies the squashfs media into a tmpfs sized du+5% after checking free memory (`repos/live-team__live-boot/components/9990-toram-todisk.sh:13,29-30,50-51`) | `copy2ram` / `rammod=` copy `.xzm` squashfs modules |
+| Writes | the tmpfs root, capped at 90% (`repos/tinycorelinux__Core-scripts/init:8`) | the tmpfs root, 50% default | overlay with a tmpfs upper, 50% | aufs with a tmpfs branch, 60% |
+| Persistence | `filetool.sh` tars an allow/deny list to `mydata.tgz` at shutdown (`repos/tinycorelinux__Core-scripts/usr/bin/filetool.sh:184-189`) | `lbu commit` saves changed config files plus the package list as `<host>.apkovl.tar.gz`; `lbu status`, `diff` and `revert`, versioned backups (`repos/alpine__alpine-conf/lbu.in:279-386,441-512,607-711`) | write-through volumes configured in `persistence.conf` | `changes=` write-through, `changes=EXIT:` RAM buffer saved at exit or by `dump-session`, `changes-ro`, `save-changes` into a module |
+
+All four need root: squashfs, aufs and loop devices cannot be mounted in a user namespace. None of them uses ZFS to run from RAM; tmpfs plus a union of read-only images is the proven pattern.
+
+## What is needed without root
+
+| Need | Requirement | Source |
+|---|---|---|
+| User namespaces | `user.max_user_namespaces` > 0; `kernel.unprivileged_userns_clone=1` on Debian-patched kernels; on Ubuntu 23.10+ and 24.04, `kernel.apparmor_restrict_unprivileged_userns=0` or an AppArmor profile with a `userns,` rule for the installed binary (loading it needs root) | `docs/ubuntu-restricted-userns.md`, `docs/ubuntu-userns-apparmor-spec.md` |
+| Overlay in a user namespace | Linux 5.11+, mounted with `userxattr`, which refuses `metacopy`, `redirect_dir` and `verity` (`repos/torvalds__linux@v6.8/fs/overlayfs/params.c:910-934`). As a result a chmod of a lower file copies the whole file into RAM, and renaming a lower directory fails with EXDEV. Up to 500 lower layers (`fs/overlayfs/params.h:20`) | `Documentation/filesystems/overlayfs.rst:263-284,569-580,773-778` |
+| tmpfs as the upper layer | Linux **6.6+**: tmpfs got `user.*` xattrs in 6.6 (commit 2daf18a7884d; handler at `mm/shmem.c:3733-3744`). Before 6.6 the overlay mounts, but making an opaque directory fails with EIO and renaming a merged directory fails with EXDEV (`fs/overlayfs/dir.c:247-254,1237-1246`) | https://www.phoronix.com/news/Linux-6.6-Tmpfs |
+| A RAM cap that cannot leak to disk | A user namespace cannot mount tmpfs with `noswap` or quotas (`mm/shmem.c:4004-4029`), so tmpfs pages can be swapped to a disk swap device. The only rootless fix is a cgroup with `memory.swap.max=0`: a transient systemd user scope with `MemoryMax=` and `MemorySwapMax=0`. systemd delegates `memory` and `pids` to users by default (systemd 244+, `cpu` since 252). tmpfs pages are charged to the cgroup that writes them | `docs/systemd.resource-control.xml:396-446`, `docs/rootlesscontainers-cgroup2.md`, `Documentation/admin-guide/cgroup-v2.rst:1447-1449,1649-1655` |
+| Read-only images | Plain directories, for example unpacked from a tarball into a tmpfs. Mounting squashfs, erofs or an ext4 image needs root (`fs/squashfs/super.c:682`, `fs/super.c:691-694`); without root they need FUSE helper binaries (squashfuse, fuse-overlayfs) | `repos/vasi__squashfuse`, `repos/containers__fuse-overlayfs` |
+
+Needs root: zram and zswap, `swapon`, tmpfs `noswap` and quotas, squashfs/erofs/ext4 loop mounts, ZFS (an out-of-tree module, `zpool create` and every dataset mount), AppArmor profiles, and the user-namespace sysctls.
+
+## Measured on this host
+
+Ubuntu 22.04, Linux 6.8.0, 1 TB RAM. A 2 GB disk swapfile with 1.2 GB in use, no zram. User namespaces unrestricted. systemd 249, delegating `memory pids`.
+
+Mounts attempted inside `unshare -Urm`:
+
+| Mount | Result |
+|---|---|
+| tmpfs `size=`, `huge=within_size`; ramfs | ok |
+| tmpfs `noswap`; tmpfs `usrquota` | refused |
+| squashfs loop; ext4 loop | permission denied |
+| overlay, 2 lowers and a tmpfs upper, `userxattr`; `volatile` | ok |
+| overlay `metacopy=on`; data-only lower (`::`) | refused |
+| fuse-overlayfs | ok |
+
+Experiments:
+- An Alpine 3.24.2 minirootfs (3.7 MB download, sha256 checked) unpacked into a tmpfs in 136 ms (8.3 MB). An overlay root with a tmpfs upper and `chroot` gave a working system in RAM. `apk add python3` inside took 1.2 s, and every file it wrote (43 MB) landed in that environment's tmpfs upper layer.
+- With the base (8.3 MB) and the python layer (43 MB) kept in `/dev/shm`, 8 parallel agents each mounted `lowerdir=python:base` with their own 256 MB tmpfs upper and ran Python. Each upper held 4 kB, and the host's `Shmem` grew by 0 MB: the layers are shared and only writes cost RAM.
+- A scope started with `systemd-run --user --scope -p MemorySwapMax=0` reports `memory.swap.max=0`. In a scope with `-p MemoryMax=64M`, a 200 MB write into a tmpfs inside it was killed at 63 MB.
+
+## Sting today, compared with Puppy
+
+| Puppy | Sting (`spec/protocol.md` section 9, `worktrees/go/sandbox`) |
+|---|---|
+| tmpfs read-write top layer | yes: one capped tmpfs per sandbox holds the upper layers |
+| `PUPMODE` 5: RAM only, discarded | yes: the default; Destroy drops it |
+| Read-only image layers | no: the host root is read-only and the project is a single lowerdir |
+| Copy the base into RAM (`pfix=copy`) | no: reads come from the host disk through the page cache |
+| Save layer separate from the base (13, 66) | no: `/apply` writes into the project itself |
+| Periodic save | no |
+| Whiteout and opaque-directory merge | yes, including opaque directories, which Puppy's overlay port ignores |
+| RAM limit | tmpfs `size=`, 50% of MemAvailable for each sandbox, measured at its creation; no cgroup and no overall budget |
+
+## Corrections the spec needs
+
+1. Section 9 says nothing a sandboxed process writes reaches the host disk. With a disk swap device this is false: tmpfs pages swap out (`mm/shmem.c:1419-1495`), and `noswap` is refused in a user namespace. Fix: run each sandbox in a delegated cgroup with `memory.swap.max=0`, which works rootless on this host. Where no user manager exists, state the limitation.
+2. Full overlay behaviour on a tmpfs upper needs Linux 6.6, not 5.11. Fix: probe `setxattr("user.overlay.…")` on the sandbox tmpfs and fail with a precise error.
+3. Each sandbox gets 50% of MemAvailable, so several agents together can be promised more RAM than exists. The OOM killer cannot free tmpfs pages, and an oversized tmpfs can deadlock the machine (`Documentation/filesystems/tmpfs.rst:78-81`). Fix: one budget across all sandboxes, plus `memory.max` on each.
+
+## Design for Puppy-style agent environments
+
+```
+ agent 1            agent 2            agent N        per-agent tmpfs upper: capped, discarded or saved as a layer
+ ───────────────────────────────────────────────────
+ dependency layers, e.g. python 3.14 + locked deps    read-only, shared, in RAM:
+ base layer: the host root or a distro rootfs         $XDG_RUNTIME_DIR/sting/layers/<sha256>
+ project: its own overlay at the real path, lower = the host project directory, upper in the agent's tmpfs
+```
+
+1. **Layer store.** A layer is an immutable directory named by the sha256 of its parent layer, its build step, its lockfiles, the architecture and the target path; venv shebangs are absolute paths, so the path is part of the identity. Layers are kept on disk in `$XDG_CACHE_HOME/sting/layers/` and copied into the per-user RAM tmpfs `$XDG_RUNTIME_DIR` when used: Puppy's `pfix=copy`, Debian's `toram`, Tiny Core's `copy2fs`. A layer is never changed while mounted (`overlayfs.rst:610-616`); a new one is published by atomic rename.
+2. **Base and dependency layers.** The base is either the host root (as today) or a distro rootfs such as the Alpine minirootfs, for an environment independent of the host. A dependency layer is built by running its install step in a throwaway sandbox and keeping the resulting upper layer. Sting's Diff format already uses overlay whiteouts and opaque markers, which correspond one to one to OCI layer changesets. Reuse is longest-prefix, as with Docker layers, Morph `Snapshot.build` and E2B templates.
+3. **Per agent.** `lowerdir=<dependency layers>:…:<base>` (up to 500 layers), plus the project overlay as today, each with an upper in the agent's tmpfs. Many agents share one copy of every layer, as measured above.
+4. **Save and resume** (`PUPMODE` 13 and 66, Porteus `changes=EXIT:`). An agent's upper can be checkpointed as a new layer, so a session can be resumed, or N agents forked from it, without writing into the project.
+5. **Memory.** Each sandbox runs in a transient systemd user scope with `MemoryMax=` and `MemorySwapMax=0`, inside one budget for all agents. The scope is requested from the user manager over D-Bus (the `$XDG_RUNTIME_DIR/bus` socket, no library needed) or by running `systemd-run --user --scope`.
+
+What this does not need: ZFS in RAM (root, an out-of-tree module, and the ARC would cache tmpfs pages a second time), squashfs (root, or FUSE helper binaries), or a VM (KVM access, and root for the jailer).
