@@ -186,10 +186,10 @@ static void test_two_members(void)
 	g = &s;
 	s.sys = st_system_new(l);
 	st_actor_spawn(s.sys, "ui", ui_recv, NULL, NULL, NULL);
-	s.sess = st_session_serve(s.sys, sock_path, "main", "/work", 0);
+	s.sess = st_session_serve(s.sys, sock_path, "main", "/work", NULL, 0);
 	CHECK(s.sess != NULL);
 	/* A second server on the same live socket is refused. */
-	CHECK(st_session_serve(s.sys, sock_path, "main", "/work", 0) == NULL);
+	CHECK(st_session_serve(s.sys, sock_path, "main", "/work", NULL, 0) == NULL);
 	CHECK(strstr(st_errmsg(), "already being served") != NULL);
 	struct stat st;
 	char dir[256];
@@ -293,7 +293,7 @@ static void test_bad_hello(void)
 {
 	st_loop *l = st_loop_new();
 	st_system *sys = st_system_new(l);
-	st_session *sess = st_session_serve(sys, sock_path, "main", "/", 0);
+	st_session *sess = st_session_serve(sys, sock_path, "main", "/", NULL, 0);
 	CHECK(sess != NULL);
 	static const char *const firsts[] = {"not json\n", "BADPRINCIPAL", "INPUTFIRST"};
 	for (size_t i = 0; i < ST_ARRAY_LEN(firsts); i++) {
@@ -336,7 +336,7 @@ static void test_foreign_namespace(void)
 {
 	st_loop *l = st_loop_new();
 	st_system *sys = st_system_new(l);
-	st_session *sess = st_session_serve(sys, sock_path, "main", "/", 0);
+	st_session *sess = st_session_serve(sys, sock_path, "main", "/", NULL, 0);
 	CHECK(sess != NULL);
 	pid_t pid = fork();
 	if (pid == 0) {
@@ -417,7 +417,7 @@ static void test_slow_consumer(void)
 {
 	st_loop *l = st_loop_new();
 	st_system *sys = st_system_new(l);
-	st_session *sess = st_session_serve(sys, sock_path, "main", "/", 8);
+	st_session *sess = st_session_serve(sys, sock_path, "main", "/", NULL, 8);
 	CHECK(sess != NULL);
 	CHECK(pipe(slow_go) == 0);
 	pid_t pid = fork();
@@ -474,6 +474,51 @@ static void test_slow_consumer(void)
 	st_loop_free(l);
 }
 
+static bool welcome_is(const st_envelope *w, const char *principal, size_t members)
+{
+	const st_welcome *b = &w->body.welcome;
+	return b->principal.n == strlen(principal) && !memcmp(b->principal.p, principal, b->principal.n) &&
+	       b->n_members == members && b->members[0].principal.n == 9 &&
+	       !memcmp(b->members[0].principal.p, "human:ana", 9) && b->members[0].client.n == 9 &&
+	       !memcmp(b->members[0].client.p, "sting/tty", 9);
+}
+
+/* A principal already present (a member or the local terminal) gets the
+ * first free "#N"; a freed suffix is reused (Go: TestDuplicatePrincipalsGetSuffix). */
+static void test_duplicate_principals(void)
+{
+	st_loop *l = st_loop_new();
+	st_system *sys = st_system_new(l);
+	st_session *sess = st_session_serve(sys, sock_path, "main", "/", "human:ana", 0);
+	CHECK(sess != NULL);
+	pid_t pid = fork();
+	if (pid == 0) {
+		st_loop *cl = st_loop_new();
+		struct cl dummy = {cl, NULL, {0}, 0};
+		st_hello ana = {S("human:ana"), S("raw"), S(""), S("")};
+		st_hello bob = {S("human:bob"), S("raw"), S(""), S("")};
+		st_envelope *w1 = NULL, *w2 = NULL, *w3 = NULL, *w4 = NULL;
+		st_client *c1 = st_client_dial(cl, sock_path, &ana, &w1, cl_fn, &dummy);
+		st_client *c2 = st_client_dial(cl, sock_path, &ana, &w2, cl_fn, &dummy);
+		st_client *c3 = st_client_dial(cl, sock_path, &bob, &w3, cl_fn, &dummy);
+		if (!c1 || !c2 || !c3)
+			_exit(40);
+		if (!welcome_is(w1, "human:ana#2", 2) || !welcome_is(w2, "human:ana#3", 3) ||
+		    !welcome_is(w3, "human:bob", 4))
+			_exit(41);
+		st_client_close(c1);
+		usleep(300 * 1000); /* the server reaps ana#2 */
+		st_client *c4 = st_client_dial(cl, sock_path, &ana, &w4, cl_fn, &dummy);
+		if (!c4 || !welcome_is(w4, "human:ana#2", 4))
+			_exit(42);
+		_exit(0);
+	}
+	CHECK(child_status(l, pid) == 0);
+	st_session_close(sess);
+	st_system_free(sys);
+	st_loop_free(l);
+}
+
 int main(void)
 {
 	signal(SIGPIPE, SIG_IGN);
@@ -489,6 +534,7 @@ int main(void)
 	test_slow_consumer();
 	test_authorize();
 	test_foreign_namespace();
+	test_duplicate_principals();
 	char dir[256];
 	snprintf(dir, sizeof dir, "%s/sting", tmpdir);
 	rmdir(dir);

@@ -196,6 +196,149 @@ static void test_diff(void)
 	st_sandbox_free(sb);
 }
 
+struct want_ignored {
+	const char *path;
+	bool ignored;
+};
+
+/* The change list is exactly want (path -> ignored), in any order. */
+static bool ignored_marks(const st_change *ch, size_t n, const struct want_ignored *want,
+			  size_t nw)
+{
+	bool ok = n == nw;
+	for (size_t i = 0; i < n; i++) {
+		size_t k = 0;
+		while (k < nw && strcmp(want[k].path, ch[i].path.p) != 0)
+			k++;
+		if (k == nw || want[k].ignored != ch[i].ignored) {
+			fprintf(stderr, "ignored mark: %s %s ignored=%d\n", ch[i].op.p, ch[i].path.p,
+				ch[i].ignored);
+			ok = false;
+		}
+	}
+	return ok;
+}
+
+/* ---- diff marks what the project's ignore rules and the tool-cache list
+ * exclude; apply without paths skips those, with paths applies them (Go
+ * TestIgnoredChanges) ---- */
+static void test_ignored_changes(void)
+{
+	if (system("command -v git >/dev/null 2>&1") != 0) {
+		fprintf(stderr, "test_sandbox: ignored changes skipped (git not installed)\n");
+		return;
+	}
+	char lower[512];
+	snprintf(lower, sizeof lower, "%s/ign", tmproot);
+	sh("rm -rf %s && mkdir -p %s/sub && cd %s && printf '*.log\\nbuild/\\n' > .gitignore && "
+	   "printf 'gen/\\n' > sub/.gitignore && printf 'tracked\\n' > keep.log && "
+	   "printf 'x = 1\\n' > src.py && git init -q && "
+	   "git add -f .gitignore sub/.gitignore keep.log src.py && "
+	   "git -c user.email=t@t -c user.name=t commit -qm init",
+	   lower, lower, lower);
+	st_sandbox *sb = new_sb(lower, 16 << 20);
+	CHECK(sb != NULL);
+	if (!sb) {
+		fprintf(stderr, "sandbox: %s\n", st_errmsg());
+		return;
+	}
+	CHECK(run_in(sb, "echo y >> src.py; echo more >> keep.log; echo l > new.log; "
+			 "mkdir -p build/o sub/gen __pycache__ pkg/.pytest_cache/v node_modules/.cache/x\n"
+			 "echo o > build/o/a.o; echo g > sub/gen/f; echo c > __pycache__/src.cpython-311.pyc; "
+			 "echo p > pkg/.pytest_cache/v/n; echo m > node_modules/.cache/x/m\n"
+			 "echo n > notes.txt; echo c > .coverage; echo q > pkg/mod.pyc") == 0);
+	static const struct want_ignored want[] = {
+		{"src.py", false},
+		{"keep.log", false},
+		{"notes.txt", false},
+		{"pkg", false},
+		{"node_modules", false},
+		{"sub/gen", true},
+		{"sub/gen/f", true},
+		{"new.log", true},
+		{"build", true},
+		{"build/o", true},
+		{"build/o/a.o", true},
+		{"__pycache__", true},
+		{"__pycache__/src.cpython-311.pyc", true},
+		{"pkg/.pytest_cache", true},
+		{"pkg/.pytest_cache/v", true},
+		{"pkg/.pytest_cache/v/n", true},
+		{".coverage", true},
+		{"pkg/mod.pyc", true},
+		{"node_modules/.cache", true},
+		{"node_modules/.cache/x", true},
+		{"node_modules/.cache/x/m", true},
+	};
+	st_change *ch;
+	size_t n;
+	CHECK(st_sandbox_diff(sb, &ch, &n) == 0);
+	CHECK(ignored_marks(ch, n, want, ST_ARRAY_LEN(want)));
+	st_changes_free(ch, n);
+	long applied = st_sandbox_apply(sb, NULL, 0, NULL);
+	if (applied != 5)
+		fprintf(stderr, "apply all: %ld %s\n", applied, applied < 0 ? st_errmsg() : "");
+	CHECK(applied == 5);
+	static const char *const skipped[] = {"new.log", "build", "__pycache__", ".coverage",
+					      "sub/gen"};
+	for (size_t i = 0; i < ST_ARRAY_LEN(skipped); i++) {
+		if (exists(lower, skipped[i]))
+			fprintf(stderr, "ignored %s applied\n", skipped[i]);
+		CHECK(!exists(lower, skipped[i]));
+	}
+	const char *explicit_paths[] = {"new.log", "build"};
+	applied = st_sandbox_apply(sb, explicit_paths, 2, NULL);
+	if (applied != 4)
+		fprintf(stderr, "explicit ignored paths: %ld %s\n", applied,
+			applied < 0 ? st_errmsg() : "");
+	CHECK(applied == 4);
+	CHECK(file_is(lower, "build/o/a.o", "o\n"));
+	st_sandbox_free(sb);
+}
+
+/* ---- outside a git work tree, or without git, only the cache list
+ * applies (Go TestIgnoredWithoutGit) ---- */
+static void test_ignored_without_git(void)
+{
+	char lower[512];
+	snprintf(lower, sizeof lower, "%s/ignnogit", tmproot);
+	sh("rm -rf %s && mkdir -p %s", lower, lower);
+	st_sandbox *sb = new_sb(lower, 16 << 20);
+	CHECK(sb != NULL);
+	if (!sb) {
+		fprintf(stderr, "sandbox: %s\n", st_errmsg());
+		return;
+	}
+	CHECK(run_in(sb, "echo l > a.log; mkdir __pycache__; echo c > __pycache__/a.pyc") == 0);
+	static const struct want_ignored want[] = {
+		{"a.log", false}, {"__pycache__", true}, {"__pycache__/a.pyc", true}};
+	st_change *ch;
+	size_t n;
+	CHECK(st_sandbox_diff(sb, &ch, &n) == 0);
+	CHECK(ignored_marks(ch, n, want, ST_ARRAY_LEN(want))); /* no repo */
+	st_changes_free(ch, n);
+	if (system("command -v git >/dev/null 2>&1") == 0)
+		sh("cd %s && printf '*.log\\n' > .gitignore && git init -q && git add -f .gitignore && "
+		   "git -c user.email=t@t -c user.name=t commit -qm init",
+		   lower);
+	/* git cannot be found */
+	const char *old = getenv("PATH");
+	char *path = old ? st_xstrndup(old, strlen(old)) : NULL;
+	char empty[600];
+	snprintf(empty, sizeof empty, "%s/nopath", tmproot);
+	mkdir(empty, 0700);
+	setenv("PATH", empty, 1);
+	CHECK(st_sandbox_diff(sb, &ch, &n) == 0);
+	CHECK(ignored_marks(ch, n, want, ST_ARRAY_LEN(want))); /* no git */
+	st_changes_free(ch, n);
+	if (path)
+		setenv("PATH", path, 1);
+	else
+		unsetenv("PATH");
+	free(path);
+	st_sandbox_free(sb);
+}
+
 /* ---- two sandboxes on one project do not see each other ---- */
 static void test_isolation(void)
 {
@@ -749,6 +892,8 @@ int main(int argc, char **argv)
 	mkdir(h, 0700);
 	setenv("HOME", h, 1);
 	test_diff();
+	test_ignored_changes();
+	test_ignored_without_git();
 	test_isolation();
 	test_ram();
 	test_pty();

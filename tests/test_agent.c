@@ -492,6 +492,43 @@ static void test_tool_turns(void)
 	harness_free(&h);
 }
 
+/* ---- a tool cache the agent's commands leave in the sandbox is marked
+ * ignored: the judge never sees it, apply skips it ---- */
+static void test_ignored_cache(void)
+{
+	make_project();
+	script_reset();
+	/* the command names the cache directory only through a variable, so
+	 * the judge request can be searched for it */
+	script_tool("bash", "{\"cmd\":\"d=__py; mkdir ${d}cache__ && printf c > ${d}cache__/m.cpython-311.pyc && printf hi > f.txt\"}");
+	script_tool("done", "{\"summary\":\"wrote f.txt\",\"evidence\":\"printf hi > f.txt, exit 0\"}");
+	script_verdict("pass");
+	st_agent_config cfg = base_cfg;
+	cfg.dir = project;
+	harness h;
+	run_task(&h, &cfg, "write hi into f.txt");
+	run_loop(&h);
+	CHECK(!strcmp(h.final, "done"));
+	CHECK(srv.n_requests == 3);
+	const char *jr = request(2);
+	CHECK(strstr(jr, "\"verdict\"") != NULL);
+	CHECK(strstr(jr, "add f.txt (2 bytes)") && strstr(jr, "+++ b/f.txt\\n@@ -0,0 +1 @@\\n+hi\\n"));
+	CHECK(strstr(jr, "__pycache__") == NULL);
+	/* the published change list keeps it, marked */
+	CHECK(logged(&h, "{\"path\":\"__pycache__\",\"op\":\"add\",\"ignored\":true}"));
+	CHECK(logged(&h, "{\"path\":\"f.txt\",\"op\":\"add\",\"size\":2}"));
+	st_apply ap = {{"ag", 2}, NULL, 0, {0}};
+	st_send(h.sys, st_envelope_new((st_address){{"test", 4}, 0}, h.addr, "apply-op", ST_KIND_APPLY, &ap));
+	run_loop(&h);
+	CHECK(logged(&h, "\"kind\":\"sandbox.applied\"") && logged(&h, "\"count\":1"));
+	char p[600];
+	snprintf(p, sizeof p, "%s/f.txt", project);
+	CHECK(access(p, F_OK) == 0);
+	snprintf(p, sizeof p, "%s/__pycache__", project);
+	CHECK(access(p, F_OK) != 0);
+	harness_free(&h);
+}
+
 /* ---- invalid arguments are denied without effect and never published ---- */
 static void test_invalid_args(void)
 {
@@ -1181,6 +1218,7 @@ int main(int argc, char **argv)
 	setenv("HOME", home, 1);
 	server_start();
 	test_tool_turns();
+	test_ignored_cache();
 	test_invalid_args();
 	test_judge_fail_pass();
 	test_five_failures();

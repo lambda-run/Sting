@@ -422,21 +422,21 @@ static void test_collect(void)
 	st_change ch[16];
 	size_t nc = 0;
 	mem[n_mem++] = (struct memfile){"a/slug.py", doc, strlen(doc), after, strlen(after)};
-	ch[nc++] = (st_change){{"a/slug.py", 9}, {"modify", 6}, 0};
+	ch[nc++] = (st_change){{"a/slug.py", 9}, {"modify", 6}, 0, false};
 	size_t big_n, x_n;
 	char *big = repeat("line of text that is long enough\n", 2000, &big_n); /* ~66 KiB */
 	mem[n_mem++] = (struct memfile){"b/big.txt", NULL, 0, big, big_n};
-	ch[nc++] = (st_change){{"b/big.txt", 9}, {"add", 3}, 0};
+	ch[nc++] = (st_change){{"b/big.txt", 9}, {"add", 3}, 0, false};
 	mem[n_mem++] = (struct memfile){"c/blob.bin", NULL, 0, "\0\1\2", 3};
-	ch[nc++] = (st_change){{"c/blob.bin", 10}, {"add", 3}, 0};
+	ch[nc++] = (st_change){{"c/blob.bin", 10}, {"add", 3}, 0, false};
 	char *xs = repeat("x\n", 9000, &x_n); /* 81 KiB numbered: cut to 32 KiB each */
 	static char names[6][24];
 	for (int i = 0; i < 6; i++) {
 		snprintf(names[i], sizeof names[i], "d/f%d.txt", i);
 		mem[n_mem++] = (struct memfile){names[i], NULL, 0, xs, x_n};
-		ch[nc++] = (st_change){{names[i], strlen(names[i])}, {"add", 3}, 0};
+		ch[nc++] = (st_change){{names[i], strlen(names[i])}, {"add", 3}, 0, false};
 	}
-	ch[nc++] = (st_change){{"e/gone.txt", 10}, {"delete", 6}, 0};
+	ch[nc++] = (st_change){{"e/gone.txt", 10}, {"delete", 6}, 0, false};
 	st_judge_files f = {0};
 	CHECK(st_judge_collect(&f, ch, nc, mem_read, NULL) == 0);
 	const char *c = f.contents.p ? f.contents.p : "";

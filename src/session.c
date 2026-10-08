@@ -183,6 +183,7 @@ struct st_session {
 	st_loop *loop;
 	int lfd;
 	char *path, *name, *cwd;
+	char *local; /* principal of the in-process terminal; "" when headless */
 	uid_t owner;
 	size_t queue;
 	uint64_t sub;
@@ -294,6 +295,29 @@ static void publish_member(st_session *s, const char *principal, const char *cli
 	st_publish(s->sys, st_envelope_new(addr("session"), addr(NULL), NULL, ST_KIND_MEMBER, &ev));
 }
 
+static bool principal_taken(const st_session *s, const char *q)
+{
+	if (s->local[0] && !strcmp(q, s->local))
+		return true;
+	for (const struct member *x = s->members; x; x = x->next)
+		if (x->joined && !strcmp(x->principal, q))
+			return true;
+	return false;
+}
+
+/* p, or p#N with the smallest N >= 2 that neither a member nor the local
+ * terminal uses (Go: unique); malloc'd. */
+static char *unique_principal(const st_session *s, const char *p, size_t n)
+{
+	char *q = st_xstrndup(p, n);
+	for (int k = 2; principal_taken(s, q); k++) {
+		free(q);
+		q = st_xmalloc(n + 16);
+		snprintf(q, n + 16, "%.*s#%d", (int)n, p, k);
+	}
+	return q;
+}
+
 static void handle_hello(struct member *m, st_envelope *env)
 {
 	st_session *s = m->s;
@@ -314,19 +338,22 @@ static void handle_hello(struct member *m, st_envelope *env)
 		st_loop_cancel_timer(s->loop, m->timer);
 		m->timer = 0;
 	}
-	m->principal = st_xstrndup(h->principal.p, h->principal.n);
+	m->principal = unique_principal(s, h->principal.p, h->principal.n);
 	m->client = st_xstrndup(h->client.p, h->client.n);
-	/* welcome lists every member including the newcomer, in join order. */
-	size_t n = 1;
+	/* welcome lists the local terminal, then every member including the
+	 * newcomer, in join order. */
+	size_t n = 2;
 	for (struct member *x = s->members; x; x = x->next)
 		n += x->joined;
 	st_member *list = st_xcalloc(n, sizeof *list);
 	size_t k = 0;
+	if (s->local[0])
+		list[k++] = (st_member){sstr(s->local), sstr("sting/tty")};
 	for (struct member *x = s->members; x; x = x->next)
 		if (x->joined)
 			list[k++] = (st_member){sstr(x->principal), sstr(x->client)};
 	list[k++] = (st_member){sstr(m->principal), sstr(m->client)};
-	st_welcome w = {sstr(s->name), sstr(s->cwd), list, k};
+	st_welcome w = {sstr(s->name), sstr(s->cwd), list, k, sstr(m->principal)};
 	char op[256] = "";
 	if (env->op.n && env->op.n < sizeof op)
 		memcpy(op, env->op.p, env->op.n), op[env->op.n] = '\0';
@@ -706,7 +733,7 @@ static int listen_at(const char *path)
 }
 
 st_session *st_session_serve(st_system *sys, const char *path, const char *session, const char *cwd,
-			     size_t queue)
+			     const char *local, size_t queue)
 {
 	int fd = listen_at(path);
 	if (fd < 0)
@@ -718,6 +745,7 @@ st_session *st_session_serve(st_system *sys, const char *path, const char *sessi
 	s->path = st_xstrndup(path, strlen(path));
 	s->name = st_xstrndup(session, strlen(session));
 	s->cwd = st_xstrndup(cwd, strlen(cwd));
+	s->local = st_xstrndup(local ? local : "", local ? strlen(local) : 0);
 	s->owner = getuid();
 	s->queue = queue ? queue : ST_SESSION_QUEUE;
 	if (st_loop_add_fd(s->loop, fd, ST_EV_READ, on_accept, s) < 0) {
@@ -726,6 +754,7 @@ st_session *st_session_serve(st_system *sys, const char *path, const char *sessi
 		free(s->path);
 		free(s->name);
 		free(s->cwd);
+		free(s->local);
 		free(s);
 		return NULL;
 	}
@@ -763,6 +792,7 @@ void st_session_close(st_session *s)
 	free(s->path);
 	free(s->name);
 	free(s->cwd);
+	free(s->local);
 	free(s);
 }
 

@@ -471,7 +471,7 @@ static int touched_cmp(const void *a, const void *b)
 }
 
 /* The change list: the sandbox's upper layer, or (without a sandbox) the
- * files the file tools changed. */
+ * files the file tools changed; both with ignored changes marked. */
 static int ws_diff(struct ws *w, st_change **out, size_t *n)
 {
 	if (w->sb)
@@ -491,9 +491,10 @@ static int ws_diff(struct ws *w, st_change **out, size_t *n)
 			op = "modify";
 		if (op)
 			v[k++] = (st_change){{xdup(w->t[i].rel), strlen(w->t[i].rel)}, S(op),
-					     strcmp(op, "delete") ? (int64_t)now.n : 0};
+					     strcmp(op, "delete") ? (int64_t)now.n : 0, false};
 	}
 	st_buf_free(&now);
+	st_mark_ignored(w->dir, v, k, NULL);
 	*out = v;
 	*n = k;
 	return 0;
@@ -526,12 +527,20 @@ static int ws_read(void *ud, const char *path, bool old, st_buf *out)
 	return 0;
 }
 
-/* The change list and what the judge sees of it (added lines, diff,
- * post-change contents). */
+/* The change list the judge sees (ignored changes left out) and what it
+ * sees of it (added lines, diff, post-change contents). */
 static int ws_changes(struct ws *w, st_change **ch, size_t *n, st_judge_files *files)
 {
 	if (ws_diff(w, ch, n) < 0)
 		return -1;
+	size_t kept = 0;
+	for (size_t i = 0; i < *n; i++) {
+		if ((*ch)[i].ignored)
+			free((*ch)[i].path.p);
+		else
+			(*ch)[kept++] = (*ch)[i];
+	}
+	*n = kept;
 	struct ws_read r = {w, -1};
 	if (w->sb) {
 		r.lower = open(w->dir, O_PATH | O_DIRECTORY | O_CLOEXEC);
@@ -795,6 +804,8 @@ static void snap_free(struct snap *s)
 	*s = (struct snap){0};
 }
 
+/* Ignored changes (tool caches a check may leave behind) are not project
+ * files and are left out. */
 static int snapshot(st_sandbox *sb, int root, struct snap *s)
 {
 	*s = (struct snap){0};
@@ -807,6 +818,8 @@ static int snapshot(st_sandbox *sb, int root, struct snap *s)
 	st_buf data = {0};
 	int rc = 0;
 	for (size_t i = 0; i < n && rc == 0; i++) {
+		if (ch[i].ignored)
+			continue;
 		st_buf v = {0};
 		st_buf_printf(&v, "%.*s %lld", (int)ch[i].op.n, ch[i].op.p, (long long)ch[i].size);
 		int r = read_rel(root, ch[i].path.p, &data, ST_JUDGE_MAX_FILE);
@@ -3339,6 +3352,9 @@ st_actor *st_agent_spawn(st_system *sys, const st_agent_config *cfg)
 #define DIM "\x1b[2m"
 #define BOLD "\x1b[1m"
 #define RESET "\x1b[0m"
+/* Ignored changes listed by name at most (the terminal's /diff uses the
+ * same bound). */
+#define MAX_IGNORED_SHOWN 10
 
 struct ask_cli {
 	st_loop *loop;
@@ -3498,7 +3514,8 @@ static void cli_event(void *ud, const st_envelope *env)
 		for (size_t i = 0; i < ch->n_entries; i++)
 			c->changes[i] = (st_change){{st_xstrndup(ch->entries[i].path.p, ch->entries[i].path.n),
 						     ch->entries[i].path.n},
-						    ch->entries[i].op, ch->entries[i].size};
+						    ch->entries[i].op, ch->entries[i].size,
+						    ch->entries[i].ignored};
 		for (size_t i = 0; i < ch->n_entries; i++) {
 			const char *op = str_is(ch->entries[i].op, "add")      ? "add"
 					 : str_is(ch->entries[i].op, "modify") ? "modify"
@@ -3702,12 +3719,32 @@ int cmd_ask(int argc, char **argv)
 			printf(", judge %s", c.judge);
 		printf(")\n");
 	}
-	printf("changes (%zu):\n", c.n_changes);
+	size_t n_ignored = 0;
+	for (size_t k = 0; k < c.n_changes; k++)
+		n_ignored += c.changes[k].ignored;
+	printf("changes (%zu):\n", c.n_changes - n_ignored);
 	for (size_t k = 0; k < c.n_changes; k++) {
+		if (c.changes[k].ignored)
+			continue;
 		printf("  %-6s %s", c.changes[k].op.p, c.changes[k].path.p);
 		if (c.changes[k].size > 0)
 			printf(" (%lld bytes)", (long long)c.changes[k].size);
 		printf("\n");
+	}
+	if (n_ignored) {
+		printf(DIM "ignored, not applied (%zu):\n", n_ignored);
+		size_t shown = 0;
+		for (size_t k = 0; k < c.n_changes; k++) {
+			if (!c.changes[k].ignored)
+				continue;
+			if (shown == MAX_IGNORED_SHOWN) {
+				printf("  … %zu more\n", n_ignored - shown);
+				break;
+			}
+			printf("  %-6s %s\n", c.changes[k].op.p, c.changes[k].path.p);
+			shown++;
+		}
+		fputs(RESET, stdout);
 	}
 	if (c.applied)
 		printf("applied %ld changes to %s\n", c.applied_count, c.applied_dest);

@@ -42,9 +42,12 @@ typedef struct st_session st_session;
 
 /* Listen at path (directory created 0700 and checked; a stale socket is
  * replaced, a live one is an error) and serve until st_session_close.
+ * local = principal of the terminal in this process (NULL or "" when
+ * headless): listed as a member and taken when principals are assigned
+ * (a duplicate hello principal gets "#N", reported in welcome.principal).
  * queue = per-member queue length (0 = ST_SESSION_QUEUE). */
 st_session *st_session_serve(st_system *sys, const char *path, const char *session, const char *cwd,
-			     size_t queue);
+			     const char *local, size_t queue);
 size_t st_session_member_count(const st_session *s);
 /* Disconnect every member, unlink the socket. */
 void st_session_close(st_session *s);

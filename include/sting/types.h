@@ -61,6 +61,7 @@ typedef enum {
 	ST_KIND_HOOK_STACK,  /* "hook.stack" */
 	ST_KIND_CONTROL,     /* "control" */
 	ST_KIND_ERROR,       /* "error" */
+	ST_KIND_NOTICE,      /* "notice" */
 	ST_KIND__COUNT
 } st_kind;
 
@@ -294,6 +295,10 @@ typedef struct {
 	bool retryable;  /* "retryable", omitempty */
 } st_error;
 
+/* Informational output of a meta-command (/agents, /model, /hook list);
+ * every terminal shows it. */
+typedef struct { st_str text; /* "text" */ } st_notice;
+
 /* ---- envelope ---- */
 
 typedef struct st_envelope {
@@ -337,6 +342,7 @@ typedef struct st_envelope {
 		st_hook_stack hook_stack;
 		st_control control;
 		st_error error;
+		st_notice notice;
 	} body;
 	st_arena *arena; /* owns decoded memory; NULL for hand-built envelopes */
 } st_envelope;

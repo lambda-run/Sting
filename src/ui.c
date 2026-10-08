@@ -193,6 +193,84 @@ static void one_line_cut(st_buf *out, const char *t, size_t tn, int n)
 	st_buf_free(&b);
 }
 
+/* ---- status line segments (spec/protocol.md section 4) ---- */
+
+#define STATUS_SEGS 8
+
+/* The status line in display order; drop orders what goes first when it
+ * is too wide: 1 first, 0 never (Go statusSeg). */
+typedef struct {
+	char *text[STATUS_SEGS];
+	int drop[STATUS_SEGS];
+	size_t n;
+} status_line;
+
+/* Appends b's text as a segment and frees b. */
+static void status_take(status_line *l, int drop, st_buf *b)
+{
+	if (l->n < STATUS_SEGS) {
+		l->text[l->n] = st_xstrndup(b->p ? b->p : "", b->n);
+		l->drop[l->n++] = drop;
+	}
+	st_buf_free(b);
+}
+
+static void status_free(status_line *l)
+{
+	for (size_t i = 0; i < l->n; i++)
+		free(l->text[i]);
+	l->n = 0;
+}
+
+static bool status_equal(const status_line *a, const status_line *b)
+{
+	if (a->n != b->n)
+		return false;
+	for (size_t i = 0; i < a->n; i++)
+		if (a->drop[i] != b->drop[i] || strcmp(a->text[i], b->text[i]))
+			return false;
+	return true;
+}
+
+/* Renders the segments as " a │ b │ c" within width cells, dropping whole
+ * segments (lowest drop rank first) until the line fits; when only
+ * undroppable segments are left and they still do not fit, the line is
+ * cut with "…" (Go fitStatus). */
+static void status_fit(const status_line *l, int width, st_buf *out)
+{
+	bool keep[STATUS_SEGS];
+	for (size_t i = 0; i < l->n; i++)
+		keep[i] = true;
+	st_buf line = {0};
+	for (;;) {
+		st_buf_reset(&line);
+		bool first = true;
+		for (size_t i = 0; i < l->n; i++) {
+			if (!keep[i])
+				continue;
+			st_buf_puts(&line, first ? " " : " \xe2\x94\x82 ");
+			st_buf_puts(&line, l->text[i]);
+			first = false;
+		}
+		if (!line.p)
+			st_buf_put(&line, "", 0);
+		if (st_string_width(line.p, line.n) <= width) {
+			st_buf_put(out, line.p, line.n);
+			break;
+		}
+		int drop = -1;
+		for (size_t i = 0; i < l->n; i++)
+			if (keep[i] && l->drop[i] > 0 && (drop < 0 || l->drop[i] < l->drop[drop]))
+				drop = (int)i;
+		if (drop < 0) {
+			one_line_cut(out, line.p, line.n, width);
+			break;
+		}
+		keep[drop] = false;
+	}
+	st_buf_free(&line);
+}
+
 /* ---- screen: everything drawn on the real terminal (Go render.go) ---- */
 
 typedef struct screen {
@@ -208,7 +286,7 @@ typedef struct screen {
 	st_buf row;  /* bytes of the current output row from its start, for reprinting */
 	bool row_ok; /* row is complete (false after raw bytes or a resize) */
 	uint32_t prev; /* last rune on the row (for st_width's VS16 rule) */
-	char *status;
+	status_line status;
 } screen;
 
 /* Bounds the bytes kept for reprinting the current row; a row with more
@@ -250,7 +328,10 @@ static void scr_draw_status(screen *s)
 {
 	if (!s->status_on)
 		return;
-	st_term_status(&s->tmp, (uint16_t)s->rows, (uint16_t)s->cols, s->status ? s->status : "");
+	st_buf line = {0};
+	status_fit(&s->status, s->cols - 1, &line);
+	st_term_status(&s->tmp, (uint16_t)s->rows, (uint16_t)s->cols, line.p ? line.p : "");
+	st_buf_free(&line);
 	scr_tmp(s);
 }
 
@@ -263,12 +344,16 @@ static void scr_begin(screen *s)
 	scr_draw_status(s);
 }
 
-static void scr_set_status(screen *s, const char *text)
+/* Takes l's segments (l is emptied either way). */
+static void scr_set_status(screen *s, status_line *l)
 {
-	if (s->status && !strcmp(s->status, text))
+	if (status_equal(&s->status, l)) {
+		status_free(l);
 		return;
-	free(s->status);
-	s->status = st_xstrndup(text, strlen(text));
+	}
+	status_free(&s->status);
+	s->status = *l;
+	l->n = 0;
 	scr_draw_status(s);
 }
 
@@ -629,6 +714,15 @@ static void trk_set_str(char **dst, st_str v)
 	*dst = dupstr(v);
 }
 
+/* Counts the changes /apply writes: the ones not ignored. */
+static int64_t applicable(const st_changes *c)
+{
+	int64_t n = 0;
+	for (size_t i = 0; i < c->n_entries; i++)
+		n += !c->entries[i].ignored;
+	return n;
+}
+
 /* Updates the tracker; true when the status changed. Changes rows are
  * created only for agent.state (Go: states map drives the agent list). */
 static bool trk_observe(tracker *t, const st_envelope *env)
@@ -645,7 +739,7 @@ static bool trk_observe(tracker *t, const st_envelope *env)
 		t->rate = env->body.token_rate;
 		return true;
 	case ST_KIND_CHANGES:
-		trk_row(t, env->body.changes.agent)->changes = (int64_t)env->body.changes.n_entries;
+		trk_row(t, env->body.changes.agent)->changes = applicable(&env->body.changes);
 		return true;
 	case ST_KIND_APPLIED:
 		trk_row(t, env->body.applied.agent)->changes = 0;
@@ -656,6 +750,14 @@ static bool trk_observe(tracker *t, const st_envelope *env)
 	case ST_KIND_WELCOME:
 		trk_set_str(&t->cwd, env->body.welcome.cwd);
 		return true;
+	case ST_KIND_SESSION: {
+		const st_session_state *b = &env->body.session;
+		if (t->model && t->cwd && str_is(b->model, t->model) && str_is(b->cwd, t->cwd))
+			return false;
+		trk_set_str(&t->model, b->model);
+		trk_set_str(&t->cwd, b->cwd);
+		return true;
+	}
 	default:
 		return false;
 	}
@@ -674,37 +776,48 @@ static void kilo(st_buf *b, int64_t v)
 		st_buf_printf(b, "%lld.%lldk", (long long)(v / 1000), (long long)(v % 1000 / 100));
 }
 
-static char *trk_status(const tracker *t)
+/* The status line in display order (spec/protocol.md section 4); the burn
+ * rate shows only while a model call is active (Go segments). */
+static void trk_segments(const tracker *t, status_line *l)
 {
 	st_buf b = {0};
-	st_buf_printf(&b, " sting %s", t->session ? t->session : "");
-	st_buf_printf(&b, " \xe2\x94\x82 %s", t->model ? t->model : "");
+	st_buf_printf(&b, "sting %s", t->session ? t->session : "");
+	status_take(l, 0, &b);
+	if (t->model && *t->model) {
+		st_buf_puts(&b, t->model);
+		status_take(l, 2, &b);
+	}
 	int64_t total = 0;
-	bool any = false;
 	for (size_t i = 0; i < t->n; i++) {
-		total += t->rows[i].changes;
 		if (!t->rows[i].state)
 			continue;
-		st_buf_puts(&b, any ? " " : " \xe2\x94\x82 ");
-		st_buf_printf(&b, "%s:%s", t->rows[i].name, t->rows[i].state);
-		any = true;
+		st_buf_printf(&b, "%s%s:%s", b.n ? " " : "", t->rows[i].name, t->rows[i].state);
+		total += t->rows[i].changes;
 	}
+	if (b.n)
+		status_take(l, 6, &b);
 	const st_token_rate *r = &t->rate;
-	if (r->total_in > 0 || r->total_out > 0 || r->active_calls > 0) {
-		st_buf_puts(&b, " \xe2\x94\x82 ");
+	if (r->active_calls > 0) {
 		milli(&b, r->out_milli_ps);
 		st_buf_puts(&b, " tok/s out, ");
 		milli(&b, r->in_milli_ps);
-		st_buf_puts(&b, " in \xe2\x94\x82 \xce\xa3 ");
+		st_buf_puts(&b, " in");
+		status_take(l, 4, &b);
+	}
+	if (r->total_in > 0 || r->total_out > 0) {
+		st_buf_puts(&b, "\xce\xa3 ");
 		kilo(&b, r->total_in);
 		st_buf_puts(&b, " in ");
 		kilo(&b, r->total_out);
 		st_buf_puts(&b, " out");
+		status_take(l, 3, &b);
 	}
-	st_buf_printf(&b, " \xe2\x94\x82 \xce\x94 %lld change%s", (long long)total, total == 1 ? "" : "s");
-	if (t->cwd && *t->cwd)
-		st_buf_printf(&b, " \xe2\x94\x82 %s", base_name(t->cwd));
-	return b.p;
+	st_buf_printf(&b, "\xce\x94 %lld change%s", (long long)total, total == 1 ? "" : "s");
+	status_take(l, 5, &b);
+	if (t->cwd && *t->cwd) {
+		st_buf_puts(&b, base_name(t->cwd));
+		status_take(l, 1, &b);
+	}
 }
 
 static void trk_free(tracker *t)
@@ -719,16 +832,104 @@ static void trk_free(tracker *t)
 	free(t->cwd);
 }
 
+/* ---- meta-commands ---- */
+
+static const char *const meta_names[] = {"help", "quit", "agents", "spawn", "stop", "diff",
+					 "apply", "judge", "model", "login", "hook"};
+
+typedef struct {
+	char *name;
+	char **args;
+	size_t n;
+	char *store;
+} meta_cmd;
+
+/* A line whose exact first word is a meta-command (no newlines). */
+static bool parse_meta(const char *text, size_t n, meta_cmd *out)
+{
+	while (n && (*text == ' ' || *text == '\t'))
+		text++, n--;
+	while (n && (text[n - 1] == ' ' || text[n - 1] == '\t'))
+		n--;
+	if (!n || text[0] != '/' || memchr(text, '\n', n))
+		return false;
+	char *store = st_xstrndup(text + 1, n - 1);
+	char **f = NULL;
+	size_t k = 0;
+	for (char *p = store;;) {
+		while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\v' || *p == '\f')
+			p++;
+		if (!*p)
+			break;
+		char *start = p;
+		while (*p && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\v' && *p != '\f')
+			p++;
+		bool end = !*p;
+		*p = '\0';
+		f = st_xrealloc(f, (k + 1) * sizeof *f);
+		f[k++] = start;
+		if (end)
+			break;
+		p++;
+	}
+	bool ok = false;
+	for (size_t i = 0; k && i < ST_ARRAY_LEN(meta_names); i++)
+		ok |= !strcmp(f[0], meta_names[i]);
+	if (!ok) {
+		free(f);
+		free(store);
+		return false;
+	}
+	if (out) {
+		*out = (meta_cmd){f[0], f + 1, k - 1, store};
+		out->args = f; /* f[0] is the name; args start at f + 1 */
+	} else {
+		free(f);
+		free(store);
+	}
+	return true;
+}
+
+static void meta_free(meta_cmd *m)
+{
+	free(m->args);
+	free(m->store);
+}
+
 /* ---- view: event rendering shared by the local terminal and attach ---- */
 
 typedef struct {
 	screen *scr;
-	const char *self; /* our principal: our own inputs are already on screen */
+	const tracker *track; /* the session's cwd, shown in other members' lines */
+	const char *self;     /* our principal: our own inputs are already on screen */
 	const char *fg_agent;
 	char last_delta[16];
-	char **diff_ops;
+	char **diff_ops; /* operations of /diff lines whose changes are shown */
 	size_t n_diff;
 } view;
+
+/* Bounds the ignored changes /diff lists by name. */
+#define MAX_IGNORED_SHOWN 10
+
+/* The prompt indicator of a route and its color: $ shell, ? llm, … more,
+ * / meta-command (Go routeMark). */
+static const char *route_mark(const st_routed *r, const char **style)
+{
+	if (str_is(r->reason, "meta")) {
+		*style = SGR_BOLD;
+		return "/";
+	}
+	if (str_is(r->route, "llm")) {
+		*style = SGR_MAGENTA;
+		return "?";
+	}
+	if (str_is(r->route, "more")) {
+		*style = SGR_YELLOW;
+		return "\xe2\x80\xa6";
+	}
+	*style = SGR_GREEN;
+	return "$";
+}
 
 static void tool_args(st_buf *out, const st_tool_call *c)
 {
@@ -860,10 +1061,29 @@ static void view_render(view *v, const st_envelope *env)
 			scr_linef(s, SGR_DIM, "[%.*s] no changes", (int)b->agent.n, b->agent.p);
 			return;
 		}
-		scr_linef(s, "", "[%.*s] %zu change(s):", (int)b->agent.n, b->agent.p, b->n_entries);
+		long long kept = (long long)applicable(b);
+		size_t ignored = b->n_entries - (size_t)kept;
+		if (ignored)
+			scr_linef(s, "", "[%.*s] %lld change(s), %zu ignored:", (int)b->agent.n, b->agent.p, kept,
+				  ignored);
+		else
+			scr_linef(s, "", "[%.*s] %lld change(s):", (int)b->agent.n, b->agent.p, kept);
 		for (size_t i = 0; i < b->n_entries; i++)
-			scr_linef(s, "", "  %s %.*s", change_mark(b->entries[i].op), (int)b->entries[i].path.n,
+			if (!b->entries[i].ignored)
+				scr_linef(s, "", "  %s %.*s", change_mark(b->entries[i].op),
+					  (int)b->entries[i].path.n, b->entries[i].path.p);
+		size_t shown = 0;
+		for (size_t i = 0; i < b->n_entries; i++) {
+			if (!b->entries[i].ignored)
+				continue;
+			if (shown == MAX_IGNORED_SHOWN) {
+				scr_linef(s, SGR_DIM, "  \xe2\x80\xa6 %zu more ignored", ignored - shown);
+				break;
+			}
+			scr_linef(s, SGR_DIM, "  %s %.*s", change_mark(b->entries[i].op), (int)b->entries[i].path.n,
 				  b->entries[i].path.p);
+			shown++;
+		}
 		return;
 	}
 	case ST_KIND_APPLIED: {
@@ -876,6 +1096,12 @@ static void view_render(view *v, const st_envelope *env)
 		scr_linef(s, SGR_RED, "error: %.*s: %.*s", (int)env->body.error.code.n, env->body.error.code.p,
 			  (int)env->body.error.message.n, env->body.error.message.p);
 		return;
+	case ST_KIND_NOTICE: {
+		char *t = dupstr(env->body.notice.text);
+		scr_block(s, t, "");
+		free(t);
+		return;
+	}
 	case ST_KIND_AGENT_STATE: {
 		const st_agent_state *b = &env->body.agent_state;
 		if (str_is(b->state, "done"))
@@ -915,79 +1141,37 @@ static void view_render(view *v, const st_envelope *env)
 		scr_linef(s, SGR_DIM, "[%.*s %s]", (int)env->body.member.member.principal.n,
 			  env->body.member.member.principal.p, env->body.member.joined ? "joined" : "left");
 		return;
-	case ST_KIND_ROUTE:
+	case ST_KIND_ROUTE: {
+		const st_routed *r = &env->body.route;
+		meta_cmd m;
+		if (str_is(r->reason, "meta") && parse_meta(r->text.p, r->text.n, &m)) {
+			if (!strcmp(m.name, "diff") && env->op.n) {
+				char *op = dupstr(env->op);
+				view_add_diff(v, op);
+				free(op);
+			}
+			meta_free(&m);
+		}
 		if (str_is(env->principal, v->self) || !env->principal.n)
 			return;
-		scr_linef(s, SGR_DIM, "[%.*s] %.*s", (int)env->principal.n, env->principal.p,
-			  (int)env->body.route.text.n, env->body.route.text.p);
+		/* Another member's line, the way their prompt showed it (Go memberLine). */
+		const char *style;
+		const char *mark = route_mark(r, &style);
+		st_buf b = {0};
+		scr_line_start(s);
+		st_buf_printf(&b, "%.*s ", (int)env->principal.n, env->principal.p);
+		scr_text(s, b.p, b.n, SGR_DIM);
+		st_buf_reset(&b);
+		st_buf_printf(&b, "%s %s ", base_name(v->track->cwd ? v->track->cwd : ""), mark);
+		scr_text(s, b.p, b.n, style);
+		st_buf_free(&b);
+		scr_text(s, r->text.p, r->text.n, "");
+		scr_line_start(s);
 		return;
+	}
 	default:
 		return;
 	}
-}
-
-/* ---- meta-commands ---- */
-
-static const char *const meta_names[] = {"help", "quit", "agents", "spawn", "stop", "diff",
-					 "apply", "judge", "model", "login", "hook"};
-
-typedef struct {
-	char *name;
-	char **args;
-	size_t n;
-	char *store;
-} meta_cmd;
-
-/* A line whose exact first word is a meta-command (no newlines). */
-static bool parse_meta(const char *text, size_t n, meta_cmd *out)
-{
-	while (n && (*text == ' ' || *text == '\t'))
-		text++, n--;
-	while (n && (text[n - 1] == ' ' || text[n - 1] == '\t'))
-		n--;
-	if (!n || text[0] != '/' || memchr(text, '\n', n))
-		return false;
-	char *store = st_xstrndup(text + 1, n - 1);
-	char **f = NULL;
-	size_t k = 0;
-	for (char *p = store;;) {
-		while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\v' || *p == '\f')
-			p++;
-		if (!*p)
-			break;
-		char *start = p;
-		while (*p && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\v' && *p != '\f')
-			p++;
-		bool end = !*p;
-		*p = '\0';
-		f = st_xrealloc(f, (k + 1) * sizeof *f);
-		f[k++] = start;
-		if (end)
-			break;
-		p++;
-	}
-	bool ok = false;
-	for (size_t i = 0; k && i < ST_ARRAY_LEN(meta_names); i++)
-		ok |= !strcmp(f[0], meta_names[i]);
-	if (!ok) {
-		free(f);
-		free(store);
-		return false;
-	}
-	if (out) {
-		*out = (meta_cmd){f[0], f + 1, k - 1, store};
-		out->args = f; /* f[0] is the name; args start at f + 1 */
-	} else {
-		free(f);
-		free(store);
-	}
-	return true;
-}
-
-static void meta_free(meta_cmd *m)
-{
-	free(m->args);
-	free(m->store);
 }
 
 static char *join_args(char **args, size_t n)
@@ -1119,6 +1303,9 @@ typedef struct app {
 	char **agents;
 	size_t nagents;
 
+	st_buf state_key; /* the last session.state published, as compared bytes */
+	bool state_sent;
+
 	int exit;
 	bool done;
 } app;
@@ -1144,10 +1331,53 @@ static void app_quit(app *a, int code)
 	st_loop_stop(a->loop);
 }
 
+/* Publishes a notice: every member's terminal shows it (Go say). */
 static void app_say(app *a, const char *text)
 {
-	if (a->terminal)
-		scr_block(&a->scr, text, "");
+	st_notice b = {S(text)};
+	app_pub(a, NULL, NULL, ST_KIND_NOTICE, &b);
+}
+
+static void state_key_put(st_buf *k, const char *s)
+{
+	s = s ? s : "";
+	st_buf_put(k, s, strlen(s) + 1);
+}
+
+/* Publishes session.state when it differs from the last one published, or
+ * always when force (a member joined and needs it) (Go publishState). */
+static void publish_state(app *a, bool force)
+{
+	const st_shell_state *st = st_shell_last_state(a->sh);
+	if (!st || !a->sys)
+		return;
+	st_buf key = {0};
+	state_key_put(&key, a->model);
+	state_key_put(&key, st->cwd);
+	state_key_put(&key, st->path);
+	for (size_t i = 0; i < st->n_functions; i++)
+		state_key_put(&key, st->functions[i]);
+	st_buf_putc(&key, '\x01');
+	for (size_t i = 0; i < st->n_aliases; i++)
+		state_key_put(&key, st->aliases[i]);
+	if (!force && a->state_sent && key.n == a->state_key.n && !memcmp(key.p, a->state_key.p, key.n)) {
+		st_buf_free(&key);
+		return;
+	}
+	st_buf_free(&a->state_key);
+	a->state_key = key;
+	a->state_sent = true;
+	st_str *fn = st_xcalloc(st->n_functions + 1, sizeof *fn);
+	for (size_t i = 0; i < st->n_functions; i++)
+		fn[i] = S(st->functions[i]);
+	st_str *al = st_xcalloc(st->n_aliases + 1, sizeof *al);
+	for (size_t i = 0; i < st->n_aliases; i++)
+		al[i] = S(st->aliases[i]);
+	st_session_state b = {S(a->model), S(st->cwd ? st->cwd : ""), S(st->path ? st->path : ""),
+			      fn, st->n_functions, al, st->n_aliases};
+	app_pub(a, NULL, NULL, ST_KIND_SESSION, &b);
+	free(fn);
+	free(al);
 }
 
 static bool has_agent(app *a, const char *name)
@@ -1237,7 +1467,7 @@ static void spawn_task(app *a, int n, const char *task, const char *model, const
 static void next_job(app *a);
 static void after_submit(app *a);
 static void drain_typed(app *a);
-static void meta(app *a, const char *name, char **args, size_t n, const char *principal);
+static void meta(app *a, const char *name, char **args, size_t n, const char *principal, const char *op);
 
 static void dispatch(app *a, const st_route *r, const char *text, const char *principal, bool hook)
 {
@@ -1271,6 +1501,15 @@ static void pub_routed(app *a, const char *principal, const char *op, const char
 	free(cmds);
 }
 
+/* Publishes a meta-command line, so every member sees who typed it, and
+ * runs it as operation op (Go metaLine). */
+static void meta_line(app *a, const char *text, const meta_cmd *m, const char *principal, const char *op)
+{
+	st_routed b = {S(text), S("none"), S("meta"), S(""), NULL, 0};
+	app_pub(a, principal, op, ST_KIND_ROUTE, &b);
+	meta(a, m->name, m->args + 1, m->n, principal, op);
+}
+
 static int classify(app *a, st_arena *ar, const char *text, const char *force, st_route *r)
 {
 	return st_classify(ar, text, strlen(text), force, st_host_env_iface(a->env), r);
@@ -1289,7 +1528,9 @@ static void submit_text(app *a, const char *text, const char *principal)
 {
 	meta_cmd m;
 	if (parse_meta(text, strlen(text), &m)) {
-		meta(a, m.name, m.args + 1, m.n, principal);
+		char op[ST_ID_LEN + 1];
+		st_new_id(op);
+		meta_line(a, text, &m, principal, op);
 		meta_free(&m);
 		return;
 	}
@@ -1458,7 +1699,9 @@ static void builtin(app *a, const char *name, const char *principal)
 		free(l);
 		return;
 	}
-	meta(a, name, NULL, 0, principal);
+	char op[ST_ID_LEN + 1];
+	st_new_id(op);
+	meta(a, name, NULL, 0, principal, op);
 }
 
 static void fire(app *a, int slot, const char *trigger, const st_action *act)
@@ -1514,11 +1757,13 @@ static const char *agent_arg(app *a, char **args, size_t n, size_t *used)
 	return DEFAULT_AGENT;
 }
 
-static void meta(app *a, const char *name, char **args, size_t n, const char *principal)
+/* Runs a meta-command entered by principal as operation op. */
+static void meta(app *a, const char *name, char **args, size_t n, const char *principal, const char *op)
 {
 	size_t used;
 	if (!strcmp(name, "help")) {
-		app_say(a, help_text);
+		if (a->terminal)
+			scr_block(&a->scr, help_text, "");
 	} else if (!strcmp(name, "quit")) {
 		st_control c = {S("quit"), S("")};
 		app_pub(a, principal, NULL, ST_KIND_CONTROL, &c);
@@ -1555,8 +1800,6 @@ static void meta(app *a, const char *name, char **args, size_t n, const char *pr
 		cancel_agent(a, agent_arg(a, args, n, &used));
 	} else if (!strcmp(name, "diff")) {
 		const char *ag = agent_arg(a, args, n, &used);
-		char op[ST_ID_LEN + 1];
-		st_new_id(op);
 		if (a->terminal)
 			view_add_diff(&a->view, op);
 		st_diff_request b = {S(ag)};
@@ -1567,16 +1810,12 @@ static void meta(app *a, const char *name, char **args, size_t n, const char *pr
 		for (size_t i = used; i < n; i++)
 			paths[i - used] = S(args[i]);
 		st_apply b = {S(ag), paths, n - used, S("")};
-		char op[ST_ID_LEN + 1];
-		st_new_id(op);
 		app_send(a, ag, op, principal, ST_KIND_APPLY, &b);
 		free(paths);
 	} else if (!strcmp(name, "judge")) {
 		const char *ag = agent_arg(a, args, n, &used);
 		st_judge_request b;
 		memset(&b, 0, sizeof b);
-		char op[ST_ID_LEN + 1];
-		st_new_id(op);
 		app_send(a, ag, op, principal, ST_KIND_JUDGE_REQ, &b);
 	} else if (!strcmp(name, "model")) {
 		char msg[300];
@@ -1592,13 +1831,7 @@ static void meta(app *a, const char *name, char **args, size_t n, const char *pr
 		}
 		free(a->model);
 		a->model = st_xstrndup(args[0], strlen(args[0]));
-		free(a->track.model);
-		a->track.model = st_xstrndup(a->model, strlen(a->model));
-		if (a->terminal) {
-			char *st = trk_status(&a->track);
-			scr_set_status(&a->scr, st);
-			free(st);
-		}
+		publish_state(a, false);
 		snprintf(msg, sizeof msg, "model: %s", a->model);
 		app_say(a, msg);
 	} else if (!strcmp(name, "login")) {
@@ -1691,6 +1924,7 @@ static void on_sh_done(void *ud, const st_shell_state *st)
 		st_loop_stop(a->loop); /* setup waits for this */
 		return;
 	}
+	publish_state(a, false);
 	struct job *j = a->running;
 	a->running = NULL;
 	st_shell_done b = {st->status, S(st->cwd)};
@@ -1810,7 +2044,9 @@ static void submit_local(app *a, const char *text, const char *force)
 	meta_cmd m;
 	if (parse_meta(text, tn, &m)) {
 		scr_submitted(s);
-		meta(a, m.name, m.args + 1, m.n, a->principal);
+		char op[ST_ID_LEN + 1];
+		st_new_id(op);
+		meta_line(a, text, &m, a->principal, op);
 		meta_free(&m);
 		after_submit(a);
 		return;
@@ -2008,9 +2244,9 @@ static void on_bus(void *ud, const st_envelope *env)
 	    (env->kind == ST_KIND_PTY_OUTPUT || env->kind == ST_KIND_SHELL_START || env->kind == ST_KIND_SHELL_DONE))
 		return; /* drawn locally already */
 	if (trk_observe(&a->track, env) && a->terminal) {
-		char *st = trk_status(&a->track);
-		scr_set_status(&a->scr, st);
-		free(st);
+		status_line l = {0};
+		trk_segments(&a->track, &l);
+		scr_set_status(&a->scr, &l);
 	}
 	if (a->terminal)
 		view_render(&a->view, env);
@@ -2039,6 +2275,10 @@ static void on_bus(void *ud, const st_envelope *env)
 	case ST_KIND_CONTROL:
 		if (str_is(env->body.control.action, "quit"))
 			app_quit(a, 0);
+		break;
+	case ST_KIND_MEMBER:
+		if (env->body.member.joined)
+			publish_state(a, true);
 		break;
 	default:
 		break;
@@ -2119,7 +2359,7 @@ static void ui_receive(st_actor *self, const st_envelope *env0)
 		char *force = dupstr(env->body.input.force);
 		meta_cmd m;
 		if (parse_meta(text, strlen(text), &m)) {
-			meta(a, m.name, m.args + 1, m.n, p);
+			meta_line(a, text, &m, p, op);
 			meta_free(&m);
 		} else {
 			st_arena *ar = st_arena_new(4096);
@@ -2308,10 +2548,11 @@ static int app_setup(app *a, const run_opts *o)
 	if (spawn_agent(a, DEFAULT_AGENT) < 0)
 		return -1;
 	char *sock = st_session_socket_path(a->session);
-	a->sess = st_session_serve(a->sys, sock, a->session, a->dir, 0);
+	a->sess = st_session_serve(a->sys, sock, a->session, a->dir, a->terminal ? a->principal : NULL, 0);
 	if (!a->sess)
 		app_error(a, "session", st_errmsg());
 	free(sock);
+	publish_state(a, true);
 
 	if (a->terminal) {
 		char *hist = st_history_default_path();
@@ -2320,12 +2561,11 @@ static int app_setup(app *a, const run_opts *o)
 		a->out = st_out_new(a->loop, 1);
 		a->scr = (screen){.loop = a->loop, .out = a->out, .rows = rows, .cols = cols, .ed = a->ed,
 				  .prompt = app_prompt, .pud = a, .row_ok = true};
-		a->view = (view){.scr = &a->scr, .self = a->principal, .fg_agent = DEFAULT_AGENT};
+		a->view = (view){.scr = &a->scr, .track = &a->track, .self = a->principal, .fg_agent = DEFAULT_AGENT};
 		st_loop_add_fd(a->loop, 0, ST_EV_READ, on_stdin, a);
 		if (a->startup.n)
 			scr_raw(&a->scr, a->startup.p, a->startup.n);
-		char *st = trk_status(&a->track);
-		a->scr.status = st;
+		trk_segments(&a->track, &a->scr.status);
 		scr_begin(&a->scr);
 		scr_redraw(&a->scr);
 		scr_settle(&a->scr);
@@ -2380,7 +2620,8 @@ static void app_teardown(app *a)
 	st_hooks_free(a->hooks);
 	st_host_env_free(a->env);
 	trk_free(&a->track);
-	free(a->scr.status);
+	status_free(&a->scr.status);
+	st_buf_free(&a->state_key);
 	st_buf_free(&a->scr.tmp);
 	st_buf_free(&a->scr.row);
 	while (a->queue) {
@@ -2619,14 +2860,16 @@ static void at_key(void *ud, const st_key *k)
 			meta_free(&m);
 		st_input in = {S(text), S(force)};
 		at_send(t, ST_KIND_INPUT, &in);
-		scr_submitted(s);
-		if (!is_meta) {
-			free(t->pending);
-			t->pending = text;
-		} else {
+		if (is_meta) {
+			scr_submitted(s);
+			scr_redraw(s);
 			free(text);
+			break;
 		}
-		scr_redraw(s);
+		/* The line stays in the editor until the session routes it (Go
+		 * attach): "more" continues it there, anything else records it. */
+		free(t->pending);
+		t->pending = text;
 		break;
 	}
 	case ST_ED_EOF:
@@ -2661,9 +2904,9 @@ static void at_event(void *ud, const st_envelope *env)
 		return;
 	}
 	if (trk_observe(&t->track, env)) {
-		char *st = trk_status(&t->track);
-		scr_set_status(s, st);
-		free(st);
+		status_line l = {0};
+		trk_segments(&t->track, &l);
+		scr_set_status(s, &l);
 	}
 	switch (env->kind) {
 	case ST_KIND_ROUTE:
@@ -2677,9 +2920,12 @@ static void at_event(void *ud, const st_envelope *env)
 				again[n + 1] = '\0';
 				st_editor_load(t->ed, again, n + 1);
 				free(again);
+			} else {
+				scr_submitted(s);
 			}
 			free(t->pending);
 			t->pending = NULL;
+			scr_redraw(s);
 		}
 		break;
 	case ST_KIND_SHELL_START:
@@ -2689,13 +2935,31 @@ static void at_event(void *ud, const st_envelope *env)
 	case ST_KIND_PTY_OUTPUT:
 		scr_raw(s, (const char *)env->body.pty_output.data.p, env->body.pty_output.data.n);
 		break;
-	case ST_KIND_SHELL_DONE: {
+	case ST_KIND_SHELL_DONE:
 		t->busy = false;
-		char *cwd = dupstr(env->body.shell_done.cwd);
-		st_host_env_update(t->env, cwd, getenv("PATH") ? getenv("PATH") : "", NULL, 0, NULL, 0);
-		free(cwd);
 		scr_put(s, SGR_RESET);
 		scr_line_start(s);
+		break;
+	case ST_KIND_SESSION: {
+		/* Classify with the session's own shell state (Go attach). */
+		const st_session_state *b = &env->body.session;
+		char **fn = st_xcalloc(b->n_functions + 1, sizeof *fn);
+		char **al = st_xcalloc(b->n_aliases + 1, sizeof *al);
+		for (size_t i = 0; i < b->n_functions; i++)
+			fn[i] = dupstr(b->functions[i]);
+		for (size_t i = 0; i < b->n_aliases; i++)
+			al[i] = dupstr(b->aliases[i]);
+		char *cwd = dupstr(b->cwd), *path = dupstr(b->path);
+		st_host_env_update(t->env, cwd, path, (const char *const *)fn, b->n_functions,
+				   (const char *const *)al, b->n_aliases);
+		for (size_t i = 0; i < b->n_functions; i++)
+			free(fn[i]);
+		for (size_t i = 0; i < b->n_aliases; i++)
+			free(al[i]);
+		free(fn);
+		free(al);
+		free(cwd);
+		free(path);
 		break;
 	}
 	case ST_KIND_CONTROL:
@@ -2861,6 +3125,13 @@ int cmd_attach(int argc, char **argv)
 		st_loop_free(t.loop);
 		return 1;
 	}
+	/* The session may assign another principal ("human:x#2"). */
+	char me[256];
+	snprintf(me, sizeof me, "%.*s", (int)w->body.welcome.principal.n, w->body.welcome.principal.p);
+	if (me[0])
+		t.self = me;
+	/* The session's own classifier state arrives in session.state right
+	 * after the join; until then classify with this process's PATH. */
 	char *wcwd = dupstr(w->body.welcome.cwd);
 	t.env = st_host_env_new();
 	st_host_env_update(t.env, wcwd, getenv("PATH") ? getenv("PATH") : "", NULL, 0, NULL, 0);
@@ -2871,15 +3142,16 @@ int cmd_attach(int argc, char **argv)
 	t.out = st_out_new(t.loop, 1);
 	t.scr = (screen){.loop = t.loop, .out = t.out, .rows = rows, .cols = cols, .ed = t.ed, .prompt = at_prompt,
 			 .pud = &t, .row_ok = true};
-	t.view = (view){.scr = &t.scr, .self = pr, .fg_agent = DEFAULT_AGENT};
-	t.scr.status = trk_status(&t.track);
+	t.view = (view){.scr = &t.scr, .track = &t.track, .self = t.self, .fg_agent = DEFAULT_AGENT};
+	trk_segments(&t.track, &t.scr.status);
 	scr_begin(&t.scr);
 	st_buf names = {0};
 	for (size_t i = 0; i < w->body.welcome.n_members; i++)
 		st_buf_printf(&names, "%s%.*s", i ? ", " : "", (int)w->body.welcome.members[i].principal.n,
 			      w->body.welcome.members[i].principal.p);
-	scr_linef(&t.scr, SGR_DIM, "attached to %.*s (%.*s): %s", (int)w->body.welcome.session.n,
-		  w->body.welcome.session.p, (int)w->body.welcome.cwd.n, w->body.welcome.cwd.p, names.p ? names.p : "");
+	scr_linef(&t.scr, SGR_DIM, "attached to %.*s (%.*s) as %s; members: %s", (int)w->body.welcome.session.n,
+		  w->body.welcome.session.p, (int)w->body.welcome.cwd.n, w->body.welcome.cwd.p, t.self,
+		  names.p ? names.p : "");
 	st_buf_free(&names);
 	st_envelope_destroy(w);
 	scr_redraw(&t.scr);
@@ -2906,7 +3178,7 @@ int cmd_attach(int argc, char **argv)
 	view_free(&t.view);
 	st_host_env_free(t.env);
 	trk_free(&t.track);
-	free(t.scr.status);
+	status_free(&t.scr.status);
 	st_buf_free(&t.scr.tmp);
 	st_buf_free(&t.scr.row);
 	free(t.pending);

@@ -60,7 +60,7 @@ static void test_vectors(void)
 		CHECK(body && want && !strcmp(body, want));
 		st_envelope_destroy(e);
 	}
-	CHECK(lines == 31);
+	CHECK(lines == 35);
 	for (int k = 0; k < ST_KIND__COUNT; k++)
 		if (!seen[k]) {
 			fprintf(stderr, "kind %s not covered by vectors\n", st_kind_names[k]);

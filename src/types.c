@@ -19,6 +19,7 @@ const char *const st_kind_names[ST_KIND__COUNT] = {
 	[ST_KIND_HELLO] = "hello",
 	[ST_KIND_WELCOME] = "welcome",
 	[ST_KIND_MEMBER] = "member",
+	[ST_KIND_SESSION] = "session.state",
 	[ST_KIND_INPUT] = "input",
 	[ST_KIND_ROUTE] = "route",
 	[ST_KIND_SHELL_RUN] = "shell.run",
@@ -46,6 +47,7 @@ const char *const st_kind_names[ST_KIND__COUNT] = {
 	[ST_KIND_HOOK_STACK] = "hook.stack",
 	[ST_KIND_CONTROL] = "control",
 	[ST_KIND_ERROR] = "error",
+	[ST_KIND_NOTICE] = "notice",
 };
 
 int st_kind_parse(const char *s, size_t n, st_kind *out)
@@ -130,9 +132,14 @@ DESC(d_member, st_member, FS(st_member, principal, "principal", false),
 DESC(d_hello, st_hello, FS(st_hello, principal, "principal", false), FS(st_hello, client, "client", false),
      FS(st_hello, version, "version", false), FS(st_hello, token, "token", true));
 DESC(d_welcome, st_welcome, FS(st_welcome, session, "session", false), FS(st_welcome, cwd, "cwd", false),
-     FA(st_welcome, members, n_members, "members", false, d_member));
+     FA(st_welcome, members, n_members, "members", false, d_member),
+     FS(st_welcome, principal, "principal", false));
 DESC(d_member_event, st_member_event, FO(st_member_event, member, "member", d_member),
      FBOOL(st_member_event, joined, "joined", false));
+DESC(d_session_state, st_session_state, FS(st_session_state, model, "model", false),
+     FS(st_session_state, cwd, "cwd", false), FS(st_session_state, path, "path", false),
+     FSS(st_session_state, functions, n_functions, "functions", true),
+     FSS(st_session_state, aliases, n_aliases, "aliases", true));
 DESC(d_input, st_input, FS(st_input, text, "text", false), FS(st_input, force, "force", true));
 DESC(d_routed, st_routed, FS(st_routed, text, "text", false), FS(st_routed, route, "route", false),
      FS(st_routed, reason, "reason", false), FS(st_routed, detail, "detail", true),
@@ -181,7 +188,7 @@ DESC(d_verdict, st_verdict, FS(st_verdict, rubric, "rubric", false), FBOOL(st_ve
      FA(st_verdict, criteria, n_criteria, "criteria", false, d_criterion_result),
      FS(st_verdict, model, "model", true));
 DESC(d_change, st_change, FS(st_change, path, "path", false), FS(st_change, op, "op", false),
-     FI(st_change, size, "size", true));
+     FI(st_change, size, "size", true), FBOOL(st_change, ignored, "ignored", true));
 DESC(d_diff_request, st_diff_request, FS(st_diff_request, agent, "agent", false));
 DESC(d_changes, st_changes, FS(st_changes, agent, "agent", false),
      FA(st_changes, entries, n_entries, "entries", false, d_change));
@@ -196,11 +203,13 @@ DESC(d_hook_stack, st_hook_stack, FI(st_hook_stack, slot, "slot", false),
 DESC(d_control, st_control, FS(st_control, action, "action", false), FS(st_control, target, "target", true));
 DESC(d_error, st_error, FS(st_error, code, "code", false), FS(st_error, message, "message", false),
      FBOOL(st_error, retryable, "retryable", true));
+DESC(d_notice, st_notice, FS(st_notice, text, "text", false));
 
 static const desc *const body_desc[ST_KIND__COUNT] = {
 	[ST_KIND_HELLO] = &d_hello,
 	[ST_KIND_WELCOME] = &d_welcome,
 	[ST_KIND_MEMBER] = &d_member_event,
+	[ST_KIND_SESSION] = &d_session_state,
 	[ST_KIND_INPUT] = &d_input,
 	[ST_KIND_ROUTE] = &d_routed,
 	[ST_KIND_SHELL_RUN] = &d_shell_run,
@@ -228,6 +237,7 @@ static const desc *const body_desc[ST_KIND__COUNT] = {
 	[ST_KIND_HOOK_STACK] = &d_hook_stack,
 	[ST_KIND_CONTROL] = &d_control,
 	[ST_KIND_ERROR] = &d_error,
+	[ST_KIND_NOTICE] = &d_notice,
 };
 
 #define AT(base, off, T) ((T *)((char *)(base) + (off)))
