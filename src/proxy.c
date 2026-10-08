@@ -1,0 +1,1089 @@
+/* proxy.c - `sting proxy`: Claude/Codex token routing for other programs
+ * (spec/protocol.md section 7), on the event loop.
+ *
+ *   POST /v1/messages   Anthropic-compatible, forwarded with injected credentials
+ *   POST /v1/responses  OpenAI-compatible (API key -> api.openai.com,
+ *                       ChatGPT login -> the Codex backend)
+ *   GET  /v1/usage      running token totals per account
+ *
+ * Bodies stream through unbuffered (backpressure pauses the upstream read).
+ * Every credential source of a provider is an account; accounts are used
+ * round-robin, at most --concurrency requests each, and an account that
+ * answered 429 rests for its retry-after (or an exponential backoff). A 429
+ * or 529 before anything was sent to the client is retried on the next
+ * account (at most 3 times); a 401 on an OAuth account refreshes it once.
+ * Loopback-only by default; another --listen address requires
+ * `Authorization: Bearer <proxy token>` (--token or STING_PROXY_TOKEN, else
+ * a random token printed at startup).
+ */
+#include <arpa/inet.h>
+#include <errno.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <sys/random.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include "cmd.h"
+#include "sting/auth.h"
+#include "sting/http.h"
+#include "sting/json.h"
+#include "sting/loop.h"
+#include "sting/types.h"
+
+#define MAX_HEAD (64u << 10)
+#define MAX_BODY (32u << 20)
+#define MAX_PENDING_OUT (1u << 20)
+#define MAX_USAGE_JSON (4u << 20)
+#define MAX_QUEUE 256
+#define MAX_ATTEMPTS 3
+
+/* Same values as src/llm.c (sources cited there). */
+#define ANTHROPIC_VERSION "2023-06-01"
+#define CLAUDE_CODE_IDENTITY "You are Claude Code, Anthropic's official CLI for Claude."
+#define CLAUDE_CODE_UA "claude-cli/2.1.280 (external, cli)"
+#define OAUTH_BETAS "claude-code-20250219,oauth-2025-04-20"
+#define CODEX_ORIGINATOR "codex_cli_rs"
+
+typedef struct account account;
+struct account {
+	account *next;
+	char provider[12];
+	char *source;
+	char *token; /* last token seen (to detect rotation) */
+	int inflight;
+	int64_t backoff_until; /* mono ns */
+	int strikes;           /* consecutive 429s */
+	int64_t requests, errors, in, out, cache_read, cache_write;
+};
+
+typedef struct conn conn;
+typedef struct {
+	st_loop *loop;
+	int lfd;
+	char token[128]; /* "" = no proxy auth */
+	int concurrency;
+	account *accounts;
+	unsigned rr[2];
+	conn *queue[MAX_QUEUE];
+	size_t nqueue;
+	uint64_t wake_timer;
+} proxy;
+
+struct conn {
+	proxy *p;
+	int fd;
+	bool watching;
+	uint32_t ev;
+	st_buf in;           /* request head + body */
+	size_t head_len, body_len;
+	char method[8], target[2048];
+	int provider; /* 0 anthropic, 1 openai */
+	bool queued;
+	int attempts;
+	bool refreshed;
+	account *acct;
+	st_cred cred;
+	st_http *up;
+	st_auth_op *auth;
+	int status;
+	bool streaming; /* response head sent to the client */
+	st_buf out;
+	size_t out_off;
+	bool upstream_done, paused;
+	int64_t retry_after_ns;
+	st_buf errbuf; /* body of a retried upstream error */
+	/* usage accounting */
+	int sse_mode; /* 1 SSE, 0 JSON, -1 decide from the first body byte */
+	st_sse sse;
+	st_buf json;
+	st_usage usage;
+};
+
+static void conn_close(conn *c);
+static void dispatch(proxy *p);
+static void forward(conn *c);
+
+/* ---- accounts ---- */
+
+static account *account_for(proxy *p, const st_cred *cr)
+{
+	for (account *a = p->accounts; a; a = a->next)
+		if (!strcmp(a->provider, cr->provider) && !strcmp(a->source, cr->source))
+			return a;
+	account *a = st_xcalloc(1, sizeof *a);
+	snprintf(a->provider, sizeof a->provider, "%s", cr->provider);
+	a->source = st_xstrndup(cr->source, strlen(cr->source));
+	a->token = st_xstrndup("", 0);
+	account **tail = &p->accounts;
+	while (*tail)
+		tail = &(*tail)->next;
+	*tail = a;
+	return a;
+}
+
+/* Pick the next usable account round-robin. 1 picked, 0 all busy (wait),
+ * -1 no credential at all. */
+static int pick(conn *c)
+{
+	proxy *p = c->p;
+	const char *prov = c->provider ? "openai" : "anthropic";
+	st_cred *v;
+	size_t n;
+	if (st_auth_sources(prov, &v, &n) < 0 || !n) {
+		st_creds_free(v, n);
+		return -1;
+	}
+	int64_t now = st_mono_ns();
+	for (size_t k = 0; k < n; k++) {
+		size_t i = (p->rr[c->provider] + k) % n;
+		account *a = account_for(p, &v[i]);
+		if (a->inflight >= p->concurrency || a->backoff_until > now)
+			continue;
+		p->rr[c->provider] = (unsigned)(i + 1);
+		c->acct = a;
+		a->inflight++;
+		st_cred_clear(&c->cred);
+		st_cred_copy(&c->cred, &v[i]);
+		free(a->token);
+		a->token = st_xstrndup(v[i].token, strlen(v[i].token));
+		st_creds_free(v, n);
+		return 1;
+	}
+	st_creds_free(v, n);
+	return 0;
+}
+
+static void release_account(conn *c)
+{
+	if (c->acct) {
+		c->acct->inflight--;
+		c->acct = NULL;
+		dispatch(c->p);
+	}
+}
+
+/* ---- client I/O ---- */
+
+static void on_client(st_loop *l, int fd, uint32_t ev, void *ud);
+
+static void client_watch(conn *c, uint32_t ev)
+{
+	if (c->watching && c->ev == ev)
+		return;
+	if (!c->watching) {
+		st_loop_add_fd(c->p->loop, c->fd, ev, on_client, c);
+		c->watching = true;
+	} else {
+		st_loop_mod_fd(c->p->loop, c->fd, ev);
+	}
+	c->ev = ev;
+}
+
+/* Write what is pending; returns false when the connection was closed. */
+static bool flush_out(conn *c)
+{
+	while (c->out_off < c->out.n) {
+		ssize_t w = send(c->fd, c->out.p + c->out_off, c->out.n - c->out_off, MSG_NOSIGNAL);
+		if (w < 0 && (errno == EAGAIN || errno == EINTR))
+			break;
+		if (w < 0) {
+			conn_close(c);
+			return false;
+		}
+		c->out_off += (size_t)w;
+	}
+	if (c->out_off == c->out.n) {
+		st_buf_reset(&c->out);
+		c->out_off = 0;
+		if (c->upstream_done) {
+			conn_close(c);
+			return false;
+		}
+		if (c->paused && c->up) {
+			c->paused = false;
+			st_http_pause(c->up, false);
+		}
+		client_watch(c, ST_EV_READ);
+	} else {
+		client_watch(c, ST_EV_READ | ST_EV_WRITE);
+	}
+	return true;
+}
+
+static void send_simple(conn *c, int status, const char *reason, const char *ctype, const char *body)
+{
+	st_buf_printf(&c->out,
+		      "HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s", status,
+		      reason, ctype, strlen(body), body);
+	c->streaming = true;
+	c->upstream_done = true;
+	flush_out(c);
+}
+
+/* Anthropic-style JSON error ({"type":"error","error":{type,message}}) for
+ * /v1/messages (oh-my-pi packages/ai/src/providers/
+ * anthropic-messages-server.ts:940-948), OpenAI-style otherwise. */
+static void send_error(conn *c, int status, const char *reason, const char *type, const char *msg)
+{
+	st_buf b = {0};
+	st_jw w;
+	st_jw_init(&w, &b);
+	st_jw_obj(&w);
+	if (c->provider == 0) {
+		st_jw_key(&w, "type");
+		st_jw_cstr(&w, "error");
+	}
+	st_jw_key(&w, "error");
+	st_jw_obj(&w);
+	st_jw_key(&w, "type");
+	st_jw_cstr(&w, type);
+	st_jw_key(&w, "message");
+	st_jw_cstr(&w, msg);
+	st_jw_end_obj(&w);
+	st_jw_end_obj(&w);
+	send_simple(c, status, reason, "application/json", b.p);
+	st_buf_free(&b);
+}
+
+static void unqueue(conn *c)
+{
+	proxy *p = c->p;
+	for (size_t i = 0; i < p->nqueue; i++)
+		if (p->queue[i] == c) {
+			memmove(&p->queue[i], &p->queue[i + 1], (p->nqueue - i - 1) * sizeof *p->queue);
+			p->nqueue--;
+			break;
+		}
+	c->queued = false;
+}
+
+static void conn_close(conn *c)
+{
+	if (c->queued)
+		unqueue(c);
+	if (c->up)
+		st_http_cancel(c->up);
+	c->up = NULL;
+	if (c->auth)
+		st_auth_cancel(c->auth);
+	c->auth = NULL;
+	if (c->watching)
+		st_loop_del_fd(c->p->loop, c->fd);
+	close(c->fd);
+	account *a = c->acct;
+	proxy *p = c->p;
+	c->acct = NULL;
+	st_buf_free(&c->in);
+	st_buf_free(&c->out);
+	st_buf_free(&c->errbuf);
+	st_buf_free(&c->json);
+	st_sse_free(&c->sse);
+	explicit_bzero(c->cred.token ? c->cred.token : (char *)"", c->cred.token ? strlen(c->cred.token) : 0);
+	st_cred_clear(&c->cred);
+	free(c);
+	if (a) {
+		a->inflight--;
+		dispatch(p);
+	}
+}
+
+/* ---- usage accounting ---- */
+
+static void take_usage(st_usage *u, const st_json *j, bool openai)
+{
+	int64_t v;
+	if (!j || j->type != ST_JSON_OBJECT)
+		return;
+	if (st_json_get_int(j, "input_tokens", &v) == 0)
+		u->input_tokens = v;
+	if (st_json_get_int(j, "output_tokens", &v) == 0)
+		u->output_tokens = v;
+	if (!openai) {
+		if (st_json_get_int(j, "cache_read_input_tokens", &v) == 0)
+			u->cache_read_tokens = v;
+		if (st_json_get_int(j, "cache_creation_input_tokens", &v) == 0)
+			u->cache_write_tokens = v;
+		return;
+	}
+	st_json *d = st_json_get(j, "input_tokens_details");
+	if (st_json_get_int(d, "cached_tokens", &v) == 0) {
+		u->cache_read_tokens = v;
+		u->input_tokens -= v; /* cached tokens are part of input_tokens */
+	}
+	if (st_json_get_int(d, "cache_write_tokens", &v) == 0)
+		u->cache_write_tokens = v;
+}
+
+static int usage_event(void *ud, const char *event, const char *data, size_t n)
+{
+	conn *c = ud;
+	st_arena *a = st_arena_new(n + 512);
+	st_json *ev = st_json_parse(a, data, n);
+	const char *t = st_json_get_str(ev, "type");
+	if (t && c->provider == 0) {
+		/* streaming.md: message_start.message.usage, message_delta.usage (cumulative) */
+		if (!strcmp(t, "message_start"))
+			take_usage(&c->usage, st_json_get(st_json_get(ev, "message"), "usage"), false);
+		else if (!strcmp(t, "message_delta"))
+			take_usage(&c->usage, st_json_get(ev, "usage"), false);
+	} else if (t && (!strcmp(t, "response.completed") || !strcmp(t, "response.incomplete"))) {
+		take_usage(&c->usage, st_json_get(st_json_get(ev, "response"), "usage"), true);
+	}
+	st_arena_free(a);
+	return 0;
+}
+
+static void account_usage(conn *c)
+{
+	account *a = c->acct;
+	if (!a)
+		return;
+	if (c->json.n) { /* non-streaming JSON response: top-level usage */
+		st_arena *ar = st_arena_new(c->json.n + 512);
+		st_json *v = st_json_parse(ar, c->json.p, c->json.n);
+		take_usage(&c->usage, st_json_get(v, "usage"), c->provider == 1);
+		st_arena_free(ar);
+	}
+	a->in += c->usage.input_tokens;
+	a->out += c->usage.output_tokens;
+	a->cache_read += c->usage.cache_read_tokens;
+	a->cache_write += c->usage.cache_write_tokens;
+}
+
+/* ---- upstream ---- */
+
+static bool hop_by_hop(const char *name, size_t n)
+{
+	static const char *const hop[] = {"connection", "keep-alive", "transfer-encoding", "content-length",
+					  "te", "trailer", "upgrade", "proxy-authenticate", "proxy-authorization"};
+	for (size_t i = 0; i < ST_ARRAY_LEN(hop); i++)
+		if (strlen(hop[i]) == n && !strncasecmp(hop[i], name, n))
+			return true;
+	return false;
+}
+
+static void up_head(void *ud, const st_http_response *r)
+{
+	conn *c = ud;
+	c->status = r->status;
+	account *a = c->acct;
+	bool retry_status = r->status == 429 || r->status == 529;
+	if (retry_status || (r->status == 401 && st_cred_oauth(&c->cred) && !c->refreshed)) {
+		/* decide in up_done; remember retry-after (seconds) for the account */
+		size_t n;
+		const char *v = st_http_header_get(r, "retry-after", &n);
+		c->retry_after_ns = v ? (int64_t)(atof(v) * 1e9) : 0;
+		if (r->status == 429 && a) {
+			int64_t wait = c->retry_after_ns;
+			if (wait <= 0) {
+				int k = a->strikes < 6 ? a->strikes : 6;
+				wait = (1000000000LL) << k; /* 1 s, 2 s, ... 64 s */
+			}
+			a->strikes++;
+			a->backoff_until = st_mono_ns() + wait;
+		}
+		if (c->attempts + 1 < MAX_ATTEMPTS || r->status == 401)
+			return; /* body collected into errbuf, then retried */
+	}
+	if (a && r->status / 100 == 2)
+		a->strikes = 0;
+	c->streaming = true;
+	st_buf_printf(&c->out, "HTTP/1.1 %d %s\r\n", r->status, r->status / 100 == 2 ? "OK" : "Upstream");
+	size_t ctn = 0;
+	const char *ct = st_http_header_get(r, "content-type", &ctn);
+	/* The Codex backend sends SSE without a Content-Type (observed live
+	 * 2026-10-08): sniff the body then. */
+	c->sse_mode = !ct ? -1 : ctn >= 17 && !strncasecmp(ct, "text/event-stream", 17);
+	st_sse_init(&c->sse, 4u << 20, usage_event, c);
+	for (size_t i = 0; i < r->n_headers; i++) {
+		const st_http_header *h = &r->headers[i];
+		if (hop_by_hop(h->name, h->name_n))
+			continue;
+		st_buf_put(&c->out, h->name, h->name_n);
+		st_buf_put(&c->out, ": ", 2);
+		st_buf_put(&c->out, h->value, h->value_n);
+		st_buf_put(&c->out, "\r\n", 2);
+	}
+	st_buf_puts(&c->out, "Connection: close\r\n\r\n");
+	flush_out(c);
+}
+
+static void up_body(void *ud, const char *p, size_t n)
+{
+	conn *c = ud;
+	if (!c->streaming) {
+		if (c->errbuf.n + n <= (64u << 10))
+			st_buf_put(&c->errbuf, p, n);
+		return;
+	}
+	if (c->sse_mode < 0) {
+		size_t i = 0;
+		while (i < n && strchr(" \t\r\n", p[i]))
+			i++;
+		if (i < n)
+			c->sse_mode = p[i] != '{' && p[i] != '[';
+	}
+	if (c->sse_mode > 0)
+		st_sse_feed(&c->sse, p, n);
+	else if (c->json.n + n <= MAX_USAGE_JSON)
+		st_buf_put(&c->json, p, n);
+	st_buf_put(&c->out, p, n);
+	if (!flush_out(c))
+		return;
+	if (c->out.n - c->out_off > MAX_PENDING_OUT && c->up && !c->paused) {
+		c->paused = true;
+		st_http_pause(c->up, true);
+	}
+}
+
+static void refreshed(void *ud, const st_cred *fresh, const char *err)
+{
+	conn *c = ud;
+	c->auth = NULL;
+	if (err) {
+		if (c->acct)
+			c->acct->errors++;
+		send_error(c, 502, "Bad Gateway", "authentication_error", err);
+		return;
+	}
+	st_cred_clear(&c->cred);
+	st_cred_copy(&c->cred, fresh);
+	forward(c);
+}
+
+static void up_done(void *ud, const char *err, st_http_stage stage)
+{
+	conn *c = ud;
+	c->up = NULL;
+	if (c->streaming) {
+		account_usage(c);
+		if (err && c->acct)
+			c->acct->errors++;
+		c->upstream_done = true;
+		flush_out(c); /* closes once drained */
+		return;
+	}
+	if (err && !c->status) {
+		if (c->acct)
+			c->acct->errors++;
+		send_error(c, 502, "Bad Gateway", "api_error", err);
+		return;
+	}
+	/* a retryable status held back from the client */
+	st_buf_reset(&c->errbuf);
+	if (c->status == 401) {
+		c->refreshed = true;
+		c->auth = st_auth_refresh(c->p->loop, &c->cred, refreshed, c);
+		return;
+	}
+	if (c->acct)
+		c->acct->errors++;
+	c->attempts++;
+	c->status = 0;
+	release_account(c);
+	if (!c->queued) {
+		c->queued = true;
+		c->p->queue[c->p->nqueue++] = c;
+	}
+	dispatch(c->p);
+}
+
+/* Header lines of the client's request worth forwarding: everything except
+ * hop-by-hop, Host, the client's own credentials and the ones we inject. */
+static void copy_headers(conn *c, st_buf *hdr, bool oauth_anthropic, char *betas, size_t betas_n)
+{
+	const char *p = c->in.p, *end = c->in.p + c->head_len;
+	p = memchr(p, '\n', (size_t)(end - p)) + 1;
+	betas[0] = '\0';
+	while (p < end) {
+		const char *nl = memchr(p, '\n', (size_t)(end - p));
+		size_t ll = (size_t)(nl - p);
+		if (ll && p[ll - 1] == '\r')
+			ll--;
+		const char *colon = memchr(p, ':', ll);
+		if (ll && colon) {
+			size_t kn = (size_t)(colon - p);
+			const char *v = colon + 1;
+			while (v < p + ll && (*v == ' ' || *v == '\t'))
+				v++;
+			size_t vn = (size_t)(p + ll - v);
+			static const char *const drop[] = {"host", "authorization", "x-api-key", "accept-encoding",
+							   "chatgpt-account-id", "user-agent"};
+			bool skip = hop_by_hop(p, kn);
+			for (size_t i = 0; i < ST_ARRAY_LEN(drop) && !skip; i++)
+				skip = strlen(drop[i]) == kn && !strncasecmp(drop[i], p, kn);
+			if (oauth_anthropic && kn == 14 && !strncasecmp(p, "anthropic-beta", 14)) {
+				snprintf(betas, betas_n, "%.*s", (int)vn, v);
+				skip = true;
+			}
+			if (!skip) {
+				st_buf_put(hdr, p, ll);
+				st_buf_put(hdr, "\r\n", 2);
+			}
+		}
+		p = nl + 1;
+	}
+}
+
+static bool has_header(conn *c, const char *name)
+{
+	size_t n = strlen(name);
+	const char *p = c->in.p, *end = c->in.p + c->head_len;
+	while (p < end) {
+		const char *nl = memchr(p, '\n', (size_t)(end - p));
+		if (!nl)
+			break;
+		if ((size_t)(nl - p) > n && !strncasecmp(p, name, n) && p[n] == ':')
+			return true;
+		p = nl + 1;
+	}
+	return false;
+}
+
+/* Rewrite the request body for subscription credentials. Anthropic OAuth:
+ * the Claude Code identity becomes the first system block (PIM api/
+ * anthropic-messages.ts:1168-1175). Codex: store false, instructions
+ * required, no output caps or sampling parameters (OMP ai/src/providers/
+ * openai-codex/request-transformer.ts:416-417, 546-547; openai-codex-
+ * responses.ts:1560-1567; PIM api/openai-codex-responses.ts:1519). */
+static int patch_body(conn *c, bool oauth, st_buf *out)
+{
+	const char *body = c->in.p + c->head_len;
+	if (!oauth) {
+		st_buf_put(out, body, c->body_len);
+		return 0;
+	}
+	st_arena *a = st_arena_new(c->body_len + 4096);
+	st_json *root = st_json_parse(a, body, c->body_len);
+	if (!root || root->type != ST_JSON_OBJECT) {
+		st_arena_free(a);
+		st_seterr("request body is not a JSON object");
+		return -1;
+	}
+	if (c->provider == 0) {
+		st_json *idblock = st_json_parse(a, "{\"type\":\"text\",\"text\":\"" CLAUDE_CODE_IDENTITY "\"}",
+						 strlen("{\"type\":\"text\",\"text\":\"" CLAUDE_CODE_IDENTITY "\"}"));
+		st_json *sys = st_json_get(root, "system");
+		if (!sys) {
+			sys = st_arena_alloc(a, sizeof *sys);
+			sys->key = "system";
+			sys->key_n = 6;
+			sys->next = root->child;
+			root->child = sys;
+			root->n++;
+			sys->type = ST_JSON_ARRAY;
+		}
+		if (sys->type == ST_JSON_STRING) {
+			char *tmp = st_arena_alloc(a, sys->n * 6 + 64);
+			st_buf b = {0};
+			st_buf_puts(&b, "{\"type\":\"text\",\"text\":");
+			st_json_put_str(&b, sys->s, sys->n);
+			st_buf_putc(&b, '}');
+			memcpy(tmp, b.p, b.n + 1);
+			st_json *txt = st_json_parse(a, tmp, b.n);
+			st_buf_free(&b);
+			sys->type = ST_JSON_ARRAY;
+			sys->child = sys->n ? txt : NULL;
+			sys->n = sys->child ? 1 : 0;
+		}
+		if (sys->type == ST_JSON_NULL) {
+			sys->type = ST_JSON_ARRAY;
+			sys->child = NULL;
+			sys->n = 0;
+		}
+		const char *first = sys->child ? st_json_get_str(sys->child, "text") : NULL;
+		if (sys->type == ST_JSON_ARRAY && !(first && !strcmp(first, CLAUDE_CODE_IDENTITY))) {
+			idblock->next = sys->child;
+			sys->child = idblock;
+			sys->n++;
+		}
+	} else {
+		static const char *const strip[] = {"max_output_tokens", "max_completion_tokens", "temperature",
+						    "top_p"};
+		for (st_json **m = &root->child; *m;) {
+			bool drop = false;
+			for (size_t i = 0; i < ST_ARRAY_LEN(strip); i++)
+				drop |= !strcmp((*m)->key, strip[i]);
+			if (drop) {
+				*m = (*m)->next;
+				root->n--;
+			} else {
+				m = &(*m)->next;
+			}
+		}
+		st_json *store = st_json_get(root, "store");
+		if (store)
+			store->type = ST_JSON_FALSE;
+		const char *ins = st_json_get_str(root, "instructions");
+		if (!ins || !*ins) {
+			st_json *i = st_json_get(root, "instructions");
+			if (!i) {
+				i = st_arena_alloc(a, sizeof *i);
+				i->key = "instructions";
+				i->key_n = 12;
+				i->next = root->child;
+				root->child = i;
+				root->n++;
+			}
+			i->type = ST_JSON_STRING;
+			i->s = "You are a helpful assistant.";
+			i->n = strlen(i->s);
+		}
+		if (!store) {
+			st_json *s = st_arena_alloc(a, sizeof *s);
+			s->key = "store";
+			s->key_n = 5;
+			s->type = ST_JSON_FALSE;
+			st_json **t = &root->child;
+			while (*t)
+				t = &(*t)->next;
+			*t = s;
+			root->n++;
+		}
+	}
+	st_json_write(out, root);
+	st_arena_free(a);
+	return 0;
+}
+
+static void base(const char *env, const char *def, char *out, size_t n)
+{
+	const char *v = getenv(env);
+	snprintf(out, n, "%s", v && *v ? v : def);
+	size_t l = strlen(out);
+	while (l && out[l - 1] == '/')
+		out[--l] = '\0';
+}
+
+static void forward(conn *c)
+{
+	bool oauth = st_cred_oauth(&c->cred);
+	char b[1024], url[3200];
+	const char *query = strchr(c->target, '?');
+	if (c->provider == 0) {
+		base("STING_ANTHROPIC_BASE_URL", "https://api.anthropic.com", b, sizeof b);
+		snprintf(url, sizeof url, "%s/v1/messages%s", b, query ? query : "");
+	} else if (!oauth) {
+		base("STING_OPENAI_BASE_URL", "https://api.openai.com", b, sizeof b);
+		snprintf(url, sizeof url, "%s/v1/responses%s", b, query ? query : "");
+	} else {
+		base("STING_CODEX_BASE_URL", "https://chatgpt.com/backend-api/codex", b, sizeof b);
+		snprintf(url, sizeof url, "%s/responses%s", b, query ? query : "");
+	}
+	st_buf hdr = {0}, body = {0};
+	char betas[1024];
+	copy_headers(c, &hdr, c->provider == 0 && oauth, betas, sizeof betas);
+	if (c->provider == 0) {
+		if (!has_header(c, "anthropic-version"))
+			st_buf_puts(&hdr, "anthropic-version: " ANTHROPIC_VERSION "\r\n");
+		if (oauth) /* src/llm.c send_request (anthropic.go request) */
+			st_buf_printf(&hdr,
+				      "Authorization: Bearer %s\r\nanthropic-dangerous-direct-browser-access: true\r\n"
+				      "User-Agent: " CLAUDE_CODE_UA "\r\nx-app: cli\r\nanthropic-beta: " OAUTH_BETAS
+				      "%s%s\r\n",
+				      c->cred.token, betas[0] ? "," : "", betas);
+		else
+			st_buf_printf(&hdr, "x-api-key: %s\r\nUser-Agent: sting-proxy\r\n", c->cred.token);
+	} else {
+		st_buf_printf(&hdr, "Authorization: Bearer %s\r\n", c->cred.token);
+		if (oauth) {
+			if (*c->cred.account_id)
+				st_buf_printf(&hdr, "ChatGPT-Account-ID: %s\r\n", c->cred.account_id);
+			st_buf_puts(&hdr, "OpenAI-Beta: responses=experimental\r\noriginator: " CODEX_ORIGINATOR
+					  "\r\nUser-Agent: " CODEX_ORIGINATOR "/0.0.0 (linux; amd64) sting-proxy\r\n");
+		} else {
+			st_buf_puts(&hdr, "User-Agent: sting-proxy\r\n");
+		}
+	}
+	if (patch_body(c, oauth, &body) < 0) {
+		char msg[256];
+		snprintf(msg, sizeof msg, "%s", st_errmsg());
+		explicit_bzero(hdr.p, hdr.n);
+		st_buf_free(&hdr);
+		send_error(c, 400, "Bad Request", "invalid_request_error", msg);
+		return;
+	}
+	if (c->acct)
+		c->acct->requests++;
+	st_http_request rq = {.method = "POST", .url = url, .headers = hdr.p, .body = body.p, .body_n = body.n,
+			      .idle_timeout_ns = 600LL * 1000000000};
+	st_http_handler h = {.ud = c, .on_head = up_head, .on_body = up_body, .on_done = up_done};
+	c->status = 0;
+	c->up = st_http_start(c->p->loop, &rq, &h);
+	explicit_bzero(hdr.p, hdr.n);
+	st_buf_free(&hdr);
+	st_buf_free(&body);
+	if (!c->up) {
+		char msg[256];
+		snprintf(msg, sizeof msg, "%s", st_errmsg());
+		send_error(c, 502, "Bad Gateway", "api_error", msg);
+	}
+}
+
+static void start(conn *c)
+{
+	if (st_cred_expired(&c->cred, st_now_ns() / 1000000)) {
+		c->refreshed = true;
+		c->auth = st_auth_refresh(c->p->loop, &c->cred, refreshed, c);
+		return;
+	}
+	forward(c);
+}
+
+static void wake(st_loop *l, void *ud)
+{
+	proxy *p = ud;
+	p->wake_timer = 0;
+	dispatch(p);
+}
+
+/* Start queued requests while accounts have capacity. */
+static void dispatch(proxy *p)
+{
+	size_t i = 0;
+	while (i < p->nqueue) {
+		conn *c = p->queue[i];
+		if (c->attempts >= MAX_ATTEMPTS) {
+			unqueue(c);
+			send_error(c, 429, "Too Many Requests", "rate_limit_error",
+				   "every account is rate limited; retry later");
+			continue;
+		}
+		int r = pick(c);
+		if (r < 0) {
+			unqueue(c);
+			char msg[256];
+			snprintf(msg, sizeof msg, "no %s credential: set an API key, run `sting login`, or log in with %s",
+				 c->provider ? "openai" : "anthropic", c->provider ? "the Codex CLI" : "Claude Code");
+			send_error(c, 503, "Service Unavailable", "authentication_error", msg);
+			continue;
+		}
+		if (r == 0) {
+			i++;
+			continue;
+		}
+		unqueue(c);
+		start(c);
+	}
+	/* sleeping accounts: wake when the earliest backoff ends */
+	if (p->nqueue && !p->wake_timer) {
+		int64_t now = st_mono_ns(), soonest = 0;
+		for (account *a = p->accounts; a; a = a->next)
+			if (a->backoff_until > now && (!soonest || a->backoff_until < soonest))
+				soonest = a->backoff_until;
+		if (soonest)
+			p->wake_timer = st_loop_timer(p->loop, soonest - now, wake, p);
+	}
+}
+
+/* ---- request parsing ---- */
+
+static void usage_report(conn *c)
+{
+	st_buf b = {0};
+	st_jw w;
+	st_jw_init(&w, &b);
+	st_jw_obj(&w);
+	st_jw_key(&w, "accounts");
+	st_jw_arr(&w);
+	st_usage tot[2] = {0};
+	int64_t req[2] = {0};
+	int64_t now = st_mono_ns();
+	for (account *a = c->p->accounts; a; a = a->next) {
+		int k = !strcmp(a->provider, "openai");
+		st_jw_obj(&w);
+		st_jw_key(&w, "provider");
+		st_jw_cstr(&w, a->provider);
+		st_jw_key(&w, "source");
+		st_jw_cstr(&w, a->source);
+		st_jw_key(&w, "requests");
+		st_jw_int(&w, a->requests);
+		st_jw_key(&w, "errors");
+		st_jw_int(&w, a->errors);
+		st_jw_key(&w, "inflight");
+		st_jw_int(&w, a->inflight);
+		st_jw_key(&w, "backoff_ms");
+		st_jw_int(&w, a->backoff_until > now ? (a->backoff_until - now) / 1000000 : 0);
+		st_jw_key(&w, "input_tokens");
+		st_jw_int(&w, a->in);
+		st_jw_key(&w, "output_tokens");
+		st_jw_int(&w, a->out);
+		st_jw_key(&w, "cache_read_tokens");
+		st_jw_int(&w, a->cache_read);
+		st_jw_key(&w, "cache_write_tokens");
+		st_jw_int(&w, a->cache_write);
+		st_jw_end_obj(&w);
+		tot[k].input_tokens += a->in;
+		tot[k].output_tokens += a->out;
+		tot[k].cache_read_tokens += a->cache_read;
+		tot[k].cache_write_tokens += a->cache_write;
+		req[k] += a->requests;
+	}
+	st_jw_end_arr(&w);
+	st_jw_key(&w, "totals");
+	st_jw_obj(&w);
+	for (int k = 0; k < 2; k++) {
+		st_jw_key(&w, k ? "openai" : "anthropic");
+		st_jw_obj(&w);
+		st_jw_key(&w, "requests");
+		st_jw_int(&w, req[k]);
+		st_jw_key(&w, "input_tokens");
+		st_jw_int(&w, tot[k].input_tokens);
+		st_jw_key(&w, "output_tokens");
+		st_jw_int(&w, tot[k].output_tokens);
+		st_jw_key(&w, "cache_read_tokens");
+		st_jw_int(&w, tot[k].cache_read_tokens);
+		st_jw_key(&w, "cache_write_tokens");
+		st_jw_int(&w, tot[k].cache_write_tokens);
+		st_jw_end_obj(&w);
+	}
+	st_jw_end_obj(&w);
+	st_jw_end_obj(&w);
+	st_buf_putc(&b, '\n');
+	send_simple(c, 200, "OK", "application/json", b.p);
+	st_buf_free(&b);
+}
+
+static const char *header_value(conn *c, const char *name, size_t *vn)
+{
+	size_t n = strlen(name);
+	const char *p = c->in.p, *end = c->in.p + c->head_len;
+	p = memchr(p, '\n', (size_t)(end - p)) + 1;
+	while (p < end) {
+		const char *nl = memchr(p, '\n', (size_t)(end - p));
+		size_t ll = (size_t)(nl - p);
+		if (ll && p[ll - 1] == '\r')
+			ll--;
+		if (ll > n && !strncasecmp(p, name, n) && p[n] == ':') {
+			const char *v = p + n + 1;
+			while (v < p + ll && (*v == ' ' || *v == '\t'))
+				v++;
+			*vn = (size_t)(p + ll - v);
+			return v;
+		}
+		p = nl + 1;
+	}
+	return NULL;
+}
+
+static bool authorized(conn *c)
+{
+	if (!c->p->token[0])
+		return true;
+	size_t vn;
+	const char *v = header_value(c, "authorization", &vn);
+	size_t tn = strlen(c->p->token);
+	if (!v || vn != 7 + tn || strncasecmp(v, "Bearer ", 7))
+		return false;
+	unsigned char diff = 0; /* constant time */
+	for (size_t i = 0; i < tn; i++)
+		diff |= (unsigned char)(v[7 + i] ^ c->p->token[i]);
+	return diff == 0;
+}
+
+static void route(conn *c)
+{
+	if (!authorized(c)) {
+		send_error(c, 401, "Unauthorized", "authentication_error", "proxy token required (Authorization: Bearer)");
+		return;
+	}
+	char path[2048];
+	snprintf(path, sizeof path, "%.*s", (int)strcspn(c->target, "?"), c->target);
+	if (!strcmp(path, "/v1/usage")) {
+		if (strcmp(c->method, "GET")) {
+			send_simple(c, 405, "Method Not Allowed", "text/plain", "method not allowed\n");
+			return;
+		}
+		usage_report(c);
+		return;
+	}
+	if (!strcmp(path, "/v1/messages"))
+		c->provider = 0;
+	else if (!strcmp(path, "/v1/responses"))
+		c->provider = 1;
+	else {
+		send_simple(c, 404, "Not Found", "text/plain", "not found\n");
+		return;
+	}
+	if (strcmp(c->method, "POST")) {
+		send_simple(c, 405, "Method Not Allowed", "text/plain", "method not allowed\n");
+		return;
+	}
+	if (c->p->nqueue >= MAX_QUEUE) {
+		send_error(c, 503, "Service Unavailable", "overloaded_error", "proxy queue full");
+		return;
+	}
+	c->queued = true;
+	c->p->queue[c->p->nqueue++] = c;
+	dispatch(c->p);
+}
+
+/* Returns 1 when the full request is in, 0 need more, -1 replied with error. */
+static int parse_request(conn *c)
+{
+	if (!c->head_len) {
+		char *e = memmem(c->in.p, c->in.n, "\r\n\r\n", 4);
+		if (!e) {
+			if (c->in.n > MAX_HEAD) {
+				send_simple(c, 431, "Request Header Fields Too Large", "text/plain", "header too large\n");
+				return -1;
+			}
+			return 0;
+		}
+		c->head_len = (size_t)(e - c->in.p) + 4;
+		if (sscanf(c->in.p, "%7s %2047s HTTP/1.", c->method, c->target) != 2) {
+			send_simple(c, 400, "Bad Request", "text/plain", "bad request line\n");
+			return -1;
+		}
+		size_t vn;
+		const char *te = header_value(c, "transfer-encoding", &vn);
+		if (te) {
+			send_simple(c, 411, "Length Required", "text/plain", "chunked request bodies are not supported\n");
+			return -1;
+		}
+		const char *cl = header_value(c, "content-length", &vn);
+		unsigned long long len = cl ? strtoull(cl, NULL, 10) : 0;
+		if (len > MAX_BODY) {
+			send_simple(c, 413, "Payload Too Large", "text/plain", "body too large\n");
+			return -1;
+		}
+		c->body_len = (size_t)len;
+	}
+	return c->in.n >= c->head_len + c->body_len ? 1 : 0;
+}
+
+static void on_client(st_loop *l, int fd, uint32_t ev, void *ud)
+{
+	conn *c = ud;
+	if (ev & ST_EV_WRITE) {
+		if (!flush_out(c))
+			return;
+	}
+	if (!(ev & (ST_EV_READ | ST_EV_HUP | ST_EV_ERROR)))
+		return;
+	char buf[16384];
+	ssize_t r = read(fd, buf, sizeof buf);
+	if (r < 0 && (errno == EAGAIN || errno == EINTR))
+		return;
+	if (r <= 0) {
+		conn_close(c); /* client went away: cancel upstream too */
+		return;
+	}
+	if (c->streaming || c->queued || c->up || c->auth || c->acct)
+		return; /* one request per connection; ignore pipelined bytes */
+	st_buf_put(&c->in, buf, (size_t)r);
+	int pr = parse_request(c);
+	if (pr == 1) {
+		client_watch(c, ST_EV_READ);
+		route(c);
+	}
+}
+
+static void on_accept(st_loop *l, int fd, uint32_t ev, void *ud)
+{
+	proxy *p = ud;
+	for (;;) {
+		int cfd = accept4(fd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
+		if (cfd < 0)
+			return;
+		conn *c = st_xcalloc(1, sizeof *c);
+		c->p = p;
+		c->fd = cfd;
+		client_watch(c, ST_EV_READ);
+	}
+}
+
+static bool loopback(const struct sockaddr *sa)
+{
+	if (sa->sa_family == AF_INET)
+		return (ntohl(((const struct sockaddr_in *)sa)->sin_addr.s_addr) >> 24) == 127;
+	if (sa->sa_family == AF_INET6)
+		return IN6_IS_ADDR_LOOPBACK(&((const struct sockaddr_in6 *)sa)->sin6_addr);
+	return false;
+}
+
+int cmd_proxy(int argc, char **argv)
+{
+	const char *listen_addr = "127.0.0.1:8787", *token = getenv("STING_PROXY_TOKEN");
+	int concurrency = 4;
+	bool listen_given = false;
+	for (int i = 1; i < argc; i++) {
+		const char *a = argv[i];
+		if (!strcmp(a, "--listen") && i + 1 < argc)
+			listen_addr = argv[++i], listen_given = true;
+		else if (!strncmp(a, "--listen=", 9))
+			listen_addr = a + 9, listen_given = true;
+		else if (!strcmp(a, "--token") && i + 1 < argc)
+			token = argv[++i];
+		else if (!strncmp(a, "--token=", 8))
+			token = a + 8;
+		else if (!strcmp(a, "--concurrency") && i + 1 < argc)
+			concurrency = atoi(argv[++i]);
+		else if (!strncmp(a, "--concurrency=", 14))
+			concurrency = atoi(a + 14);
+		else {
+			fprintf(stderr, "usage: sting proxy [--listen host:port] [--token T] [--concurrency N]\n");
+			return 2;
+		}
+	}
+	if (concurrency < 1)
+		concurrency = 1;
+	char host[256], port[16];
+	const char *colon = strrchr(listen_addr, ':');
+	if (!colon || colon == listen_addr || (size_t)(colon - listen_addr) >= sizeof host) {
+		fprintf(stderr, "sting proxy: --listen wants host:port\n");
+		return 2;
+	}
+	snprintf(host, sizeof host, "%.*s", (int)(colon - listen_addr), listen_addr);
+	snprintf(port, sizeof port, "%s", colon + 1);
+	if (host[0] == '[' && host[strlen(host) - 1] == ']') {
+		memmove(host, host + 1, strlen(host));
+		host[strlen(host) - 1] = '\0';
+	}
+	struct addrinfo hints = {.ai_socktype = SOCK_STREAM, .ai_flags = AI_PASSIVE}, *ai;
+	int gr = getaddrinfo(host, port, &hints, &ai);
+	if (gr) {
+		fprintf(stderr, "sting proxy: %s: %s\n", listen_addr, gai_strerror(gr));
+		return 1;
+	}
+	proxy *p = st_xcalloc(1, sizeof *p);
+	p->concurrency = concurrency;
+	p->lfd = socket(ai->ai_family, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+	int one = 1;
+	setsockopt(p->lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+	if (p->lfd < 0 || bind(p->lfd, ai->ai_addr, ai->ai_addrlen) < 0 || listen(p->lfd, 128) < 0) {
+		fprintf(stderr, "sting proxy: listen %s: %s\n", listen_addr, strerror(errno));
+		freeaddrinfo(ai);
+		return 1;
+	}
+	bool local = loopback(ai->ai_addr);
+	freeaddrinfo(ai);
+	if (!local || (token && *token)) {
+		if (token && *token) {
+			snprintf(p->token, sizeof p->token, "%s", token);
+		} else {
+			uint8_t r[24];
+			if (getrandom(r, sizeof r, 0) != (ssize_t)sizeof r) {
+				fprintf(stderr, "sting proxy: getrandom failed\n");
+				return 1;
+			}
+			for (size_t i = 0; i < sizeof r; i++)
+				snprintf(p->token + 2 * i, 3, "%02x", r[i]);
+			printf("proxy token (send as Authorization: Bearer <token>): %s\n", p->token);
+		}
+	}
+	(void)listen_given;
+	p->loop = st_loop_new();
+	st_loop_add_fd(p->loop, p->lfd, ST_EV_READ, on_accept, p);
+	printf("sting proxy listening on http://%s (POST /v1/messages, POST /v1/responses, GET /v1/usage)\n",
+	       listen_addr);
+	fflush(stdout);
+	int rc = st_loop_run(p->loop);
+	st_loop_free(p->loop);
+	return rc ? 1 : 0;
+}

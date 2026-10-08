@@ -43,7 +43,8 @@ void st_actor_fail(st_actor *a, const char *why);
 void st_actor_stop(st_actor *a);
 
 /* Deliver env to env->to.actor. Control kinds use the control lane.
- * Returns 0, or -1 with st_err "full", "stale" or "no actor". */
+ * Returns 0, or -1 with st_err "full", "stale", "no actor" or "failed"
+ * (the recipient used up its restarts, like Go's actor.ErrFailed). */
 int st_send(st_system *s, st_envelope *env);
 /* Deliver env to every subscriber. Never blocks; a subscriber whose queue
  * is full gets its overflow callback instead. */

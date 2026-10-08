@@ -102,8 +102,9 @@ typedef struct {
 
 /* ---- interactive shell ---- */
 
-typedef struct { st_str cmd; /* "cmd" */ } st_shell_run;
-typedef struct { st_str cmd; /* "cmd" */ } st_shell_start;
+/* _body suffix: st_shell_run()/st_shell_start() are functions in shell.h. */
+typedef struct { st_str cmd; /* "cmd" */ } st_shell_run_body;
+typedef struct { st_str cmd; /* "cmd" */ } st_shell_start_body;
 typedef struct { st_bytes data; /* "data" */ } st_pty_input;
 typedef struct { st_bytes data; /* "data" */ } st_pty_output;
 typedef struct { uint16_t rows; /* "rows" */ uint16_t cols; /* "cols" */ } st_resize;
@@ -290,8 +291,8 @@ typedef struct st_envelope {
 		st_member_event member;
 		st_input input;
 		st_routed route;
-		st_shell_run shell_run;
-		st_shell_start shell_start;
+		st_shell_run_body shell_run;
+		st_shell_start_body shell_start;
 		st_pty_input pty_input;
 		st_pty_output pty_output;
 		st_resize resize;

@@ -22,6 +22,14 @@ build/obj/%.o: src/%.c $(wildcard include/sting/*.h) $(shell find src -name '*.h
 	@mkdir -p $(@D)
 	$(CC) $(CFLAGS) -c -o $@ $<
 
+# spec/sting.bash is embedded verbatim (spec/shell.md) through one generated
+# header; src/shell.c includes it.
+build/gen/sting_bash.h: spec/sting.bash
+	@mkdir -p $(@D)
+	{ echo 'static const unsigned char sting_bash[] = {'; od -An -v -tx1 $< | sed 's/\([0-9a-f][0-9a-f]\)/0x\1,/g'; echo '};'; } > $@
+build/obj/shell.o: build/gen/sting_bash.h
+build/obj/shell.o: CFLAGS += -Ibuild/gen
+
 build/tests/%: tests/%.c $(LIBOBJ)
 	@mkdir -p $(@D)
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $^ $(LDLIBS)

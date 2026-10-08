@@ -1,0 +1,2540 @@
+/* agent.c - the agent actor (spec/protocol.md section 8, agent.h).
+ *
+ * Same loop, tools, prompts, limits and published events as the Go package
+ * agent (worktrees/go/agent): model turn -> schema-validated tool calls ->
+ * results, until the model calls done and the judge passes the claim. Five
+ * failed verdicts, a model error, or four consecutive tool-less turns end
+ * the task as failed; control{cancel} ends it as cancelled.
+ *
+ * Everything runs on the event loop: the model call, the agent shell
+ * (bash inside the RAM sandbox), the judge and the `tokens` meter are
+ * callbacks; the actor handler never blocks. Steps between callbacks are
+ * scheduled with a zero-delay timer (cancellable, unlike st_loop_defer), so
+ * stopping the actor can always tear everything down.
+ */
+#include "sting/agent.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <linux/openat2.h>
+#include <signal.h>
+#include <spawn.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/signalfd.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include "cmd.h"
+#include "sting/json.h"
+#include "sting/judge.h"
+#include "sting/llm.h"
+#include "sting/loop.h"
+#include "sting/sandbox.h"
+#include "sting/shell.h"
+
+extern char **environ;
+
+#define DEFAULT_MODEL "anthropic/claude-haiku-4-5"
+#define MAX_NUDGES 3          /* consecutive tool-less turns tolerated */
+#define MAX_RETRIES 3         /* retryable model errors per call */
+#define RETRY_BASE_NS 500000000LL
+#define MAX_TOKENS 16384      /* per model turn */
+#define DEFAULT_TIMEOUT 120   /* bash timeout_s */
+#define DEFAULT_LINES 2000    /* read limit */
+#define METER_PERIOD_NS 1000000000LL
+#define EVIDENCE_TRANSCRIPT (40 << 10)
+#define EVIDENCE_ENTRY (4 << 10)
+#define EVIDENCE_ADDED (16 << 10)
+#define EVIDENCE_CHANGES 200
+#define HALF_CAP (ST_AGENT_OUTPUT_CAP / 2)
+#define MAX_FILE (256u << 20) /* read/edit refuse larger files */
+
+/* Harness credentials never passed to agent shells. */
+static const char *const secret_env[] = {"STING_ANTHROPIC_API_KEY", "ANTHROPIC_API_KEY",
+					 "STING_OPENAI_API_KEY", "OPENAI_API_KEY"};
+
+static st_str S(const char *s)
+{
+	return (st_str){(char *)s, s ? strlen(s) : 0};
+}
+
+static char *xdup(const char *s)
+{
+	return s ? st_xstrndup(s, strlen(s)) : NULL;
+}
+
+static bool str_is(st_str s, const char *lit)
+{
+	return s.n == strlen(lit) && !memcmp(s.p, lit, s.n);
+}
+
+/* ================================================================ tools */
+
+#define T(lit) {(char *)(lit), sizeof(lit) - 1}
+
+static const st_tool_spec tool_specs[] = {
+	{T("bash"),
+	 T("Run a command in your persistent bash shell (cwd, variables and functions persist between calls). "
+	   "stdin is /dev/null; stdout and stderr are merged; output is capped at 64 KiB (head and tail kept). "
+	   "Use it to inspect, build, test and verify. The call fails with status cancelled after timeout_s and the shell is restarted."),
+	 T("{\"type\":\"object\",\"properties\":{"
+	   "\"cmd\":{\"type\":\"string\",\"minLength\":1,\"description\":\"bash command line\"},"
+	   "\"timeout_s\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":1800,\"description\":\"seconds before the command is killed (default 120)\"}"
+	   "},\"required\":[\"cmd\"],\"additionalProperties\":false}")},
+	{T("read"),
+	 T("Read a text file with line numbers (cat -n style). Paths are relative to the project root or absolute inside it."),
+	 T("{\"type\":\"object\",\"properties\":{"
+	   "\"path\":{\"type\":\"string\",\"minLength\":1},"
+	   "\"offset\":{\"type\":\"integer\",\"minimum\":1,\"description\":\"first line to show, 1-based (default 1)\"},"
+	   "\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":100000,\"description\":\"number of lines (default 2000)\"}"
+	   "},\"required\":[\"path\"],\"additionalProperties\":false}")},
+	{T("write"),
+	 T("Create or overwrite a file with exactly content (parent directories are created). Prefer edit for changes to existing files."),
+	 T("{\"type\":\"object\",\"properties\":{"
+	   "\"path\":{\"type\":\"string\",\"minLength\":1},"
+	   "\"content\":{\"type\":\"string\"}"
+	   "},\"required\":[\"path\",\"content\"],\"additionalProperties\":false}")},
+	{T("edit"),
+	 T("Replace exactly one occurrence of old with new in a file. Zero or several occurrences is an error: include enough surrounding lines in old to make it unique."),
+	 T("{\"type\":\"object\",\"properties\":{"
+	   "\"path\":{\"type\":\"string\",\"minLength\":1},"
+	   "\"old\":{\"type\":\"string\",\"minLength\":1},"
+	   "\"new\":{\"type\":\"string\"}"
+	   "},\"required\":[\"path\",\"old\",\"new\"],\"additionalProperties\":false}")},
+	{T("done"),
+	 T("Claim the task is complete. This does not end the task: an independent judge checks your diff for placeholders and "
+	   "checks every claim against the transcript. A failed verdict comes back as this tool's result; fix every listed problem and call done again."),
+	 T("{\"type\":\"object\",\"properties\":{"
+	   "\"summary\":{\"type\":\"string\",\"minLength\":1,\"description\":\"what was done, as checkable claims\"},"
+	   "\"evidence\":{\"type\":\"string\",\"minLength\":1,\"description\":\"the commands you ran after your last edit and their exit statuses/outputs that prove each claim\"}"
+	   "},\"required\":[\"summary\",\"evidence\"],\"additionalProperties\":false}")},
+};
+
+const st_tool_spec *st_agent_tools(size_t *n)
+{
+	*n = ST_ARRAY_LEN(tool_specs);
+	return tool_specs;
+}
+
+/* ---- JSON Schema subset: object, string, integer, boolean; properties,
+ * required, additionalProperties, enum, minLength, minimum, maximum ---- */
+
+static size_t utf8_len(const char *s, size_t n)
+{
+	size_t c = 0;
+	for (size_t i = 0; i < n; i++)
+		c += ((unsigned char)s[i] & 0xc0) != 0x80;
+	return c;
+}
+
+static int key_cmp(const void *a, const void *b)
+{
+	return strcmp((*(st_json *const *)a)->key, (*(st_json *const *)b)->key);
+}
+
+static void schema_fail(st_buf *errs, const char *at, const char *fmt, ...) ST_PRINTF(3, 4);
+static void schema_fail(st_buf *errs, const char *at, const char *fmt, ...)
+{
+	if (errs->n)
+		st_buf_puts(errs, "; ");
+	st_buf_puts(errs, at);
+	st_buf_puts(errs, ": ");
+	char m[512];
+	va_list ap;
+	va_start(ap, fmt);
+	vsnprintf(m, sizeof m, fmt, ap);
+	va_end(ap);
+	st_buf_puts(errs, m);
+}
+
+static void schema_check(const st_json *s, const char *path, const st_json *v, st_buf *errs)
+{
+	const char *at = path[0] ? path : "arguments";
+	const char *type = st_json_get_str(s, "type");
+	if (!type)
+		type = "";
+	int64_t lim;
+	if (!strcmp(type, "object")) {
+		if (v->type != ST_JSON_OBJECT) {
+			schema_fail(errs, at, "must be an object");
+			return;
+		}
+		const st_json *req = st_json_get(s, "required");
+		for (const st_json *r = req ? req->child : NULL; r; r = r->next)
+			if (!st_json_get(v, r->s))
+				schema_fail(errs, at, "missing required property \"%s\"", r->s);
+		const st_json **keys = st_xcalloc(v->n ? v->n : 1, sizeof *keys);
+		size_t nk = 0;
+		for (const st_json *m = v->child; m; m = m->next)
+			keys[nk++] = m;
+		qsort(keys, nk, sizeof *keys, key_cmp);
+		const st_json *props = st_json_get(s, "properties");
+		const st_json *addl = st_json_get(s, "additionalProperties");
+		for (size_t i = 0; i < nk; i++) {
+			const st_json *p = st_json_get(props, keys[i]->key);
+			if (!p) {
+				if (addl && addl->type == ST_JSON_FALSE)
+					schema_fail(errs, at, "unknown property \"%s\"", keys[i]->key);
+				continue;
+			}
+			st_buf sub = {0};
+			if (path[0]) {
+				st_buf_puts(&sub, path);
+				st_buf_putc(&sub, '.');
+			}
+			st_buf_puts(&sub, keys[i]->key);
+			schema_check(p, sub.p, keys[i], errs);
+			st_buf_free(&sub);
+		}
+		free(keys);
+	} else if (!strcmp(type, "string")) {
+		if (v->type != ST_JSON_STRING) {
+			schema_fail(errs, at, "must be a string");
+			return;
+		}
+		if (!st_json_get_int(s, "minLength", &lim) && (int64_t)utf8_len(v->s, v->n) < lim)
+			schema_fail(errs, at, "must be at least %lld characters", (long long)lim);
+		const st_json *en = st_json_get(s, "enum");
+		if (en && en->n) {
+			bool ok = false;
+			st_buf list = {0};
+			for (const st_json *e = en->child; e; e = e->next) {
+				ok |= e->n == v->n && !memcmp(e->s, v->s, v->n);
+				if (list.n)
+					st_buf_puts(&list, ", ");
+				st_buf_puts(&list, e->s);
+			}
+			if (!ok)
+				schema_fail(errs, at, "must be one of %s", list.p);
+			st_buf_free(&list);
+		}
+	} else if (!strcmp(type, "integer")) {
+		if (v->type != ST_JSON_NUMBER) {
+			schema_fail(errs, at, "must be an integer");
+			return;
+		}
+		if (!v->is_int) {
+			schema_fail(errs, at, "must be an integer, got %.*s", (int)v->n, v->s);
+			return;
+		}
+		if (!st_json_get_int(s, "minimum", &lim) && v->i < lim)
+			schema_fail(errs, at, "must be >= %lld", (long long)lim);
+		if (!st_json_get_int(s, "maximum", &lim) && v->i > lim)
+			schema_fail(errs, at, "must be <= %lld", (long long)lim);
+	} else if (!strcmp(type, "boolean")) {
+		if (v->type != ST_JSON_TRUE && v->type != ST_JSON_FALSE)
+			schema_fail(errs, at, "must be a boolean");
+	} else {
+		schema_fail(errs, at, "schema type \"%s\" is not supported", type);
+	}
+}
+
+int st_agent_validate(const char *tool, const char *args, size_t n)
+{
+	const st_tool_spec *spec = NULL;
+	for (size_t i = 0; i < ST_ARRAY_LEN(tool_specs); i++)
+		if (!strcmp(tool_specs[i].name.p, tool))
+			spec = &tool_specs[i];
+	if (!spec) {
+		st_seterr("unknown tool \"%s\" (available: bash, read, write, edit, done)", tool);
+		return -1;
+	}
+	st_arena *a = st_arena_new(4096);
+	st_json *schema = st_json_parse(a, spec->schema.p, spec->schema.n);
+	if (!schema)
+		st_die("agent: tool %s schema: %s", tool, st_errmsg());
+	st_json *v = st_json_parse(a, args, n);
+	if (!v) {
+		st_seterr("arguments are not JSON: %s", st_errmsg());
+		st_arena_free(a);
+		return -1;
+	}
+	st_buf errs = {0};
+	schema_check(schema, "", v, &errs);
+	st_arena_free(a);
+	if (errs.n) {
+		st_seterr("%s", errs.p);
+		st_buf_free(&errs);
+		return -1;
+	}
+	return 0;
+}
+
+/* ================================================================ meter */
+
+/* Provider-confirmed usage of every agent and judge call on one actor
+ * system; a TokenRate sample every second while calls run, plus one when
+ * the last call ends. */
+struct meter {
+	st_system *sys;
+	st_loop *loop;
+	int refs, active;
+	int64_t total_in, total_out, last_in, last_out, last_tick;
+	uint64_t timer;
+	struct meter *next;
+};
+
+static struct meter *meters;
+
+static struct meter *meter_get(st_system *sys)
+{
+	for (struct meter *m = meters; m; m = m->next) {
+		if (m->sys == sys) {
+			m->refs++;
+			return m;
+		}
+	}
+	struct meter *m = st_xcalloc(1, sizeof *m);
+	m->sys = sys;
+	m->loop = st_system_loop(sys);
+	m->refs = 1;
+	m->next = meters;
+	meters = m;
+	return m;
+}
+
+static void meter_put(struct meter *m)
+{
+	if (--m->refs > 0)
+		return;
+	if (m->timer)
+		st_loop_cancel_timer(m->loop, m->timer);
+	for (struct meter **p = &meters; *p; p = &(*p)->next) {
+		if (*p == m) {
+			*p = m->next;
+			break;
+		}
+	}
+	free(m);
+}
+
+static void meter_sample(struct meter *m)
+{
+	int64_t now = st_mono_ns();
+	int64_t ms = (now - m->last_tick) / 1000000;
+	if (ms <= 0)
+		ms = 1;
+	st_token_rate r = {
+		.window_ms = ms,
+		.in_milli_ps = (m->total_in - m->last_in) * 1000000 / ms,
+		.out_milli_ps = (m->total_out - m->last_out) * 1000000 / ms,
+		.total_in = m->total_in,
+		.total_out = m->total_out,
+		.active_calls = m->active,
+	};
+	m->last_tick = now;
+	m->last_in = m->total_in;
+	m->last_out = m->total_out;
+	st_publish(m->sys, st_envelope_new((st_address){S("tokens"), 0}, (st_address){0}, NULL,
+					   ST_KIND_TOKEN_RATE, &r));
+}
+
+static void meter_tick(st_loop *l, void *ud)
+{
+	struct meter *m = ud;
+	m->timer = 0;
+	meter_sample(m);
+	if (m->active > 0)
+		m->timer = st_loop_timer(l, METER_PERIOD_NS, meter_tick, m);
+}
+
+static void meter_begin(struct meter *m)
+{
+	if (m->active++ > 0)
+		return;
+	m->last_tick = st_mono_ns();
+	m->last_in = m->total_in;
+	m->last_out = m->total_out;
+	m->timer = st_loop_timer(m->loop, METER_PERIOD_NS, meter_tick, m);
+}
+
+/* A call abandoned while the actor stops: no sample (the system may be
+ * shutting down). */
+static void meter_abort(struct meter *m)
+{
+	if (--m->active > 0)
+		return;
+	if (m->timer)
+		st_loop_cancel_timer(m->loop, m->timer);
+	m->timer = 0;
+}
+
+static void meter_end(struct meter *m, const st_usage *u)
+{
+	if (u) {
+		m->total_in += u->input_tokens + u->cache_read_tokens + u->cache_write_tokens;
+		m->total_out += u->output_tokens;
+	}
+	if (--m->active > 0)
+		return;
+	if (m->timer)
+		st_loop_cancel_timer(m->loop, m->timer);
+	m->timer = 0;
+	meter_sample(m);
+}
+
+/* ============================================================ workspace */
+
+struct touched {
+	char *rel;
+	char *data; /* NULL: absent before the first change */
+	size_t n;
+};
+
+/* Where tools act: a sandbox (or the real directory), a root fd confining
+ * file tools to the project, and the agent shell. */
+struct ws {
+	st_sandbox *sb;
+	st_shell *sh;
+	bool ready;   /* startup barrier seen */
+	int root;     /* O_PATH: the project as the sandbox sees it */
+	char *dir;    /* project path (inside and outside the sandbox) */
+	char *view;   /* host path of the sandbox's view of dir */
+	char *cwd;    /* the shell's last cwd */
+	struct touched *t; /* no sandbox: originals of files the tools changed */
+	size_t nt;
+};
+
+static int open_beneath(int root, const char *rel, int flags, mode_t mode)
+{
+	struct open_how how = {.flags = (uint64_t)(flags | O_CLOEXEC), .mode = mode,
+			       .resolve = RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS};
+	return (int)syscall(SYS_openat2, root, rel, &how, sizeof how);
+}
+
+/* Up to MAX_FILE bytes of a regular file below root: 1 read, 0 not a
+ * regular file or absent, -1 error (errno). */
+static int read_rel(int root, const char *rel, st_buf *out, size_t cap)
+{
+	int fd = open_beneath(root, rel, O_RDONLY | O_NOFOLLOW, 0);
+	if (fd < 0)
+		return errno == ENOENT || errno == ELOOP ? 0 : -1;
+	struct stat st;
+	if (fstat(fd, &st) < 0 || !S_ISREG(st.st_mode)) {
+		int e = S_ISREG(st.st_mode) ? errno : 0;
+		close(fd);
+		errno = e;
+		return e ? -1 : 0;
+	}
+	st_buf_reset(out);
+	st_buf_put(out, "", 0);
+	char buf[65536];
+	while (out->n < cap) {
+		size_t want = cap - out->n < sizeof buf ? cap - out->n : sizeof buf;
+		ssize_t r = read(fd, buf, want);
+		if (r < 0 && errno == EINTR)
+			continue;
+		if (r < 0) {
+			int e = errno;
+			close(fd);
+			errno = e;
+			return -1;
+		}
+		if (r == 0)
+			break;
+		st_buf_put(out, buf, (size_t)r);
+	}
+	close(fd);
+	return 1;
+}
+
+static void remember(struct ws *w, const char *rel)
+{
+	if (w->sb)
+		return;
+	for (size_t i = 0; i < w->nt; i++)
+		if (!strcmp(w->t[i].rel, rel))
+			return;
+	st_buf b = {0};
+	int r = read_rel(w->root, rel, &b, MAX_FILE);
+	w->t = st_xrealloc(w->t, (w->nt + 1) * sizeof *w->t);
+	w->t[w->nt++] = (struct touched){xdup(rel), r == 1 ? (b.p ? b.p : xdup("")) : NULL,
+					 r == 1 ? b.n : 0};
+	if (r != 1)
+		st_buf_free(&b);
+}
+
+static int touched_cmp(const void *a, const void *b)
+{
+	return strcmp(((const struct touched *)a)->rel, ((const struct touched *)b)->rel);
+}
+
+/* The change list: the sandbox's upper layer, or (without a sandbox) the
+ * files the file tools changed. */
+static int ws_diff(struct ws *w, st_change **out, size_t *n)
+{
+	if (w->sb)
+		return st_sandbox_diff(w->sb, out, n);
+	qsort(w->t, w->nt, sizeof *w->t, touched_cmp);
+	st_change *v = st_xcalloc(w->nt ? w->nt : 1, sizeof *v);
+	size_t k = 0;
+	st_buf now = {0};
+	for (size_t i = 0; i < w->nt; i++) {
+		int r = read_rel(w->root, w->t[i].rel, &now, MAX_FILE);
+		const char *op = NULL;
+		if (r != 1 && w->t[i].data)
+			op = "delete";
+		else if (r == 1 && !w->t[i].data)
+			op = "add";
+		else if (r == 1 && (now.n != w->t[i].n || memcmp(now.p, w->t[i].data, now.n)))
+			op = "modify";
+		if (op)
+			v[k++] = (st_change){{xdup(w->t[i].rel), strlen(w->t[i].rel)}, S(op),
+					     strcmp(op, "delete") ? (int64_t)now.n : 0};
+	}
+	st_buf_free(&now);
+	*out = v;
+	*n = k;
+	return 0;
+}
+
+/* The change list and the lines it added. */
+static int ws_changes(struct ws *w, st_change **ch, size_t *n, st_added_lines *added)
+{
+	if (ws_diff(w, ch, n) < 0)
+		return -1;
+	if (w->sb) {
+		if (st_judge_added_from(added, *ch, *n, w->dir, w->view) == 0)
+			return 0;
+		st_changes_free(*ch, *n);
+		return -1;
+	}
+	st_buf now = {0};
+	for (size_t i = 0; i < *n; i++) {
+		const st_change *c = &(*ch)[i];
+		if (!str_is(c->op, "add") && !str_is(c->op, "modify"))
+			continue;
+		if (read_rel(w->root, c->path.p, &now, MAX_FILE) != 1)
+			continue;
+		const struct touched *t = NULL;
+		for (size_t j = 0; j < w->nt && !t; j++)
+			if (!strcmp(w->t[j].rel, c->path.p))
+				t = &w->t[j];
+		st_judge_added(added, c->path.p, t && t->data ? t->data : NULL, t ? t->n : 0, now.p,
+			       now.n);
+	}
+	st_buf_free(&now);
+	return 0;
+}
+
+static bool is_secret(const char *kv)
+{
+	for (size_t i = 0; i < ST_ARRAY_LEN(secret_env); i++) {
+		size_t n = strlen(secret_env[i]);
+		if (!strncmp(kv, secret_env[i], n) && kv[n] == '=')
+			return true;
+	}
+	return false;
+}
+
+/* st_spawn_fn for the agent shell: the environment minus the harness's
+ * API keys, then the sandbox (or, without one, posix_spawn on the host). */
+static pid_t ws_spawn(void *ud, char *const argv[], char *const envp[], const char *dir,
+		      const int *fds, int n_fds, bool setsid_, bool ctty)
+{
+	struct ws *w = ud;
+	size_t n = 0;
+	for (char *const *e = envp; *e; e++)
+		n++;
+	char **env = st_xcalloc(n + 1, sizeof *env);
+	size_t k = 0;
+	for (char *const *e = envp; *e; e++)
+		if (!is_secret(*e))
+			env[k++] = *e;
+	pid_t pid;
+	if (w->sb) {
+		pid = st_sandbox_spawn(w->sb, argv, env, dir, fds, n_fds, setsid_, ctty);
+		free(env);
+		return pid;
+	}
+	/* Sources first moved above the target range, so placing fds[i] at i
+	 * cannot clobber a later source. */
+	int moved[16];
+	posix_spawn_file_actions_t fa;
+	posix_spawnattr_t at;
+	posix_spawn_file_actions_init(&fa);
+	posix_spawnattr_init(&at);
+	int bad = n_fds > (int)ST_ARRAY_LEN(moved);
+	for (int i = 0; !bad && i < n_fds; i++) {
+		moved[i] = fds[i] >= 0 ? fcntl(fds[i], F_DUPFD_CLOEXEC, n_fds) : -1;
+		bad |= fds[i] >= 0 && moved[i] < 0;
+	}
+	for (int i = 0; !bad && i < n_fds; i++) {
+		if (moved[i] >= 0)
+			posix_spawn_file_actions_adddup2(&fa, moved[i], i);
+		else
+			posix_spawn_file_actions_addclose(&fa, i);
+	}
+	if (dir)
+		posix_spawn_file_actions_addchdir_np(&fa, dir);
+	sigset_t none;
+	sigemptyset(&none);
+	posix_spawnattr_setsigmask(&at, &none);
+	sigset_t all;
+	sigfillset(&all);
+	posix_spawnattr_setsigdefault(&at, &all);
+	posix_spawnattr_setflags(&at, (short)(POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF |
+					      (setsid_ ? POSIX_SPAWN_SETSID : 0)));
+	int rc = bad ? EMFILE : posix_spawnp(&pid, argv[0], &fa, &at, argv, env);
+	for (int i = 0; i < n_fds && i < (int)ST_ARRAY_LEN(moved); i++)
+		if (!bad && moved[i] >= 0)
+			close(moved[i]);
+	posix_spawn_file_actions_destroy(&fa);
+	posix_spawnattr_destroy(&at);
+	free(env);
+	if (rc) {
+		st_seterr("spawn %s: %s", argv[0], strerror(rc));
+		return -1;
+	}
+	return pid;
+}
+
+/* ================================================================ agent */
+
+struct logent {
+	int seq;
+	char *name, *args, *status, *output;
+};
+
+struct pend {
+	char *op, *text;
+};
+
+struct callctx {
+	struct agent *a; /* NULL once the agent gave up on the call */
+	st_llm_call *call;
+};
+
+enum phase { PH_IDLE, PH_START, PH_TURN, PH_TOOLS, PH_RETRY };
+
+struct run {
+	char *op, *model;
+	st_buf task; /* every text of the task, "\n\n"-joined */
+	char **merged;
+	size_t n_merged;
+	struct logent *log;
+	size_t n_log;
+	int failures, nudges, attempt;
+	char *claim_summary, *claim_evidence;
+	bool cancelled;
+	enum phase phase;
+	/* the turn in flight */
+	struct callctx *llm;
+	st_judge_call *judge;
+	st_arena *turn; /* the turn's tool calls */
+	st_part *calls;
+	size_t n_calls, next;
+	st_part *results;
+	size_t n_results;
+	const char *end;
+	char *end_detail;
+	/* the bash call in flight */
+	bool bash, bash_waiting;
+	uint64_t bash_timer;
+	uint64_t retry_timer;
+	int bash_timeout;
+	st_buf head;      /* first OUTPUT_CAP bytes */
+	char *tail;       /* ring of the last HALF_CAP bytes */
+	size_t total;
+};
+
+struct agent {
+	st_actor *self;
+	st_system *sys;
+	st_loop *loop;
+	char *name, *model, *judge_model, *dir;
+	bool no_judge, no_sandbox;
+	int64_t size;
+	struct meter *meter;
+	struct ws *ws;
+	st_arena *conv_arena;
+	st_message *conv;
+	size_t n_conv, cap_conv;
+	struct run *cur, *last;
+	struct pend *pending;
+	size_t n_pending;
+	uint64_t kick;
+	uint64_t restart; /* pending shell restart timer */
+	struct ondemand *ods;
+};
+
+/* An on-demand judge call (judge.req). */
+struct ondemand {
+	struct agent *a;
+	st_judge_call *j;
+	char *op;
+	struct ondemand *next;
+};
+
+static void step(st_loop *l, void *ud);
+
+static void kick(struct agent *a)
+{
+	if (!a->kick)
+		a->kick = st_loop_timer(a->loop, 0, step, a);
+}
+
+static void emit(struct agent *a, const char *op, st_kind k, const void *body)
+{
+	st_publish(a->sys, st_envelope_new(st_actor_address(a->self), (st_address){0}, op, k, body));
+}
+
+static void emit_op(struct agent *a, const char *op, const char *state, const char *detail)
+{
+	st_op_update u = {S(state), S(detail ? detail : "")};
+	emit(a, op, ST_KIND_OP_STATE, &u);
+}
+
+static void emit_state(struct agent *a, const char *op, const char *state, const char *detail)
+{
+	st_agent_state s = {S(a->name), S(state), S(detail ? detail : "")};
+	emit(a, op, ST_KIND_AGENT_STATE, &s);
+}
+
+static void emit_error(struct agent *a, const char *op, const char *code, const char *msg,
+		       bool retryable)
+{
+	st_error e = {S(code), S(msg), retryable};
+	emit(a, op, ST_KIND_ERROR, &e);
+}
+
+/* ---- conversation ---- */
+
+static st_str cstr(struct agent *a, const char *s, size_t n)
+{
+	return (st_str){st_arena_strndup(a->conv_arena, s ? s : "", n), n};
+}
+
+static st_str ccopy(struct agent *a, st_str s)
+{
+	return cstr(a, s.p, s.n);
+}
+
+/* Append parts to the conversation, merging into a trailing user message
+ * so roles keep alternating. */
+static void append_user(struct agent *a, const st_part *parts, size_t n)
+{
+	if (!n)
+		return;
+	st_message *last = a->n_conv ? &a->conv[a->n_conv - 1] : NULL;
+	size_t old = last && str_is(last->role, "user") ? last->n_parts : 0;
+	st_part *v = st_arena_alloc(a->conv_arena, (old + n) * sizeof *v);
+	if (old)
+		memcpy(v, last->parts, old * sizeof *v);
+	for (size_t i = 0; i < n; i++) {
+		const st_part *p = &parts[i];
+		v[old + i] = (st_part){ccopy(a, p->type), ccopy(a, p->text), ccopy(a, p->call_id),
+				       ccopy(a, p->name), ccopy(a, p->args), ccopy(a, p->status),
+				       ccopy(a, p->signature)};
+	}
+	if (old) {
+		last->parts = v;
+		last->n_parts = old + n;
+		return;
+	}
+	if (a->n_conv == a->cap_conv) {
+		a->cap_conv = a->cap_conv ? a->cap_conv * 2 : 16;
+		a->conv = st_xrealloc(a->conv, a->cap_conv * sizeof *a->conv);
+	}
+	a->conv[a->n_conv++] = (st_message){cstr(a, "user", 4), v, n};
+}
+
+static void append_user_text(struct agent *a, const char *text)
+{
+	st_part p = {.type = S("text"), .text = S(text)};
+	append_user(a, &p, 1);
+}
+
+static void append_assistant(struct agent *a, const st_message *m)
+{
+	st_part *v = st_arena_alloc(a->conv_arena, m->n_parts * sizeof *v);
+	for (size_t i = 0; i < m->n_parts; i++) {
+		const st_part *p = &m->parts[i];
+		v[i] = (st_part){ccopy(a, p->type), ccopy(a, p->text), ccopy(a, p->call_id),
+				 ccopy(a, p->name), ccopy(a, p->args), ccopy(a, p->status),
+				 ccopy(a, p->signature)};
+	}
+	if (a->n_conv == a->cap_conv) {
+		a->cap_conv = a->cap_conv ? a->cap_conv * 2 : 16;
+		a->conv = st_xrealloc(a->conv, a->cap_conv * sizeof *a->conv);
+	}
+	a->conv[a->n_conv++] = (st_message){cstr(a, "assistant", 9), v, m->n_parts};
+}
+
+/* ---- system prompt (same text as Go agent/prompt.go) ---- */
+
+static void system_prompt(st_buf *b, const char *dir, bool sandboxed)
+{
+	st_buf_puts(b, "You are a Sting agent: an autonomous software engineer working inside the Sting harness. You complete the task you are given, completely, and you prove it.\n\n# Environment\n");
+	st_buf_printf(b, "- Project directory: %s. Relative tool paths resolve against it; the bash shell starts there.\n", dir);
+	if (sandboxed)
+		st_buf_puts(b, "- You run in a RAM sandbox: an overlay over the project. Everything you write lands in memory as a proposal; the real disk is untouched until a human applies your changes. Write freely inside the project, but do not rely on files outside it persisting.\n");
+	else
+		st_buf_puts(b, "- You run WITHOUT a sandbox: every write and command takes effect on the real filesystem immediately. Be careful.\n");
+	st_buf_puts(b,
+		    "- The shell is a persistent non-interactive bash (stdin is /dev/null, TERM=dumb): cwd, variables and functions persist between bash calls. Never start interactive programs (editors, pagers, REPLs, prompts); pass flags such as --yes, -y, --no-pager, or pipe through cat.\n"
+		    "- Every tool output is capped at 64 KiB (head and tail kept). Filter large outputs yourself (grep, head, tail, wc).\n"
+		    "- bash commands have a timeout (timeout_s, default 120 s, max 1800 s); a timed-out command is killed and the shell restarted.\n"
+		    "\n"
+		    "# Tools\n"
+		    "- bash: run commands to explore, build, test and verify.\n"
+		    "- read: read a file with line numbers (offset/limit for large files).\n"
+		    "- write: create or overwrite a whole file.\n"
+		    "- edit: replace exactly one occurrence of a string; include enough context to be unique.\n"
+		    "- done: claim completion with a summary and the evidence. Call it only when finished.\n"
+		    "\n"
+		    "# Rules\n"
+		    "1. Do the whole task. Partial work, stubs, placeholders, TODO/FIXME markers, \"not implemented\" paths, fake or hard-coded results, mocked production code and skipped or weakened tests are failures, and the judge detects them mechanically.\n"
+		    "2. Read before you change: look at the relevant code and follow its existing conventions.\n"
+		    "3. After your last edit, run the build and the tests (or, when the project has none, a command that directly checks the result, such as running the program or cat-ing the file) and read their output. A change you did not run is a change you cannot claim.\n"
+		    "4. Never claim something you did not observe. Your done summary must consist of checkable claims; your done evidence must quote the commands you ran after your last edit and their exit statuses and relevant output.\n"
+		    "5. done does not end the task. An independent judge sees only your diff and transcript and fails any claim the evidence does not prove; unknown counts as failure. A failed verdict comes back as the result of done: fix every listed problem, re-run the checks, and call done again. Five failed verdicts end the task as failed.\n"
+		    "6. If the task is impossible as stated, do everything that is possible, then call done stating precisely what could not be done and why, with the evidence.\n"
+		    "7. Be direct and terse in prose; spend your effort on the work.\n");
+}
+
+static const char nudge[] =
+	"You ended your turn without calling a tool. Nothing is complete until the done tool's verdict passes. "
+	"If work remains, continue with the tools. If you are finished, run the checks that prove it and call done with the evidence.";
+
+/* ---- workspace lifecycle ---- */
+
+static void sh_output(void *ud, const char *data, size_t n);
+static void sh_done(void *ud, const st_shell_state *st);
+static void sh_exit(void *ud, int status);
+
+static int start_shell(struct agent *a, const char *dir)
+{
+	struct ws *w = a->ws;
+	st_shell_opts o = {.pty = false, .dir = dir, .no_user_rc = true, .spawn = ws_spawn,
+			   .spawn_ud = w, .ud = a, .on_output = sh_output, .on_done = sh_done,
+			   .on_exit = sh_exit};
+	w->ready = false;
+	w->sh = st_shell_start(a->loop, &o);
+	if (!w->sh) {
+		char m[600];
+		snprintf(m, sizeof m, "agent shell: %s", st_errmsg());
+		st_seterr("%s", m);
+		return -1;
+	}
+	return 0;
+}
+
+static void ws_free(struct ws *w)
+{
+	if (!w)
+		return;
+	if (w->sh)
+		st_shell_free(w->sh);
+	if (w->root >= 0)
+		close(w->root);
+	st_sandbox_free(w->sb);
+	for (size_t i = 0; i < w->nt; i++) {
+		free(w->t[i].rel);
+		free(w->t[i].data);
+	}
+	free(w->t);
+	free(w->dir);
+	free(w->view);
+	free(w->cwd);
+	free(w);
+}
+
+static struct ws *ws_open(struct agent *a)
+{
+	if (a->ws)
+		return a->ws;
+	struct ws *w = st_xcalloc(1, sizeof *w);
+	w->root = -1;
+	char *abs = realpath(a->dir ? a->dir : ".", NULL);
+	if (!abs) {
+		st_seterr("%s: %s", a->dir ? a->dir : ".", strerror(errno));
+		free(w);
+		return NULL;
+	}
+	w->dir = abs;
+	if (a->no_sandbox) {
+		w->view = xdup(abs);
+	} else {
+		w->sb = st_sandbox_new(abs, a->size);
+		if (!w->sb) {
+			ws_free(w);
+			return NULL;
+		}
+		char v[PATH_MAX + 64];
+		snprintf(v, sizeof v, "/proc/%d/root%s", (int)st_sandbox_init_pid(w->sb), abs);
+		w->view = xdup(v);
+	}
+	w->root = open(w->view, O_PATH | O_DIRECTORY | O_CLOEXEC);
+	if (w->root < 0) {
+		st_seterr("%s: %s", w->view, strerror(errno));
+		ws_free(w);
+		return NULL;
+	}
+	w->cwd = xdup(abs);
+	a->ws = w;
+	if (start_shell(a, abs) < 0) {
+		a->ws = NULL;
+		ws_free(w);
+		return NULL;
+	}
+	return w;
+}
+
+/* ---- run bookkeeping ---- */
+
+static void run_free(struct run *r)
+{
+	if (!r)
+		return;
+	free(r->op);
+	free(r->model);
+	st_buf_free(&r->task);
+	for (size_t i = 0; i < r->n_merged; i++)
+		free(r->merged[i]);
+	free(r->merged);
+	for (size_t i = 0; i < r->n_log; i++) {
+		free(r->log[i].name);
+		free(r->log[i].args);
+		free(r->log[i].status);
+		free(r->log[i].output);
+	}
+	free(r->log);
+	free(r->claim_summary);
+	free(r->claim_evidence);
+	st_arena_free(r->turn);
+	free(r->end_detail);
+	st_buf_free(&r->head);
+	free(r->tail);
+	free(r);
+}
+
+static void add_task(struct run *r, const char *text)
+{
+	if (r->task.n)
+		st_buf_puts(&r->task, "\n\n");
+	st_buf_puts(&r->task, text);
+}
+
+static void start_run(struct agent *a, const char *op, const char *text, const char *model)
+{
+	struct run *r = st_xcalloc(1, sizeof *r);
+	r->op = xdup(op);
+	r->model = xdup(model);
+	r->phase = PH_START;
+	add_task(r, text);
+	a->cur = r;
+	emit_op(a, op, "accepted", NULL);
+	kick(a);
+}
+
+static void ask(struct agent *a, const char *op, const st_ask *b)
+{
+	char *text = st_xstrndup(b->text.p ? b->text.p : "", b->text.n);
+	if (a->cur) {
+		a->pending = st_xrealloc(a->pending, (a->n_pending + 1) * sizeof *a->pending);
+		a->pending[a->n_pending++] = (struct pend){xdup(op), text};
+		emit_op(a, op, "accepted", "queued: delivered to the running task at its next turn");
+		return;
+	}
+	char *model = b->model.n ? st_xstrndup(b->model.p, b->model.n) : xdup(a->model);
+	start_run(a, op, text, model);
+	free(model);
+	free(text);
+}
+
+/* Merge asks that arrived while the task ran. */
+static void inject_pending(struct agent *a, struct run *r)
+{
+	for (size_t i = 0; i < a->n_pending; i++) {
+		struct pend *p = &a->pending[i];
+		add_task(r, p->text);
+		r->merged = st_xrealloc(r->merged, (r->n_merged + 1) * sizeof *r->merged);
+		r->merged[r->n_merged++] = p->op;
+		append_user_text(a, p->text);
+		char d[ST_ID_LEN + 64];
+		snprintf(d, sizeof d, "merged into %s", r->op);
+		emit_op(a, p->op, "running", d);
+		free(p->text);
+	}
+	a->n_pending = 0;
+}
+
+static void publish_changes(struct agent *a, const char *op)
+{
+	st_changes c = {S(a->name), NULL, 0};
+	st_change *ch = NULL;
+	size_t n = 0;
+	if (a->ws && ws_diff(a->ws, &ch, &n) < 0) {
+		emit_error(a, op, "sandbox", st_errmsg(), false);
+		return;
+	}
+	c.entries = ch;
+	c.n_entries = n;
+	emit(a, op, ST_KIND_CHANGES, &c);
+	st_changes_free(ch, n);
+}
+
+/* The task reached an end state: report it, then start whatever queued. */
+static void finish_run(struct agent *a, const char *state, const char *detail)
+{
+	struct run *r = a->cur;
+	emit_state(a, r->op, state, detail);
+	publish_changes(a, r->op);
+	const char *opst = !strcmp(state, "cancelled") ? "cancelled" : "completed";
+	emit_op(a, r->op, opst, state);
+	for (size_t i = 0; i < r->n_merged; i++)
+		emit_op(a, r->merged[i], opst, state);
+	r->phase = PH_IDLE;
+	run_free(a->last);
+	a->last = r;
+	a->cur = NULL;
+	if (!a->n_pending)
+		return;
+	st_buf text = {0};
+	for (size_t i = 0; i < a->n_pending; i++) {
+		if (i)
+			st_buf_puts(&text, "\n\n");
+		st_buf_puts(&text, a->pending[i].text);
+	}
+	start_run(a, a->pending[0].op, text.p, r->model);
+	for (size_t i = 0; i < a->n_pending; i++) {
+		if (i) {
+			a->cur->merged = st_xrealloc(a->cur->merged,
+						     (a->cur->n_merged + 1) * sizeof *a->cur->merged);
+			a->cur->merged[a->cur->n_merged++] = a->pending[i].op;
+		} else {
+			free(a->pending[i].op);
+		}
+		free(a->pending[i].text);
+	}
+	a->n_pending = 0;
+	st_buf_free(&text);
+}
+
+/* ---- tool results ---- */
+
+static void complete_tool(struct agent *a, const char *status, const char *output, size_t n,
+			  bool truncated)
+{
+	struct run *r = a->cur;
+	const st_part *call = &r->calls[r->next];
+	st_tool_result res = {call->call_id, call->name, S(status), {(char *)output, n}, truncated};
+	emit(a, r->op, ST_KIND_TOOL_RESULT, &res);
+	r->log = st_xrealloc(r->log, (r->n_log + 1) * sizeof *r->log);
+	r->log[r->n_log] = (struct logent){(int)r->n_log + 1,
+					   st_xstrndup(call->name.p, call->name.n),
+					   st_xstrndup(call->args.p, call->args.n), xdup(status),
+					   st_xstrndup(output, n)};
+	r->n_log++;
+	r->results[r->n_results++] = (st_part){.type = S("tool_result"),
+					       .text = {st_arena_strndup(r->turn, output, n), n},
+					       .call_id = call->call_id,
+					       .name = call->name,
+					       .status = S(status)};
+	r->next++;
+}
+
+static void complete_toolf(struct agent *a, const char *status, const char *fmt, ...)
+	ST_PRINTF(3, 4);
+static void complete_toolf(struct agent *a, const char *status, const char *fmt, ...)
+{
+	va_list ap;
+	va_start(ap, fmt);
+	int n = vsnprintf(NULL, 0, fmt, ap);
+	va_end(ap);
+	char *m = st_xmalloc((size_t)n + 1);
+	va_start(ap, fmt);
+	vsnprintf(m, (size_t)n + 1, fmt, ap);
+	va_end(ap);
+	complete_tool(a, status, m, (size_t)n, false);
+	free(m);
+}
+
+/* ---- path resolution: relative to the project, or absolute inside it ---- */
+
+static int rel_path(const struct ws *w, const char *p, char *out, size_t cap)
+{
+	char tmp[PATH_MAX];
+	if (p[0] == '/') {
+		size_t dl = strlen(w->dir);
+		if (strncmp(p, w->dir, dl) || (p[dl] != '/' && p[dl] != '\0')) {
+			st_seterr("path %s is outside the project %s", p, w->dir);
+			return -1;
+		}
+		p += dl;
+	}
+	/* path.Clean over the components */
+	size_t n = 0;
+	snprintf(tmp, sizeof tmp, "%s", p);
+	char *save, *c = strtok_r(tmp, "/", &save);
+	out[0] = '\0';
+	for (; c; c = strtok_r(NULL, "/", &save)) {
+		if (!strcmp(c, "."))
+			continue;
+		if (!strcmp(c, "..")) {
+			if (!n) {
+				st_seterr("path %s escapes the project root", p);
+				return -1;
+			}
+			char *slash = strrchr(out, '/');
+			n = slash ? (size_t)(slash - out) : 0;
+			out[n] = '\0';
+			continue;
+		}
+		size_t cl = strlen(c);
+		if (n + cl + 2 > cap) {
+			st_seterr("path %s is too long", p);
+			return -1;
+		}
+		if (n)
+			out[n++] = '/';
+		memcpy(out + n, c, cl + 1);
+		n += cl;
+	}
+	if (!n)
+		snprintf(out, cap, ".");
+	return 0;
+}
+
+static size_t line_count(const char *s, size_t n)
+{
+	if (!n)
+		return 0;
+	size_t c = 0;
+	for (size_t i = 0; i < n; i++)
+		c += s[i] == '\n';
+	return c + (s[n - 1] != '\n');
+}
+
+static void err_result(struct agent *a, const char *what, const char *rel)
+{
+	complete_toolf(a, "error", "%s %s: %s", what, rel, strerror(errno));
+}
+
+static void tool_read(struct agent *a, const st_json *args)
+{
+	struct ws *w = a->ws;
+	char rel[PATH_MAX];
+	if (rel_path(w, st_json_get_str(args, "path"), rel, sizeof rel) < 0) {
+		complete_tool(a, "error", st_errmsg(), strlen(st_errmsg()), false);
+		return;
+	}
+	int64_t offset = 1, limit = DEFAULT_LINES;
+	st_json_get_int(args, "offset", &offset);
+	st_json_get_int(args, "limit", &limit);
+	int fd = open_beneath(w->root, rel, O_RDONLY, 0);
+	if (fd < 0) {
+		err_result(a, "open", rel);
+		return;
+	}
+	int64_t last = offset - 1 + limit;
+	st_buf out = {0};
+	st_buf_put(&out, "", 0);
+	int64_t line = 0, capped = 0;
+	bool at_start = true;
+	char buf[65536];
+	for (;;) {
+		ssize_t r = read(fd, buf, sizeof buf);
+		if (r < 0 && errno == EINTR)
+			continue;
+		if (r < 0) {
+			close(fd);
+			st_buf_free(&out);
+			err_result(a, "read", rel);
+			return;
+		}
+		if (r == 0)
+			break;
+		for (ssize_t i = 0; i < r;) {
+			const char *nl = memchr(buf + i, '\n', (size_t)(r - i));
+			size_t len = nl ? (size_t)(nl - (buf + i)) + 1 : (size_t)(r - i);
+			if (at_start)
+				line++;
+			bool in = line >= offset && line <= last && !capped;
+			if (in && out.n >= ST_AGENT_OUTPUT_CAP) {
+				capped = line;
+				in = false;
+				st_buf_puts(&out, "[…]\n");
+			}
+			if (in && at_start)
+				st_buf_printf(&out, "%6lld\t", (long long)line);
+			if (in)
+				st_buf_put(&out, buf + i, len);
+			at_start = buf[i + (ssize_t)len - 1] == '\n';
+			i += (ssize_t)len;
+		}
+	}
+	close(fd);
+	if (!at_start && line >= offset && line <= last && !capped)
+		st_buf_putc(&out, '\n');
+	if (line == 0) {
+		st_buf_puts(&out, "[empty file]\n");
+	} else if (offset > line) {
+		st_buf_free(&out);
+		complete_toolf(a, "error", "offset %lld is past the end (%lld lines)", (long long)offset,
+			       (long long)line);
+		return;
+	} else if (capped) {
+		st_buf_printf(&out,
+			      "[output cap of %d bytes reached; %lld lines remain, continue with offset %lld]\n",
+			      ST_AGENT_OUTPUT_CAP, (long long)(line - capped + 1), (long long)capped);
+	} else if (last < line) {
+		st_buf_printf(&out, "[%lld more lines; continue with offset %lld]\n",
+			      (long long)(line - last), (long long)(last + 1));
+	}
+	complete_tool(a, "ok", out.p, out.n, capped > 0);
+	st_buf_free(&out);
+}
+
+/* Write a whole file below root, creating parent directories (0755). */
+static int write_rel(int root, const char *rel, const char *data, size_t n, mode_t mode)
+{
+	char buf[PATH_MAX];
+	snprintf(buf, sizeof buf, "%s", rel);
+	int dfd = fcntl(root, F_DUPFD_CLOEXEC, 0);
+	char *p = buf, *slash;
+	while (dfd >= 0 && (slash = strchr(p, '/'))) {
+		*slash = '\0';
+		if (mkdirat(dfd, p, 0755) < 0 && errno != EEXIST) {
+			int e = errno;
+			close(dfd);
+			errno = e;
+			return -1;
+		}
+		int next = open_beneath(dfd, p, O_PATH | O_DIRECTORY, 0);
+		int e = errno;
+		close(dfd);
+		errno = e;
+		dfd = next;
+		p = slash + 1;
+	}
+	if (dfd < 0)
+		return -1;
+	int fd = open_beneath(dfd, p, O_WRONLY | O_CREAT | O_TRUNC, mode);
+	int e = errno;
+	close(dfd);
+	if (fd < 0) {
+		errno = e;
+		return -1;
+	}
+	for (size_t off = 0; off < n;) {
+		ssize_t w = write(fd, data + off, n - off);
+		if (w < 0 && errno == EINTR)
+			continue;
+		if (w < 0) {
+			e = errno;
+			close(fd);
+			errno = e;
+			return -1;
+		}
+		off += (size_t)w;
+	}
+	return close(fd);
+}
+
+static mode_t mode_of(int root, const char *rel, bool *exists)
+{
+	struct stat st;
+	int fd = open_beneath(root, rel, O_PATH, 0);
+	*exists = fd >= 0 && fstat(fd, &st) == 0;
+	if (fd >= 0)
+		close(fd);
+	return *exists ? st.st_mode & 0777 : 0644;
+}
+
+static void tool_write(struct agent *a, const st_json *args)
+{
+	struct ws *w = a->ws;
+	char rel[PATH_MAX];
+	if (rel_path(w, st_json_get_str(args, "path"), rel, sizeof rel) < 0) {
+		complete_tool(a, "error", st_errmsg(), strlen(st_errmsg()), false);
+		return;
+	}
+	if (!strcmp(rel, ".")) {
+		complete_toolf(a, "error", "path names the project root, not a file");
+		return;
+	}
+	const st_json *c = st_json_get(args, "content");
+	remember(w, rel);
+	bool existed;
+	mode_t mode = mode_of(w->root, rel, &existed);
+	if (write_rel(w->root, rel, c->s, c->n, mode) < 0) {
+		err_result(a, "write", rel);
+		return;
+	}
+	complete_toolf(a, "ok", "%s %s (%zu bytes, %zu lines)", existed ? "overwrote" : "created", rel,
+		       c->n, line_count(c->s, c->n));
+}
+
+static void tool_edit(struct agent *a, const st_json *args)
+{
+	struct ws *w = a->ws;
+	char rel[PATH_MAX];
+	if (rel_path(w, st_json_get_str(args, "path"), rel, sizeof rel) < 0) {
+		complete_tool(a, "error", st_errmsg(), strlen(st_errmsg()), false);
+		return;
+	}
+	const st_json *old = st_json_get(args, "old"), *nw = st_json_get(args, "new");
+	st_buf data = {0};
+	int r = read_rel(w->root, rel, &data, MAX_FILE);
+	if (r <= 0) {
+		if (r == 0)
+			errno = ENOENT;
+		err_result(a, "open", rel);
+		st_buf_free(&data);
+		return;
+	}
+	size_t count = 0, first = 0;
+	for (size_t i = 0; i + old->n <= data.n;) {
+		if (!memcmp(data.p + i, old->s, old->n)) {
+			if (!count++)
+				first = i;
+			i += old->n;
+		} else {
+			i++;
+		}
+	}
+	if (count != 1) {
+		if (!count)
+			complete_toolf(a, "error",
+				       "old text not found in %s (it must match exactly, including whitespace)",
+				       rel);
+		else
+			complete_toolf(a, "error",
+				       "old text occurs %zu times in %s; include more context so it matches exactly once",
+				       count, rel);
+		st_buf_free(&data);
+		return;
+	}
+	bool existed;
+	mode_t mode = mode_of(w->root, rel, &existed);
+	remember(w, rel);
+	st_buf up = {0};
+	st_buf_put(&up, data.p, first);
+	st_buf_put(&up, nw->s, nw->n);
+	st_buf_put(&up, data.p + first + old->n, data.n - first - old->n);
+	if (write_rel(w->root, rel, up.p, up.n, mode) < 0) {
+		err_result(a, "write", rel);
+	} else {
+		size_t line = 1;
+		for (size_t i = 0; i < first; i++)
+			line += data.p[i] == '\n';
+		complete_toolf(a, "ok", "edited %s at line %zu (-%zu +%zu lines)", rel, line,
+			       line_count(old->s, old->n), line_count(nw->s, nw->n));
+	}
+	st_buf_free(&up);
+	st_buf_free(&data);
+}
+
+/* ---- bash ---- */
+
+static void restart_shell(struct agent *a)
+{
+	struct ws *w = a->ws;
+	if (w->sh)
+		st_shell_free(w->sh);
+	w->sh = NULL;
+	struct stat st;
+	const char *dir = w->cwd && stat(w->cwd, &st) == 0 ? w->cwd : w->dir;
+	if (start_shell(a, dir) < 0)
+		emit_error(a, a->cur ? a->cur->op : NULL, "workspace", st_errmsg(), false);
+}
+
+/* The captured output: all of it within the cap, else head and tail with
+ * the middle elided and marked. */
+static void bash_output(struct run *r, st_buf *out)
+{
+	if (r->total <= ST_AGENT_OUTPUT_CAP) {
+		st_buf_put(out, r->head.p ? r->head.p : "", r->head.n);
+		return;
+	}
+	st_buf_put(out, r->head.p, HALF_CAP);
+	st_buf_printf(out, "\n[… %zu bytes elided …]\n", r->total - 2 * (size_t)HALF_CAP);
+	size_t start = r->total % HALF_CAP;
+	st_buf_put(out, r->tail + start, HALF_CAP - start);
+	st_buf_put(out, r->tail, start);
+}
+
+static void bash_end(struct agent *a, const char *status, const char *fmt, ...) ST_PRINTF(3, 4);
+static void bash_end(struct agent *a, const char *status, const char *fmt, ...)
+{
+	struct run *r = a->cur;
+	if (r->bash_timer)
+		st_loop_cancel_timer(a->loop, r->bash_timer);
+	r->bash_timer = 0;
+	r->bash = r->bash_waiting = false;
+	st_buf out = {0};
+	bash_output(r, &out);
+	char note[1024];
+	va_list ap;
+	va_start(ap, fmt);
+	vsnprintf(note, sizeof note, fmt, ap);
+	va_end(ap);
+	st_buf_puts(&out, note);
+	complete_tool(a, status, out.p, out.n, r->total > ST_AGENT_OUTPUT_CAP);
+	st_buf_free(&out);
+	st_buf_free(&r->head);
+	free(r->tail);
+	r->tail = NULL;
+	r->total = 0;
+	r->phase = PH_TOOLS;
+	kick(a);
+}
+
+static void bash_timeout(st_loop *l, void *ud)
+{
+	struct agent *a = ud;
+	struct run *r = a->cur;
+	r->bash_timer = 0;
+	restart_shell(a);
+	bash_end(a, "cancelled", "\n[timed out after %ds; shell restarted in %s]", r->bash_timeout,
+		 a->ws->cwd);
+}
+
+static void bash_send(struct agent *a)
+{
+	struct run *r = a->cur;
+	const st_part *call = &r->calls[r->next];
+	st_arena *ar = st_arena_new(4096);
+	const st_json *args = st_json_parse(ar, call->args.p, call->args.n);
+	const char *cmd = st_json_get_str(args, "cmd");
+	const st_json *cj = st_json_get(args, "cmd");
+	if (memchr(cmd, 0, cj->n)) {
+		st_arena_free(ar);
+		bash_end(a, "error", "\n[shell error: command contains a NUL byte]");
+		return;
+	}
+	r->bash_waiting = false;
+	if (st_shell_run(a->ws->sh, cmd) < 0) {
+		char m[600];
+		snprintf(m, sizeof m, "%s", st_errmsg());
+		st_arena_free(ar);
+		bash_end(a, "error", "\n[shell error: %s]", m);
+		return;
+	}
+	st_arena_free(ar);
+}
+
+static void tool_bash(struct agent *a, const st_json *args)
+{
+	struct run *r = a->cur;
+	int64_t t = DEFAULT_TIMEOUT;
+	st_json_get_int(args, "timeout_s", &t);
+	r->bash_timeout = (int)t;
+	r->bash = true;
+	r->total = 0;
+	r->tail = st_xmalloc(HALF_CAP);
+	r->bash_timer = st_loop_timer(a->loop, t * 1000000000LL, bash_timeout, a);
+	if (!a->ws->ready || !a->ws->sh) {
+		r->bash_waiting = true; /* sent at the shell's startup barrier */
+		return;
+	}
+	bash_send(a);
+}
+
+static void sh_output(void *ud, const char *data, size_t n)
+{
+	struct agent *a = ud;
+	struct run *r = a->cur;
+	if (!r || !r->bash || r->bash_waiting)
+		return;
+	if (r->head.n < ST_AGENT_OUTPUT_CAP) {
+		size_t take = ST_AGENT_OUTPUT_CAP - r->head.n < n ? ST_AGENT_OUTPUT_CAP - r->head.n : n;
+		st_buf_put(&r->head, data, take);
+	}
+	for (size_t i = 0; i < n; i++)
+		r->tail[(r->total + i) % HALF_CAP] = data[i];
+	r->total += n;
+}
+
+static void sh_done(void *ud, const st_shell_state *st)
+{
+	struct agent *a = ud;
+	struct ws *w = a->ws;
+	free(w->cwd);
+	w->cwd = xdup(st->cwd ? st->cwd : w->dir);
+	struct run *r = a->cur;
+	if (!w->ready) {
+		w->ready = true;
+		if (r && r->bash && r->bash_waiting)
+			bash_send(a);
+		return;
+	}
+	if (!r || !r->bash)
+		return;
+	bash_end(a, st->status ? "error" : "ok", "\n[exit %d, cwd %s]", st->status, w->cwd);
+}
+
+/* bash exited (e.g. the model ran `exit`): a fresh shell replaces it. The
+ * shell cannot be freed from its own callback, hence the timer. */
+static void restart_task(st_loop *l, void *ud)
+{
+	struct agent *a = ud;
+	a->restart = 0;
+	restart_shell(a);
+}
+
+static void sh_exit(void *ud, int status)
+{
+	struct agent *a = ud;
+	struct run *r = a->cur;
+	if (!a->restart)
+		a->restart = st_loop_timer(a->loop, 0, restart_task, a);
+	a->ws->ready = false;
+	if (r && r->bash)
+		bash_end(a, "error", "\n[shell exited with status %d; restarted]", status);
+}
+
+/* ---- done: the completion gate ---- */
+
+static void evidence(st_buf *b, const struct run *r, const st_change *ch, size_t n,
+		     const st_added_lines *added);
+
+static void verdict_result(struct agent *a, const st_verdict *v, const char *err)
+{
+	struct run *r = a->cur;
+	r->failures++;
+	if (err) {
+		emit_error(a, r->op, "judge", err, false);
+		complete_toolf(a, "error",
+			       "the judge could not evaluate the claim (%s); this counts as failed verdict %d of %d. Call done again once the work is complete.",
+			       err, r->failures, ST_AGENT_MAX_VERDICTS);
+		if (r->failures >= ST_AGENT_MAX_VERDICTS) {
+			r->end = "failed";
+			r->end_detail = xdup("judge errors");
+		}
+		return;
+	}
+	emit(a, r->op, ST_KIND_VERDICT, v);
+	if (v->pass) {
+		r->failures--;
+		complete_toolf(a, "ok", "verdict: pass (rubric %.*s)", (int)v->rubric.n, v->rubric.p);
+		r->end = "done";
+		r->end_detail = xdup("verdict passed");
+		return;
+	}
+	st_buf f = {0};
+	st_judge_failures(v, &f);
+	complete_toolf(a, "error",
+		       "verdict: FAIL (%d of %d failed verdicts allowed). The task is not complete. Fix every item below, re-run the build/tests after your last edit, and call done again with the new evidence:\n%s",
+		       r->failures, ST_AGENT_MAX_VERDICTS, f.p ? f.p : "");
+	st_buf_free(&f);
+	if (r->failures >= ST_AGENT_MAX_VERDICTS) {
+		char d[64];
+		snprintf(d, sizeof d, "%d failed verdicts", r->failures);
+		r->end = "failed";
+		r->end_detail = xdup(d);
+	}
+}
+
+static void judge_cb(void *ud, const st_verdict *v, const st_done *done, const char *err)
+{
+	struct agent *a = ud;
+	struct run *r = a->cur;
+	r->judge = NULL;
+	meter_end(a->meter, done ? &done->usage : NULL);
+	verdict_result(a, v, err);
+	r->phase = PH_TOOLS;
+	kick(a);
+}
+
+static void tool_done(struct agent *a, const st_json *args)
+{
+	struct run *r = a->cur;
+	emit_state(a, r->op, "judging", NULL);
+	free(r->claim_summary);
+	free(r->claim_evidence);
+	r->claim_summary = xdup(st_json_get_str(args, "summary"));
+	r->claim_evidence = xdup(st_json_get_str(args, "evidence"));
+	st_change *ch = NULL;
+	size_t n = 0;
+	st_added_lines added = {0};
+	if (ws_changes(a->ws, &ch, &n, &added) < 0) {
+		char m[600];
+		snprintf(m, sizeof m, "%s", st_errmsg());
+		verdict_result(a, NULL, m);
+		st_added_lines_free(&added);
+		return;
+	}
+	if (a->no_judge) {
+		st_arena *ar = st_arena_new(4096);
+		st_verdict v;
+		st_judge_mechanical(&added, ar, &v);
+		verdict_result(a, &v, NULL);
+		st_arena_free(ar);
+	} else {
+		st_buf ev = {0};
+		evidence(&ev, r, ch, n, &added);
+		st_judge_request req = {*st_judge_default_rubric(), {r->task.p, r->task.n}, {ev.p, ev.n}};
+		meter_begin(a->meter);
+		r->judge = st_judge_evaluate(a->loop, a->judge_model ? a->judge_model : r->model, &req,
+					     &added, judge_cb, a);
+		st_buf_free(&ev);
+		if (!r->judge) {
+			meter_end(a->meter, NULL);
+			char m[600];
+			snprintf(m, sizeof m, "%s", st_errmsg());
+			verdict_result(a, NULL, m);
+		}
+	}
+	st_changes_free(ch, n);
+	st_added_lines_free(&added);
+}
+
+/* clip keeps the head and tail of s within n bytes. */
+static void clip(st_buf *b, const char *s, size_t sn, size_t n)
+{
+	if (sn <= n) {
+		st_buf_put(b, s, sn);
+		return;
+	}
+	size_t half = n / 2;
+	st_buf_put(b, s, half);
+	st_buf_printf(b, "\n[… %zu bytes elided …]\n", sn - 2 * half);
+	st_buf_put(b, s + sn - half, half);
+}
+
+/* What the judge may see: the claim, the tool-call transcript (newest kept
+ * within budget), the change list and the added lines (Go agent.evidence). */
+static void evidence(st_buf *b, const struct run *r, const st_change *ch, size_t n,
+		     const st_added_lines *added)
+{
+	st_buf_printf(b, "## Completion claim (done)\n\nsummary:\n%s\n\nevidence:\n%s\n\n",
+		      r->claim_summary ? r->claim_summary : "", r->claim_evidence ? r->claim_evidence : "");
+	st_buf_puts(b, "## Transcript of tool calls, in order (#n numbering; later entries happened later)\n\n");
+	size_t keep = r->n_log, size = 0;
+	st_buf e = {0};
+	bool omitted = false;
+	while (keep > 0) {
+		const struct logent *l = &r->log[keep - 1];
+		st_buf_reset(&e);
+		st_buf_printf(&e, "#%d %s ", l->seq, l->name);
+		clip(&e, l->args, strlen(l->args), 1024);
+		st_buf_printf(&e, " -> %s\n", l->status);
+		clip(&e, l->output, strlen(l->output), EVIDENCE_ENTRY);
+		st_buf_puts(&e, "\n\n");
+		if (size + e.n > EVIDENCE_TRANSCRIPT) {
+			omitted = true;
+			break;
+		}
+		size += e.n;
+		keep--;
+	}
+	if (omitted)
+		st_buf_printf(b, "[entries #1-#%zu omitted for length]\n\n", keep);
+	for (size_t i = keep; i < r->n_log; i++) {
+		const struct logent *l = &r->log[i];
+		st_buf_printf(b, "#%d %s ", l->seq, l->name);
+		clip(b, l->args, strlen(l->args), 1024);
+		st_buf_printf(b, " -> %s\n", l->status);
+		clip(b, l->output, strlen(l->output), EVIDENCE_ENTRY);
+		st_buf_puts(b, "\n\n");
+	}
+	st_buf_free(&e);
+	st_buf_printf(b, "## Changes in the project (%zu)\n\n", n);
+	for (size_t i = 0; i < n; i++) {
+		if (i == EVIDENCE_CHANGES) {
+			st_buf_printf(b, "… %zu more\n", n - i);
+			break;
+		}
+		st_buf_printf(b, "%.*s %.*s", (int)ch[i].op.n, ch[i].op.p, (int)ch[i].path.n, ch[i].path.p);
+		if (ch[i].size > 0)
+			st_buf_printf(b, " (%lld bytes)", (long long)ch[i].size);
+		st_buf_putc(b, '\n');
+	}
+	st_buf_printf(b, "\n## Added lines (%zu)\n\n", added->n);
+	size = 0;
+	for (size_t i = 0; i < added->n; i++) {
+		const st_added_line *l = &added->v[i];
+		size_t len = strlen(l->path) + 24 + l->text_n;
+		if (size + len > EVIDENCE_ADDED) {
+			st_buf_printf(b, "… %zu more added lines omitted\n", added->n - i);
+			break;
+		}
+		size += len;
+		st_buf_printf(b, "%s:%lld: ", l->path, (long long)l->line);
+		st_buf_put(b, l->text, l->text_n);
+		st_buf_putc(b, '\n');
+	}
+}
+
+/* ---- the turn loop ---- */
+
+static void turn_finish(void *ud, const st_done *done, const st_message *assistant,
+			const st_error *err);
+
+static void on_delta(void *ud, const char *channel, const char *text, size_t n)
+{
+	struct callctx *c = ud;
+	if (!c->a || !c->a->cur)
+		return;
+	st_delta d = {S(channel), {(char *)text, n}};
+	emit(c->a, c->a->cur->op, ST_KIND_DELTA, &d);
+}
+
+static void start_turn(struct agent *a)
+{
+	struct run *r = a->cur;
+	inject_pending(a, r);
+	emit_state(a, r->op, "thinking", NULL);
+	st_buf sys = {0};
+	system_prompt(&sys, a->ws->dir, a->ws->sb != NULL);
+	size_t nt;
+	const st_tool_spec *tools = st_agent_tools(&nt);
+	st_model_request req = {
+		.model = S(r->model),
+		.system = {sys.p, sys.n},
+		.messages = a->conv,
+		.n_messages = a->n_conv,
+		.tools = (st_tool_spec *)tools,
+		.n_tools = nt,
+		.max_tokens = MAX_TOKENS,
+	};
+	struct callctx *c = st_xcalloc(1, sizeof *c);
+	c->a = a;
+	st_llm_handler h = {.ud = c, .on_delta = on_delta, .on_finish = turn_finish};
+	meter_begin(a->meter);
+	r->llm = c;
+	r->phase = PH_TURN;
+	c->call = st_llm_stream(a->loop, &req, &h);
+	st_buf_free(&sys);
+	if (!c->call) {
+		meter_end(a->meter, NULL);
+		r->llm = NULL;
+		free(c);
+		char m[600];
+		snprintf(m, sizeof m, "%s", st_errmsg());
+		emit_error(a, r->op, "model", m, false);
+		char d[700];
+		snprintf(d, sizeof d, "model call: %s", m);
+		finish_run(a, "failed", d);
+	}
+}
+
+static void retry_fire(st_loop *l, void *ud)
+{
+	struct agent *a = ud;
+	a->cur->retry_timer = 0;
+	a->cur->phase = PH_TURN;
+	if (a->cur->cancelled) {
+		finish_run(a, "cancelled", NULL);
+		return;
+	}
+	start_turn(a);
+}
+
+static void turn_finish(void *ud, const st_done *done, const st_message *assistant,
+			const st_error *err)
+{
+	struct callctx *c = ud;
+	struct agent *a = c->a;
+	free(c);
+	if (!a)
+		return; /* the agent stopped meanwhile */
+	struct run *r = a->cur;
+	r->llm = NULL;
+	meter_end(a->meter, done ? &done->usage : NULL);
+	if (r->cancelled) {
+		finish_run(a, "cancelled", NULL);
+		return;
+	}
+	if (err) {
+		char msg[1024];
+		snprintf(msg, sizeof msg, "%.*s: %.*s", (int)err->code.n, err->code.p, (int)err->message.n,
+			 err->message.p);
+		if (err->retryable && r->attempt < MAX_RETRIES) {
+			int64_t delay = RETRY_BASE_NS << r->attempt;
+			char m[1200];
+			snprintf(m, sizeof m, "%s; retry %d/%d in %lldms", msg, r->attempt + 1, MAX_RETRIES,
+				 (long long)(delay / 1000000));
+			emit_error(a, r->op, "retry", m, true);
+			r->attempt++;
+			r->phase = PH_RETRY;
+			r->retry_timer = st_loop_timer(a->loop, delay, retry_fire, a);
+			return;
+		}
+		char code[64], m[1024];
+		snprintf(code, sizeof code, "%.*s", (int)err->code.n, err->code.p);
+		snprintf(m, sizeof m, "%.*s", (int)err->message.n, err->message.p);
+		emit_error(a, r->op, code, m, err->retryable);
+		char d[1100];
+		snprintf(d, sizeof d, "model call: %s", msg);
+		finish_run(a, "failed", d);
+		return;
+	}
+	r->attempt = 0;
+	emit(a, r->op, ST_KIND_DONE, done);
+	if (assistant && assistant->n_parts)
+		append_assistant(a, assistant);
+	st_arena_free(r->turn);
+	r->turn = st_arena_new(4096);
+	size_t n = 0;
+	for (size_t i = 0; assistant && i < assistant->n_parts; i++)
+		n += str_is(assistant->parts[i].type, "tool_call");
+	if (!n) {
+		if (++r->nudges > MAX_NUDGES) {
+			char d[96];
+			snprintf(d, sizeof d, "model ended %d consecutive turns without calling a tool",
+				 r->nudges);
+			finish_run(a, "failed", d);
+			return;
+		}
+		append_user_text(a, nudge);
+		r->phase = PH_TURN;
+		kick(a);
+		return;
+	}
+	r->nudges = 0;
+	r->calls = st_arena_alloc(r->turn, n * sizeof *r->calls);
+	r->results = st_arena_alloc(r->turn, n * sizeof *r->results);
+	r->n_calls = r->n_results = r->next = 0;
+	for (size_t i = 0; i < assistant->n_parts; i++) {
+		const st_part *p = &assistant->parts[i];
+		if (!str_is(p->type, "tool_call"))
+			continue;
+		st_part *q = &r->calls[r->n_calls++];
+		*q = (st_part){.type = S("tool_call")};
+		q->call_id = (st_str){st_arena_strndup(r->turn, p->call_id.p, p->call_id.n), p->call_id.n};
+		q->name = (st_str){st_arena_strndup(r->turn, p->name.p, p->name.n), p->name.n};
+		q->args = (st_str){st_arena_strndup(r->turn, p->args.p, p->args.n), p->args.n};
+	}
+	r->phase = PH_TOOLS;
+	kick(a);
+}
+
+/* Execute the turn's calls in order; async tools (bash, done) resume via
+ * kick. Arguments are validated first; invalid calls have no effect. */
+static void run_tools(struct agent *a)
+{
+	struct run *r = a->cur;
+	while (r->next < r->n_calls) {
+		const st_part *call = &r->calls[r->next];
+		char name[64];
+		snprintf(name, sizeof name, "%.*s", (int)call->name.n, call->name.p);
+		if (r->cancelled) {
+			complete_toolf(a, "cancelled", "not run: the task was cancelled");
+			continue;
+		}
+		if (r->end) {
+			complete_toolf(a, "denied", "not run: the task already ended (%s)", r->end);
+			continue;
+		}
+		if (st_agent_validate(name, call->args.p, call->args.n) < 0) {
+			complete_toolf(a, "denied", "invalid arguments, nothing was executed: %s", st_errmsg());
+			continue;
+		}
+		st_tool_call tc = {call->call_id, call->name, call->args};
+		emit(a, r->op, ST_KIND_TOOL_CALL, &tc);
+		emit_state(a, r->op, "tool", name);
+		st_arena *ar = st_arena_new(4096);
+		const st_json *args = st_json_parse(ar, call->args.p, call->args.n);
+		bool async = false;
+		if (!strcmp(name, "bash")) {
+			tool_bash(a, args);
+			async = true;
+		} else if (!strcmp(name, "read")) {
+			tool_read(a, args);
+		} else if (!strcmp(name, "write")) {
+			tool_write(a, args);
+		} else if (!strcmp(name, "edit")) {
+			tool_edit(a, args);
+		} else {
+			tool_done(a, args);
+			async = r->judge != NULL;
+		}
+		st_arena_free(ar);
+		if (async)
+			return;
+	}
+	append_user(a, r->results, r->n_results);
+	if (!r->end && r->cancelled)
+		r->end = "cancelled";
+	if (r->end) {
+		char *d = r->end_detail;
+		r->end_detail = NULL;
+		finish_run(a, r->end, d);
+		free(d);
+		return;
+	}
+	r->phase = PH_TURN;
+	start_turn(a);
+}
+
+static void begin(struct agent *a)
+{
+	struct run *r = a->cur;
+	emit_op(a, r->op, "running", NULL);
+	emit_state(a, r->op, "thinking", NULL);
+	if (!ws_open(a)) {
+		char m[600];
+		snprintf(m, sizeof m, "%s", st_errmsg());
+		emit_error(a, r->op, "workspace", m, false);
+		finish_run(a, "failed", m);
+		return;
+	}
+	append_user_text(a, r->task.p);
+	start_turn(a);
+}
+
+static void step(st_loop *l, void *ud)
+{
+	struct agent *a = ud;
+	a->kick = 0;
+	struct run *r = a->cur;
+	if (!r)
+		return;
+	if (r->cancelled && r->phase != PH_TOOLS) {
+		finish_run(a, "cancelled", NULL);
+		return;
+	}
+	switch (r->phase) {
+	case PH_START:
+		begin(a);
+		break;
+	case PH_TURN:
+		start_turn(a);
+		break;
+	case PH_TOOLS:
+		if (!r->bash && !r->judge)
+			run_tools(a);
+		break;
+	case PH_IDLE:
+	case PH_RETRY:
+		break;
+	}
+}
+
+/* ---- cancel ---- */
+
+static void cancel(struct agent *a, const st_control *b)
+{
+	struct run *r = a->cur;
+	if (!r)
+		return;
+	bool match = !b->target.n || str_is(b->target, a->name) || str_is(b->target, r->op);
+	if (!match || r->cancelled)
+		return;
+	r->cancelled = true;
+	for (size_t i = 0; i < a->n_pending; i++) {
+		char d[ST_ID_LEN + 64];
+		snprintf(d, sizeof d, "cancelled with %s", r->op);
+		emit_op(a, a->pending[i].op, "cancelled", d);
+		free(a->pending[i].op);
+		free(a->pending[i].text);
+	}
+	a->n_pending = 0;
+	if (r->llm) {
+		st_llm_cancel(r->llm->call); /* turn_finish arrives deferred */
+		return;
+	}
+	if (r->phase == PH_RETRY) {
+		st_loop_cancel_timer(a->loop, r->retry_timer);
+		finish_run(a, "cancelled", NULL);
+		return;
+	}
+	if (r->bash) {
+		restart_shell(a);
+		bash_end(a, "cancelled", "\n[cancelled by the user; shell restarted]");
+		return;
+	}
+	if (r->judge) {
+		st_judge_cancel(r->judge);
+		r->judge = NULL;
+		meter_end(a->meter, NULL);
+		complete_toolf(a, "cancelled", "cancelled while judging");
+		r->end = "cancelled";
+		r->phase = PH_TOOLS;
+	}
+	kick(a);
+}
+
+/* ---- sandbox requests and on-demand judging ---- */
+
+static void apply(struct agent *a, const char *op, const st_apply *b)
+{
+	if (a->no_sandbox) {
+		char m[300];
+		snprintf(m, sizeof m, "%s runs without a sandbox: its changes are already on disk", a->name);
+		emit_error(a, op, "no_sandbox", m, false);
+		return;
+	}
+	if (!a->ws) {
+		st_applied ap = {S(a->name), 0, b->dest};
+		emit(a, op, ST_KIND_APPLIED, &ap);
+		return;
+	}
+	char **paths = st_xcalloc(b->n_paths ? b->n_paths : 1, sizeof *paths);
+	for (size_t i = 0; i < b->n_paths; i++)
+		paths[i] = st_xstrndup(b->paths[i].p, b->paths[i].n);
+	char *dest = b->dest.n ? st_xstrndup(b->dest.p, b->dest.n) : NULL;
+	long n = st_sandbox_apply(a->ws->sb, b->n_paths ? (const char *const *)paths : NULL,
+				  b->n_paths, dest);
+	if (n < 0) {
+		emit_error(a, op, "apply", st_errmsg(), false);
+	} else {
+		st_applied ap = {S(a->name), n, S(dest ? dest : a->ws->dir)};
+		emit(a, op, ST_KIND_APPLIED, &ap);
+	}
+	for (size_t i = 0; i < b->n_paths; i++)
+		free(paths[i]);
+	free(paths);
+	free(dest);
+}
+
+static void ondemand_cb(void *ud, const st_verdict *v, const st_done *done, const char *err)
+{
+	struct ondemand *o = ud;
+	struct agent *a = o->a;
+	meter_end(a->meter, done ? &done->usage : NULL);
+	if (err)
+		emit_error(a, o->op, "judge", err, false);
+	else
+		emit(a, o->op, ST_KIND_VERDICT, v);
+	for (struct ondemand **p = &a->ods; *p; p = &(*p)->next) {
+		if (*p == o) {
+			*p = o->next;
+			break;
+		}
+	}
+	free(o->op);
+	free(o);
+}
+
+/* `/judge`: evaluate the last finished task as it stands now. */
+static void judge_on_demand(struct agent *a, const char *op, const st_judge_request *req)
+{
+	char m[300];
+	if (a->cur) {
+		snprintf(m, sizeof m, "%s is running a task; cancel it or wait before judging", a->name);
+		emit_error(a, op, "busy", m, true);
+		return;
+	}
+	if (!a->ws || (!a->last && !req->task.n)) {
+		snprintf(m, sizeof m, "%s has not worked on a task yet", a->name);
+		emit_error(a, op, "nothing_to_judge", m, false);
+		return;
+	}
+	st_change *ch = NULL;
+	size_t n = 0;
+	st_added_lines added = {0};
+	if (ws_changes(a->ws, &ch, &n, &added) < 0) {
+		emit_error(a, op, "sandbox", st_errmsg(), false);
+		st_added_lines_free(&added);
+		return;
+	}
+	if (a->no_judge) {
+		st_arena *ar = st_arena_new(4096);
+		st_verdict v;
+		st_judge_mechanical(&added, ar, &v);
+		emit(a, op, ST_KIND_VERDICT, &v);
+		st_arena_free(ar);
+	} else {
+		static struct run empty;
+		const struct run *last = a->last ? a->last : &empty;
+		st_judge_request q = *req;
+		if (!q.rubric.n_criteria)
+			q.rubric = *st_judge_default_rubric();
+		if (!q.task.n)
+			q.task = (st_str){last->task.p, last->task.n};
+		st_buf ev = {0};
+		if (!q.evidence.n) {
+			evidence(&ev, last, ch, n, &added);
+			q.evidence = (st_str){ev.p, ev.n};
+		}
+		struct ondemand *o = st_xcalloc(1, sizeof *o);
+		o->a = a;
+		o->op = xdup(op);
+		meter_begin(a->meter);
+		o->j = st_judge_evaluate(a->loop, a->judge_model ? a->judge_model : a->model, &q, &added,
+					 ondemand_cb, o);
+		st_buf_free(&ev);
+		if (!o->j) {
+			meter_end(a->meter, NULL);
+			emit_error(a, op, "judge", st_errmsg(), false);
+			free(o->op);
+			free(o);
+		} else {
+			o->next = a->ods;
+			a->ods = o;
+		}
+	}
+	st_changes_free(ch, n);
+	st_added_lines_free(&added);
+}
+
+/* ---- actor ---- */
+
+static void receive(st_actor *self, const st_envelope *env)
+{
+	struct agent *a = st_actor_state(self);
+	char op[256];
+	const st_str *o = env->op.n ? &env->op : &env->id;
+	snprintf(op, sizeof op, "%.*s", (int)o->n, o->p);
+	switch (env->kind) {
+	case ST_KIND_ASK:
+		ask(a, op, &env->body.ask);
+		break;
+	case ST_KIND_CONTROL:
+		if (str_is(env->body.control.action, "cancel"))
+			cancel(a, &env->body.control);
+		else if (str_is(env->body.control.action, "stop"))
+			st_actor_stop(self);
+		break;
+	case ST_KIND_DIFF:
+		publish_changes(a, op);
+		break;
+	case ST_KIND_APPLY:
+		apply(a, op, &env->body.apply);
+		break;
+	case ST_KIND_JUDGE_REQ:
+		judge_on_demand(a, op, &env->body.judge_req);
+		break;
+	default:
+		break;
+	}
+}
+
+/* Incarnation end: abort everything in flight without callbacks, then
+ * destroy the shell and the sandbox. */
+static void stop(st_actor *self)
+{
+	struct agent *a = st_actor_state(self);
+	if (a->kick)
+		st_loop_cancel_timer(a->loop, a->kick);
+	if (a->restart)
+		st_loop_cancel_timer(a->loop, a->restart);
+	struct run *r = a->cur;
+	if (r) {
+		if (r->llm) {
+			r->llm->a = NULL;
+			st_llm_cancel(r->llm->call);
+			meter_abort(a->meter);
+		}
+		if (r->phase == PH_RETRY)
+			st_loop_cancel_timer(a->loop, r->retry_timer);
+		if (r->judge) {
+			st_judge_cancel(r->judge);
+			meter_abort(a->meter);
+		}
+		if (r->bash_timer)
+			st_loop_cancel_timer(a->loop, r->bash_timer);
+	}
+	while (a->ods) {
+		struct ondemand *o = a->ods;
+		a->ods = o->next;
+		st_judge_cancel(o->j);
+		meter_abort(a->meter);
+		free(o->op);
+		free(o);
+	}
+	ws_free(a->ws);
+	run_free(a->cur);
+	run_free(a->last);
+	for (size_t i = 0; i < a->n_pending; i++) {
+		free(a->pending[i].op);
+		free(a->pending[i].text);
+	}
+	free(a->pending);
+	free(a->conv);
+	st_arena_free(a->conv_arena);
+	meter_put(a->meter);
+	free(a->name);
+	free(a->model);
+	free(a->judge_model);
+	free(a->dir);
+	free(a);
+}
+
+st_actor *st_agent_spawn(st_system *sys, const st_agent_config *cfg)
+{
+	struct agent *a = st_xcalloc(1, sizeof *a);
+	a->sys = sys;
+	a->loop = st_system_loop(sys);
+	a->name = xdup(cfg->name ? cfg->name : "agent");
+	a->model = xdup(cfg->model ? cfg->model : DEFAULT_MODEL);
+	a->judge_model = xdup(cfg->judge_model);
+	a->dir = xdup(cfg->dir);
+	a->no_judge = cfg->no_judge;
+	a->no_sandbox = cfg->no_sandbox;
+	a->size = cfg->sandbox_size;
+	a->conv_arena = st_arena_new(65536);
+	a->meter = meter_get(sys);
+	a->self = st_actor_spawn(sys, a->name, receive, stop, a, NULL);
+	if (!a->self) {
+		meter_put(a->meter);
+		st_arena_free(a->conv_arena);
+		free(a->name);
+		free(a->model);
+		free(a->judge_model);
+		free(a->dir);
+		free(a);
+		return NULL;
+	}
+	return a->self;
+}
+
+/* ============================================================ sting ask */
+
+#define DIM "\x1b[2m"
+#define BOLD "\x1b[1m"
+#define RESET "\x1b[0m"
+
+struct ask_cli {
+	st_loop *loop;
+	st_system *sys;
+	st_address addr;
+	char op[ST_ID_LEN + 1];
+	bool apply;
+	bool mid_line;
+	char channel[16];
+	char state[16], *detail;
+	bool have_verdict, pass;
+	char *rubric, *judge;
+	st_change *changes;
+	size_t n_changes;
+	bool have_changes, applying, applied, apply_failed;
+	long applied_count;
+	char *applied_dest;
+	st_usage usage;
+	st_token_rate rate;
+	bool overflow;
+};
+
+static void cli_flush_line(struct ask_cli *c)
+{
+	if (c->mid_line) {
+		fputc('\n', stdout);
+		c->mid_line = false;
+	}
+}
+
+static void cli_line(struct ask_cli *c, const char *fmt, ...) ST_PRINTF(2, 3);
+static void cli_line(struct ask_cli *c, const char *fmt, ...)
+{
+	cli_flush_line(c);
+	va_list ap;
+	va_start(ap, fmt);
+	vprintf(fmt, ap);
+	va_end(ap);
+	fputc('\n', stdout);
+	fflush(stdout);
+}
+
+static void cli_result(struct ask_cli *c, const st_tool_result *r)
+{
+	size_t lines = line_count(r->output.p, r->output.n);
+	cli_line(c, DIM "⎿ %.*s, %zu lines" RESET, (int)r->status.n, r->status.p, lines);
+	size_t n = r->output.n;
+	while (n && r->output.p[n - 1] == '\n')
+		n--;
+	const char *p = r->output.p;
+	size_t shown = 0, total = n ? line_count(p, n) : 0;
+	while (n && shown < 12) {
+		const char *nl = memchr(p, '\n', n);
+		size_t len = nl ? (size_t)(nl - p) : n;
+		printf(DIM "  %.*s%s" RESET "\n", (int)(len > 300 ? 300 : len), p, len > 300 ? "…" : "");
+		shown++;
+		if (!nl)
+			break;
+		n -= len + 1;
+		p = nl + 1;
+	}
+	if (total > shown)
+		printf(DIM "  … %zu more lines" RESET "\n", total - shown);
+	fflush(stdout);
+}
+
+static void cli_verdict(struct ask_cli *c, const st_verdict *v)
+{
+	cli_line(c, BOLD "⚖ verdict %s" RESET " (rubric %.*s)", v->pass ? "PASS" : "FAIL",
+		 (int)v->rubric.n, v->rubric.p);
+	for (size_t i = 0; i < v->n_criteria; i++) {
+		const st_criterion_result *r = &v->criteria[i];
+		size_t n = r->evidence.n > 240 ? 240 : r->evidence.n;
+		char *ev = st_xstrndup(r->evidence.p, n);
+		for (char *q = ev; *q; q++)
+			if (*q == '\n')
+				*q = ' ';
+		printf("  %-17.*s %-7.*s %s%s\n", (int)r->id.n, r->id.p, (int)r->result.n, r->result.p, ev,
+		       r->evidence.n > 240 ? "…" : "");
+		free(ev);
+	}
+	fflush(stdout);
+	c->have_verdict = true;
+	c->pass = v->pass;
+	free(c->rubric);
+	free(c->judge);
+	c->rubric = st_xstrndup(v->rubric.p, v->rubric.n);
+	c->judge = st_xstrndup(v->model.p, v->model.n);
+}
+
+static void cli_event(void *ud, const st_envelope *env)
+{
+	struct ask_cli *c = ud;
+	bool mine = str_is(env->from.actor, "ask"), meter = str_is(env->from.actor, "tokens");
+	if (!mine && !meter)
+		return;
+	switch (env->kind) {
+	case ST_KIND_DELTA: {
+		const st_delta *d = &env->body.delta;
+		char ch[16];
+		snprintf(ch, sizeof ch, "%.*s", (int)d->channel.n, d->channel.p);
+		if (strcmp(ch, c->channel) && c->mid_line)
+			cli_flush_line(c);
+		snprintf(c->channel, sizeof c->channel, "%s", ch);
+		if (!strcmp(ch, "thinking"))
+			printf(DIM "%.*s" RESET, (int)d->text.n, d->text.p);
+		else
+			fwrite(d->text.p, 1, d->text.n, stdout);
+		c->mid_line = d->text.n && d->text.p[d->text.n - 1] != '\n';
+		fflush(stdout);
+		break;
+	}
+	case ST_KIND_TOOL_CALL: {
+		const st_tool_call *t = &env->body.tool_call;
+		cli_line(c, DIM "⏺ %.*s %.*s%s" RESET, (int)t->name.n, t->name.p,
+			 (int)(t->args.n > 200 ? 200 : t->args.n), t->args.p, t->args.n > 200 ? "…" : "");
+		break;
+	}
+	case ST_KIND_TOOL_RESULT:
+		cli_result(c, &env->body.tool_result);
+		break;
+	case ST_KIND_TOKEN_RATE:
+		c->rate = env->body.token_rate;
+		break;
+	case ST_KIND_DONE:
+		c->usage.input_tokens += env->body.done.usage.input_tokens;
+		c->usage.output_tokens += env->body.done.usage.output_tokens;
+		c->usage.cache_read_tokens += env->body.done.usage.cache_read_tokens;
+		c->usage.cache_write_tokens += env->body.done.usage.cache_write_tokens;
+		break;
+	case ST_KIND_VERDICT:
+		cli_verdict(c, &env->body.verdict);
+		break;
+	case ST_KIND_AGENT_STATE: {
+		const st_agent_state *s = &env->body.agent_state;
+		snprintf(c->state, sizeof c->state, "%.*s", (int)s->state.n, s->state.p);
+		free(c->detail);
+		c->detail = st_xstrndup(s->detail.p, s->detail.n);
+		if (!strcmp(c->state, "done") || !strcmp(c->state, "failed") ||
+		    !strcmp(c->state, "cancelled"))
+			cli_line(c, BOLD "● agent %s" RESET " %s", c->state, c->detail);
+		break;
+	}
+	case ST_KIND_ERROR:
+		cli_line(c, "! %.*s: %.*s", (int)env->body.error.code.n, env->body.error.code.p,
+			 (int)env->body.error.message.n, env->body.error.message.p);
+		if (c->applying && !c->applied) {
+			c->apply_failed = true;
+			st_loop_stop(c->loop);
+		}
+		break;
+	case ST_KIND_CHANGES: {
+		if (!str_is(env->op, c->op) || !c->state[0] || c->have_changes)
+			break;
+		const st_changes *ch = &env->body.changes;
+		c->changes = st_xcalloc(ch->n_entries ? ch->n_entries : 1, sizeof *c->changes);
+		for (size_t i = 0; i < ch->n_entries; i++)
+			c->changes[i] = (st_change){{st_xstrndup(ch->entries[i].path.p, ch->entries[i].path.n),
+						     ch->entries[i].path.n},
+						    ch->entries[i].op, ch->entries[i].size};
+		for (size_t i = 0; i < ch->n_entries; i++) {
+			const char *op = str_is(ch->entries[i].op, "add")      ? "add"
+					 : str_is(ch->entries[i].op, "modify") ? "modify"
+					 : str_is(ch->entries[i].op, "delete") ? "delete"
+									       : "opaque";
+			c->changes[i].op = S(op);
+		}
+		c->n_changes = ch->n_entries;
+		c->have_changes = true;
+		if (c->apply && !strcmp(c->state, "done")) {
+			c->applying = true;
+			st_apply ap = {S("ask"), NULL, 0, {0}};
+			st_send(c->sys, st_envelope_new((st_address){S("cli"), 0}, c->addr, c->op,
+							ST_KIND_APPLY, &ap));
+		} else {
+			st_loop_stop(c->loop);
+		}
+		break;
+	}
+	case ST_KIND_APPLIED:
+		c->applied = true;
+		c->applied_count = (long)env->body.applied.count;
+		c->applied_dest = st_xstrndup(env->body.applied.dest.p, env->body.applied.dest.n);
+		st_loop_stop(c->loop);
+		break;
+	default:
+		break;
+	}
+}
+
+static void cli_overflow(void *ud)
+{
+	struct ask_cli *c = ud;
+	c->overflow = true;
+	st_loop_stop(c->loop);
+}
+
+static int sigfd = -1;
+
+static void cli_signal(st_loop *l, int fd, uint32_t ev, void *ud)
+{
+	struct ask_cli *c = ud;
+	struct signalfd_siginfo si;
+	while (read(fd, &si, sizeof si) == (ssize_t)sizeof si) {
+		fprintf(stderr, "\nsting ask: cancelling…\n");
+		st_control ctl = {S("cancel"), S(c->op)};
+		st_send(c->sys, st_envelope_new((st_address){S("cli"), 0}, c->addr, NULL, ST_KIND_CONTROL,
+						&ctl));
+	}
+}
+
+/* After st_system_free the agent shells are being killed; keep the loop
+ * running until they are reaped (no child left), at most 3 s. */
+static void drain_check(st_loop *l, void *ud)
+{
+	int64_t *until = ud;
+	siginfo_t si;
+	if ((waitid(P_ALL, 0, &si, WEXITED | WNOHANG | WNOWAIT) < 0 && errno == ECHILD) ||
+	    st_mono_ns() > *until) {
+		st_loop_stop(l);
+		return;
+	}
+	st_loop_timer(l, 10000000, drain_check, ud);
+}
+
+static void drain_children(st_loop *l)
+{
+	int64_t until = st_mono_ns() + 3000000000LL;
+	st_loop_timer(l, 0, drain_check, &until);
+	st_loop_run(l);
+}
+
+static void ask_usage(void)
+{
+	fprintf(stderr, "usage: sting ask [--model provider/model] [--dir D] [--no-judge] [--apply] "
+			"[--no-sandbox] \"task\"\n");
+}
+
+int cmd_ask(int argc, char **argv)
+{
+	st_agent_config cfg = {.name = "ask", .model = DEFAULT_MODEL, .dir = "."};
+	bool apply = false;
+	st_buf task = {0};
+	for (int i = 1; i < argc; i++) {
+		const char *a = argv[i];
+		if (!strcmp(a, "--model") && i + 1 < argc)
+			cfg.model = argv[++i];
+		else if (!strcmp(a, "--dir") && i + 1 < argc)
+			cfg.dir = argv[++i];
+		else if (!strcmp(a, "--no-judge"))
+			cfg.no_judge = true;
+		else if (!strcmp(a, "--apply"))
+			apply = true;
+		else if (!strcmp(a, "--no-sandbox"))
+			cfg.no_sandbox = true;
+		else if (!strcmp(a, "-h") || !strcmp(a, "--help") || (a[0] == '-' && a[1] == '-' && a[2])) {
+			ask_usage();
+			st_buf_free(&task);
+			return 2;
+		} else {
+			if (task.n)
+				st_buf_putc(&task, ' ');
+			st_buf_puts(&task, a);
+		}
+	}
+	size_t tn = task.n;
+	while (tn && (task.p[tn - 1] == ' ' || task.p[tn - 1] == '\n'))
+		tn--;
+	if (!tn) {
+		ask_usage();
+		st_buf_free(&task);
+		return 2;
+	}
+	if (apply && cfg.no_sandbox) {
+		fprintf(stderr, "sting ask: --apply needs the sandbox (without it changes are already on disk)\n");
+		st_buf_free(&task);
+		return 2;
+	}
+	int64_t began = st_mono_ns();
+	struct ask_cli c = {.apply = apply};
+	c.loop = st_loop_new();
+	c.sys = st_system_new(c.loop);
+	uint64_t sub = st_subscribe(c.sys, 1 << 14, cli_event, cli_overflow, &c);
+	st_actor *agent = st_agent_spawn(c.sys, &cfg);
+	if (!agent) {
+		fprintf(stderr, "sting ask: %s\n", st_errmsg());
+		return 1;
+	}
+	c.addr = st_actor_address(agent);
+	st_new_id(c.op);
+	st_ask ask_body = {{task.p, tn}, {0}, S(cfg.model)};
+	if (st_send(c.sys, st_envelope_new((st_address){S("cli"), 0}, c.addr, c.op, ST_KIND_ASK,
+					   &ask_body)) < 0) {
+		fprintf(stderr, "sting ask: %s\n", st_errmsg());
+		return 1;
+	}
+	sigset_t set;
+	sigemptyset(&set);
+	sigaddset(&set, SIGINT);
+	sigaddset(&set, SIGTERM);
+	sigprocmask(SIG_BLOCK, &set, NULL);
+	sigfd = signalfd(-1, &set, SFD_CLOEXEC | SFD_NONBLOCK);
+	if (sigfd >= 0)
+		st_loop_add_fd(c.loop, sigfd, ST_EV_READ, cli_signal, &c);
+	st_loop_run(c.loop);
+	cli_flush_line(&c);
+	if (c.overflow)
+		fprintf(stderr, "sting ask: event stream overflowed; transcript incomplete\n");
+	printf("\n" BOLD "── result ──" RESET "\n");
+	printf("state: %s", c.state);
+	if (c.detail && c.detail[0])
+		printf(" (%s)", c.detail);
+	printf("\n");
+	if (c.have_verdict) {
+		printf("verdict: %s (rubric %s", c.pass ? "PASS" : "FAIL", c.rubric);
+		if (c.judge && c.judge[0])
+			printf(", judge %s", c.judge);
+		printf(")\n");
+	}
+	printf("changes (%zu):\n", c.n_changes);
+	for (size_t i = 0; i < c.n_changes; i++) {
+		printf("  %-6s %s", c.changes[i].op.p, c.changes[i].path.p);
+		if (c.changes[i].size > 0)
+			printf(" (%lld bytes)", (long long)c.changes[i].size);
+		printf("\n");
+	}
+	if (c.applied)
+		printf("applied %ld changes to %s\n", c.applied_count, c.applied_dest);
+	printf("tokens: agent in %lld, out %lld, cache read %lld, cache write %lld; agent+judge total in %lld, out %lld\n",
+	       (long long)c.usage.input_tokens, (long long)c.usage.output_tokens,
+	       (long long)c.usage.cache_read_tokens, (long long)c.usage.cache_write_tokens,
+	       (long long)c.rate.total_in, (long long)c.rate.total_out);
+	printf("wall: %lldms\n", (long long)((st_mono_ns() - began) / 1000000));
+	fflush(stdout);
+	int rc = !strcmp(c.state, "done") && c.have_verdict && c.pass && !c.overflow &&
+			 !c.apply_failed
+		     ? 0
+		     : 1;
+	if (sigfd >= 0) {
+		st_loop_del_fd(c.loop, sigfd);
+		close(sigfd);
+	}
+	st_unsubscribe(c.sys, sub);
+	st_system_free(c.sys);
+	drain_children(c.loop);
+	st_loop_free(c.loop);
+	st_changes_free(c.changes, c.n_changes);
+	free(c.detail);
+	free(c.rubric);
+	free(c.judge);
+	free(c.applied_dest);
+	st_buf_free(&task);
+	return rc;
+}
