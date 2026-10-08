@@ -11,7 +11,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <limits.h>
+#include <stddef.h>
 #include <sched.h>
 #include <sys/mount.h>
 #include <sys/wait.h>
@@ -29,6 +35,12 @@ static int failures;
 	} while (0)
 
 static char tmproot[256];
+
+static st_sandbox *new_sb(const char *lower, int64_t size)
+{
+	st_sandbox_opts o = {.size_bytes = size};
+	return st_sandbox_new(lower, &o);
+}
 
 static void sh(const char *fmt, ...) ST_PRINTF(1, 2);
 static void sh(const char *fmt, ...)
@@ -111,7 +123,7 @@ static void test_diff(void)
 	char lower[512];
 	snprintf(lower, sizeof lower, "%s/proj", tmproot);
 	make_lower(lower);
-	st_sandbox *sb = st_sandbox_new(lower, 64 << 20);
+	st_sandbox *sb = new_sb(lower, 64 << 20);
 	CHECK(sb != NULL);
 	if (!sb) {
 		fprintf(stderr, "sandbox: %s\n", st_errmsg());
@@ -190,8 +202,8 @@ static void test_isolation(void)
 	char lower[512];
 	snprintf(lower, sizeof lower, "%s/iso", tmproot);
 	make_lower(lower);
-	st_sandbox *a = st_sandbox_new(lower, 16 << 20);
-	st_sandbox *b = st_sandbox_new(lower, 16 << 20);
+	st_sandbox *a = new_sb(lower, 16 << 20);
+	st_sandbox *b = new_sb(lower, 16 << 20);
 	CHECK(a && b);
 	if (!a || !b)
 		return;
@@ -230,7 +242,7 @@ static void test_ram(void)
 	char lower[512];
 	snprintf(lower, sizeof lower, "%s/ram", tmproot);
 	make_lower(lower);
-	st_sandbox *sb = st_sandbox_new(lower, 1 << 20);
+	st_sandbox *sb = new_sb(lower, 1 << 20);
 	CHECK(sb != NULL);
 	if (!sb)
 		return;
@@ -262,7 +274,7 @@ static void test_pty(void)
 	char lower[512];
 	snprintf(lower, sizeof lower, "%s/pty", tmproot);
 	make_lower(lower);
-	st_sandbox *sb = st_sandbox_new(lower, 16 << 20);
+	st_sandbox *sb = new_sb(lower, 16 << 20);
 	CHECK(sb != NULL);
 	if (!sb)
 		return;
@@ -300,14 +312,14 @@ static void test_pty(void)
 /* ---- precise errors, no fallback ---- */
 static void test_errors(void)
 {
-	CHECK(st_sandbox_new("/nonexistent/sting", 0) == NULL);
+	CHECK(new_sb("/nonexistent/sting", 0) == NULL);
 	CHECK(strstr(st_errmsg(), "No such file") != NULL);
-	CHECK(st_sandbox_new("/", 0) == NULL);
+	CHECK(new_sb("/", 0) == NULL);
 	CHECK(strstr(st_errmsg(), "root directory") != NULL);
 	char lower[512];
 	snprintf(lower, sizeof lower, "%s/err", tmproot);
 	make_lower(lower);
-	st_sandbox *sb = st_sandbox_new(lower, 1 << 20);
+	st_sandbox *sb = new_sb(lower, 1 << 20);
 	CHECK(sb != NULL);
 	if (!sb)
 		return;
@@ -362,7 +374,7 @@ static void test_no_leftovers(void)
 	char lower[512];
 	snprintf(lower, sizeof lower, "%s/left", tmproot);
 	make_lower(lower);
-	st_sandbox *sb = st_sandbox_new(lower, 1 << 20);
+	st_sandbox *sb = new_sb(lower, 1 << 20);
 	CHECK(sb != NULL);
 	if (!sb)
 		return;
@@ -380,9 +392,13 @@ static void test_no_leftovers(void)
 	st_sandbox_free(sb);
 	int ws;
 	CHECK(waitpid(pid, &ws, 0) == pid && WIFSIGNALED(ws) && WTERMSIG(ws) == SIGKILL);
+	/* init (not our child) finishes exiting once its namespace is empty
+	 * and is reaped by the host's reaper */
+	for (int i = 0; i < 400 && (count_in_ns(ns) || kill(init, 0) == 0); i++)
+		usleep(5000);
 	CHECK(count_in_ns(ns) == 0);
 	CHECK(kill(init, 0) < 0 && errno == ESRCH);
-	printf("test_sandbox: destroy with %s processes: %.2f ms\n", ">=4",
+	printf("test_sandbox: destroy with %s processes, until init is gone: %.2f ms\n", ">=4",
 	       (st_mono_ns() - t0) / 1e6);
 }
 
@@ -396,7 +412,7 @@ static void bench(void)
 	int64_t create = 0, spawn = 0, destroy = 0;
 	for (int i = 0; i < N; i++) {
 		int64_t t0 = st_mono_ns();
-		st_sandbox *sb = st_sandbox_new(lower, 1 << 20);
+		st_sandbox *sb = new_sb(lower, 1 << 20);
 		int64_t t1 = st_mono_ns();
 		CHECK(sb != NULL);
 		if (!sb)
@@ -434,7 +450,7 @@ static void test_real_home(void)
 	snprintf(saved, sizeof saved, "%s", getenv("HOME"));
 	setenv("HOME", real_home, 1);
 	int64_t t0 = st_mono_ns();
-	st_sandbox *sb = st_sandbox_new(lower, 16 << 20);
+	st_sandbox *sb = new_sb(lower, 16 << 20);
 	int64_t t1 = st_mono_ns();
 	if (!sb) {
 		setenv("HOME", saved, 1);
@@ -457,7 +473,7 @@ static void test_host_writes(void)
 	make_lower(lower);
 	sh("rm -rf %s && mkdir -p %s/.cache && printf rc > %s/.rc", home, home, home);
 	setenv("HOME", home, 1);
-	st_sandbox *sb = st_sandbox_new(lower, 16 << 20);
+	st_sandbox *sb = new_sb(lower, 16 << 20);
 	CHECK(sb != NULL);
 	if (!sb)
 		return;
@@ -468,12 +484,6 @@ static void test_host_writes(void)
 			 "test \"$(cat /tmp/sting-w)\" = t; echo ok > /dev/null") == 0);
 	/* ...everything else is read-only */
 	CHECK(run_in(sb, "touch /var/sting-w 2>&1 | grep -q 'Read-only file system'") == 0);
-	const char *rt = getenv("XDG_RUNTIME_DIR");
-	if (rt) {
-		char probe[600];
-		snprintf(probe, sizeof probe, "touch '%s/sting-w' 2>&1 | grep -q 'Read-only'", rt);
-		CHECK(run_in(sb, probe) == 0);
-	}
 	CHECK(run_in(sb, "printf p > proj") == 0);
 	st_change *ch;
 	size_t n;
@@ -484,6 +494,163 @@ static void test_host_writes(void)
 	CHECK(!exists("/tmp", "sting-w") && !exists("/var/tmp", "sting-w"));
 	CHECK(!exists("/dev/shm", "sting-w"));
 	CHECK(!exists(home, ".cache/w") && !exists(home, "new") && !exists(lower, "proj"));
+}
+
+/* ---- helper modes of this binary, run inside sandboxes ---- */
+
+/* `test_sandbox __probe <what> <arg>`: exit 0 when the probe succeeds. */
+static int probe_main(const char *what, const char *arg)
+{
+	if (!strcmp(what, "kill"))
+		return kill((pid_t)atoi(arg), 0) == 0 ? 0 : 1;
+	int fd = -1;
+	if (!strcmp(what, "tcp")) {
+		struct sockaddr_in a = {.sin_family = AF_INET, .sin_port = htons((uint16_t)atoi(arg)),
+					.sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+		fd = socket(AF_INET, SOCK_STREAM, 0);
+		return fd >= 0 && connect(fd, (struct sockaddr *)&a, sizeof a) == 0 ? 0 : 1;
+	}
+	struct sockaddr_un u = {.sun_family = AF_UNIX};
+	socklen_t len;
+	if (!strcmp(what, "abstract")) {
+		size_t n = strlen(arg);
+		memcpy(u.sun_path + 1, arg, n); /* leading NUL: abstract namespace */
+		len = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1 + n);
+	} else {
+		snprintf(u.sun_path, sizeof u.sun_path, "%s", arg);
+		len = sizeof u;
+	}
+	fd = socket(AF_UNIX, SOCK_STREAM, 0);
+	return fd >= 0 && connect(fd, (struct sockaddr *)&u, len) == 0 ? 0 : 1;
+}
+
+/* Run this test binary inside the sandbox as a probe. It is handed over
+ * as fd 3 and executed through /proc/self/fd/3, because its own path may
+ * be hidden there (a build under /tmp lands on the sandbox's fresh /tmp). */
+static int probe(st_sandbox *sb, const char *what, const char *arg)
+{
+	int exe = open("/proc/self/exe", O_RDONLY | O_CLOEXEC);
+	char *argv[] = {"/proc/self/fd/3", "__probe", (char *)what, (char *)arg, NULL};
+	int fds[4] = {0, 1, 2, exe};
+	pid_t pid = exe < 0 ? -1 : st_sandbox_spawn(sb, argv, environ, NULL, fds, 4, false, false);
+	if (exe >= 0)
+		close(exe);
+	if (pid < 0) {
+		fprintf(stderr, "probe spawn: %s\n", st_errmsg());
+		return -1;
+	}
+	int ws;
+	while (waitpid(pid, &ws, 0) < 0 && errno == EINTR) {
+	}
+	return WIFEXITED(ws) ? WEXITSTATUS(ws) : 128 + WTERMSIG(ws);
+}
+
+static int listen_on(int domain, const void *addr, socklen_t len)
+{
+	int fd = socket(domain, SOCK_STREAM | SOCK_CLOEXEC, 0);
+	if (fd < 0 || bind(fd, addr, len) < 0 || listen(fd, 4) < 0) {
+		perror("listen");
+		exit(1);
+	}
+	return fd;
+}
+
+/* ---- containment (spec section 9): host processes invisible and
+ * unkillable, the runtime dir (session socket) hidden, no capabilities
+ * and no_new_privs, the overlay cannot be unmounted, --no-net cuts TCP and
+ * abstract Unix sockets ---- */
+static void test_containment(void)
+{
+	char lower[512], run[512];
+	snprintf(lower, sizeof lower, "%s/contain", tmproot);
+	snprintf(run, sizeof run, "%s/run", tmproot);
+	make_lower(lower);
+	sh("rm -rf %s && mkdir -m 700 %s", run, run);
+	setenv("XDG_RUNTIME_DIR", run, 1);
+	/* a session-like socket in the runtime dir, an abstract one and TCP */
+	struct sockaddr_un su = {.sun_family = AF_UNIX};
+	snprintf(su.sun_path, sizeof su.sun_path, "%.90s/default.sock", run);
+	int s1 = listen_on(AF_UNIX, &su, sizeof su);
+	struct sockaddr_un ab = {.sun_family = AF_UNIX};
+	char abname[64];
+	snprintf(abname, sizeof abname, "sting-test-%d", (int)getpid());
+	memcpy(ab.sun_path + 1, abname, strlen(abname));
+	int s2 = listen_on(AF_UNIX, &ab,
+			   (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1 + strlen(abname)));
+	struct sockaddr_in ti = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+	int s3 = listen_on(AF_INET, &ti, sizeof ti);
+	socklen_t tl = sizeof ti;
+	getsockname(s3, (struct sockaddr *)&ti, &tl);
+	char port[16], hostpid[16];
+	snprintf(port, sizeof port, "%d", ntohs(ti.sin_port));
+	pid_t victim = fork();
+	if (victim == 0) {
+		pause();
+		_exit(0);
+	}
+	snprintf(hostpid, sizeof hostpid, "%d", (int)victim);
+
+	st_sandbox *sb = new_sb(lower, 16 << 20);
+	CHECK(sb != NULL);
+	if (sb) {
+		/* the host side really works */
+		CHECK(probe_main("unix", su.sun_path) == 0 && probe_main("kill", hostpid) == 0);
+		/* host pids: absent from /proc and unkillable */
+		char cmd[1400];
+		snprintf(cmd, sizeof cmd,
+			 "test ! -e /proc/%s && tr '\\0' ' ' < /proc/1/cmdline | grep -q __sandbox-init",
+			 hostpid);
+		CHECK(run_in(sb, cmd) == 0);
+		CHECK(probe(sb, "kill", hostpid) == 1);
+		CHECK(run_in(sb, "test \"$(ls /proc | grep -c '^[0-9]')\" -le 6") == 0);
+		/* the runtime dir is an empty private directory: no session socket */
+		snprintf(cmd, sizeof cmd, "test -z \"$(ls -A '%s')\" && printf x > '%s/w'", run, run);
+		CHECK(run_in(sb, cmd) == 0);
+		CHECK(probe(sb, "unix", su.sun_path) == 1);
+		CHECK(!exists(run, "w"));
+		/* no capabilities, no way to gain any */
+		CHECK(run_in(sb, "grep -q '^NoNewPrivs:\t1$' /proc/self/status && "
+				 "test $(grep -c '^Cap\\(Inh\\|Prm\\|Eff\\|Amb\\):\t0000000000000000$' "
+				 "/proc/self/status) = 4") == 0);
+		/* the overlay (and the hidden tmpfs under it) stay mounted */
+		snprintf(cmd, sizeof cmd, "! umount '%s' 2>/dev/null && ! umount -l '%s' 2>/dev/null",
+			 lower, lower);
+		CHECK(run_in(sb, cmd) == 0);
+		/* the remaining exposure without --no-net: network and abstract sockets */
+		CHECK(probe(sb, "tcp", port) == 0);
+		CHECK(probe(sb, "abstract", abname) == 0);
+		st_sandbox_free(sb);
+	}
+	/* a runtime dir inside $HOME stays hidden: the cover is mounted after
+	 * the $HOME overlay */
+	char hrun[600];
+	snprintf(hrun, sizeof hrun, "%s/rt", getenv("HOME"));
+	sh("rm -rf %s && mkdir -m 700 %s && printf s > %s/secret", hrun, hrun, hrun);
+	setenv("XDG_RUNTIME_DIR", hrun, 1);
+	sb = new_sb(lower, 16 << 20);
+	CHECK(sb != NULL);
+	if (sb) {
+		char cmd[1400];
+		snprintf(cmd, sizeof cmd, "test -d '%s' && test -z \"$(ls -A '%s')\"", hrun, hrun);
+		CHECK(run_in(sb, cmd) == 0);
+		st_sandbox_free(sb);
+	}
+	sh("rm -rf %s", hrun);
+	st_sandbox_opts nonet = {.size_bytes = 16 << 20, .no_net = true};
+	sb = st_sandbox_new(lower, &nonet);
+	CHECK(sb != NULL);
+	if (sb) {
+		CHECK(probe(sb, "tcp", port) == 1);
+		CHECK(probe(sb, "abstract", abname) == 1);
+		CHECK(run_in(sb, "printf p > proj-nonet") == 0); /* still a working sandbox */
+		st_sandbox_free(sb);
+	}
+	kill(victim, SIGKILL);
+	waitpid(victim, NULL, 0);
+	close(s1);
+	close(s2);
+	close(s3);
+	unsetenv("XDG_RUNTIME_DIR");
 }
 
 /* ---- $HOME with a mount inside: per-entry overlays, the mount and the
@@ -532,7 +699,7 @@ static void test_home_submount(void)
 			_exit(15);
 		sh("printf m > %s/mnt/deep/in-mount", home);
 		setenv("HOME", home, 1);
-		st_sandbox *sb = st_sandbox_new(lower, 16 << 20);
+		st_sandbox *sb = new_sb(lower, 16 << 20);
 		if (!sb) {
 			fprintf(stderr, "nested sandbox: %s\n", st_errmsg());
 			_exit(15);
@@ -551,7 +718,7 @@ static void test_home_submount(void)
 		/* a project containing a mount point is refused precisely */
 		char proj[600];
 		snprintf(proj, sizeof proj, "%s/mnt", home);
-		bad |= st_sandbox_new(proj, 1 << 20) != NULL;
+		bad |= new_sb(proj, 1 << 20) != NULL;
 		bad |= strstr(st_errmsg(), "contains mount points (") == NULL;
 		fflush(NULL);
 		_exit(bad ? 1 : 0);
@@ -567,6 +734,8 @@ int main(int argc, char **argv)
 {
 	if (argc > 1 && !strcmp(argv[1], "__sandbox-init"))
 		return st_sandbox_init_main(argc - 1, argv + 1);
+	if (argc == 4 && !strcmp(argv[1], "__probe"))
+		return probe_main(argv[2], argv[3]);
 	snprintf(real_home, sizeof real_home, "%s", getenv("HOME") ? getenv("HOME") : "");
 	snprintf(tmproot, sizeof tmproot, "/tmp/sting-test-sandbox-XXXXXX");
 	if (!mkdtemp(tmproot)) {
@@ -587,6 +756,7 @@ int main(int argc, char **argv)
 	test_no_leftovers();
 	test_host_writes();
 	test_home_submount();
+	test_containment();
 	test_real_home();
 	bench();
 	sh("chmod -R u+w %s; rm -rf %s", tmproot, tmproot);

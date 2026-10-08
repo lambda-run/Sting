@@ -861,7 +861,8 @@ static struct ws *ws_open(struct agent *a)
 	if (a->no_sandbox) {
 		w->view = xdup(abs);
 	} else {
-		w->sb = st_sandbox_new(abs, a->size);
+		st_sandbox_opts so = {.size_bytes = a->size};
+		w->sb = st_sandbox_new(abs, &so);
 		if (!w->sb) {
 			ws_free(w);
 			return NULL;

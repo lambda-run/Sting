@@ -1,38 +1,41 @@
 /* sandbox.c - rootless RAM overlay sandboxes (spec/protocol.md section 9).
  *
- * One sandbox = one init process, cloned by sting into a new user and mount
- * namespace (clone(CLONE_NEWUSER|CLONE_NEWNS)) and re-executed as
- * `sting __sandbox-init <lower> <size>` with the control socket on fd 3.
- * sting writes its uid/gid maps (caller's ids mapped to themselves,
- * setgroups denied first) before init may exec. init then, inside its
- * private mount namespace:
- *   1. opens <lower> (O_PATH): the real project directory,
- *   2. mounts a size-capped tmpfs over <lower> and creates upper/ and work/,
- *   3. mounts overlay(lowerdir=<lower fd>, upperdir=upper, workdir=work,
- *      userxattr) over <lower> again, so the project keeps its real path
- *      while every write lands in RAM,
- *   4. sends "ok" plus an fd of the tmpfs root to sting (SCM_RIGHTS) and
- *      waits for the control socket to close.
- * Layer paths are given as /proc/self/fd/N, so no project path is ever
- * escaped inside mount options; the lower fd must be opened inside the new
- * mount namespace (overlay clones the lower mount and refuses one owned by
+ * One sandbox = one init process: PID 1 of new user, mount and PID (and,
+ * with no_net, network) namespaces, cloned by a short-lived helper of
+ * sting and re-executed as `sting __sandbox-init <lower> <size>` with the
+ * control socket on fd 3. sting writes its uid/gid maps (caller's ids
+ * mapped to themselves, setgroups denied first) before init may exec. init
+ * then, inside its namespaces (init_mounts):
+ *   - makes every inherited mount read-only (except /proc, /sys, /dev),
+ *   - mounts one size-capped tmpfs holding every writable layer: the
+ *     project upper/work, discarded $HOME layers, fresh /tmp, /var/tmp,
+ *     /dev/shm and an empty $XDG_RUNTIME_DIR (bind mounts of subdirs),
+ *   - mounts overlay(lowerdir=<project>, upper, work, userxattr) over the
+ *     project and over $HOME, so both keep their real paths while every
+ *     write lands in RAM,
+ *   - mounts a fresh /proc for its PID namespace,
+ *   - drops every capability, sets no_new_privs, sends "ok" plus an fd of
+ *     the tmpfs root to sting (SCM_RIGHTS) and waits for the control socket
+ *     to close.
+ * Layer paths are given as /proc/self/fd/N, so no path is ever escaped
+ * inside mount options; lower fds are opened inside the new mount
+ * namespace (overlay clones the lower mount and refuses one owned by
  * another namespace).
  *
- * Spawning does not go through init: sting forks, the child joins init's
- * user and mount namespaces with setns(pidfd, CLONE_NEWUSER|CLONE_NEWNS)
- * ("atomically moves the calling thread into one or more of the same
- * namespaces as the thread referred to by fd", man-pages setns.2) and
- * execs. The sandboxed process is an ordinary child of sting (waitable,
- * pidfd-watchable, real exit status, inherited fds) living in the sandbox.
- * There is no PID namespace and no private /proc or /tmp: only the project
- * directory is replaced (same behavior as the Go implementation).
+ * Spawning does not go through init: sting forks a helper that joins
+ * init's namespaces with setns(pidfd, ...) ("atomically moves the calling
+ * thread into one or more of the same namespaces as the thread referred to
+ * by fd", man-pages setns.2) and clones the target with CLONE_PARENT ("the
+ * parent of the new child will be the same as that of the calling
+ * process", clone.2). The target is born in the sandbox PID namespace yet
+ * is an ordinary child of sting (waitable, pidfd-watchable, exact exit
+ * status, inherited fds). Before exec it drops every capability and sets
+ * PR_SET_NO_NEW_PRIVS.
  *
- * Destroy: sting closes the control socket; init SIGKILLs every process
- * whose user namespace is the sandbox's (the whole sandbox process tree,
- * including members that started new sessions), repeats until none is
- * left, and exits. The tmpfs and overlay vanish with the mount namespace
- * once sting has closed its tmpfs root fd. If sting dies, the socket closes
- * the same way.
+ * Destroy: SIGKILL to init (and the control socket closes). Killing PID 1
+ * of a PID namespace kills every process in it (pid_namespaces(7)); the
+ * tmpfs and overlays vanish with the mount namespace once sting has closed
+ * its tmpfs root fd. If sting dies, the socket closes the same way.
  *
  * Diff walks upper/ through the tmpfs root fd sting holds (no access to the
  * sandbox's mount namespace needed). Whiteouts are character devices 0/0;
@@ -76,27 +79,24 @@ extern char **environ;
 #define CLOSE_RANGE_CLOEXEC (1U << 2)
 #endif
 
-/* New mount API bits (values from <linux/mount.h>, which clashes with
- * glibc's <sys/mount.h>): struct mount_attr, MOUNT_ATTR_RDONLY 0x1,
- * OPEN_TREE_CLONE 1, MOVE_MOUNT_F_EMPTY_PATH 0x4. */
+/* mount_setattr(2) bits (values from <linux/mount.h>, which clashes with
+ * glibc's <sys/mount.h>): struct mount_attr, MOUNT_ATTR_RDONLY 0x1. */
 struct st_mount_attr {
 	uint64_t attr_set, attr_clr, propagation, userns_fd;
 };
 #define ST_MOUNT_ATTR_RDONLY 0x1
-#define ST_OPEN_TREE_CLONE 1
-#define ST_MOVE_MOUNT_F_EMPTY_PATH 0x4
 
 #define CTL_FD 3               /* control socket in the init process */
 #define READY_TIMEOUT_MS 10000 /* init must finish its mounts within this */
 #define MAX_SPAWN_FDS 64
-#define SWEEP_ROUNDS 2000      /* x (scan + 1 ms): shutdown kill sweep bound */
 
 struct st_sandbox {
 	char *lower; /* absolute, resolved */
-	pid_t init;
-	int pidfd;   /* init's pidfd: setns target */
+	pid_t init;  /* in sting's PID namespace */
+	int pidfd;   /* init's pidfd: setns target and kill handle */
 	int ctl;     /* control socket; closing it shuts init down */
-	int root;    /* tmpfs root holding upper/ and work/ */
+	int root;    /* tmpfs root holding every writable layer */
+	bool no_net; /* spawned processes also join init's network namespace */
 };
 
 /* ---------------------------------------------------------------- utils */
@@ -188,6 +188,7 @@ static int keep_caps(void)
  * itself needs no capability any more. */
 static void drop_caps(void)
 {
+	prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
 	prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0);
 	struct __user_cap_header_struct h = {_LINUX_CAPABILITY_VERSION_3, 0};
 	struct __user_cap_data_struct d[2];
@@ -264,8 +265,10 @@ static int write_maps(pid_t pid)
 	return 0;
 }
 
-st_sandbox *st_sandbox_new(const char *lower, int64_t size_bytes)
+st_sandbox *st_sandbox_new(const char *lower, const st_sandbox_opts *opts)
 {
+	int64_t size_bytes = opts ? opts->size_bytes : 0;
+	bool no_net = opts && opts->no_net;
 	char *abs = realpath(lower, NULL);
 	if (!abs) {
 		st_seterr("sandbox: %s: %s", lower, strerror(errno));
@@ -292,68 +295,95 @@ st_sandbox *st_sandbox_new(const char *lower, int64_t size_bytes)
 	char size_arg[32];
 	snprintf(size_arg, sizeof size_arg, "%lld", (long long)size_bytes);
 	char *argv[] = {"sting", "__sandbox-init", abs, size_arg, NULL};
+	int flags = CLONE_NEWUSER | CLONE_NEWNS | CLONE_NEWPID | (no_net ? CLONE_NEWNET : 0);
 
-	int sv[2];
+	int sv[2], pp[2];
 	if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) < 0) {
 		st_seterr("sandbox: socketpair: %s", strerror(errno));
 		free(abs);
 		return NULL;
 	}
-	long pid = syscall(SYS_clone, CLONE_NEWUSER | CLONE_NEWNS | SIGCHLD, 0, 0, 0, 0);
-	if (pid == 0) {
+	if (pipe2(pp, O_CLOEXEC) < 0) {
+		st_seterr("sandbox: pipe: %s", strerror(errno));
+		close(sv[0]);
+		close(sv[1]);
+		free(abs);
+		return NULL;
+	}
+	/* A short-lived helper clones init, so init is not sting's child: as
+	 * PID 1 its exit waits until sting has reaped the sandboxed children
+	 * (which are sting's), and sting must never block on that. */
+	pid_t helper = fork();
+	if (helper == 0) {
 		/* Only async-signal-safe calls: sting may have other threads. */
-		if (sv[1] == CTL_FD)
-			fcntl(CTL_FD, F_SETFD, 0);
-		else
-			dup2(sv[1], CTL_FD);
-		char go;
-		if (read(CTL_FD, &go, 1) != 1)
-			_exit(1);
-		if (keep_caps() < 0) {
-			static const char c[] = "error: cannot keep namespace capabilities for sandbox init";
-			send(CTL_FD, c, sizeof c - 1, MSG_NOSIGNAL);
+		long pid = syscall(SYS_clone, flags | SIGCHLD, 0, 0, 0, 0);
+		if (pid == 0) {
+			if (sv[1] == CTL_FD)
+				fcntl(CTL_FD, F_SETFD, 0);
+			else
+				dup2(sv[1], CTL_FD);
+			char go;
+			if (read(CTL_FD, &go, 1) != 1)
+				_exit(1);
+			if (keep_caps() < 0) {
+				static const char c[] =
+					"error: cannot keep namespace capabilities for sandbox init";
+				send(CTL_FD, c, sizeof c - 1, MSG_NOSIGNAL);
+				_exit(127);
+			}
+			execve(exe, argv, environ);
+			static const char m[] = "error: cannot re-execute sting as sandbox init";
+			send(CTL_FD, m, sizeof m - 1, MSG_NOSIGNAL);
 			_exit(127);
 		}
-		execve(exe, argv, environ);
-		static const char m[] = "error: cannot re-execute sting as sandbox init";
-		send(CTL_FD, m, sizeof m - 1, MSG_NOSIGNAL);
-		_exit(127);
+		int rec[2] = {(int)pid, pid < 0 ? errno : 0};
+		ssize_t w = write(pp[1], rec, sizeof rec);
+		_exit(w == (ssize_t)sizeof rec ? 0 : 1);
 	}
-	int clone_errno = errno;
 	close(sv[1]);
+	close(pp[1]);
 	int ctl = sv[0];
-	if (pid < 0) {
-		st_seterr("sandbox: cannot create user+mount namespaces (clone: %s); unprivileged "
-			  "user namespaces are unavailable on this host (check "
+	int rec[2] = {-1, helper < 0 ? errno : EIO};
+	if (helper > 0) {
+		read_full(pp[0], rec, sizeof rec);
+		reap(helper);
+	}
+	close(pp[0]);
+	if (rec[0] < 0) {
+		st_seterr("sandbox: cannot create user+mount+pid%s namespaces (clone: %s); "
+			  "unprivileged user namespaces are unavailable on this host (check "
 			  "kernel.unprivileged_userns_clone, user.max_user_namespaces, "
 			  "kernel.apparmor_restrict_unprivileged_userns)",
-			  strerror(clone_errno));
+			  no_net ? "+net" : "", strerror(rec[1]));
 		close(ctl);
 		free(abs);
 		return NULL;
 	}
-	int pidfd = (int)syscall(SYS_pidfd_open, (pid_t)pid, 0);
+	pid_t pid = rec[0];
+	int pidfd = (int)syscall(SYS_pidfd_open, pid, 0);
 	int fd = -1;
 	int bad = -1;
 	if (pidfd < 0)
 		st_seterr("sandbox: pidfd_open: %s", strerror(errno));
-	else if (write_maps((pid_t)pid) < 0) {
+	else if (write_maps(pid) < 0) {
 		/* st_err set */
 	} else if (send(ctl, "g", 1, MSG_NOSIGNAL) != 1)
 		st_seterr("sandbox: init vanished before start: %s", strerror(errno));
 	else
 		bad = recv_ready(ctl, &fd);
 	if (bad) {
-		kill((pid_t)pid, SIGKILL);
-		reap((pid_t)pid);
-		if (pidfd >= 0)
+		if (pidfd >= 0) {
+			syscall(SYS_pidfd_send_signal, pidfd, SIGKILL, NULL, 0);
 			close(pidfd);
+		} else {
+			kill(pid, SIGKILL);
+		}
 		close(ctl);
 		free(abs);
 		return NULL;
 	}
 	st_sandbox *sb = st_xcalloc(1, sizeof *sb);
-	*sb = (st_sandbox){abs, (pid_t)pid, pidfd, ctl, fd};
+	*sb = (st_sandbox){abs, pid, pidfd, ctl, fd, no_net};
 	return sb;
 }
 
@@ -367,12 +397,15 @@ pid_t st_sandbox_init_pid(const st_sandbox *sb)
 	return sb->init;
 }
 
+/* Killing PID 1 of the sandbox kills every process in its PID namespace
+ * (pid_namespaces(7)); the tmpfs and overlays go with the last reference
+ * to the mount namespace. Never blocks: init is not sting's child. */
 void st_sandbox_free(st_sandbox *sb)
 {
 	if (!sb)
 		return;
-	close(sb->ctl); /* init kills the sandbox's processes, then exits */
-	reap(sb->init);
+	syscall(SYS_pidfd_send_signal, sb->pidfd, SIGKILL, NULL, 0);
+	close(sb->ctl);
 	close(sb->pidfd);
 	close(sb->root);
 	free(sb->lower);
@@ -669,6 +702,17 @@ static int init_mounts(const char *lower, long long size)
 		init_report("error: preparing the sandbox tmpfs%s: %s", "");
 		goto out;
 	}
+	/* An empty runtime dir hides the session socket, ssh/gpg agents and
+	 * D-Bus (spec section 9, Containment). Looked up before the fresh
+	 * scratch mounts, which may hide it (then it is re-created empty). */
+	char rundir[PATH_MAX];
+	const char *xdg = getenv("XDG_RUNTIME_DIR");
+	if (xdg && xdg[0] == '/')
+		snprintf(rundir, sizeof rundir, "%s", xdg);
+	else
+		snprintf(rundir, sizeof rundir, "/run/user/%u", (unsigned)getuid());
+	struct stat rs;
+	bool have_run = stat(rundir, &rs) == 0 && S_ISDIR(rs.st_mode);
 	static const char *const scratch[][2] = {{"tmp", "/tmp"}, {"vartmp", "/var/tmp"},
 						 {"shm", "/dev/shm"}};
 	for (size_t i = 0; i < ST_ARRAY_LEN(scratch); i++) {
@@ -691,6 +735,22 @@ static int init_mounts(const char *lower, long long size)
 		goto out;
 	if (home_first && mount_overlay(lfd, root, "proj", lower) < 0)
 		goto out;
+	/* The runtime dir cover comes after every overlay, so no $HOME or
+	 * project overlay can stack on top of it and show the real one. */
+	if (have_run) {
+		char src[64];
+		snprintf(src, sizeof src, "/proc/self/fd/%d/run", root);
+		if (mkdirat(root, "run", 0700) < 0 || ensure_dir(rundir) < 0 ||
+		    mount(src, rundir, NULL, MS_BIND, NULL) < 0) {
+			init_report("error: hiding the runtime directory %s: %s", rundir);
+			goto out;
+		}
+	}
+	/* A /proc for the sandbox PID namespace: host processes disappear. */
+	if (mount("proc", "/proc", "proc", MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL) < 0) {
+		init_report("error: mounting /proc for the sandbox PID namespace%s: %s", "");
+		goto out;
+	}
 	rc = root;
 out:
 	free_table(mt, nmt);
@@ -702,57 +762,6 @@ out:
 	if (rc < 0 && root >= 0)
 		close(root);
 	return rc;
-}
-
-/* True when /proc/<pid>/stat says the process is dead (zombie): a zombie's
- * credentials, and so its ns/user link, outlive it until it is reaped. */
-static bool dead(long pid)
-{
-	char p[64], buf[512];
-	snprintf(p, sizeof p, "/proc/%ld/stat", pid);
-	int fd = open(p, O_RDONLY | O_CLOEXEC);
-	if (fd < 0)
-		return true;
-	ssize_t n = read(fd, buf, sizeof buf - 1);
-	close(fd);
-	if (n <= 0)
-		return true;
-	buf[n] = '\0';
-	char *rp = strrchr(buf, ')');
-	return !rp || rp[1] != ' ' || rp[2] == 'Z' || rp[2] == 'X';
-}
-
-/* SIGKILL every live process in our user namespace but us; repeat until a
- * scan finds none. */
-static void kill_sandbox(void)
-{
-	struct stat self;
-	if (stat("/proc/self/ns/user", &self) < 0)
-		return;
-	pid_t me = getpid();
-	for (int round = 0; round < SWEEP_ROUNDS; round++) {
-		DIR *d = opendir("/proc");
-		if (!d)
-			return;
-		int found = 0;
-		struct dirent *de;
-		while ((de = readdir(d))) {
-			char *end;
-			long pid = strtol(de->d_name, &end, 10);
-			if (*end || pid <= 0 || pid == me)
-				continue;
-			char p[64];
-			struct stat st;
-			snprintf(p, sizeof p, "/proc/%ld/ns/user", pid);
-			if (stat(p, &st) == 0 && st.st_ino == self.st_ino && st.st_dev == self.st_dev &&
-			    !dead(pid) && kill((pid_t)pid, SIGKILL) == 0)
-				found++;
-		}
-		closedir(d);
-		if (!found)
-			return;
-		nanosleep(&(struct timespec){0, 1000 * 1000}, NULL);
-	}
 }
 
 int st_sandbox_init_main(int argc, char **argv)
@@ -790,20 +799,22 @@ int st_sandbox_init_main(int argc, char **argv)
 	if (sendmsg(CTL_FD, &mh, MSG_NOSIGNAL) < 0)
 		_exit(1);
 	close(root);
-	/* sting sends nothing after start: any return (EOF) is shutdown. */
+	/* sting sends nothing after start: any return (EOF) is shutdown.
+	 * Exiting as PID 1 kills every process in the namespace. */
 	char b;
 	while (recv(CTL_FD, &b, 1, 0) < 0 && errno == EINTR) {
 	}
-	kill_sandbox();
 	_exit(0);
 }
 
 /* ---------------------------------------------------------------- spawn */
 
-enum { STAGE_SETNS, STAGE_SETSID, STAGE_FDS, STAGE_CTTY, STAGE_CHDIR, STAGE_EXEC };
+enum { STAGE_PID, STAGE_SETNS, STAGE_CLONE, STAGE_PRIVS, STAGE_SETSID, STAGE_FDS, STAGE_CTTY,
+       STAGE_CHDIR, STAGE_EXEC };
 
-static const char *const stage_names[] = {"joining the sandbox namespaces", "setsid",
-					  "setting up fds", "TIOCSCTTY", "chdir", "exec"};
+static const char *const stage_names[] = {"pid", "joining the sandbox namespaces", "clone",
+					  "dropping privileges", "setsid", "setting up fds",
+					  "TIOCSCTTY", "chdir", "exec"};
 
 static ST_NORETURN void fail(int fd, int stage)
 {
@@ -813,10 +824,25 @@ static ST_NORETURN void fail(int fd, int stage)
 	_exit(127);
 }
 
-/* In the forked child; async-signal-safe calls only. Never returns. */
-static ST_NORETURN void child_exec(int pidfd, char *const argv[], char *const envp[],
-				   const char *dir, const int *fds, int n_fds, bool new_session,
-				   bool ctty, const char *path, int errfd)
+/* No capability and no way to gain one: no_new_privs, ambient set
+ * cleared, effective/permitted/inheritable zeroed. Async-signal-safe. */
+static int drop_privs(void)
+{
+	struct __user_cap_header_struct h = {_LINUX_CAPABILITY_VERSION_3, 0};
+	struct __user_cap_data_struct d[2];
+	memset(d, 0, sizeof d);
+	if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0 ||
+	    prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0) < 0 ||
+	    syscall(SYS_capset, &h, d) < 0)
+		return -1;
+	return 0;
+}
+
+/* The sandboxed process, already inside every sandbox namespace;
+ * async-signal-safe calls only. Never returns. */
+static ST_NORETURN void child_exec(char *const argv[], char *const envp[], const char *dir,
+				   const int *fds, int n_fds, bool new_session, bool ctty,
+				   const char *path, int errfd)
 {
 	struct sigaction sa;
 	memset(&sa, 0, sizeof sa);
@@ -826,8 +852,8 @@ static ST_NORETURN void child_exec(int pidfd, char *const argv[], char *const en
 	sigset_t none;
 	sigemptyset(&none);
 	sigprocmask(SIG_SETMASK, &none, NULL);
-	if (setns(pidfd, CLONE_NEWUSER | CLONE_NEWNS) < 0)
-		fail(errfd, STAGE_SETNS);
+	if (drop_privs() < 0)
+		fail(errfd, STAGE_PRIVS);
 	if (new_session && setsid() < 0)
 		fail(errfd, STAGE_SETSID);
 	/* Move every source fd above the target range first, so placing
@@ -904,27 +930,59 @@ pid_t st_sandbox_spawn(void *ud, char *const argv[], char *const envp[], const c
 		if (!strncmp(*e, "PATH=", 5))
 			path = *e + 5;
 	const char *cwd = dir && dir[0] ? dir : sb->lower;
-	int pp[2];
+	/* pp: the helper reports the pid (or its failure); ep: the target
+	 * reports a failure before exec, or closes it by exec'ing. */
+	int pp[2], ep[2];
 	if (pipe2(pp, O_CLOEXEC) < 0) {
 		st_seterr("sandbox spawn: pipe: %s", strerror(errno));
 		return -1;
 	}
-	pid_t pid = fork();
-	if (pid == 0)
-		child_exec(sb->pidfd, argv, envp, cwd, fds, n_fds, new_session, ctty, path, pp[1]);
-	close(pp[1]);
-	if (pid < 0) {
-		st_seterr("sandbox spawn: fork: %s", strerror(errno));
+	if (pipe2(ep, O_CLOEXEC) < 0) {
+		st_seterr("sandbox spawn: pipe: %s", strerror(errno));
 		close(pp[0]);
+		close(pp[1]);
 		return -1;
 	}
-	/* EOF = exec succeeded (the pipe is close-on-exec). */
-	int rec[2];
+	int ns = CLONE_NEWUSER | CLONE_NEWNS | CLONE_NEWPID | (sb->no_net ? CLONE_NEWNET : 0);
+	pid_t helper = fork();
+	if (helper == 0) {
+		/* setns(CLONE_NEWPID) only affects children: the helper clones
+		 * the target into the sandbox PID namespace, with CLONE_PARENT so
+		 * that sting (not the helper) is its parent. */
+		close(ep[0]);
+		if (setns(sb->pidfd, ns) < 0)
+			fail(pp[1], STAGE_SETNS);
+		long pid = syscall(SYS_clone, CLONE_PARENT, 0, 0, 0, 0);
+		if (pid == 0)
+			child_exec(argv, envp, cwd, fds, n_fds, new_session, ctty, path, ep[1]);
+		if (pid < 0)
+			fail(pp[1], STAGE_CLONE);
+		int rec[2] = {STAGE_PID, (int)pid};
+		ssize_t w = write(pp[1], rec, sizeof rec);
+		_exit(w == (ssize_t)sizeof rec ? 0 : 1);
+	}
+	close(pp[1]);
+	close(ep[1]);
+	if (helper < 0) {
+		st_seterr("sandbox spawn: fork: %s", strerror(errno));
+		close(pp[0]);
+		close(ep[0]);
+		return -1;
+	}
+	int rec[2] = {STAGE_SETNS, EIO};
 	ssize_t n = read_full(pp[0], rec, sizeof rec);
 	close(pp[0]);
-	if (n == 0)
-		return pid;
-	reap(pid);
+	reap(helper);
+	if (n == (ssize_t)sizeof rec && rec[0] == STAGE_PID) {
+		pid_t pid = rec[1];
+		n = read_full(ep[0], rec, sizeof rec);
+		close(ep[0]);
+		if (n == 0)
+			return pid; /* EOF: exec succeeded (close-on-exec) */
+		reap(pid);
+	} else {
+		close(ep[0]);
+	}
 	if (n != (ssize_t)sizeof rec || rec[0] < 0 || rec[0] > STAGE_EXEC)
 		st_seterr("sandbox spawn %s: child failed before exec", argv[0]);
 	else if (rec[0] == STAGE_SETNS && rec[1] == ESRCH)
@@ -1460,7 +1518,7 @@ static int parse_size(const char *s, int64_t *out)
 int cmd_sandbox(int argc, char **argv)
 {
 	const char *dir = ".";
-	int64_t size = 0;
+	st_sandbox_opts opts = {0};
 	bool apply = false;
 	int i = 1;
 	for (; i < argc; i++) {
@@ -1471,10 +1529,12 @@ int cmd_sandbox(int argc, char **argv)
 		}
 		if (!strcmp(a, "--apply")) {
 			apply = true;
+		} else if (!strcmp(a, "--no-net")) {
+			opts.no_net = true;
 		} else if (!strcmp(a, "--dir") && i + 1 < argc) {
 			dir = argv[++i];
 		} else if (!strcmp(a, "--size") && i + 1 < argc) {
-			if (parse_size(argv[++i], &size) < 0) {
+			if (parse_size(argv[++i], &opts.size_bytes) < 0) {
 				fprintf(stderr, "sting sandbox: bad size %s (bytes or k/m/g/t suffix)\n",
 					argv[i]);
 				return 2;
@@ -1484,10 +1544,11 @@ int cmd_sandbox(int argc, char **argv)
 		}
 	}
 	if (i >= argc) {
-		fprintf(stderr, "usage: sting sandbox [--dir D] [--size S] [--apply] -- cmd...\n");
+		fprintf(stderr,
+			"usage: sting sandbox [--dir D] [--size S] [--no-net] [--apply] -- cmd...\n");
 		return 2;
 	}
-	st_sandbox *sb = st_sandbox_new(dir, size);
+	st_sandbox *sb = st_sandbox_new(dir, &opts);
 	if (!sb) {
 		fprintf(stderr, "sting: %s\n", st_errmsg());
 		return 1;

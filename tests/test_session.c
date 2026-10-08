@@ -9,6 +9,7 @@
 #include "sting/types.h"
 
 #include <errno.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -328,6 +329,44 @@ static void test_bad_hello(void)
 	st_loop_free(l);
 }
 
+/* spec section 9 Containment: a peer in another user namespace (here the
+ * child does unshare(CLONE_NEWUSER), like `unshare -Ur`) is refused with
+ * error{foreign_namespace} before hello; the same uid passes the uid check. */
+static void test_foreign_namespace(void)
+{
+	st_loop *l = st_loop_new();
+	st_system *sys = st_system_new(l);
+	st_session *sess = st_session_serve(sys, sock_path, "main", "/", 0);
+	CHECK(sess != NULL);
+	pid_t pid = fork();
+	if (pid == 0) {
+		if (unshare(CLONE_NEWUSER) < 0)
+			_exit(30);
+		int fd = raw_connect();
+		if (fd < 0)
+			_exit(31);
+		st_hello h = {S("human:x"), S("raw"), S("1"), S("")};
+		raw_send(fd, st_envelope_new(A("human:x"), A("session"), NULL, ST_KIND_HELLO, &h));
+		st_buf b = {0};
+		read_all(fd, &b);
+		st_envelope e;
+		if (!b.n || st_envelope_decode(b.p, b.n, &e) < 0)
+			_exit(32);
+		int ok = e.kind == ST_KIND_ERROR && e.body.error.code.n == 17 &&
+			 !memcmp(e.body.error.code.p, "foreign_namespace", 17);
+		_exit(ok ? 0 : 33);
+	}
+	int st = child_status(l, pid);
+	if (st == 30)
+		fprintf(stderr, "test_session: unprivileged user namespaces unavailable; foreign_namespace not exercised\n");
+	else
+		CHECK(st == 0);
+	CHECK(st_session_member_count(sess) == 0);
+	st_session_close(sess);
+	st_system_free(sys);
+	st_loop_free(l);
+}
+
 static void test_authorize(void)
 {
 	CHECK(st_session_authorize(1000, 1000) == 0);
@@ -336,7 +375,10 @@ static void test_authorize(void)
 	int sv[2];
 	CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
 	uid_t u = (uid_t)-1;
-	CHECK(st_peer_uid(sv[0], &u) == 0 && u == getuid());
+	pid_t pp = 0;
+	CHECK(st_peer_cred(sv[0], &u, &pp) == 0 && u == getuid() && pp == getpid());
+	CHECK(st_session_same_userns(getpid()) == 0);
+	CHECK(st_session_same_userns(0) == -1);
 	close(sv[0]);
 	close(sv[1]);
 	CHECK(st_principal_valid("human:ann", 9) == 0);
@@ -446,6 +488,7 @@ int main(void)
 	test_bad_hello();
 	test_slow_consumer();
 	test_authorize();
+	test_foreign_namespace();
 	char dir[256];
 	snprintf(dir, sizeof dir, "%s/sting", tmpdir);
 	rmdir(dir);

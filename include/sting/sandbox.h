@@ -14,8 +14,14 @@
 
 typedef struct st_sandbox st_sandbox;
 
-/* NULL with st_err when the host cannot create sandboxes (exact reason). */
-st_sandbox *st_sandbox_new(const char *lower, int64_t size_bytes /* 0 = 50% MemAvailable */);
+typedef struct {
+	int64_t size_bytes; /* tmpfs cap; 0 = 50% of MemAvailable */
+	bool no_net;        /* own network namespace: no network, no abstract sockets */
+} st_sandbox_opts;
+
+/* NULL with st_err when the host cannot create sandboxes (exact reason).
+ * opts NULL = defaults. */
+st_sandbox *st_sandbox_new(const char *lower, const st_sandbox_opts *opts);
 const char *st_sandbox_lower(const st_sandbox *sb);
 pid_t st_sandbox_init_pid(const st_sandbox *sb);
 

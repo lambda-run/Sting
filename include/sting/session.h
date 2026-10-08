@@ -27,8 +27,12 @@
 /* $XDG_RUNTIME_DIR/sting/<session>.sock, else /tmp/sting-<uid>/<session>.sock
  * (malloc'd). */
 char *st_session_socket_path(const char *session);
-/* SO_PEERCRED uid of a connected Unix socket. */
-int st_peer_uid(int fd, uid_t *uid);
+/* SO_PEERCRED uid and pid of a connected Unix socket. */
+int st_peer_cred(int fd, uid_t *uid, pid_t *pid);
+/* 0 when /proc/<peer>/ns/user equals /proc/self/ns/user; -1 with st_err
+ * otherwise, or when either cannot be read (spec section 9 Containment).
+ * The server refuses such peers with error{code:"foreign_namespace"}. */
+int st_session_same_userns(pid_t peer);
 /* 0 when peer == owner, else -1 with st_err. */
 int st_session_authorize(uid_t peer, uid_t owner);
 /* "human:<name>" or "agent:<name>", no control characters. */

@@ -488,6 +488,10 @@ int st_classify(st_arena *arena, const char *text, size_t n, const char *force, 
 /* ---- host environment (classify/env.go HostEnv) ---- */
 
 #define MAX_CACHED_NAMES 4096
+#define CACHE_SLOTS (2 * MAX_CACHED_NAMES) /* open-addressing index, load <= 1/2 */
+/* PATH directories are re-stat'ed at most once per second between updates;
+ * st_host_env_update forces a check (Go: classify/env.go statInterval). */
+#define STAT_INTERVAL_NS 1000000000LL
 
 typedef struct {
 	char *name;
@@ -500,13 +504,14 @@ struct st_host_env {
 	char **functions, **aliases;
 	size_t n_functions, n_aliases;
 	/* PATH cache, keyed by PATH + cwd and each directory's mtime */
-	char *key;
+	char *key_path, *key_cwd; /* what dirs were resolved for; NULL = never */
 	char **dirs;
 	struct { int64_t mtime; bool ok; } *stamps;
 	size_t n_dirs;
-	cache_ent *lookup;
+	cache_ent *lookup;    /* MAX_CACHED_NAMES entries, filled in order */
+	uint16_t *slots;      /* CACHE_SLOTS: 0 = empty, else lookup index + 1 */
 	size_t n_lookup;
-	bool have_lookup;
+	int64_t checked_ns;   /* last stamp check (monotonic); 0 forces one */
 };
 
 static char **dup_names(const char *const *names, size_t n)
@@ -614,16 +619,38 @@ static void clear_lookup(st_host_env *h)
 	for (size_t i = 0; i < h->n_lookup; i++)
 		free(h->lookup[i].name);
 	h->n_lookup = 0;
+	if (h->slots)
+		memset(h->slots, 0, CACHE_SLOTS * sizeof *h->slots);
+}
+
+/* FNV-1a */
+static size_t name_hash(const char *s)
+{
+	uint32_t x = 2166136261u;
+	for (; *s; s++)
+		x = (x ^ (unsigned char)*s) * 16777619u;
+	return x;
+}
+
+/* the slot holding name, or the empty slot where it belongs */
+static uint16_t *find_slot(st_host_env *h, const char *name)
+{
+	size_t i = name_hash(name) & (CACHE_SLOTS - 1);
+	for (;; i = (i + 1) & (CACHE_SLOTS - 1)) {
+		uint16_t v = h->slots[i];
+		if (!v || !strcmp(h->lookup[v - 1].name, name))
+			return &h->slots[i];
+	}
 }
 
 static void host_validate(st_host_env *h)
 {
-	size_t kl = strlen(h->path) + strlen(h->cwd) + 2;
-	char *key = st_xmalloc(kl);
-	snprintf(key, kl, "%s%c%s", h->path, 1, h->cwd);
-	if (!h->key || strcmp(key, h->key) || !h->have_lookup) {
-		free(h->key);
-		h->key = key;
+	int64_t now = st_mono_ns();
+	if (!h->key_path || strcmp(h->key_path, h->path) || strcmp(h->key_cwd, h->cwd)) {
+		free(h->key_path);
+		free(h->key_cwd);
+		h->key_path = st_xstrndup(h->path, strlen(h->path));
+		h->key_cwd = st_xstrndup(h->cwd, strlen(h->cwd));
 		free_names(h->dirs, h->n_dirs);
 		free(h->stamps);
 		h->n_dirs = 0;
@@ -648,10 +675,12 @@ static void host_validate(st_host_env *h)
 			}
 		}
 		clear_lookup(h);
-		h->have_lookup = true;
+		h->checked_ns = now;
 		return;
 	}
-	free(key);
+	if (h->checked_ns && now - h->checked_ns < STAT_INTERVAL_NS)
+		return;
+	h->checked_ns = now;
 	bool changed = false;
 	for (size_t i = 0; i < h->n_dirs; i++) {
 		int64_t m;
@@ -677,10 +706,14 @@ static st_cmd_kind host_command(void *ud, const char *name)
 		return k;
 	if (strchr(name, '/'))
 		return ST_CMD_NONE;
+	if (!h->lookup) {
+		h->lookup = st_xcalloc(MAX_CACHED_NAMES, sizeof *h->lookup);
+		h->slots = st_xcalloc(CACHE_SLOTS, sizeof *h->slots);
+	}
 	host_validate(h);
-	for (size_t i = 0; i < h->n_lookup; i++)
-		if (!strcmp(h->lookup[i].name, name))
-			return h->lookup[i].found ? ST_CMD_FILE : ST_CMD_NONE;
+	uint16_t *slot = find_slot(h, name);
+	if (*slot)
+		return h->lookup[*slot - 1].found ? ST_CMD_FILE : ST_CMD_NONE;
 	bool found = false;
 	for (size_t i = 0; i < h->n_dirs && !found; i++) {
 		if (!h->stamps[i].ok)
@@ -689,10 +722,11 @@ static st_cmd_kind host_command(void *ud, const char *name)
 		found = is_executable(p);
 		free(p);
 	}
-	if (h->n_lookup >= MAX_CACHED_NAMES)
+	if (h->n_lookup >= MAX_CACHED_NAMES) {
 		clear_lookup(h);
-	if (!h->lookup)
-		h->lookup = st_xcalloc(MAX_CACHED_NAMES, sizeof *h->lookup);
+		slot = find_slot(h, name);
+	}
+	*slot = (uint16_t)(h->n_lookup + 1);
 	h->lookup[h->n_lookup].name = st_xstrndup(name, strlen(name));
 	h->lookup[h->n_lookup].found = found;
 	h->n_lookup++;
@@ -781,6 +815,7 @@ void st_host_env_update(st_host_env *h, const char *cwd, const char *path, const
 	h->n_functions = n_functions;
 	h->aliases = dup_names(aliases, n_aliases);
 	h->n_aliases = n_aliases;
+	h->checked_ns = 0;
 }
 
 const st_classify_env *st_host_env_iface(st_host_env *h) { return &h->iface; }
@@ -793,10 +828,12 @@ void st_host_env_free(st_host_env *h)
 	free(h->path);
 	free_names(h->functions, h->n_functions);
 	free_names(h->aliases, h->n_aliases);
-	free(h->key);
+	free(h->key_path);
+	free(h->key_cwd);
 	free_names(h->dirs, h->n_dirs);
 	free(h->stamps);
 	clear_lookup(h);
+	free(h->slots);
 	free(h->lookup);
 	free(h);
 }

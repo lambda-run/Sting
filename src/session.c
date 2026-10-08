@@ -12,6 +12,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/uio.h>
 #include <sys/un.h>
 #include <unistd.h>
@@ -33,7 +34,7 @@ char *st_session_socket_path(const char *session)
 	return b.p;
 }
 
-int st_peer_uid(int fd, uid_t *uid)
+int st_peer_cred(int fd, uid_t *uid, pid_t *pid)
 {
 	struct ucred cred;
 	socklen_t len = sizeof cred;
@@ -42,6 +43,37 @@ int st_peer_uid(int fd, uid_t *uid)
 		return -1;
 	}
 	*uid = cred.uid;
+	*pid = cred.pid;
+	return 0;
+}
+
+/* spec/protocol.md section 9 "Containment": a peer in another user
+ * namespace (e.g. a sandboxed agent) is refused. An unreadable namespace
+ * (peer gone, pid hidden) is refused too. */
+int st_session_same_userns(pid_t peer)
+{
+	char own[64], theirs[64], path[64];
+	ssize_t n = readlink("/proc/self/ns/user", own, sizeof own - 1);
+	if (n < 0) {
+		st_seterr("session: cannot read the session's user namespace: %s", strerror(errno));
+		return -1;
+	}
+	own[n] = '\0';
+	if (peer <= 0) {
+		st_seterr("session: peer pid is not visible from the session's pid namespace");
+		return -1;
+	}
+	snprintf(path, sizeof path, "/proc/%d/ns/user", (int)peer);
+	n = readlink(path, theirs, sizeof theirs - 1);
+	if (n < 0) {
+		st_seterr("session: peer pid %d: cannot read its user namespace: %s", (int)peer, strerror(errno));
+		return -1;
+	}
+	theirs[n] = '\0';
+	if (strcmp(own, theirs)) {
+		st_seterr("session: peer pid %d is in user namespace %s, not the session's %s", (int)peer, theirs, own);
+		return -1;
+	}
 	return 0;
 }
 
@@ -531,8 +563,36 @@ static void on_accept(st_loop *l, int lfd, uint32_t ev, void *ud)
 		if (fd < 0)
 			return;
 		uid_t uid;
-		if (st_peer_uid(fd, &uid) < 0 || st_session_authorize(uid, s->owner) < 0) {
+		pid_t ppid;
+		if (st_peer_cred(fd, &uid, &ppid) < 0 || st_session_authorize(uid, s->owner) < 0) {
 			refuse(fd, "denied", st_errmsg());
+			close(fd);
+			continue;
+		}
+		/* SO_PEERPIDFD (Linux >= 6.5) pins the peer: after the /proc check,
+		 * a signal-0 probe proves the pid was not reused meanwhile. Older
+		 * kernels (ENOPROTOOPT) check the pid alone. Same as Go. */
+		int pidfd = -1;
+		socklen_t plen = sizeof pidfd;
+		if (getsockopt(fd, SOL_SOCKET, 77 /* SO_PEERPIDFD */, &pidfd, &plen) < 0) {
+			pidfd = -1;
+			if (errno != ENOPROTOOPT) {
+				st_seterr("session: SO_PEERPIDFD: %s", strerror(errno));
+				refuse(fd, "denied", st_errmsg());
+				close(fd);
+				continue;
+			}
+		}
+		int ns = st_session_same_userns(ppid);
+		if (ns == 0 && pidfd >= 0 && syscall(SYS_pidfd_send_signal, pidfd, 0, NULL, 0) < 0) {
+			st_seterr("session: peer pid %d exited before its namespace was verified: %s", (int)ppid,
+				  strerror(errno));
+			ns = -1;
+		}
+		if (pidfd >= 0)
+			close(pidfd);
+		if (ns < 0) {
+			refuse(fd, "foreign_namespace", st_errmsg());
 			close(fd);
 			continue;
 		}
@@ -891,15 +951,20 @@ st_client *st_client_dial(st_loop *loop, const char *path, const st_hello *hello
 	st_buf b = {0};
 	int rc = st_envelope_encode(he, &b);
 	st_envelope_destroy(he);
-	if (rc < 0 || send(fd, b.p, b.n, MSG_NOSIGNAL) != (ssize_t)b.n) {
-		st_seterr("session: hello: %s", rc < 0 ? st_errmsg() : strerror(errno));
+	if (rc < 0) {
+		st_seterr("session: hello: %s", st_errmsg());
 		st_buf_free(&b);
 		close(fd);
 		return NULL;
 	}
+	/* A refusing server answers before reading hello and may already have
+	 * closed: on EPIPE still read its reply (it says why). */
+	int send_err = send(fd, b.p, b.n, MSG_NOSIGNAL) == (ssize_t)b.n ? 0 : errno;
 	st_buf_reset(&b);
 	int len = read_line_blocking(fd, &b, st_mono_ns() + ST_SESSION_HELLO_NS);
 	if (len < 0) {
+		if (send_err)
+			st_seterr("session: hello: %s", strerror(send_err));
 		st_buf_free(&b);
 		close(fd);
 		return NULL;

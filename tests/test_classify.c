@@ -5,6 +5,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include "sting/bash.h"
 #include "sting/classify.h"
@@ -162,8 +164,84 @@ static char *unescape(const char *s)
 	return o;
 }
 
+/* Host env PATH cache: misses are cached, a new executable becomes visible
+ * after st_host_env_update (forced re-stat) and the 4096-name cache wraps
+ * without losing correctness. */
+static int test_host_env(void)
+{
+	char dir[] = "/tmp/sting-classify-XXXXXX";
+	if (!mkdtemp(dir)) {
+		perror("mkdtemp");
+		return 1;
+	}
+	int fails = 0;
+	st_host_env *h = st_host_env_new();
+	const char *fn[] = {"myfunc"}, *al[] = {"ll"};
+	st_host_env_update(h, "/", dir, fn, 1, al, 1);
+	const st_classify_env *e = st_host_env_iface(h);
+#define CHECK(cond, what)                                                   \
+	do {                                                                \
+		if (!(cond)) {                                              \
+			fprintf(stderr, "host env: %s\n", what);            \
+			fails++;                                            \
+		}                                                           \
+	} while (0)
+	CHECK(e->command(e->ud, "ll") == ST_CMD_ALIAS, "alias");
+	CHECK(e->command(e->ud, "myfunc") == ST_CMD_FUNCTION, "function");
+	CHECK(e->command(e->ud, "if") == ST_CMD_KEYWORD, "keyword");
+	CHECK(e->command(e->ud, "cd") == ST_CMD_BUILTIN, "builtin");
+	CHECK(e->command(e->ud, "frobtool") == ST_CMD_NONE, "missing before create");
+	char path[256];
+	snprintf(path, sizeof path, "%s/frobtool", dir);
+	/* directory mtimes come from the coarse kernel clock: let it tick so the
+	 * create is visible as a changed mtime */
+	usleep(30000);
+	FILE *f = fopen(path, "w");
+	fputs("#!/bin/sh\n", f);
+	fclose(f);
+	chmod(path, 0755);
+	/* within the stat interval the cached miss stands */
+	CHECK(e->command(e->ud, "frobtool") == ST_CMD_NONE, "cached miss within interval");
+	st_host_env_update(h, "/", dir, NULL, 0, NULL, 0);
+	CHECK(e->command(e->ud, "frobtool") == ST_CMD_FILE, "found after update");
+	CHECK(e->command(e->ud, "myfunc") == ST_CMD_NONE, "function dropped by update");
+	/* overflow the name cache: every answer stays right */
+	char name[32];
+	for (int i = 0; i < 5000; i++) {
+		snprintf(name, sizeof name, "nope%d", i);
+		if (e->command(e->ud, name) != ST_CMD_NONE) {
+			CHECK(0, "overflow miss");
+			break;
+		}
+	}
+	CHECK(e->command(e->ud, "frobtool") == ST_CMD_FILE, "found after cache wrap");
+	snprintf(path, sizeof path, "%s/plain", dir);
+	f = fopen(path, "w");
+	fclose(f);
+	CHECK(e->command(e->ud, "plain") == ST_CMD_NONE, "non-executable file");
+	CHECK(e->exists(e->ud, path), "exists");
+	CHECK(e->executable(e->ud, "frobtool") == false, "relative executable resolves against cwd /");
+	snprintf(path, sizeof path, "%s/frobtool", dir);
+	CHECK(e->executable(e->ud, path), "absolute executable");
+	snprintf(path, sizeof path, "%s/frob*", dir);
+	CHECK(e->glob_matches(e->ud, path), "glob match");
+	snprintf(path, sizeof path, "%s/zz?", dir);
+	CHECK(!e->glob_matches(e->ud, path), "glob no match");
+#undef CHECK
+	st_host_env_free(h);
+	snprintf(path, sizeof path, "%s/frobtool", dir);
+	unlink(path);
+	snprintf(path, sizeof path, "%s/plain", dir);
+	unlink(path);
+	rmdir(dir);
+	printf("host env: %s\n", fails ? "FAIL" : "ok");
+	return fails != 0;
+}
+
 int main(void)
 {
+	if (test_host_env())
+		return 1;
 	FILE *f = fopen("spec/vectors/classify.tsv", "r");
 	if (!f) {
 		perror("spec/vectors/classify.tsv");
