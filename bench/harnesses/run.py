@@ -238,9 +238,8 @@ def run_process(cmd, env, cwd, rd):
 
 
 def harness_sting(flavor):
-    binary = STING_GO if flavor == "go" else STING_C
-
     def run(rd, repo, prompt, proxy_url):
+        binary = STING_GO if flavor == "go" else STING_C  # read at call time: `run --sting-go` rebinds it
         env = base_env(rd) | {"STING_ANTHROPIC_BASE_URL": proxy_url, "STING_ANTHROPIC_API_KEY": "placeholder"}
         r = run_process([str(binary), "ask", "--model", f"anthropic/{MODEL}", "--dir", str(repo), "--apply", prompt],
                         env, repo, rd)
@@ -676,9 +675,10 @@ class AccountGate:
 
 
 def cmd_run(a):
-    global PROXY
-    if a.proxy:
-        PROXY = Path(a.proxy).resolve()
+    global PROXY, STING_GO
+    if a.sting_go:
+        STING_GO = Path(a.sting_go).resolve()
+    PROXY = Path(a.proxy).resolve() if a.proxy else STING_GO
     for path in (PROXY, STING_GO, STING_C, HERMES, RLM_PY, NAC, Path(PY_TESTS)):
         if not path.exists():
             sys.exit(f"missing {path}")
@@ -917,6 +917,79 @@ def cmd_report(a):
     print("\n".join(out))
 
 
+def cmd_compare(a):
+    """Tables comparing one harness across result files: `compare --harness sting-go v1=A.jsonl v2=B.jsonl`.
+    Judge/verifier tokens = proxy totals minus the agent's own llm.done usage (Sting's judge and
+    verifier calls emit no llm.done, so the agent line is agent turns only)."""
+    sets = []
+    for spec in a.sets:
+        label, _, files = spec.partition("=")
+        rows, _ = effective(load(files.split(",")))
+        sets.append((label, [r for r in rows if r["harness"] == a.harness]))
+    out = [f"### {a.harness}: overall\n",
+           "| version | cells | passed | success | judge PASS | judge PASS but hidden tests fail | timeouts "
+           "| median requests / run | median wall s | wall s / passed task | peak tree PSS MiB (median / max) |",
+           "|---|---|---|---|---|---|---|---|---|---|---|"]
+    for label, rs in sets:
+        ok = [r for r in rs if r.get("tests_pass")]
+        jp = [r for r in rs if "verdict PASS" in str(r.get("outcome"))]
+        pss = [r["peak_tree_pss_kb"] / 1024 for r in rs if r.get("peak_tree_pss_kb")]
+        wall = sum(r.get("wall_s") or 0 for r in rs)
+        out.append(f"| {label} | {len(rs)} | {len(ok)} | {100 * len(ok) / len(rs):.0f}% | {len(jp)} "
+                   f"| {sum(1 for r in jp if not r.get('tests_pass'))} | {sum(1 for r in rs if r.get('timed_out'))} "
+                   f"| {fmt(statistics.median([r.get('requests', 0) for r in rs]), 0)} "
+                   f"| {fmt(statistics.median([r.get('wall_s') or 0 for r in rs]))} "
+                   f"| {fmt(wall / len(ok)) if ok else '–'} "
+                   f"| {fmt(statistics.median(pss)) if pss else '–'} / {fmt(max(pss)) if pss else '–'} |")
+
+    out += ["\n### Proxy tokens per passed task (all cells' tokens / passed cells)\n",
+            "| version | uncached input | cache read | cache write | output | total | cache-read share of input |",
+            "|---|---|---|---|---|---|---|"]
+    for label, rs in sets:
+        n = sum(1 for r in rs if r.get("tests_pass"))
+        k = {f: sum(r.get(f, 0) for r in rs) for f in ("input_tokens", "cache_read_tokens", "cache_write_tokens",
+                                                       "output_tokens")}
+        per = {f: (fmt(round(v / n)) if n else "–") for f, v in k.items()}
+        inp = k["input_tokens"] + k["cache_read_tokens"] + k["cache_write_tokens"]
+        out.append(f"| {label} | {per['input_tokens']} | {per['cache_read_tokens']} | {per['cache_write_tokens']} "
+                   f"| {per['output_tokens']} | {fmt(round((inp + k['output_tokens']) / n)) if n else '–'} "
+                   f"| {100 * k['cache_read_tokens'] / inp:.0f}% |")
+
+    out += ["\n### Agent vs judge/verifier share of proxy tokens\n",
+            "| version | cells with agent self-report | judge+verifier share of input incl. cache "
+            "| judge+verifier share of output | judge+verifier share of all tokens |",
+            "|---|---|---|---|---|"]
+    for label, rs in sets:
+        rs = [r for r in rs if r.get("self_agent_output_tokens") is not None]
+        p_in = sum(r["total_input_incl_cache"] for r in rs)
+        p_out = sum(r["output_tokens"] for r in rs)
+        a_in = sum(r["self_agent_input_tokens"] + r["self_agent_cache_read_tokens"] + r["self_agent_cache_write_tokens"]
+                   for r in rs)
+        a_out = sum(r["self_agent_output_tokens"] for r in rs)
+        out.append(f"| {label} | {len(rs)} | {100 * (p_in - a_in) / p_in:.1f}% | {100 * (p_out - a_out) / p_out:.1f}% "
+                   f"| {100 * (p_in + p_out - a_in - a_out) / (p_in + p_out):.1f}% |")
+
+    out += ["\n### Per task: passed, median wall s, median proxy tokens (input incl. cache + output)\n",
+            "| task | " + " | ".join(f"{label} passed | {label} wall s | {label} tokens" for label, _ in sets) + " |",
+            "|---|" + "---|---|---|" * len(sets)]
+    for t in ALL_TASKS:
+        cells = []
+        for _, rs in sets:
+            ts = [r for r in rs if r["task"] == t]
+            cells.append(f"{sum(1 for r in ts if r.get('tests_pass'))}/{len(ts)} "
+                         f"| {med_range([r.get('wall_s') for r in ts])} "
+                         f"| {med_range([r.get('total_input_incl_cache', 0) + r.get('output_tokens', 0) for r in ts], 0)}")
+        out.append(f"| {t} | " + " | ".join(cells) + " |")
+
+    out += ["\n### Hidden-test failures\n"]
+    for label, rs in sets:
+        bad = [f"{r['task']} r{r['rep']} ({r.get('tests_summary', '').split(' | ')[-1]}; {str(r.get('outcome'))[:60]})"
+               for r in sorted(rs, key=lambda r: (r["task"], r["rep"])) if not r.get("tests_pass")]
+        out.append(f"- **{label}**: " + ("; ".join(bad) if bad else "none"))
+    print("\n".join(out))
+
+
+
 def du(path):
     if os.path.isfile(path):
         return os.path.getsize(path)
@@ -967,14 +1040,19 @@ def main():
     r.add_argument("--cells", nargs="+", metavar="HARNESS:TASK:REP", help="run exactly these cells")
     r.add_argument("--first-attempt", type=int, default=1, help="attempt number of the first try of each cell")
     r.add_argument("--max-attempts", type=int, default=4, help="tries per cell while the account is rate limited")
-    r.add_argument("--proxy", help="sting binary serving `sting proxy` (default: the Sting Go build)")
+    r.add_argument("--proxy", help="sting binary serving `sting proxy` (default: the Sting Go build in use)")
+    r.add_argument("--sting-go", help="Sting Go binary for the sting-go rows (default: .bench/sting-go/bin/sting)")
     rp = sub.add_parser("report")
     rp.add_argument("files", nargs="+")
     bf = sub.add_parser("backfill")
     bf.add_argument("files", nargs="+")
+    cp = sub.add_parser("compare")
+    cp.add_argument("--harness", default="sting-go", choices=HARNESSES)
+    cp.add_argument("sets", nargs="+", metavar="LABEL=FILE[,FILE...]")
     sub.add_parser("footprint")
     a = ap.parse_args()
-    {"run": cmd_run, "report": cmd_report, "backfill": cmd_backfill, "footprint": cmd_footprint}[a.cmd](a)
+    {"run": cmd_run, "report": cmd_report, "compare": cmd_compare, "backfill": cmd_backfill,
+     "footprint": cmd_footprint}[a.cmd](a)
 
 
 if __name__ == "__main__":
