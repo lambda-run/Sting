@@ -62,6 +62,8 @@ First matching rule wins.
 
 `Routed.commands` lists the collected command words in source order: literal value, or the exact source bytes of a dynamic word.
 
+The UI publishes meta-command lines (`/help`, `/diff`, …), which are never classified, as `Routed{text, route: none, reason: meta}` so other session members see them (spec/protocol.md section 3). `classify` itself never returns `meta`.
+
 ## Stopwords
 
 `a an the this that these those it its me my you your we our us they them their he she him her i is are was were be been being am does did can could should would will shall might must please why how what when where who whom whose which to of for from with about into onto and but or not no also just because`
