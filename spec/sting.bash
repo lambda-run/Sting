@@ -2,9 +2,10 @@
 # verbatim and start: bash --rcfile <this file> -i   (interactive, on a PTY)
 #                or: bash --rcfile <this file> -i   with STING_NO_TTY=1 (agents, pipes)
 # fd 3: commands from Sting, NUL-terminated. fd 4: state reports to Sting.
+# fd 5: this file itself (--rcfile /proc/self/fd/5); bash has read it whole.
 
 exec {__sting_in}<&3 {__sting_out}>&4
-exec 3<&- 4>&-
+exec 3<&- 4>&- 5<&-
 
 if [[ -z $STING_NO_USER_RC && -r ~/.bashrc ]]; then
 	. ~/.bashrc
