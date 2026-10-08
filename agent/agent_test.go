@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -24,16 +25,33 @@ type call struct {
 	args string
 }
 
-// script is a fake model: each Stream call runs the next step.
+// script is a fake model: each Stream call runs the next step. Verifier
+// requests (judge.VerifierTool) do not consume steps: they are recorded
+// in vreqs and answered with checks (none by default).
 type script struct {
-	mu    sync.Mutex
-	steps []func(ctx context.Context, req types.ModelRequest, emit func(types.Body)) (llm.Turn, error)
-	reqs  []types.ModelRequest
+	mu     sync.Mutex
+	steps  []func(ctx context.Context, req types.ModelRequest, emit func(types.Body)) (llm.Turn, error)
+	reqs   []types.ModelRequest
+	checks []judge.Check
+	vreqs  []types.ModelRequest
 }
 
 func (s *script) Stream(ctx context.Context, req types.ModelRequest, emit func(types.Body)) (llm.Turn, error) {
 	s.mu.Lock()
 	req.Messages = append([]types.Message(nil), req.Messages...)
+	if req.ForceTool == judge.VerifierTool {
+		s.vreqs = append(s.vreqs, req)
+		checks := s.checks
+		s.mu.Unlock()
+		if checks == nil {
+			checks = []judge.Check{}
+		}
+		args, _ := json.Marshal(map[string]any{"checks": checks})
+		return llm.Turn{
+			Message: types.Message{Role: types.RoleAssistant, Parts: []types.Part{{Type: types.PartToolCall, CallID: "v", Name: judge.VerifierTool, Args: args}}},
+			Done:    types.Done{Model: req.Model, Stop: "tool_use"},
+		}, nil
+	}
 	s.reqs = append(s.reqs, req)
 	n := len(s.reqs)
 	if n > len(s.steps) {
@@ -43,6 +61,12 @@ func (s *script) Stream(ctx context.Context, req types.ModelRequest, emit func(t
 	step := s.steps[n-1]
 	s.mu.Unlock()
 	return step(ctx, req, emit)
+}
+
+func (s *script) verifierCalls() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.vreqs)
 }
 
 func (s *script) calls() int {
@@ -873,7 +897,7 @@ func TestEvidenceBounded(t *testing.T) {
 	}
 	d := doneArgs{Summary: huge, Evidence: huge}
 	files := judge.Files{Diff: strings.Repeat("d", judge.DiffCap), Contents: strings.Repeat("c", judge.FilesCap)}
-	ev := evidence(r, d, nil, files)
+	ev := evidence(r, d, nil, files, "")
 	limit := 2*evidenceClaim + evidencePostEdit + evidenceTranscript + judge.DiffCap + judge.FilesCap + 8<<10
 	if len(ev) > limit {
 		t.Fatalf("evidence is %d bytes, bound %d", len(ev), limit)
@@ -891,6 +915,144 @@ func TestClipKeepsUTF8(t *testing.T) {
 		c := clip(s, n)
 		if !utf8.ValidString(c) || !strings.Contains(c, "bytes elided") {
 			t.Fatalf("clip(%d) = %q", n, c)
+		}
+	}
+}
+
+// TestSpecChecksCatchWrongOutput: a lazy judge passes everything, but the
+// verifier's check (written from the docstring) fails against the
+// agent's off-by-one code; the verdict fails with expected vs actual, the
+// agent fixes the code, the same checks (cached, no second verifier call)
+// pass. A check that writes into the project is discarded and never
+// reaches the agent's sandbox.
+func TestSpecChecksCatchWrongOutput(t *testing.T) {
+	err := sandbox.Supported()
+	if err != nil {
+		t.Skipf("sandbox unsupported here: %v", err)
+	}
+	_, err = exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 not installed")
+	}
+	stub := "def cut(text, n):\n" +
+		"    \"\"\"Return text cut to at most n characters at a space; a cut exactly at the end of a word keeps that word.\"\"\"\n" +
+		"    return text\n"
+	buggy := "    if len(text) <= n:\n        return text\n    head = text[:n]\n    i = head.rfind(' ')\n    return head[:i] if i > 0 else head\n"
+	fixed := "    if len(text) <= n:\n        return text\n    if text[n] == ' ':\n        return text[:n]\n    i = text[:n].rfind(' ')\n    return text[:i] if i > 0 else text[:n]\n"
+	editArgs := func(old, new string) string {
+		b, _ := json.Marshal(map[string]string{"path": "wrap.py", "old": old, "new": new})
+		return string(b)
+	}
+	model := &script{steps: []func(context.Context, types.ModelRequest, func(types.Body)) (llm.Turn, error){
+		tools("", call{"edit", editArgs("    return text\n", buggy)}),
+		tools("", call{"done", `{"summary":"cut implemented","evidence":"looks right"}`}),
+		tools("", call{"edit", editArgs(buggy, fixed)}),
+		tools("", call{"done", `{"summary":"cut fixed","evidence":"c1 now passes"}`}),
+	}}
+	expect := func(s string) *string { return &s }
+	j := &script{
+		steps: []func(context.Context, types.ModelRequest, func(types.Body)) (llm.Turn, error){judgeAnswer(nil), judgeAnswer(nil)},
+		checks: []judge.Check{
+			{ID: "x", Requirement: "a cut exactly at the end of a word keeps that word", Command: `python3 -c 'from wrap import cut; print(repr(cut("hello world test", 11)))'`, ExpectStdout: expect("'hello world'")},
+			{ID: "y", Requirement: "short text unchanged", Command: `python3 -c 'from wrap import cut; print(repr(cut("hello world", 20)))'`, ExpectStdout: expect("'hello world'")},
+			{ID: "z", Requirement: "writes", Command: "touch inproject.txt; echo ok", ExpectStdout: expect("ok")},
+			{ID: "w", Requirement: "too long", Command: "echo " + strings.Repeat("a", judge.MaxCheckCommand)},
+		},
+	}
+	h := startWith(t, model, j, Config{})
+	err = os.WriteFile(filepath.Join(h.dir, "wrap.py"), []byte(stub), 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.ask("implement cut per its docstring")
+	evs := h.finish()
+	if finalState(evs).State != types.AgentDone || j.calls() != 2 || j.verifierCalls() != 1 {
+		t.Fatalf("final %+v; %d judge calls, %d verifier calls", finalState(evs), j.calls(), j.verifierCalls())
+	}
+	// The verifier saw the docstring and the signature, not the body.
+	vp := j.vreqs[0].Messages[0].Parts[0].Text
+	if !strings.Contains(vp, "a cut exactly at the end of a word keeps that word") || !strings.Contains(vp, "     1\tdef cut(text, n):") || strings.Contains(vp, "rfind") {
+		t.Fatalf("verifier prompt:\n%s", vp)
+	}
+	if !j.vreqs[0].NoCache || !j.vreqs[0].Strict || j.vreqs[0].ForceTool != judge.VerifierTool {
+		t.Fatal("verifier request is not a strict forced uncached call")
+	}
+	verdicts := of[types.Verdict](evs)
+	if len(verdicts) != 2 || verdicts[0].Pass || !verdicts[1].Pass {
+		t.Fatalf("verdicts %+v", verdicts)
+	}
+	var first types.ToolResult
+	for _, r := range of[types.ToolResult](evs) {
+		if r.Name == "done" {
+			first = r
+			break
+		}
+	}
+	for _, want := range []string{
+		"specification check(s) c1 failed and the judge did not excuse them",
+		"### c1 FAIL — a cut exactly at the end of a word keeps that word",
+		"expected: exit 0, stdout \"'hello world'\"",
+		"actual:   exit 0, stdout \"'hello'\\n\"",
+	} {
+		if !strings.Contains(first.Output, want) {
+			t.Errorf("first done result lacks %q:\n%s", want, first.Output)
+		}
+	}
+	ev := j.req(0).Messages[0].Parts[0].Text
+	for _, want := range []string{"## Specification checks", "4 checks: 1 pass, 1 fail, 2 invalid, 0 not run.", "### c3 INVALID", "changed project files (inproject.txt)", "### c4 INVALID", "c2 PASS"} {
+		if !strings.Contains(ev, want) {
+			t.Errorf("judge evidence lacks %q", want)
+		}
+	}
+	if !strings.Contains(j.req(1).Messages[0].Parts[0].Text, "4 checks: 2 pass, 0 fail, 2 invalid, 0 not run.") {
+		t.Error("second evaluation did not rerun the cached checks against the fix")
+	}
+	ch := of[types.Changes](evs)
+	for _, c := range ch[len(ch)-1].Entries {
+		if c.Path != "wrap.py" {
+			t.Errorf("unexpected change %+v: a check leaked into the agent's sandbox", c)
+		}
+	}
+}
+
+func TestRunChecksTimeoutsAndBudget(t *testing.T) {
+	err := sandbox.Supported()
+	if err != nil {
+		t.Skipf("sandbox unsupported here: %v", err)
+	}
+	oldT, oldB := checkTimeout, checksBudget
+	defer func() { checkTimeout, checksBudget = oldT, oldB }()
+	ws, err := newWorkspace(t.TempDir(), true, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ws.close()
+	out := "x"
+	checks := []judge.Check{
+		{ID: "c1", Command: "echo x; echo err >&2", ExpectStdout: &out},
+		{ID: "c2", Command: "exit 3", ExpectExit: 3},
+		{ID: "c3", Command: "sleep 5"},
+		{ID: "c4", Command: "echo y", ExpectStdout: &out},
+	}
+	// Per-check timeout: the sleeper fails, the others still run.
+	checkTimeout, checksBudget = 300*time.Millisecond, time.Minute
+	res := ws.runChecks(context.Background(), checks)
+	want := []judge.CheckStatus{judge.CheckPass, judge.CheckPass, judge.CheckFail, judge.CheckFail}
+	for i, r := range res {
+		if r.Status != want[i] {
+			t.Errorf("%s: %+v, want %s", r.ID, r, want[i])
+		}
+	}
+	if res[0].Stderr != "err\n" || !strings.Contains(res[2].Note, "timed out") || res[3].Note != "stdout differs" {
+		t.Errorf("details: %+v / %+v / %+v", res[0], res[2], res[3])
+	}
+	// Total budget: the sleeper is stopped by the budget and nothing
+	// after it runs.
+	checkTimeout, checksBudget = time.Minute, time.Second
+	res = ws.runChecks(context.Background(), checks)
+	for i, r := range res[2:] {
+		if r.Status != judge.CheckNotRun || !strings.Contains(r.Note, "budget") {
+			t.Errorf("c%d: %+v", i+3, r)
 		}
 	}
 }

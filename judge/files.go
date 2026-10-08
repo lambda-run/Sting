@@ -16,20 +16,29 @@ const (
 	DiffCap  = 32 << 10
 )
 
-// Files is what the judge learns from a sandbox change list.
+// SurfaceCap bounds the post-change public surface shown to the verifier.
+const SurfaceCap = 16 << 10
+
+// Files is what the judge and the verifier learn from a sandbox change
+// list.
 type Files struct {
 	Added    []AddedLine // every line added in a text file (mechanical scan)
 	Diff     string      // unified diffs of changed text files, bounded by DiffCap
 	Contents string      // post-change content of changed text files, bounded
+	Pre      string      // pre-change content of modified text files, line-numbered, bounded by FilesCap
+	Spec     string      // the same pre-change content raw (for matching quotes), bounded by FilesCap
+	Surface  string      // post-change declarations of changed text files (no bodies), bounded by SurfaceCap
+	New      []string    // text files the change added
 }
 
 // Collect reads every added or modified file once (readOld: content
 // before the agent, readNew: content now; nil data = not a regular file,
-// skipped) and builds the added lines, the diff and the content section.
-// Files are taken in change-list order. Binary files are named, not shown.
+// skipped) and builds the added lines, the diff, the content sections and
+// the public surface. Files are taken in change-list order. Binary files
+// are named, not shown.
 func Collect(changes []types.Change, readOld, readNew func(path string) ([]byte, error)) (Files, error) {
 	var f Files
-	var diff, contents strings.Builder
+	var diff, contents, pre, spec, surf strings.Builder
 	for _, c := range changes {
 		if c.Op != types.ChangeAdd && c.Op != types.ChangeModify {
 			continue
@@ -52,12 +61,23 @@ func Collect(changes []types.Change, readOld, readNew func(path string) ([]byte,
 				return Files{}, err
 			}
 		}
+		if old == nil {
+			f.New = append(f.New, c.Path)
+		}
+		if old != nil && !binary(old) {
+			appendBounded(&pre, numbered(c.Path, old), FilesCap, c.Path, "pre-change content")
+			if spec.Len()+len(old) <= FilesCap {
+				spec.Write(old)
+				spec.WriteByte('\n')
+			}
+		}
 		d := diffLines(old, data)
 		f.Added = append(f.Added, d.added(c.Path)...)
 		appendBounded(&diff, d.unified(c.Path, old == nil), DiffCap, c.Path, "diff")
 		appendBounded(&contents, numbered(c.Path, data), FilesCap, c.Path, "content")
+		appendBounded(&surf, surface(c.Path, d.b), SurfaceCap, c.Path, "surface")
 	}
-	f.Diff, f.Contents = diff.String(), contents.String()
+	f.Diff, f.Contents, f.Pre, f.Spec, f.Surface = diff.String(), contents.String(), pre.String(), spec.String(), surf.String()
 	return f, nil
 }
 

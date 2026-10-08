@@ -130,6 +130,7 @@ Rules:
 - A requirement is never excused because the existing or visible tests do not check it, and a partial or approximate implementation is fail, not pass.
 - Verify outputs yourself: for every input a check shows, work out from the specification what the result must be and compare it with the shown output. The agent's own expected values, "True" or check marks are not proof. A wrong output is fail.
 - Boundaries: a limit is exercised only by inputs exactly at it, just below and just above it (for a length limit: a cut landing exactly at the end of a word, inside a word, and one character after). Without such inputs the requirement is unknown.
+- Specification checks: the evidence may list checks written by a separate verifier from the specification alone and run by the harness against the result. The verifier can be wrong too (a miscounted length, a misread rule). For every failing check, apply the specification to that input yourself and decide which value it requires, the expected or the actual one. If it requires the expected one, the code is wrong and requirements-covered is fail. If it requires the actual one, the check is wrong: excuse it by naming the check id and quoting the exact specification text that decides it. A rebuttal by the agent counts only if the specification text supports it. Invalid or not-run checks prove nothing either way.
 - Answer only by calling the verdict tool, with every criterion filled in.`
 
 // Evaluate judges req. added are the lines the agent added in its sandbox

@@ -99,7 +99,8 @@ type run struct {
 	merged   []types.ID
 	log      []logEntry
 	failures int
-	claim    doneArgs // the latest done call
+	claim    doneArgs   // the latest done call
+	checks   checkCache // the verifier's checks for this task
 }
 
 type logEntry struct {
@@ -163,20 +164,7 @@ func (a *agent) judgeOnDemand(op types.ID, req types.JudgeRequest) {
 			a.emit(op, types.Error{Code: "sandbox", Message: err.Error()})
 			return
 		}
-		if a.judge == nil {
-			a.emit(op, judge.Mechanical(files.Added))
-			return
-		}
-		if len(req.Rubric.Criteria) == 0 {
-			req.Rubric = judge.DefaultRubric()
-		}
-		if req.Task == "" {
-			req.Task = strings.Join(last.task, "\n\n")
-		}
-		if req.Evidence == "" {
-			req.Evidence = evidence(last, last.claim, changes, files)
-		}
-		v, err := a.judge.Evaluate(a.life, req, files.Added)
+		v, _, err := a.verdict(a.life, nil, last, ws, last.claim, changes, files, req)
 		if err != nil {
 			a.emit(op, types.Error{Code: "judge", Message: err.Error()})
 			return
@@ -606,8 +594,9 @@ func (a *agent) done(ctx context.Context, r *run, ws *workspace, args doneArgs) 
 	r.claim = args
 	changes, files, err := ws.changes()
 	var v types.Verdict
+	var checks []judge.CheckResult
 	if err == nil {
-		v, err = a.verdict(ctx, r, args, changes, files)
+		v, checks, err = a.verdict(ctx, &r.checks, r, ws, args, changes, files, types.JudgeRequest{})
 	}
 	if ctx.Err() != nil {
 		return types.ToolResult{Status: types.ToolCancelled, Output: "cancelled while judging"}, types.AgentCancelled, ""
@@ -628,22 +617,53 @@ func (a *agent) done(ctx context.Context, r *run, ws *workspace, args doneArgs) 
 	}
 	out := fmt.Sprintf("verdict: FAIL (%d of %d failed verdicts allowed). The task is not complete. Fix every item below, re-run the build/tests after your last edit, and call done again with the new evidence:\n%s",
 		r.failures, MaxVerdictFailures, judge.Failures(v))
+	failed := judge.CheckFailures(checks)
+	if failed != "" {
+		out += "\n" + failed
+	}
 	if r.failures >= MaxVerdictFailures {
 		return types.ToolResult{Status: types.ToolError, Output: out}, types.AgentFailed, fmt.Sprintf("%d failed verdicts", r.failures)
 	}
 	return types.ToolResult{Status: types.ToolError, Output: out}, "", ""
 }
 
-func (a *agent) verdict(ctx context.Context, r *run, args doneArgs, changes []types.Change, files judge.Files) (types.Verdict, error) {
+// verdict evaluates a completion claim: the mechanical scan, then, with a
+// judge model, the specification checks and the rubric call. Empty fields
+// of req default to the default rubric, the run's task and the evidence
+// built from the run, the claim, the changes and the check results; an
+// Evidence given in req is used as is and no checks run. cache (nil = no
+// caching) keeps the verifier's checks across done calls of one task.
+func (a *agent) verdict(ctx context.Context, cache *checkCache, r *run, ws *workspace, args doneArgs, changes []types.Change, files judge.Files, req types.JudgeRequest) (types.Verdict, []judge.CheckResult, error) {
 	if a.judge == nil {
-		return judge.Mechanical(files.Added), nil
+		return judge.Mechanical(files.Added), nil, nil
 	}
-	req := types.JudgeRequest{
-		Rubric:   judge.DefaultRubric(),
-		Task:     strings.Join(r.task, "\n\n"),
-		Evidence: evidence(r, args, changes, files),
+	if len(req.Rubric.Criteria) == 0 {
+		req.Rubric = judge.DefaultRubric()
 	}
-	return a.judge.Evaluate(ctx, req, files.Added)
+	if req.Task == "" {
+		req.Task = strings.Join(r.task, "\n\n")
+	}
+	var results []judge.CheckResult
+	if req.Evidence == "" {
+		section := ""
+		// A mechanical failure ends the evaluation without any model call,
+		// so the checks would be wasted.
+		if len(judge.Scan(files.Added)) == 0 {
+			var unavailable string
+			var err error
+			results, unavailable, err = a.specChecks(ctx, cache, ws, req.Task, files)
+			if err != nil {
+				return types.Verdict{}, nil, err
+			}
+			section = judge.RenderChecks(results, unavailable)
+		}
+		req.Evidence = evidence(r, args, changes, files, section)
+	}
+	v, err := a.judge.Evaluate(ctx, req, files.Added)
+	if err != nil {
+		return v, results, err
+	}
+	return judge.EnforceChecks(v, req.Rubric, results, req.Task+"\n"+files.Spec), results, nil
 }
 
 // Evidence bounds (bytes). With the judge.Files caps (diff 32 KiB, file
@@ -658,14 +678,16 @@ const (
 )
 
 // evidence renders what the judge may see, most decisive first: the
-// claim, the commands run after the last file edit with their exit
-// statuses, the change list, the diff, the full post-change content of
-// the changed text files, and the transcript of tool calls. Where a
-// section is over budget the newest entries are kept and the cut is
-// marked.
-func evidence(r *run, d doneArgs, changes []types.Change, files judge.Files) string {
+// claim, the specification-check section (checks: rendered by
+// judge.RenderChecks, may be empty), the commands run after the last file
+// edit with their exit statuses, the change list, the diff, the full
+// post-change content of the changed text files, and the transcript of
+// tool calls. Where a section is over budget the newest entries are kept
+// and the cut is marked.
+func evidence(r *run, d doneArgs, changes []types.Change, files judge.Files, checks string) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "## Completion claim (done)\n\nsummary:\n%s\n\nevidence:\n%s\n\n", clip(d.Summary, evidenceClaim), clip(d.Evidence, evidenceClaim))
+	b.WriteString(checks)
 
 	lastEdit := 0
 	for _, e := range r.log {

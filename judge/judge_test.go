@@ -9,6 +9,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/lambda-run/Sting/llm"
 	"github.com/lambda-run/Sting/types"
@@ -421,5 +422,215 @@ func TestCollectBounds(t *testing.T) {
 	}
 	if strings.Contains(f.Contents, "gone.txt") || strings.Contains(f.Diff, "gone.txt") {
 		t.Fatal("deleted file read")
+	}
+}
+
+func strp(s string) *string { return &s }
+
+func TestBoundChecks(t *testing.T) {
+	in := make([]Check, MaxChecks+2)
+	for i := range in {
+		in[i] = Check{ID: "dup", Requirement: "r", Command: "true"}
+	}
+	in[1].Command = " "
+	in[2].Command = strings.Repeat("x", MaxCheckCommand+1)
+	in[3].ExpectStdout = strp(strings.Repeat("y", MaxCheckExpect+1))
+	in[4].Requirement = strings.Repeat("é", 300)
+	ok, bad := BoundChecks(in)
+	if len(ok) != MaxChecks-3 || len(bad) != 5 {
+		t.Fatalf("%d ok, %d bad", len(ok), len(bad))
+	}
+	if ok[0].ID != "c1" || ok[1].ID != "c5" || bad[0].ID != "c2" || bad[3].ID != "c25" {
+		t.Fatalf("ids: ok %s %s, bad %s %s", ok[0].ID, ok[1].ID, bad[0].ID, bad[3].ID)
+	}
+	if !strings.Contains(bad[1].Note, "command longer than") || !strings.Contains(bad[3].Note, "beyond the limit of 24") {
+		t.Fatalf("notes %+v", bad)
+	}
+	if len(ok[1].Requirement) > maxCheckRequirement+32 || !utf8.ValidString(ok[1].Requirement) {
+		t.Fatal("requirement not clipped on a rune boundary")
+	}
+}
+
+func TestCompare(t *testing.T) {
+	c := Check{ExpectExit: 0, ExpectStdout: strp("'hello world'")}
+	cases := []struct {
+		exit      int
+		out       string
+		truncated bool
+		status    CheckStatus
+		note      string
+	}{
+		{0, "'hello world'\n", false, CheckPass, ""},
+		{0, "'hello world'", false, CheckPass, ""},
+		{0, "'hello'\n", false, CheckFail, "stdout differs"},
+		{1, "'hello world'\n", false, CheckFail, "exit 1, expected 0"},
+		{0, "'hello world'\n", true, CheckFail, "stdout exceeds the output cap"},
+	}
+	for _, k := range cases {
+		st, note := Compare(c, k.exit, k.out, k.truncated)
+		if st != k.status || note != k.note {
+			t.Errorf("%d %q %v: %s %q", k.exit, k.out, k.truncated, st, note)
+		}
+	}
+	st, _ := Compare(Check{ExpectExit: 3}, 3, "anything", false)
+	if st != CheckPass {
+		t.Fatal("null expect_stdout must ignore stdout")
+	}
+}
+
+func TestEnforceChecks(t *testing.T) {
+	r := DefaultRubric()
+	spec := "Return text cut to at most n characters at a space; a cut exactly at the end of a word keeps that word."
+	results := []CheckResult{
+		{Check: Check{ID: "c1"}, Status: CheckPass},
+		{Check: Check{ID: "c2"}, Status: CheckFail},
+		{Check: Check{ID: "c3"}, Status: CheckInvalid},
+	}
+	passing := func(ev string) types.Verdict {
+		v := Decide(r, answerJSON(results0("pass")), "m")
+		for i := range v.Criteria {
+			if v.Criteria[i].ID == CritRequirementsCovered {
+				v.Criteria[i].Evidence = ev
+			}
+		}
+		return v
+	}
+	cases := []struct {
+		name, ev string
+		pass     bool
+	}{
+		{"lazy judge", "all requirements covered", false},
+		{"mentions without quote", "c2 is wrong", false},
+		{"quote not in spec", "c2 contradicts \"the result must be uppercase always\"", false},
+		{"excused with a spec quote", "c2 expects a cut inside the word, but the docstring says \"a cut exactly at the END of a word  keeps that word\"", true},
+		{"c12 is not c2", "c12 contradicts `cut to at most n characters at a space`", false},
+	}
+	for _, c := range cases {
+		v := EnforceChecks(passing(c.ev), r, results, spec)
+		if v.Pass != c.pass {
+			t.Errorf("%s: pass=%v %+v", c.name, v.Pass, v.Criteria[1])
+		}
+	}
+	v := EnforceChecks(passing("x"), r, results[:1], spec)
+	if !v.Pass {
+		t.Fatal("no failing check must leave the verdict unchanged")
+	}
+	custom := types.Rubric{Name: "c", Criteria: []types.Criterion{{ID: "only", Mandatory: true}}}
+	v = EnforceChecks(Decide(custom, answerJSON(map[string]string{"only": "pass"}), "m"), custom, results, spec)
+	if v.Pass || v.Criteria[len(v.Criteria)-1].ID != CritRequirementsCovered {
+		t.Fatalf("custom rubric: %+v", v)
+	}
+}
+
+// results0 answers every default criterion with v.
+func results0(v string) map[string]string {
+	m := results(v)
+	delete(m, "style")
+	return m
+}
+
+func TestRenderChecks(t *testing.T) {
+	results := []CheckResult{
+		{Check: Check{ID: "c1", Requirement: "short text", Command: "echo a"}, Status: CheckPass},
+		{Check: Check{ID: "c2", Requirement: "boundary", Command: "python3 -c 'print(1)'", ExpectStdout: strp("2")}, Status: CheckFail, Exit: 0, Stdout: "1\n", Stderr: "warn\n", Note: "stdout differs"},
+		{Check: Check{ID: "c3", Command: "touch x"}, Status: CheckInvalid, Exit: -1, Note: "the check changed project files (x)"},
+	}
+	ev := RenderChecks(results, "")
+	fail := strings.Index(ev, "### c2 FAIL — boundary\n$ python3 -c 'print(1)'\nexpected: exit 0, stdout \"2\"\nactual:   exit 0, stdout \"1\\n\"\nstderr:   \"warn\\n\"\nnote:     stdout differs\n")
+	pass := strings.Index(ev, "c1 PASS — short text — $ echo a\n")
+	if fail < 0 || pass < fail || !strings.Contains(ev, "3 checks: 1 pass, 1 fail, 1 invalid, 0 not run.") || !strings.Contains(ev, "### c3 INVALID") {
+		t.Fatalf("evidence:\n%s", ev)
+	}
+	agent := CheckFailures(results)
+	if !strings.Contains(agent, "### c2 FAIL") || strings.Contains(agent, "c1") || strings.Contains(agent, "c3") {
+		t.Fatalf("agent text:\n%s", agent)
+	}
+	if CheckFailures(results[:1]) != "" {
+		t.Fatal("no failures must render nothing")
+	}
+	if !strings.Contains(RenderChecks(nil, "no sandbox"), "Not run: no sandbox") {
+		t.Fatal("unavailable reason missing")
+	}
+	var many []CheckResult
+	for i := range 24 {
+		many = append(many, CheckResult{Check: Check{ID: fmt.Sprint("c", i), Command: strings.Repeat("x", 4000), ExpectStdout: strp(strings.Repeat("y", 4000))}, Status: CheckFail, Stdout: strings.Repeat("z", 4000)})
+	}
+	if len(RenderChecks(many, "")) > checksEvidenceCap+2048 || len(CheckFailures(many)) > checksAgentCap+2048 {
+		t.Fatal("check sections not bounded")
+	}
+}
+
+func TestSurface(t *testing.T) {
+	src := []string{
+		"import re",
+		"def slugify(text, sep=\"-\",",
+		"            max_len=None):",
+		"    \"\"\"Doc.\"\"\"",
+		"    return re.sub('x', sep, text)",
+		"class Cache:",
+		"    def get(self, key):",
+		"        return self.d[key]",
+		"func Parse(s string) (int, error) {",
+		"\treturn 0, nil",
+		"}",
+		"static int count(const char *s) {",
+		"    if (s) return 1;",
+		"    parser.add_argument('--json', action='store_true')",
+		"if __name__ == \"__main__\":",
+		"    main()",
+	}
+	var lines [][]byte
+	for _, l := range src {
+		lines = append(lines, []byte(l))
+	}
+	got := surface("m.py", lines)
+	for _, want := range []string{"     2\tdef slugify(text, sep=\"-\",\n     3\t            max_len=None):\n", "class Cache:", "def get(self, key):", "func Parse(s string) (int, error) {", "static int count(const char *s) {", "add_argument('--json'", "__name__"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("surface lacks %q:\n%s", want, got)
+		}
+	}
+	for _, body := range []string{"re.sub", "self.d[key]", "return 0, nil", "if (s)", "main()"} {
+		if strings.Contains(got, body) {
+			t.Errorf("surface leaks body %q", body)
+		}
+	}
+}
+
+func TestSpecChecksRequest(t *testing.T) {
+	var schema map[string]any
+	err := json.Unmarshal(VerifierSchema(), &schema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, banned := range []string{"maxItems", "maxLength", "minLength", "minimum", "maximum"} {
+		if strings.Contains(string(VerifierSchema()), banned) {
+			t.Errorf("schema uses %s, which strict tool schemas reject", banned)
+		}
+	}
+	args, _ := json.Marshal(map[string]any{"checks": []map[string]any{
+		{"id": "a", "requirement": "r", "command": "true", "expect_exit": 0, "expect_stdout": nil},
+		{"id": "b", "requirement": "r", "command": "echo hi", "expect_exit": 0, "expect_stdout": "hi"},
+	}})
+	f := &fakeModel{turn: llm.Turn{Message: types.Message{Role: types.RoleAssistant, Parts: []types.Part{{Type: types.PartToolCall, CallID: "v", Name: VerifierTool, Args: args}}}}}
+	j := &Judge{LLM: f, Model: "anthropic/m"}
+	files := Files{Pre: "=== a.py (1 lines)\n     1\t\"\"\"spec\"\"\"\n", Surface: "=== a.py\n     3\tdef f(x):\n", New: []string{"b.py"}}
+	checks, bad, err := j.SpecChecks(context.Background(), "do it", "/proj", files)
+	if err != nil || len(checks) != 2 || len(bad) != 0 || checks[0].ExpectStdout != nil || *checks[1].ExpectStdout != "hi" {
+		t.Fatalf("checks %+v bad %+v err %v", checks, bad, err)
+	}
+	req := f.reqs[0]
+	if req.ForceTool != VerifierTool || !req.Strict || !req.NoCache || req.System != VerifierSystem {
+		t.Fatalf("request %+v", req)
+	}
+	p := req.Messages[0].Parts[0].Text
+	for _, want := range []string{"do it", "/proj (every command runs here)", "\"\"\"spec\"\"\"", "b.py", "def f(x):"} {
+		if !strings.Contains(p, want) {
+			t.Errorf("prompt lacks %q", want)
+		}
+	}
+	f.turn = llm.Turn{}
+	_, _, err = j.SpecChecks(context.Background(), "do it", "/proj", files)
+	if err == nil {
+		t.Fatal("a missing tool call must be an error")
 	}
 }
