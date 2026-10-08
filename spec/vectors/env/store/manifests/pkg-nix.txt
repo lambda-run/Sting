@@ -1,0 +1,13 @@
+sting-pkg-v1
+source nix
+path /nix/store/0c0nkhm8xsxnwg3ccb4lj6dlpc34b1hb-hello-2.12.2
+narhash sha256:1i0j07wrfnxg3dz9gaf1dkvlxgrr1kyxbj9b2y7scdyrw4j0n0x9
+narsize 274264
+reference 0c0nkhm8xsxnwg3ccb4lj6dlpc34b1hb-hello-2.12.2
+reference 3x5v8rc2xxj2ix6ds6xhiq2zlvzclx6a-glibc-2.40-66
+
+d 0555 - - nix/store/0c0nkhm8xsxnwg3ccb4lj6dlpc34b1hb-hello-2.12.2
+d 0555 - - nix/store/0c0nkhm8xsxnwg3ccb4lj6dlpc34b1hb-hello-2.12.2/bin
+f 0555 5 2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824 nix/store/0c0nkhm8xsxnwg3ccb4lj6dlpc34b1hb-hello-2.12.2/bin/hello
+l 0777 - - nix/store/0c0nkhm8xsxnwg3ccb4lj6dlpc34b1hb-hello-2.12.2/lib64 lib
+f 0444 5 486ea46224d1bb4fb680f34f7c9ad96a8f24ec88be73ea8e5a6c65260e9cb8a7 nix/store/0c0nkhm8xsxnwg3ccb4lj6dlpc34b1hb-hello-2.12.2/share/README

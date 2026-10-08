@@ -1,0 +1,19 @@
+[env]
+repositories = [
+  "@t1 https://example.org/1",
+  "@t2 https://example.org/2",
+  "@t3 https://example.org/3",
+  "@t4 https://example.org/4",
+  "@t5 https://example.org/5",
+  "@t6 https://example.org/6",
+  "@t7 https://example.org/7",
+  "@t8 https://example.org/8",
+  "@t9 https://example.org/9",
+  "@t10 https://example.org/10",
+  "@t11 https://example.org/11",
+  "@t12 https://example.org/12",
+  "@t13 https://example.org/13",
+  "@t14 https://example.org/14",
+  "@t15 https://example.org/15",
+  "@t16 https://example.org/16",
+]

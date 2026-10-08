@@ -1,0 +1,5 @@
+# disk tier absolute path	<D> (first 16 hex of SHA-256 of the path bytes)
+/home/u/.cache/sting/store	5180864a90ed84f6
+/c/sting/store	d4252403a6618324
+/home/a b/.cache/sting/store	8070079e5212c3db
+/tmp/livecache/sting/store	163dd08d9feeeb0c

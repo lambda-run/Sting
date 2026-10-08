@@ -1,0 +1,16 @@
+sting-env-v1
+arch x86_64
+alpine 3.24
+mirror https://dl-cdn.alpinelinux.org/alpine
+repository - v2 https://dl-cdn.alpinelinux.org/alpine/v3.24/main
+world alpine-baselayout-data
+world alpine-keys
+world ca-certificates-bundle
+world musl
+scripts false
+pkg cdb22c12db5ea11b8503d1d27b1d98ee7880594d8807c801f7fb3920627bd72d alpine-baselayout-data-3.7.2-r1
+pkg e00f1a0099461a0d6e63bd9720cb6dbdd1ee36258bf1896eb2c482d7f68cc53c alpine-keys-2.6-r0
+pkg 11cd977773c9cc368b7b0c51a6d9caf7c7ad9f8a917624a3fcf798d02e6cec27 ca-certificates-bundle-20260909-r0
+pkg a8ded8ab0a6e43cded474c6d64b3576928982bc7b2c6528ccc4c9e20d3cb1b50 musl-1.2.6-r2
+layer f628a610b0a2559062649fe5c5eb1c78322d797a057346360adb6cc8682646c2
+tree 4bf87a89a5613b925afa121fde40353a3551782c167f5eab048ada02760f0e7c

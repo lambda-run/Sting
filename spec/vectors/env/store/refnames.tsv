@@ -1,0 +1,16 @@
+# name	result ("ok" or the error message)
+default	ok
+a	ok
+A1._-	ok
+9	ok
+x.lo	ok
+aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa	ok
+aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa	"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" is not a valid environment name
+	"" is not a valid environment name
+-x	"-x" is not a valid environment name
+.x	".x" is not a valid environment name
+_x	"_x" is not a valid environment name
+x.log	"x.log" is not a valid environment name
+a/b	"a/b" is not a valid environment name
+a b	"a b" is not a valid environment name
+a+b	"a+b" is not a valid environment name

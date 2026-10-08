@@ -1,0 +1,55 @@
+sting-pkg-v1
+source alpine
+name alpine-baselayout-data
+version 3.7.2-r1
+arch x86_64
+identity Q1xvm97RfYRLbxsLtXZtLDXA1chQg=
+datahash c1c9f2d2ce0c8a3c9a46c43482d6140f85b4ed8cc612633fa4b997797e30448a
+index C:Q1xvm97RfYRLbxsLtXZtLDXA1chQg=
+index P:alpine-baselayout-data
+index V:3.7.2-r1
+index A:x86_64
+index S:10792
+index I:19034
+index T:Alpine%20base%20dir%20structure%20and%20init%20scripts
+index U:https://gitlab.alpinelinux.org/alpine/aports/-/tree/master/main/alpine-baselayout
+index L:GPL-2.0-only
+index o:alpine-baselayout
+index m:Natanael%20Copa%20<ncopa@alpinelinux.org>
+index t:1774381254
+index c:60a7585bbab2fa0f762504eb617dbca90216e31f
+pkginfo replaces_priority%20=%201000
+pkginfo replaces%20=%20alpine-baselayout
+tar d root root 0 0 - etc
+tar f root root 0 0 d50ee135ef10a434b9df582ea8276b5c1ce803fa etc/fstab
+tar f root root 0 0 d8eb64e0cdfd7cfd998e4a1bbb49c2f45be5448d etc/group
+tar f root root 0 0 ea75706155cffed0a1bd43ddba4543da27d73a67 etc/hostname
+tar f root root 0 0 043eb324a653456caa1a73e2e2d49f77792bb0c5 etc/hosts
+tar f root root 0 0 ce9586d2acf1d9462765259a21ccc4f96a402151 etc/inittab
+tar f root root 0 0 b68a208d48a91c670c8040a03c95fae12c144f53 etc/modules
+tar l root root 0 0 6857c034c81ca834fdc98aef3f1cb978f56c6998 etc/mtab
+tar f root root 0 0 f4306c327bf44767da8da4e3a13bf40bdd4d3aaa etc/nsswitch.conf
+tar f root root 0 0 afe6cba27664032062c7f1cb812783b1ecf6d99b etc/passwd
+tar f root root 0 0 54dd1d99ac0383798113f96307ee9b52b0bb0f37 etc/profile
+tar f root root 0 0 d5f9654539089b96f1b1956848d783527da6fb47 etc/protocols
+tar f root root 0 0 a0d7a229bf049f7fe17e8445226236e4024535d0 etc/services
+tar f root shadow 0 0 9a24457ba32e602580895c6a885ce175d7a006ae etc/shadow
+tar f root root 0 0 a239b661da4227a07f6a9183699fd275bdb12640 etc/shells
+tar f root root 0 0 e2ea73ded7e7371664204b148569fb5e88b0f7a8 etc/sysctl.conf
+
+d 0755 - - etc
+f 0644 89 a3efca2e8d62785c87517283092b4c800d88612b6f3f06b80a4c2f39d8e68841 etc/fstab
+f 0644 510 6fb6ab5a5526e6f4896b70c7e3c350fd475158a1f0d7b5fc0f3f9bd57f1c3be8 etc/group
+f 0644 10 d906aecb61d076a967d9ffe8821c7b04b063f72df9d9e35b33ef36b1c0d98f16 etc/hostname
+f 0644 79 e3998dbe02b51dada33de87ae43d18a93ab6915b9e34f5a751bf2b9b25a55492 etc/hosts
+f 0644 570 7326d8ad56bf5fea63b1ca516a747ff6e6723e25ae84a93c31620b03de6c001d etc/inittab
+f 0644 15 2c881de75a5409c35d2433a24f180b8b02ba478ef2c1c60ea3434a35bcbc335d etc/modules
+l 0777 - - etc/mtab ../proc/mounts
+f 0644 205 0afd94c183d30a348b45057f6bf468e121aa448a7641109addb5bb8e282f514d etc/nsswitch.conf
+f 0644 702 31a94f06f17bc3b9085fccab1d0fa6ee9e79c4a1e4d91f617fa5de95863be015 etc/passwd
+f 0644 547 87e8643d3ce156de0c09370d4d39446f30bd00d264bea248abc191c4d7b9df3e etc/profile
+f 0644 3144 4959498abbadaa1e50894a266f8d0d94500101cfe5b5f09dcad82e9d5bdfab46 etc/protocols
+f 0644 12813 f6183055fd949f9c53d49ee620f85d0150123ea691d25ed1bba0c641b4ee2f48 etc/services
+f 0640 259 970fcd65d97c2ffb2f943084ccb87537892abf930e6d13376460db047f671351 etc/shadow
+f 0644 38 24be6ceb236610df45684c83b06c918ae45635be55f69975e43676b7595bbc5f etc/shells
+f 0644 53 8bba47da45bc8715c69ac904a60410eabffaa7bbbef640f9c1368ab9c48493d0 etc/sysctl.conf

@@ -1,0 +1,7 @@
+[env]
+repositories = "main"
+packages = ["bash", 1, true]
+nix_keys = [["nested"]]
+host_paths = "/opt"
+keep = "5"
+index_ttl = 1.5

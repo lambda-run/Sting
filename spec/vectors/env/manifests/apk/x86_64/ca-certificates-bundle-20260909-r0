@@ -1,0 +1,40 @@
+sting-pkg-v1
+source alpine
+name ca-certificates-bundle
+version 20260909-r0
+arch x86_64
+identity Q1eRI3zuh3mIiTo1S19snETzXU7bk=
+datahash 0383c9b67cec7f22ff462d4ead2b40a9b224fa1e3161fe32cbe23499b8a244f4
+index C:Q1eRI3zuh3mIiTo1S19snETzXU7bk=
+index P:ca-certificates-bundle
+index V:20260909-r0
+index A:x86_64
+index S:108542
+index I:181724
+index T:Pre%20generated%20bundle%20of%20Mozilla%20certificates
+index U:https://www.mozilla.org/en-US/about/governance/policies/security-group/certs/
+index L:MPL-2.0%20AND%20MIT
+index o:ca-certificates
+index m:Natanael%20Copa%20<ncopa@alpinelinux.org>
+index t:1789650825
+index c:eb7078df3a16d666e8f7723f94bb92e00d4b9236
+index p:ca-certificates-cacert=20260909-r0
+pkginfo replaces%20=%20libressl2.7-libcrypto
+pkginfo replaces%20=%20libcrypto1.1
+tar d root root 0 0 - etc
+tar d root root 0 0 - etc/ssl
+tar l root root 0 0 363ea04c17646694c55bfa1b2467697ef2b44ad0 etc/ssl/cert.pem
+tar d root root 0 0 - etc/ssl/certs
+tar f root root 0 0 ade59ef0ece867a816258425e74a0d1dc98b6e87 etc/ssl/certs/ca-certificates.crt
+tar d root root 0 0 - etc/ssl1.1
+tar l root root 0 0 b65acf4bd3b8bff9f2a5dc8954fa149147c12778 etc/ssl1.1/cert.pem
+tar l root root 0 0 a84dd6a99d6d469c2b9a9b58750719c33bc981db etc/ssl1.1/certs
+
+d 0755 - - etc
+d 0755 - - etc/ssl
+l 0777 - - etc/ssl/cert.pem certs/ca-certificates.crt
+d 0755 - - etc/ssl/certs
+f 0644 181724 028fca5150ee1915c4474489985d55c54fceaa680c754cc8d1301734f01b2232 etc/ssl/certs/ca-certificates.crt
+d 0755 - - etc/ssl1.1
+l 0777 - - etc/ssl1.1/cert.pem /etc/ssl/cert.pem
+l 0777 - - etc/ssl1.1/certs /etc/ssl/certs

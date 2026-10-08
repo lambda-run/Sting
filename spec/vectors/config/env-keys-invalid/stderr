@@ -1,0 +1,35 @@
+@USER@:2:1: error: sandbox.root: "chroot" is not env or host
+@USER@:3:1: error: sandbox.pool: must be between 0 and 16, got 17
+@USER@:4:1: error: sandbox.ram_budget: "0%" is not a size (N%, or bytes with an optional k, M, G or T suffix)
+@USER@:7:1: error: env.alpine: "3" is not an Alpine release (N.N or edge)
+@USER@:8:1: error: env.mirror: "dl-cdn.alpinelinux.org/alpine" is not an http:// or https:// URL
+@USER@:9:1: error: env.repositories[1]: "v3 https://example.org/r": v3 (Packages.adb) repositories are not supported
+@USER@:9:1: error: env.repositories[2]: "main" is listed twice
+@USER@:9:1: error: env.repositories[3]: "ndx https://example.org/r/Packages.adb": v3 (Packages.adb) repositories are not supported
+@USER@:9:1: error: env.repositories[4]: "@t ftp://example.org/x" is not a repository (a name, or [v2|ndx] [@tag] url [component…], or set [-default] key=value)
+@USER@:9:1: error: env.repositories[5]: "Main" is not a repository (a name, or [v2|ndx] [@tag] url [component…], or set [-default] key=value)
+@USER@:10:1: error: env.packages[1]: "nix:/nix/store/short-x" is not a package (name[@tag][op version], nix:<attribute> or nix:/nix/store/<hash>-<name>)
+@USER@:10:1: error: env.packages[2]: "py thon" is not a package (name[@tag][op version], nix:<attribute> or nix:/nix/store/<hash>-<name>)
+@USER@:10:1: error: env.packages[3]: "nix:" is not a package (name[@tag][op version], nix:<attribute> or nix:/nix/store/<hash>-<name>)
+@USER@:10:1: error: env.packages[6]: "nix:hello world" is not a package (name[@tag][op version], nix:<attribute> or nix:/nix/store/<hash>-<name>)
+@USER@:11:1: error: env.nix_cache: "cache.nixos.org" is not an http:// or https:// URL
+@USER@:12:1: error: env.nix_keys[0]: "nokey" is not a Nix public key (name:base64 of 32 bytes)
+@USER@:12:1: error: env.nix_keys[1]: ":6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=" is not a Nix public key (name:base64 of 32 bytes)
+@USER@:12:1: error: env.nix_keys[2]: "k:AAAA" is not a Nix public key (name:base64 of 32 bytes)
+@USER@:12:1: error: env.nix_keys[3]: "k:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY" is not a Nix public key (name:base64 of 32 bytes)
+@USER@:13:1: error: env.store: "tmpfs" is not ram or disk
+@USER@:14:1: error: env.ram_store_max: "25 %" is not a size (N%, or bytes with an optional k, M, G or T suffix)
+@USER@:15:1: error: env.scripts: expected boolean, got string
+@USER@:16:1: error: env.host_paths[0]: "/" is not an absolute path
+@USER@:16:1: error: env.host_paths[1]: "relative" is not an absolute path
+@USER@:16:1: error: env.host_paths[2]: "/a/../b" is not an absolute path
+@USER@:16:1: error: env.host_paths[3]: "/a/" is not an absolute path
+@USER@:16:1: error: env.host_paths[4]: "/a//b" is not an absolute path
+@USER@:17:1: error: env.home_files[0]: "/abs" is not a path relative to $HOME
+@USER@:17:1: error: env.home_files[1]: ".ssh/" is not a path relative to $HOME
+@USER@:17:1: error: env.home_files[2]: "a//b" is not a path relative to $HOME
+@USER@:17:1: error: env.home_files[3]: "./x" is not a path relative to $HOME
+@USER@:17:1: error: env.home_files[5]: "" is not a path relative to $HOME
+@USER@:18:1: error: env.user: "nobody" is not root or self
+@USER@:19:1: error: env.keep: must be between 1 and 1000, got 0
+@USER@:20:1: error: env.index_ttl: must be between 0 and 604800, got 604801

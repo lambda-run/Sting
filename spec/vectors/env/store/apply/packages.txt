@@ -1,0 +1,11 @@
+sting-tree-v1
+
+d 0755 - - etc
+f 0644 5 2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824 etc/conf
+d 0711 - - usr
+d 0755 - - usr/bin
+f 0755 5 2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824 usr/bin/a
+l 0777 - - usr/bin/b a
+d 0755 - - var
+d 0755 - - var/lib
+d 0750 - - var/lib/x
