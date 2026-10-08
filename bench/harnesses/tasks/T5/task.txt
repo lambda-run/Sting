@@ -1,0 +1,39 @@
+CI fails on this repository with the log below. Fix `cfg.py` so that it follows the specification in its module docstring.
+
+CI log:
+```
+======================================================================
+ERROR: test_continuation_lines (tests.test_cfg.CfgTest)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/builds/cfg/tests/test_cfg.py", line 34, in test_continuation_lines
+    cfg = parse(SAMPLE)
+  File "/builds/cfg/cfg.py", line 56, in parse
+    raise ParseError(lineno, raw)
+cfg.ParseError: line 9: cannot parse '    /opt/lib   # vendor libraries'
+
+======================================================================
+ERROR: test_hash_inside_value (tests.test_cfg.CfgTest)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/builds/cfg/tests/test_cfg.py", line 30, in test_hash_inside_value
+    cfg = parse(SAMPLE)
+  File "/builds/cfg/cfg.py", line 56, in parse
+    raise ParseError(lineno, raw)
+cfg.ParseError: line 9: cannot parse '    /opt/lib   # vendor libraries'
+
+======================================================================
+ERROR: test_inline_comments (tests.test_cfg.CfgTest)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/builds/cfg/tests/test_cfg.py", line 25, in test_inline_comments
+    cfg = parse(SAMPLE)
+  File "/builds/cfg/cfg.py", line 56, in parse
+    raise ParseError(lineno, raw)
+cfg.ParseError: line 9: cannot parse '    /opt/lib   # vendor libraries'
+
+----------------------------------------------------------------------
+Ran 5 tests in 0.001s
+
+FAILED (errors=3)
+```

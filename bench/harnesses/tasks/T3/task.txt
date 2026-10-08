@@ -1,0 +1,1 @@
+Implement `LRUCache` in `lru.py` according to the specification in its docstring (O(1) `get`/`put`, `capacity == 0` stores nothing, `len()` and `in` supported).
