@@ -287,11 +287,20 @@ func TestHostEnv(t *testing.T) {
 		}
 	}
 
-	// A new executable appears: the directory mtime invalidates the cache.
+	// A new executable appears. Between Updates the directory mtimes are
+	// re-checked at most once per statInterval, so the cached miss stands;
+	// Update (after every shell command) forces the re-check.
 	time.Sleep(10 * time.Millisecond)
 	writeFile(t, bin+"/missing", 0o755)
+	h.mu.Lock()
+	fresh := time.Since(h.checked) < statInterval-100*time.Millisecond
+	h.mu.Unlock()
+	if fresh && h.Command("missing") != CmdNone {
+		t.Error("PATH directories re-stat'ed within statInterval")
+	}
+	h.Update(State{Cwd: work, Path: bin, Aliases: []string{"ll"}, Functions: []string{"gco"}})
 	if h.Command("missing") != CmdFile {
-		t.Error("cache not invalidated by PATH directory mtime")
+		t.Error("cache not invalidated by PATH directory mtime after Update")
 	}
 	// PATH change.
 	h.Update(State{Cwd: work, Path: work})
@@ -330,6 +339,20 @@ func TestHostEnv(t *testing.T) {
 
 func BenchmarkVectors(b *testing.B) {
 	env, vs := loadVectors(b)
+	b.ResetTimer()
+	for range b.N {
+		for _, v := range vs {
+			Classify(types.Input{Text: v.input}, env)
+		}
+	}
+	b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N*len(vs)), "ns/vector")
+}
+
+// BenchmarkVectorsHost classifies the vectors against the real host: the
+// process's PATH and a temporary cwd.
+func BenchmarkVectorsHost(b *testing.B) {
+	_, vs := loadVectors(b)
+	env := NewHostEnv(State{Cwd: b.TempDir(), Path: os.Getenv("PATH")})
 	b.ResetTimer()
 	for range b.N {
 		for _, v := range vs {

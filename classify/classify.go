@@ -351,6 +351,8 @@ func (c *collection) question(env Env) string {
 }
 
 // prose applies rule 8 and returns the first stopword argument, or "".
+// It runs only after firstUnresolved found nothing, so every command word
+// already resolves.
 func (c *collection) prose(env Env) string {
 	var args []string
 	for i := range c.cmds {
@@ -358,7 +360,7 @@ func (c *collection) prose(env Env) string {
 		if (w.call == nil && w.decl == nil) || !w.literal || w.value == "echo" || w.value == "printf" {
 			continue
 		}
-		if w.stmt == nil || len(w.stmt.Redirs) > 0 || !c.resolves(w, env) {
+		if w.stmt == nil || len(w.stmt.Redirs) > 0 {
 			continue
 		}
 		args = proseArgs(args[:0], w)

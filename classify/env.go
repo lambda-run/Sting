@@ -6,6 +6,7 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 )
 
 // CmdKind is what a command name resolves to, as bash's `type -t` reports it.
@@ -94,20 +95,27 @@ func fixedKind(name string, aliases, functions map[string]struct{}) CmdKind {
 // maxCachedNames bounds the PATH lookup cache; it is cleared when full.
 const maxCachedNames = 4096
 
+// statInterval bounds how often the PATH directories are re-stat'ed
+// between Updates. Update always forces a re-check, so a command that
+// installs an executable is seen by the next classification.
+const statInterval = time.Second
+
 // HostEnv is the Env of a real shell: PATH lookup on the host file system
 // with a cache that is dropped whenever PATH, the working directory (for
-// relative PATH entries) or the mtime of any PATH directory changes.
-// It is safe for concurrent use.
+// relative PATH entries) or the mtime of any PATH directory changes. The
+// mtimes are checked on the first lookup after Update and at most once per
+// statInterval otherwise. It is safe for concurrent use.
 type HostEnv struct {
 	mu        sync.Mutex
 	st        State
 	aliases   map[string]struct{}
 	functions map[string]struct{}
 
-	dirs   []string        // PATH entries resolved against Cwd
-	stamps []stamp         // mtime of each dirs entry when lookup was filled
-	key    string          // PATH + cwd that dirs were resolved for
-	lookup map[string]bool // name -> found as an executable file in PATH
+	dirs    []string        // PATH entries resolved against Cwd
+	stamps  []stamp         // mtime of each dirs entry when lookup was filled
+	key     string          // PATH + cwd that dirs were resolved for
+	lookup  map[string]bool // name -> found as an executable file in PATH
+	checked time.Time       // last stamp check; zero forces one
 }
 
 type stamp struct {
@@ -129,6 +137,7 @@ func (h *HostEnv) Update(st State) {
 	h.st = st
 	h.aliases = toSet(st.Aliases)
 	h.functions = toSet(st.Functions)
+	h.checked = time.Time{}
 }
 
 func (h *HostEnv) Command(name string) CmdKind {
@@ -163,6 +172,7 @@ func (h *HostEnv) Command(name string) CmdKind {
 // mtime changed since it was filled. Called with h.mu held.
 func (h *HostEnv) validate() {
 	key := h.st.Path + "\x00" + h.st.Cwd
+	now := time.Now()
 	if key != h.key || h.lookup == nil {
 		h.key = key
 		h.dirs = h.dirs[:0]
@@ -175,8 +185,13 @@ func (h *HostEnv) validate() {
 			h.stamps = append(h.stamps, statStamp(dir))
 		}
 		h.lookup = make(map[string]bool)
+		h.checked = now
 		return
 	}
+	if !h.checked.IsZero() && now.Sub(h.checked) < statInterval {
+		return
+	}
+	h.checked = now
 	changed := false
 	for i, dir := range h.dirs {
 		s := statStamp(dir)
