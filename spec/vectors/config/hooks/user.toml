@@ -1,0 +1,10 @@
+[hooks]
+f1 = "shell:make test"
+f2 = ["builtin:diff", "llm:review the diff:\n{last}"]
+f6 = []
+f7 = "  builtin: last-output  "
+f9 = ["builtin:spawn"]
+
+[hooks.on]
+shell.fail = "llm:Why did this fail?\n{last}"
+agent.done = ["builtin:agents", "builtin:diff"]

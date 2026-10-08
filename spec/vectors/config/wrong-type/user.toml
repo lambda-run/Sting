@@ -1,0 +1,27 @@
+model = 5
+history = 5
+
+[agent]
+max_tokens = "16"
+bash_timeout = 1.5
+
+[judge]
+enabled = "yes"
+max_failures = 1979-05-27
+model = []
+
+[sandbox]
+size = 50
+network = 1
+
+[providers.openai]
+base_url = { url = "https://x" }
+
+[proxy]
+per_account = 4.0
+listen = 08:00:00
+
+[hooks]
+f1 = 1
+f2 = ["builtin:diff", 3, true]
+f3 = { a = "b" }

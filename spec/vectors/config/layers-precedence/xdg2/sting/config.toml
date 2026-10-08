@@ -1,0 +1,11 @@
+# Second (less important) system directory.
+[agent]
+max_tokens = 2000
+bash_timeout = 600
+
+[judge]
+max_failures = 9
+maxfailures = 1
+
+[proxy]
+per_account = 8

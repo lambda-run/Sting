@@ -1,0 +1,19 @@
+--set
+model=openai/gpt-5.5
+--set
+judge.enabled=false
+--set=agent.max_tokens=2048
+--set
+hooks.f6=[]
+--set
+hooks.on.shell.fail="llm:why?\n{last}"
+--set
+hooks.f1=builtin:agents
+--set
+agent = { bash_timeout = 30 }
+--set
+"sandbox" . size = '1G'
+--set
+proxy.listen=[::1]:8080
+--set
+model=anthropic/last-wins

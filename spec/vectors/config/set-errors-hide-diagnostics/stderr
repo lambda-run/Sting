@@ -1,0 +1,1 @@
+sting: --set history.size=1e3: history.size: expected integer, got float

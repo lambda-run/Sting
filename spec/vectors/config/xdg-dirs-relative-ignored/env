@@ -1,0 +1,1 @@
+XDG_CONFIG_DIRS=relative/dir::@TMP@/system:also/relative

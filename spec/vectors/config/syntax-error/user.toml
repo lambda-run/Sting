@@ -1,0 +1,5 @@
+model = "openai/not-applied"
+
+[agent]
+bash_timeout = 99
+max_tokens = 12 34

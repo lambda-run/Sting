@@ -1,0 +1,18 @@
+model = "openai"
+
+[agent]
+max_tokens = 1000001
+bash_timeout = -5
+
+[judge]
+max_failures = 0
+
+[sandbox]
+size = "5K"
+
+[proxy]
+listen = "host:0"
+per_account = 0
+
+[history]
+size = 100001

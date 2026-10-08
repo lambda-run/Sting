@@ -1,0 +1,10 @@
+[hooks]
+f2 = "shell:echo kept"
+f3 = "builtin:x"
+f4 = ["builtin:help", "shell:", "llm: ", "foo", "builtin:"]
+f5 = ""
+f10 = "builtin:\"quoted\"\tname"
+
+[hooks.on]
+llm.done = "nope:x"
+shell.done = "shell:true"

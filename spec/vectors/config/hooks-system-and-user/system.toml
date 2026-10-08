@@ -1,0 +1,6 @@
+[hooks]
+f8 = "shell:git status"
+f1 = ["builtin:help", "builtin:diff"]
+
+[hooks.on]
+llm.done = "builtin:agents"

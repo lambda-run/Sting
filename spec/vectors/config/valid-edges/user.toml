@@ -1,0 +1,22 @@
+model = "openai/a/b"
+
+[agent]
+max_tokens = 1000000
+bash_timeout = 1800
+
+[judge]
+model = ""
+max_failures = 100
+
+[sandbox]
+size = "1T"
+
+[providers.openai]
+base_url = "https://"
+
+[proxy]
+listen = "[::1]:65535"
+per_account = 64
+
+[history]
+size = 100000

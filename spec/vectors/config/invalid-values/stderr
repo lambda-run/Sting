@@ -1,0 +1,13 @@
+@SYSTEM@:2:1: error: sandbox.size: "0" is not a size (N%, or bytes with an optional k, M, G or T suffix)
+@SYSTEM@:5:1: error: proxy.listen: "[::1]" is not host:port
+@SYSTEM@:8:1: error: providers.codex.base_url: "chatgpt.com/backend-api/codex" is not an http:// or https:// URL
+@USER@:1:1: error: model: "anthropic/" is not anthropic/<id> or openai/<id>
+@USER@:4:1: error: agent.max_tokens: must be between 1 and 1000000, got 0
+@USER@:5:1: error: agent.bash_timeout: must be between 1 and 1800, got 1801
+@USER@:8:1: error: judge.model: "mistral/large" is not anthropic/<id> or openai/<id>
+@USER@:9:1: error: judge.max_failures: must be between 1 and 100, got 101
+@USER@:12:1: error: sandbox.size: "101%" is not a size (N%, or bytes with an optional k, M, G or T suffix)
+@USER@:15:1: error: providers.anthropic.base_url: "ftp://api.anthropic.com" is not an http:// or https:// URL
+@USER@:18:1: error: proxy.listen: "localhost" is not host:port
+@USER@:19:1: error: proxy.per_account: must be between 1 and 64, got 65
+@USER@:22:1: error: history.size: must be between 0 and 100000, got -1

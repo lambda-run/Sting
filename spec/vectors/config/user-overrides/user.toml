@@ -1,0 +1,26 @@
+model = "openai/gpt-5.5"
+
+[agent]
+max_tokens = 4096
+bash_timeout = 300
+
+[judge]
+enabled = false
+model = "anthropic/claude-opus-4-1"
+spec_checks = false
+max_failures = 3
+
+[sandbox]
+enabled = false
+network = false
+size = "512M"
+
+[providers.anthropic]
+base_url = "http://127.0.0.1:9000"
+
+[proxy]
+listen = "0.0.0.0:9999"
+per_account = 16
+
+[history]
+size = 0
