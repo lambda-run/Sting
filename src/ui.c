@@ -1,14 +1,15 @@
 /* ui.c - the inverted terminal (spec/protocol.md section 4) and its
  * session commands: `sting` / `sting shell` (local terminal + session),
- * `sting serve` (headless session), `sting attach` (remote terminal).
+ * `sting attach` (remote terminal).
  * Same behavior as worktrees/go/ui (ui.go, render.go, track.go, meta.go,
  * attach.go).
  *
- * Every submitted line is classified (spec/classify.md): valid bash runs
- * in the persistent PTY shell with raw passthrough; everything else goes
- * to the default agent ("main"), whose stream is written straight to the
- * terminal. The app is also the "ui" actor of the session, so attached
- * members and agents share it.
+ * The session itself (shell, agents, hooks, members) is src/host.c; this
+ * file is its owner's terminal (host_terminal): the screen, the line
+ * editor and passthrough. Every submitted line is classified
+ * (spec/classify.md): valid bash runs in the persistent PTY shell with raw
+ * passthrough; everything else goes to the default agent ("main"), whose
+ * stream is written straight to the terminal.
  */
 #include "sting/actor.h"
 #include "sting/agent.h"
@@ -38,9 +39,8 @@
 #include <unistd.h>
 
 #include "cmd.h"
+#include "host.h"
 
-#define DEFAULT_AGENT "main"
-#define MAX_SPAWN 16
 #define COL_UNKNOWN (-1)
 
 #define SGR_RESET "\033[0m"
@@ -86,27 +86,6 @@ static const char attach_usage[] =
 
 /* ---- small helpers ---- */
 
-static st_str S(const char *s)
-{
-	return (st_str){(char *)s, s ? strlen(s) : 0};
-}
-
-static st_address A(const char *s)
-{
-	return (st_address){S(s), 0};
-}
-
-static bool str_is(st_str s, const char *c)
-{
-	size_t n = strlen(c);
-	return s.n == n && (n == 0 || !memcmp(s.p, c, n));
-}
-
-static char *dupstr(st_str s)
-{
-	return st_xstrndup(s.p ? s.p : "", s.n);
-}
-
 static const char *base_name(const char *path)
 {
 	if (!path || !*path)
@@ -117,30 +96,6 @@ static const char *base_name(const char *path)
 	if (s[1] == '\0')
 		return s == path ? "/" : s + 1; /* "/" only for the root itself */
 	return s + 1;
-}
-
-static const char *user_name(char *buf, size_t n)
-{
-	const char *u = getenv("USER");
-	if (u && *u)
-		snprintf(buf, n, "%s", u);
-	else
-		snprintf(buf, n, "uid%u", (unsigned)getuid());
-	return buf;
-}
-
-static bool live(const char *path)
-{
-	struct sockaddr_un sa = {.sun_family = AF_UNIX};
-	if (strlen(path) >= sizeof sa.sun_path)
-		return false;
-	strcpy(sa.sun_path, path);
-	int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-	if (fd < 0)
-		return false;
-	bool ok = connect(fd, (struct sockaddr *)&sa, sizeof sa) == 0;
-	close(fd);
-	return ok;
 }
 
 /* Go oneLine + cut: newlines/tabs become spaces, other controls dropped,
@@ -409,70 +364,13 @@ static void scr_settle(screen *s)
 	}
 }
 
-/* ---- footprint: release code pages while idle ----
- *
- * Executable file mappings (this binary, libc, ld.so) are never written,
- * so dropping their page-table entries with MADV_DONTNEED is lossless: the
- * pages stay in the page cache and fault back in on use. Startup touches a
- * lot of code once (dynamic loading, bashrc banner, first classification)
- * and the kernel's fault-around maps 64 KiB per fault; 2 s after the last
- * frame the idle process gives those pages back. Only r-xp mappings are
- * touched: relocated (RELRO) and data pages are private copies and stay. */
-static st_loop *trim_loop;
-static uint64_t trim_timer;
-
-static void release_text(void)
-{
-	int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
-	if (fd < 0)
-		return;
-	char buf[8192];
-	size_t have = 0;
-	for (;;) {
-		ssize_t r = read(fd, buf + have, sizeof buf - 1 - have);
-		if (r <= 0)
-			break;
-		have += (size_t)r;
-		buf[have] = '\0';
-		char *line = buf, *nl;
-		while ((nl = strchr(line, '\n'))) {
-			*nl = '\0';
-			unsigned long lo, hi;
-			char perms[8];
-			int path_at = 0;
-			if (sscanf(line, "%lx-%lx %7s %*s %*s %*s %n", &lo, &hi, perms, &path_at) == 3 &&
-			    !strcmp(perms, "r-xp") && path_at > 0 && line[path_at] == '/')
-				madvise((void *)lo, hi - lo, MADV_DONTNEED);
-			line = nl + 1;
-		}
-		have = (size_t)(buf + have - line);
-		memmove(buf, line, have);
-	}
-	close(fd);
-}
-
-static void on_trim(st_loop *l, void *ud)
-{
-	trim_timer = 0;
-	release_text();
-}
-
-static void trim_kick(void)
-{
-	if (!trim_loop)
-		return;
-	if (trim_timer)
-		st_loop_cancel_timer(trim_loop, trim_timer);
-	trim_timer = st_loop_timer(trim_loop, 2LL * 1000000000, on_trim, NULL);
-}
-
 static void scr_frame(st_loop *l, void *ud)
 {
 	screen *s = ud;
 	scr_settle(s); /* frame_queued stays set: settle's writes join this frame */
 	s->frame_queued = false;
 	st_out_flush(s->out);
-	trim_kick();
+	host_trim_kick();
 }
 
 static void scr_redraw(screen *s)
@@ -705,15 +603,6 @@ static void trk_set_str(char **dst, st_str v)
 	*dst = dupstr(v);
 }
 
-/* Counts the changes /apply writes: the ones not ignored. */
-static int64_t applicable(const st_changes *c)
-{
-	int64_t n = 0;
-	for (size_t i = 0; i < c->n_entries; i++)
-		n += !c->entries[i].ignored;
-	return n;
-}
-
 /* Updates the tracker; true when the status changed. Changes rows are
  * created only for agent.state (Go: states map drives the agent list). */
 static bool trk_observe(tracker *t, const st_envelope *env)
@@ -730,7 +619,7 @@ static bool trk_observe(tracker *t, const st_envelope *env)
 		t->rate = env->body.token_rate;
 		return true;
 	case ST_KIND_CHANGES:
-		trk_row(t, env->body.changes.agent)->changes = applicable(&env->body.changes);
+		trk_row(t, env->body.changes.agent)->changes = host_applicable(&env->body.changes);
 		return true;
 	case ST_KIND_APPLIED:
 		trk_row(t, env->body.applied.agent)->changes = 0;
@@ -821,70 +710,6 @@ static void trk_free(tracker *t)
 	free(t->session);
 	free(t->model);
 	free(t->cwd);
-}
-
-/* ---- meta-commands ---- */
-
-static const char *const meta_names[] = {"help", "quit", "agents", "spawn", "stop", "diff",
-					 "apply", "judge", "model", "login", "hook"};
-
-typedef struct {
-	char *name;
-	char **args;
-	size_t n;
-	char *store;
-} meta_cmd;
-
-/* A line whose exact first word is a meta-command (no newlines). */
-static bool parse_meta(const char *text, size_t n, meta_cmd *out)
-{
-	while (n && (*text == ' ' || *text == '\t'))
-		text++, n--;
-	while (n && (text[n - 1] == ' ' || text[n - 1] == '\t'))
-		n--;
-	if (!n || text[0] != '/' || memchr(text, '\n', n))
-		return false;
-	char *store = st_xstrndup(text + 1, n - 1);
-	char **f = NULL;
-	size_t k = 0;
-	for (char *p = store;;) {
-		while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\v' || *p == '\f')
-			p++;
-		if (!*p)
-			break;
-		char *start = p;
-		while (*p && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\v' && *p != '\f')
-			p++;
-		bool end = !*p;
-		*p = '\0';
-		f = st_xrealloc(f, (k + 1) * sizeof *f);
-		f[k++] = start;
-		if (end)
-			break;
-		p++;
-	}
-	bool ok = false;
-	for (size_t i = 0; k && i < ST_ARRAY_LEN(meta_names); i++)
-		ok |= !strcmp(f[0], meta_names[i]);
-	if (!ok) {
-		free(f);
-		free(store);
-		return false;
-	}
-	if (out) {
-		*out = (meta_cmd){f[0], f + 1, k - 1, store};
-		out->args = f; /* f[0] is the name; args start at f + 1 */
-	} else {
-		free(f);
-		free(store);
-	}
-	return true;
-}
-
-static void meta_free(meta_cmd *m)
-{
-	free(m->args);
-	free(m->store);
 }
 
 /* ---- view: event rendering shared by the local terminal and attach ---- */
@@ -1052,7 +877,7 @@ static void view_render(view *v, const st_envelope *env)
 			scr_linef(s, SGR_DIM, "[%.*s] no changes", (int)b->agent.n, b->agent.p);
 			return;
 		}
-		long long kept = (long long)applicable(b);
+		long long kept = (long long)host_applicable(b);
 		size_t ignored = b->n_entries - (size_t)kept;
 		if (ignored)
 			scr_linef(s, "", "[%.*s] %lld change(s), %zu ignored:", (int)b->agent.n, b->agent.p, kept,
@@ -1165,811 +990,157 @@ static void view_render(view *v, const st_envelope *env)
 	}
 }
 
-static char *join_args(char **args, size_t n)
-{
-	st_buf b = {0};
-	for (size_t i = 0; i < n; i++)
-		st_buf_printf(&b, "%s%s", i ? " " : "", args[i]);
-	if (!b.p)
-		st_buf_put(&b, "", 0);
-	return b.p;
-}
-
-static bool shell_safe(const char *s)
-{
-	if (!*s)
-		return false;
-	for (; *s; s++) {
-		char c = *s;
-		if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
-		      strchr("_./:@%+=-", c)))
-			return false;
-	}
-	return true;
-}
-
-static void shell_quote(st_buf *b, const char *s)
-{
-	if (shell_safe(s)) {
-		st_buf_puts(b, s);
-		return;
-	}
-	st_buf_putc(b, '\'');
-	for (; *s; s++) {
-		if (*s == '\'')
-			st_buf_puts(b, "'\\''");
-		else
-			st_buf_putc(b, *s);
-	}
-	st_buf_putc(b, '\'');
-}
-
-/* Strip escape sequences (Go ansi regexp) and CRLF -> LF. */
-static void strip_ansi(st_buf *out, const char *p, size_t n)
-{
-	for (size_t i = 0; i < n;) {
-		unsigned char c = (unsigned char)p[i];
-		if (c == 0x1b && i + 1 < n) {
-			unsigned char d = (unsigned char)p[i + 1];
-			if (d == '[') {
-				size_t j = i + 2;
-				while (j < n && p[j] >= 0x30 && p[j] <= 0x3f)
-					j++;
-				while (j < n && p[j] >= 0x20 && p[j] <= 0x2f)
-					j++;
-				if (j < n && p[j] >= 0x40 && p[j] <= 0x7e) {
-					i = j + 1;
-					continue;
-				}
-			} else if (d == ']') {
-				size_t j = i + 2;
-				while (j < n && p[j] != 0x07 && p[j] != 0x1b)
-					j++;
-				if (j < n && p[j] == 0x07) {
-					i = j + 1;
-					continue;
-				}
-				if (j + 1 < n && p[j] == 0x1b && p[j + 1] == '\\') {
-					i = j + 2;
-					continue;
-				}
-			} else if ((d >= '@' && d <= 'Z') || d == '\\' || d == ']' || d == '^' || d == '_') {
-				i += 2;
-				continue;
-			}
-		}
-		if (c == '\r' && i + 1 < n && p[i + 1] == '\n') {
-			i++;
-			continue;
-		}
-		st_buf_putc(out, (char)c);
-		i++;
-	}
-}
-
-/* ---- the session app (Go ui.go) ---- */
-
-struct job {
-	char *cmd, *principal;
-	bool hook;
-	struct job *next;
-};
+/* ---- the owner's terminal (Go ui.go) ---- */
 
 typedef struct app {
 	st_loop *loop;
-	st_system *sys;
-	st_shell *sh;
-	st_host_env *env;
-	st_hooks *hooks;
-	char *model, *session, *principal, *dir;
-	bool terminal;
-	st_config conf; /* the configuration with the session's flags applied */
-	st_address self;
-	st_actor *ui;
-	uint64_t sub;
-	st_session *sess;
+	host *h;
+	host_terminal ht; /* what the host calls */
 	tracker track;
-	bool started;
-	bool ready;                /* setup finished: the terminal and the shell are up */
-	st_envelope **early;       /* member envelopes that arrived while the shell started */
-	size_t n_early_bus;
-	st_envelope **early_bus;   /* bus events published meanwhile, drawn once set up */
-	size_t n_early;
-	st_buf startup;
-
-	/* terminal side */
 	st_out *out;
 	screen scr;
 	st_editor *ed;
 	st_keydec dec;
 	view view;
 	uint64_t esc_timer;
-	int sigfd;
 	bool raw;
-	sigset_t oldmask; /* before setup blocked the loop's signals */
-	bool masked;
-
-	struct job *queue, *queue_tail, *running;
 	bool typed_pt; /* keys went to the PTY during this command */
-	char *last_cmd;
-	st_buf last_out;
-
-	char **fg; /* default-agent operations still running */
-	size_t nfg;
-	char **typed; /* lines typed during a stream, run after it */
+	st_buf held;   /* keys typed after the command stopped reading */
+	char **typed;  /* lines typed during a stream, run after it */
 	size_t ntyped;
-	int agent_seq;
-	char **agents;
-	size_t nagents;
-
-	st_buf state_key; /* the last session.state published, as compared bytes */
-	bool state_sent;
-
-	int exit;
-	bool done;
-	bool sh_exited; /* bash has exited (on_sh_exit) */
-	bool closing;   /* teardown waits for bash to finish ~/.bash_logout */
 } app;
 
-static void app_pub(app *a, const char *principal, const char *op, st_kind kind, const void *body)
-{
-	st_envelope *e = st_envelope_new(a->self, A(NULL), op, kind, body);
-	if (principal && *principal)
-		e->principal = (st_str){st_arena_strndup(e->arena, principal, strlen(principal)), strlen(principal)};
-	st_publish(a->sys, e);
-}
-
-static void app_error(app *a, const char *code, const char *msg)
-{
-	st_error e = {S(code), S(msg), false};
-	app_pub(a, NULL, NULL, ST_KIND_ERROR, &e);
-}
-
-static void app_quit(app *a, int code)
-{
-	a->exit = code;
-	a->done = true;
-	st_loop_stop(a->loop);
-}
-
-/* Publishes a notice: every member's terminal shows it (Go say). */
-static void app_say(app *a, const char *text)
-{
-	st_notice b = {S(text)};
-	app_pub(a, NULL, NULL, ST_KIND_NOTICE, &b);
-}
-
-static void state_key_put(st_buf *k, const char *s)
-{
-	s = s ? s : "";
-	st_buf_put(k, s, strlen(s) + 1);
-}
-
-/* Publishes session.state when it differs from the last one published, or
- * always when force (a member joined and needs it) (Go publishState). */
-static void publish_state(app *a, bool force)
-{
-	const st_shell_state *st = st_shell_last_state(a->sh);
-	if (!st || !a->sys)
-		return;
-	st_buf key = {0};
-	state_key_put(&key, a->model);
-	state_key_put(&key, st->cwd);
-	state_key_put(&key, st->path);
-	for (size_t i = 0; i < st->n_functions; i++)
-		state_key_put(&key, st->functions[i]);
-	st_buf_putc(&key, '\x01');
-	for (size_t i = 0; i < st->n_aliases; i++)
-		state_key_put(&key, st->aliases[i]);
-	if (!force && a->state_sent && key.n == a->state_key.n && !memcmp(key.p, a->state_key.p, key.n)) {
-		st_buf_free(&key);
-		return;
-	}
-	st_buf_free(&a->state_key);
-	a->state_key = key;
-	a->state_sent = true;
-	st_str *fn = st_xcalloc(st->n_functions + 1, sizeof *fn);
-	for (size_t i = 0; i < st->n_functions; i++)
-		fn[i] = S(st->functions[i]);
-	st_str *al = st_xcalloc(st->n_aliases + 1, sizeof *al);
-	for (size_t i = 0; i < st->n_aliases; i++)
-		al[i] = S(st->aliases[i]);
-	st_session_state b = {S(a->model), S(st->cwd ? st->cwd : ""), S(st->path ? st->path : ""),
-			      fn, st->n_functions, al, st->n_aliases};
-	app_pub(a, NULL, NULL, ST_KIND_SESSION, &b);
-	free(fn);
-	free(al);
-}
-
-static bool has_agent(app *a, const char *name)
-{
-	for (size_t i = 0; i < a->nagents; i++)
-		if (!strcmp(a->agents[i], name))
-			return true;
-	return false;
-}
-
-static void app_send(app *a, const char *to, const char *op, const char *principal, st_kind kind, const void *body)
-{
-	st_envelope *e = st_envelope_new(a->self, A(to), op, kind, body);
-	if (principal && *principal)
-		e->principal = (st_str){st_arena_strndup(e->arena, principal, strlen(principal)), strlen(principal)};
-	if (st_send(a->sys, e) < 0) {
-		char msg[512];
-		snprintf(msg, sizeof msg, "%s: %s", to, st_errmsg());
-		app_error(a, "send", msg);
-	}
-}
-
-static bool streaming(const app *a)
-{
-	return a->nfg > 0;
-}
-
-static void fg_add(app *a, const char *op)
-{
-	a->fg = st_xrealloc(a->fg, (a->nfg + 1) * sizeof *a->fg);
-	a->fg[a->nfg++] = st_xstrndup(op, strlen(op));
-}
-
-static bool fg_take(app *a, st_str op)
-{
-	for (size_t i = 0; i < a->nfg; i++) {
-		if (str_is(op, a->fg[i])) {
-			free(a->fg[i]);
-			a->fg[i] = a->fg[--a->nfg];
-			return true;
-		}
-	}
-	return false;
-}
-
-static int spawn_agent(app *a, const char *name)
-{
-	st_agent_config cfg = {.name = name, .model = a->model, .dir = a->dir, .conf = &a->conf};
-	if (!st_agent_spawn(a->sys, &cfg))
-		return -1;
-	a->agents = st_xrealloc(a->agents, (a->nagents + 1) * sizeof *a->agents);
-	a->agents[a->nagents++] = st_xstrndup(name, strlen(name));
-	return 0;
-}
-
-static void app_ask(app *a, const char *to, const char *text, const char *principal, const char *model)
-{
-	char op[ST_ID_LEN + 1];
-	st_new_id(op);
-	if (!strcmp(to, DEFAULT_AGENT))
-		fg_add(a, op);
-	st_ask b = {S(text), S(to), S(model && *model ? model : a->model)};
-	app_send(a, to, op, principal, ST_KIND_ASK, &b);
-}
-
-static void cancel_agent(app *a, const char *name)
-{
-	st_control c = {S("cancel"), S(name)};
-	app_send(a, name, NULL, a->principal, ST_KIND_CONTROL, &c);
-}
-
-static void spawn_task(app *a, int n, const char *task, const char *model, const char *principal)
-{
-	for (int i = 0; i < n; i++) {
-		char name[32];
-		do
-			snprintf(name, sizeof name, "a%d", ++a->agent_seq);
-		while (has_agent(a, name));
-		if (spawn_agent(a, name) < 0) {
-			app_error(a, "spawn", st_errmsg());
-			return;
-		}
-		app_ask(a, name, task, principal, model);
-	}
-}
-
-static void next_job(app *a);
-static void after_submit(app *a);
-static void drain_typed(app *a);
-static void meta(app *a, const char *name, char **args, size_t n, const char *principal, const char *op);
-
-static void dispatch(app *a, const st_route *r, const char *text, const char *principal, bool hook)
-{
-	if (!strcmp(r->route, "shell")) {
-		/* spec/classify.md rule 1: Routed.text keeps a leading "$ ";
-		 * whoever runs a shell/forced result removes it. */
-		if (!strcmp(r->reason, "forced") && text[0] == '$' && text[1] == ' ')
-			text += 2;
-		struct job *j = st_xcalloc(1, sizeof *j);
-		j->cmd = st_xstrndup(text, strlen(text));
-		j->principal = st_xstrndup(principal, strlen(principal));
-		j->hook = hook;
-		if (a->queue_tail)
-			a->queue_tail->next = j;
-		else
-			a->queue = j;
-		a->queue_tail = j;
-		next_job(a);
-	} else if (!strcmp(r->route, "llm")) {
-		app_ask(a, DEFAULT_AGENT, text, principal, "");
-	}
-}
-
-static void pub_routed(app *a, const char *principal, const char *op, const char *text, const st_route *r)
-{
-	st_str *cmds = st_xcalloc(r->n_commands + 1, sizeof *cmds);
-	for (size_t i = 0; i < r->n_commands; i++)
-		cmds[i] = S(r->commands[i]);
-	st_routed b = {S(text), S(r->route), S(r->reason), S(r->detail), cmds, r->n_commands};
-	app_pub(a, principal, op, ST_KIND_ROUTE, &b);
-	free(cmds);
-}
-
-/* Publishes a meta-command line, so every member sees who typed it, and
- * runs it as operation op (Go metaLine). */
-static void meta_line(app *a, const char *text, const meta_cmd *m, const char *principal, const char *op)
-{
-	st_routed b = {S(text), S("none"), S("meta"), S(""), NULL, 0};
-	app_pub(a, principal, op, ST_KIND_ROUTE, &b);
-	meta(a, m->name, m->args + 1, m->n, principal, op);
-}
-
-static int classify(app *a, st_arena *ar, const char *text, const char *force, st_route *r)
-{
-	return st_classify(ar, text, strlen(text), force, st_host_env_iface(a->env), r);
-}
-
-/* Run a command as if typed with the "$ " prefix. */
-static void run_shell(app *a, const char *cmd, const char *principal, bool hook)
-{
-	st_route r = {.route = "shell", .reason = "forced", .detail = "", .commands = NULL, .n_commands = 0};
-	pub_routed(a, principal, NULL, cmd, &r);
-	dispatch(a, &r, cmd, principal, hook);
-}
-
-/* A complete line as if entered by principal. */
-static void submit_text(app *a, const char *text, const char *principal)
-{
-	meta_cmd m;
-	if (parse_meta(text, strlen(text), &m)) {
-		char op[ST_ID_LEN + 1];
-		st_new_id(op);
-		meta_line(a, text, &m, principal, op);
-		meta_free(&m);
-		return;
-	}
-	st_arena *ar = st_arena_new(4096);
-	st_route r;
-	if (classify(a, ar, text, "", &r) == 0) {
-		pub_routed(a, principal, NULL, text, &r);
-		dispatch(a, &r, text, principal, false);
-	} else {
-		app_error(a, "classify", st_errmsg());
-	}
-	st_arena_free(ar);
-}
+static void app_key(void *ud, const st_key *k);
 
 static void drain_typed(app *a)
 {
-	while (a->ntyped && !streaming(a) && !a->running && !a->done) {
+	while (a->ntyped && !host_streaming(a->h) && !host_running(a->h) && !host_done(a->h)) {
 		char *t = a->typed[0];
 		memmove(a->typed, a->typed + 1, (a->ntyped - 1) * sizeof *a->typed);
 		a->ntyped--;
-		submit_text(a, t, a->principal);
+		host_submit_text(a->h, t, host_principal(a->h));
 		free(t);
 	}
 }
 
 static void after_submit(app *a)
 {
-	if (a->terminal && !a->running && !a->done)
+	if (!host_running(a->h) && !host_done(a->h))
 		scr_redraw(&a->scr);
 }
 
-/* The last command and its output, escapes removed (hooks {last}). */
-static char *last_text(app *a)
-{
-	st_buf b = {0};
-	st_buf_printf(&b, "$ %s\n", a->last_cmd ? a->last_cmd : "");
-	strip_ansi(&b, a->last_out.p ? a->last_out.p : "", a->last_out.n);
-	return b.p;
-}
+static void app_resize(app *a);
 
-/* ---- hooks ---- */
+/* ---- host_terminal ---- */
 
-static void hook_stack_pub(app *a, st_hook_target t, const char *principal)
-{
-	size_t n;
-	const st_action *st = st_hooks_stack(a->hooks, t, &n);
-	st_str *acts = st_xcalloc(n + 1, sizeof *acts);
-	char **strs = st_xcalloc(n + 1, sizeof *strs);
-	for (size_t i = 0; i < n; i++) {
-		strs[i] = st_action_string(&st[i]);
-		acts[i] = S(strs[i]);
-	}
-	st_hook_stack b = {t.slot, acts, n};
-	app_pub(a, principal, NULL, ST_KIND_HOOK_STACK, &b);
-	for (size_t i = 0; i < n; i++)
-		free(strs[i]);
-	free(strs);
-	free(acts);
-}
-
-static void hook_cmd(app *a, char **args, size_t n, const char *principal)
-{
-	const char *usage = "/hook push SLOT action | /hook pop SLOT | /hook list";
-	const char *first = n ? args[0] : "";
-	if (!strcmp(first, "list")) {
-		st_buf b = {0};
-		for (int slot = 1; slot <= ST_HOOK_SLOTS; slot++) {
-			st_hook_target t = {slot, -1};
-			size_t k;
-			const st_action *st = st_hooks_stack(a->hooks, t, &k);
-			if (!k)
-				continue;
-			st_buf_printf(&b, "F%d: ", slot);
-			for (size_t i = 0; i < k; i++) {
-				char *s = st_action_string(&st[i]);
-				st_buf_printf(&b, "%s%s", i ? " | " : "", s);
-				free(s);
-			}
-			st_buf_putc(&b, '\n');
-		}
-		for (int e = 0; e < ST_HOOK_EVENTS; e++) {
-			st_hook_target t = {0, e};
-			size_t k;
-			const st_action *st = st_hooks_stack(a->hooks, t, &k);
-			if (!k)
-				continue;
-			st_buf_printf(&b, "%s: ", st_hook_events[e]);
-			for (size_t i = 0; i < k; i++) {
-				char *s = st_action_string(&st[i]);
-				st_buf_printf(&b, "%s%s", i ? " | " : "", s);
-				free(s);
-			}
-			st_buf_putc(&b, '\n');
-		}
-		app_say(a, b.n ? b.p : "no hooks");
-		st_buf_free(&b);
-		return;
-	}
-	if (!strcmp(first, "push")) {
-		if (n < 3) {
-			app_error(a, "usage", usage);
-			return;
-		}
-		st_hook_target t;
-		if (st_hook_target_parse(args[1], &t) < 0) {
-			app_error(a, "hook", st_errmsg());
-			return;
-		}
-		char *joined = join_args(args + 2, n - 2);
-		st_action act;
-		int rc = st_action_parse(joined, &act);
-		free(joined);
-		if (rc < 0) {
-			app_error(a, "hook", st_errmsg());
-			return;
-		}
-		st_hooks_push(a->hooks, t, act);
-		hook_stack_pub(a, t, principal);
-		return;
-	}
-	if (!strcmp(first, "pop")) {
-		if (n != 2) {
-			app_error(a, "usage", usage);
-			return;
-		}
-		st_hook_target t;
-		if (st_hook_target_parse(args[1], &t) < 0) {
-			app_error(a, "hook", st_errmsg());
-			return;
-		}
-		st_action got;
-		if (st_hooks_pop(a->hooks, t, &got) < 0) {
-			app_error(a, "hook", st_errmsg());
-			return;
-		}
-		st_action_free(&got);
-		hook_stack_pub(a, t, principal);
-		return;
-	}
-	app_error(a, "usage", usage);
-}
-
-static void builtin(app *a, const char *name, const char *principal)
-{
-	if (!strcmp(name, "spawn")) {
-		size_t n = 0;
-		const char *t = a->ed ? st_editor_buffer(a->ed, &n) : "";
-		while (n && (*t == ' ' || *t == '\t' || *t == '\n'))
-			t++, n--;
-		while (n && (t[n - 1] == ' ' || t[n - 1] == '\t' || t[n - 1] == '\n'))
-			n--;
-		if (!n) {
-			app_error(a, "usage", "builtin:spawn starts one agent on the text in the line editor; it is empty");
-			return;
-		}
-		char *task = st_xstrndup(t, n);
-		st_editor_history_add(a->ed, task, n);
-		st_editor_load(a->ed, "", 0);
-		spawn_task(a, 1, task, "", principal);
-		free(task);
-		return;
-	}
-	if (!strcmp(name, "last-output")) {
-		char *l = last_text(a);
-		app_say(a, l);
-		free(l);
-		return;
-	}
-	char op[ST_ID_LEN + 1];
-	st_new_id(op);
-	meta(a, name, NULL, 0, principal, op);
-}
-
-static void fire(app *a, int slot, const char *trigger, const st_action *act)
-{
-	char *as = st_action_string(act);
-	st_hook_fire b = {slot, S(trigger), S(as)};
-	app_pub(a, NULL, NULL, ST_KIND_HOOK_FIRE, &b);
-	free(as);
-	char *arg = st_xstrndup(act->arg, strlen(act->arg)); /* the stack may change below */
-	switch (act->kind) {
-	case ST_ACTION_SHELL:
-		run_shell(a, arg, a->principal, true);
-		break;
-	case ST_ACTION_LLM: {
-		char *last = last_text(a);
-		char *prompt = st_hook_expand(arg, last, strlen(last));
-		app_ask(a, DEFAULT_AGENT, prompt, a->principal, "");
-		free(prompt);
-		free(last);
-		break;
-	}
-	case ST_ACTION_BUILTIN:
-		builtin(a, arg, a->principal);
-		break;
-	}
-	free(arg);
-	after_submit(a);
-}
-
-static void fire_slot(app *a, int slot, const char *trigger)
-{
-	const st_action *act = st_hooks_top(a->hooks, (st_hook_target){slot, -1});
-	if (act)
-		fire(a, slot, trigger, act);
-}
-
-static void fire_event(app *a, int event)
-{
-	const st_action *act = st_hooks_top(a->hooks, (st_hook_target){0, event});
-	if (act)
-		fire(a, 0, st_hook_events[event], act);
-}
-
-/* ---- meta-commands (Go meta.go) ---- */
-
-static const char *agent_arg(app *a, char **args, size_t n, size_t *used)
-{
-	if (n > 0 && has_agent(a, args[0])) {
-		*used = 1;
-		return args[0];
-	}
-	*used = 0;
-	return DEFAULT_AGENT;
-}
-
-/* Runs a meta-command entered by principal as operation op. */
-static void meta(app *a, const char *name, char **args, size_t n, const char *principal, const char *op)
-{
-	size_t used;
-	if (!strcmp(name, "help")) {
-		if (a->terminal)
-			scr_block(&a->scr, help_text, "");
-	} else if (!strcmp(name, "quit")) {
-		st_control c = {S("quit"), S("")};
-		app_pub(a, principal, NULL, ST_KIND_CONTROL, &c);
-		app_quit(a, 0);
-	} else if (!strcmp(name, "agents")) {
-		st_buf b = {0};
-		for (size_t i = 0; i < a->nagents; i++) {
-			const char *st = "idle";
-			int64_t ch = 0;
-			for (size_t k = 0; k < a->track.n; k++) {
-				if (!strcmp(a->track.rows[k].name, a->agents[i])) {
-					if (a->track.rows[k].state)
-						st = a->track.rows[k].state;
-					ch = a->track.rows[k].changes;
-				}
-			}
-			st_buf_printf(&b, "%s  %s  %lld change(s)\n", a->agents[i], st, (long long)ch);
-		}
-		app_say(a, b.p ? b.p : "");
-		st_buf_free(&b);
-	} else if (!strcmp(name, "spawn")) {
-		char *end = NULL;
-		long cnt = n ? strtol(args[0], &end, 10) : 0;
-		if (!n || !end || *end || cnt < 1 || cnt > MAX_SPAWN || n < 2) {
-			char msg[64];
-			snprintf(msg, sizeof msg, "/spawn N task\xe2\x80\xa6 (N = 1..%d)", MAX_SPAWN);
-			app_error(a, "usage", msg);
-			return;
-		}
-		char *task = join_args(args + 1, n - 1);
-		spawn_task(a, (int)cnt, task, "", principal);
-		free(task);
-	} else if (!strcmp(name, "stop")) {
-		cancel_agent(a, agent_arg(a, args, n, &used));
-	} else if (!strcmp(name, "diff")) {
-		const char *ag = agent_arg(a, args, n, &used);
-		if (a->terminal)
-			view_add_diff(&a->view, op);
-		st_diff_request b = {S(ag)};
-		app_send(a, ag, op, principal, ST_KIND_DIFF, &b);
-	} else if (!strcmp(name, "apply")) {
-		const char *ag = agent_arg(a, args, n, &used);
-		st_str *paths = st_xcalloc(n + 1, sizeof *paths);
-		for (size_t i = used; i < n; i++)
-			paths[i - used] = S(args[i]);
-		st_apply b = {S(ag), paths, n - used, S("")};
-		app_send(a, ag, op, principal, ST_KIND_APPLY, &b);
-		free(paths);
-	} else if (!strcmp(name, "judge")) {
-		const char *ag = agent_arg(a, args, n, &used);
-		st_judge_request b;
-		memset(&b, 0, sizeof b);
-		app_send(a, ag, op, principal, ST_KIND_JUDGE_REQ, &b);
-	} else if (!strcmp(name, "model")) {
-		char msg[300];
-		if (n != 1) {
-			snprintf(msg, sizeof msg, "model: %s", a->model);
-			app_say(a, msg);
-			return;
-		}
-		if (!st_config_valid_model(args[0])) {
-			snprintf(msg, sizeof msg, "model \"%s\" is not anthropic/<id> or openai/<id>", args[0]);
-			app_error(a, "model", msg);
-			return;
-		}
-		free(a->model);
-		a->model = st_xstrndup(args[0], strlen(args[0]));
-		publish_state(a, false);
-		snprintf(msg, sizeof msg, "model: %s", a->model);
-		app_say(a, msg);
-	} else if (!strcmp(name, "login")) {
-		if (n != 1 || (strcmp(args[0], "claude") && strcmp(args[0], "codex"))) {
-			app_error(a, "usage", "/login claude|codex");
-			return;
-		}
-		char exe[PATH_MAX];
-		ssize_t len = readlink("/proc/self/exe", exe, sizeof exe - 1);
-		if (len <= 0) {
-			app_error(a, "login", strerror(errno));
-			return;
-		}
-		exe[len] = '\0';
-		st_buf cmd = {0};
-		shell_quote(&cmd, exe);
-		st_buf_printf(&cmd, " login %s", args[0]);
-		run_shell(a, cmd.p, principal, true);
-		st_buf_free(&cmd);
-	} else if (!strcmp(name, "hook")) {
-		hook_cmd(a, args, n, principal);
-	}
-}
-
-/* ---- shell ---- */
-
-static void job_free(struct job *j)
-{
-	if (!j)
-		return;
-	free(j->cmd);
-	free(j->principal);
-	free(j);
-}
-
-static void next_job(app *a)
-{
-	if (a->running || !a->queue || !a->started)
-		return;
-	struct job *j = a->queue;
-	a->queue = j->next;
-	if (!a->queue)
-		a->queue_tail = NULL;
-	j->next = NULL;
-	if (st_shell_run(a->sh, j->cmd) < 0) {
-		app_error(a, "shell", st_errmsg());
-		job_free(j);
-		return;
-	}
-	a->running = j;
-	free(a->last_cmd);
-	a->last_cmd = st_xstrndup(j->cmd, strlen(j->cmd));
-	st_buf_reset(&a->last_out);
-	st_shell_start_body ss = {S(j->cmd)};
-	app_pub(a, j->principal, NULL, ST_KIND_SHELL_START, &ss);
-	if (a->terminal)
-		scr_passthrough(&a->scr, true);
-}
-
-static void on_sh_output(void *ud, const char *p, size_t n)
+static void t_passthrough(void *ud, bool on)
 {
 	app *a = ud;
-	if (a->closing)
-		return; /* ~/.bash_logout after the screen is gone */
-	if (!a->started) {
-		st_buf_put(&a->startup, p, n); /* bashrc banner, shown once the screen is up */
-		return;
-	}
-	if (a->terminal)
-		scr_raw(&a->scr, p, n);
-	if (a->running) {
-		st_buf_put(&a->last_out, p, n);
-		if (a->last_out.n > 2 * ST_HOOK_LAST_CAP) {
-			memmove(a->last_out.p, a->last_out.p + a->last_out.n - ST_HOOK_LAST_CAP, ST_HOOK_LAST_CAP);
-			a->last_out.n = ST_HOOK_LAST_CAP;
-		}
-	}
-	st_pty_output b = {{(uint8_t *)p, n}};
-	app_pub(a, NULL, NULL, ST_KIND_PTY_OUTPUT, &b);
-}
-
-static void app_key(void *ud, const st_key *k);
-
-static void on_sh_done(void *ud, const st_shell_state *st)
-{
-	app *a = ud;
-	st_host_env_update(a->env, st->cwd, st->path, st->functions, st->n_functions, st->aliases, st->n_aliases);
-	if (!a->started) {
-		a->started = true;
-		free(a->track.cwd);
-		a->track.cwd = st_xstrndup(st->cwd, strlen(st->cwd));
-		st_loop_stop(a->loop); /* setup waits for this */
-		return;
-	}
-	publish_state(a, false);
-	struct job *j = a->running;
-	a->running = NULL;
-	st_shell_done b = {st->status, S(st->cwd)};
-	app_pub(a, NULL, NULL, ST_KIND_SHELL_DONE, &b);
-	if (a->terminal)
-		scr_passthrough(&a->scr, false);
+	scr_passthrough(&a->scr, on);
 	/* Keys typed after the command stopped reading belong to the line
-	 * editor, as with bash's own typeahead; they are decoded last. */
-	st_buf ahead = {0};
-	if (a->typed_pt) {
+	 * editor, as with bash's own typeahead; t_shell_done decodes them. */
+	if (!on && a->typed_pt) {
 		a->typed_pt = false;
-		if (a->terminal)
-			st_shell_take_typeahead(a->sh, &ahead);
+		st_shell_take_typeahead(host_shell(a->h), &a->held);
 	}
-	if (j && !j->hook) {
-		fire_event(a, 1); /* shell.done */
-		if (st->status != 0)
-			fire_event(a, 0); /* shell.fail */
+}
+
+static void t_pty(void *ud, const char *p, size_t n)
+{
+	app *a = ud;
+	scr_raw(&a->scr, p, n);
+}
+
+static void t_render(void *ud, const st_envelope *env)
+{
+	app *a = ud;
+	if (trk_observe(&a->track, env)) {
+		status_line l = {0};
+		trk_segments(&a->track, &l);
+		scr_set_status(&a->scr, &l);
 	}
-	job_free(j);
-	next_job(a);
-	if (!a->running) {
+	view_render(&a->view, env);
+}
+
+static void t_after_event(void *ud)
+{
+	app *a = ud;
+	if (!host_running(a->h) && !host_done(a->h))
+		a->scr.want_ed = true;
+}
+
+static void t_overflow(void *ud)
+{
+	app *a = ud;
+	a->scr.want_ed = true;
+}
+
+static void t_shell_done(void *ud, bool idle)
+{
+	app *a = ud;
+	if (idle) {
 		drain_typed(a);
 		after_submit(a);
 	}
-	if (ahead.n && !a->done)
-		st_keydec_feed(&a->dec, ahead.p, ahead.n, app_key, a);
-	st_buf_free(&ahead);
+	if (a->held.n && !host_done(a->h))
+		st_keydec_feed(&a->dec, a->held.p, a->held.n, app_key, a);
+	st_buf_reset(&a->held);
 }
 
-static void on_sh_exit(void *ud, int status)
+static void t_stream_ended(void *ud)
 {
 	app *a = ud;
-	a->sh_exited = true;
-	app_quit(a, status);
+	scr_line_start(&a->scr);
+	drain_typed(a);
+	after_submit(a);
+}
+
+static void t_redraw(void *ud)
+{
+	after_submit(ud);
+}
+
+static void t_help(void *ud)
+{
+	app *a = ud;
+	scr_block(&a->scr, help_text, "");
+}
+
+static char *t_take_editor_text(void *ud)
+{
+	app *a = ud;
+	size_t n = 0;
+	const char *t = st_editor_buffer(a->ed, &n);
+	while (n && (*t == ' ' || *t == '\t' || *t == '\n'))
+		t++, n--;
+	while (n && (t[n - 1] == ' ' || t[n - 1] == '\t' || t[n - 1] == '\n'))
+		n--;
+	if (!n)
+		return NULL;
+	char *task = st_xstrndup(t, n);
+	st_editor_history_add(a->ed, task, n);
+	st_editor_load(a->ed, "", 0);
+	return task;
+}
+
+static void t_diff_requested(void *ud, const char *op)
+{
+	app *a = ud;
+	view_add_diff(&a->view, op);
+}
+
+static void t_resize(void *ud)
+{
+	app *a = ud;
+	if (a->out) /* not before the screen is up */
+		app_resize(a);
 }
 
 /* ---- terminal input ---- */
 
 static const char *app_indicator(app *a, const char *text, size_t n, const char **style)
 {
-	if (streaming(a)) {
+	if (host_streaming(a->h)) {
 		*style = SGR_DIM;
 		return "\xe2\x8b\xaf"; /* ⋯ */
 	}
@@ -1981,7 +1152,7 @@ static const char *app_indicator(app *a, const char *text, size_t n, const char 
 	st_route r;
 	const char *ind = "$";
 	*style = SGR_GREEN;
-	if (st_classify(ar, text, n, "", st_host_env_iface(a->env), &r) == 0) {
+	if (st_classify(ar, text, n, "", host_classify_env(a->h), &r) == 0) {
 		if (!strcmp(r.route, "llm")) {
 			ind = "?";
 			*style = SGR_MAGENTA;
@@ -2001,9 +1172,9 @@ static void app_prompt(void *ud)
 	const char *text = st_editor_buffer(a->ed, &n);
 	const char *style;
 	const char *ind = app_indicator(a, text, n, &style);
-	const st_shell_state *st = st_shell_last_state(a->sh);
+	const st_shell_state *st = st_shell_last_state(host_shell(a->h));
 	char p[PATH_MAX + 16];
-	snprintf(p, sizeof p, "%s %s ", base_name(st ? st->cwd : a->dir), ind);
+	snprintf(p, sizeof p, "%s %s ", base_name(st ? st->cwd : host_dir(a->h)), ind);
 	st_editor_set_prompt(a->ed, style, p);
 }
 
@@ -2017,7 +1188,7 @@ static const char *app_route(void *ud, const char *text, size_t n)
 	st_arena *ar = st_arena_new(4096);
 	st_route r;
 	snprintf(route, sizeof route, "shell");
-	if (st_classify(ar, text, n, "", st_host_env_iface(a->env), &r) == 0)
+	if (st_classify(ar, text, n, "", host_classify_env(a->h), &r) == 0)
 		snprintf(route, sizeof route, "%s", r.route);
 	st_arena_free(ar);
 	return route;
@@ -2027,7 +1198,7 @@ static void submit_local(app *a, const char *text, const char *force)
 {
 	screen *s = &a->scr;
 	size_t tn = strlen(text);
-	if (streaming(a)) {
+	if (host_streaming(a->h)) {
 		bool blank = true;
 		for (size_t i = 0; i < tn; i++)
 			blank &= text[i] == ' ' || text[i] == '\t' || text[i] == '\n';
@@ -2050,16 +1221,16 @@ static void submit_local(app *a, const char *text, const char *force)
 		scr_submitted(s);
 		char op[ST_ID_LEN + 1];
 		st_new_id(op);
-		meta_line(a, text, &m, a->principal, op);
+		host_meta_line(a->h, text, &m, host_principal(a->h), op);
 		meta_free(&m);
 		after_submit(a);
 		return;
 	}
 	st_arena *ar = st_arena_new(4096);
 	st_route r;
-	if (st_classify(ar, text, tn, force, st_host_env_iface(a->env), &r) < 0) {
+	if (st_classify(ar, text, tn, force, host_classify_env(a->h), &r) < 0) {
 		scr_submitted(s);
-		app_error(a, "classify", st_errmsg());
+		host_error(a->h, "classify", st_errmsg());
 		st_arena_free(ar);
 		after_submit(a);
 		return;
@@ -2083,8 +1254,8 @@ static void submit_local(app *a, const char *text, const char *force)
 		return;
 	}
 	/* Routed.text keeps a "$ " prefix; dispatch strips it before running. */
-	pub_routed(a, a->principal, NULL, text, &r);
-	dispatch(a, &r, text, a->principal, false);
+	host_pub_routed(a->h, host_principal(a->h), NULL, text, &r);
+	host_dispatch(a->h, &r, text, host_principal(a->h), false);
 	st_arena_free(ar);
 	after_submit(a);
 }
@@ -2092,14 +1263,14 @@ static void submit_local(app *a, const char *text, const char *force)
 static void app_key(void *ud, const st_key *k)
 {
 	app *a = ud;
-	if (a->done)
+	if (host_done(a->h))
 		return;
-	if (a->running) {
+	if (host_running(a->h)) {
 		/* A command started while keys were being decoded: forward them. */
 		char b[8];
 		size_t n = 0;
 		if (k->type == ST_KEY_PASTE) {
-			st_shell_write(a->sh, k->text, k->n);
+			st_shell_write(host_shell(a->h), k->text, k->n);
 			a->typed_pt = true;
 			return;
 		}
@@ -2118,12 +1289,12 @@ static void app_key(void *ud, const st_key *k)
 		else if (k->type == ST_KEY_ESCAPE)
 			b[n++] = 0x1b;
 		else if (k->type == ST_KEY_UNKNOWN) {
-			st_shell_write(a->sh, k->text, k->n);
+			st_shell_write(host_shell(a->h), k->text, k->n);
 			a->typed_pt = true;
 			return;
 		}
 		if (n) {
-			st_shell_write(a->sh, b, n);
+			st_shell_write(host_shell(a->h), b, n);
 			a->typed_pt = true;
 		}
 		return;
@@ -2135,11 +1306,11 @@ static void app_key(void *ud, const st_key *k)
 			snprintf(trig, sizeof trig, "F%d", slot);
 		else
 			snprintf(trig, sizeof trig, "alt-%c", (char)k->rune);
-		fire_slot(a, slot, trig);
+		host_fire_slot(a->h, slot, trig);
 		return;
 	}
-	if (k->type == ST_KEY_CTRL && k->rune == 'c' && streaming(a)) {
-		cancel_agent(a, DEFAULT_AGENT);
+	if (k->type == ST_KEY_CTRL && k->rune == 'c' && host_streaming(a->h)) {
+		host_cancel_agent(a->h, DEFAULT_AGENT);
 		return;
 	}
 	screen *s = &a->scr;
@@ -2158,9 +1329,9 @@ static void app_key(void *ud, const st_key *k)
 		break;
 	}
 	case ST_ED_EOF:
-		if (!streaming(a)) {
+		if (!host_streaming(a->h)) {
 			scr_submitted(s);
-			app_quit(a, 0);
+			host_quit(a->h, 0);
 		}
 		break;
 	case ST_ED_CLEAR:
@@ -2193,16 +1364,16 @@ static void on_stdin(st_loop *l, int fd, uint32_t ev, void *ud)
 		return;
 	if (r <= 0) {
 		st_loop_del_fd(l, fd);
-		app_quit(a, 0);
+		host_quit(a->h, 0);
 		return;
 	}
-	if (a->running) {
+	if (host_running(a->h)) {
 		/* Passthrough: every byte goes to the PTY unchanged. */
 		if (a->dec.n) {
-			st_shell_write(a->sh, a->dec.buf, a->dec.n);
+			st_shell_write(host_shell(a->h), a->dec.buf, a->dec.n);
 			a->dec.n = 0;
 		}
-		st_shell_write(a->sh, buf, (size_t)r);
+		st_shell_write(host_shell(a->h), buf, (size_t)r);
 		a->typed_pt = true;
 		return;
 	}
@@ -2220,413 +1391,94 @@ static void app_resize(app *a)
 	uint16_t r, c;
 	if (st_term_size(1, &r, &c) < 0 || !r || !c)
 		return;
-	st_shell_resize(a->sh, r, c);
+	st_shell_resize(host_shell(a->h), r, c);
 	scr_resize(&a->scr, r, c);
-	if (!a->running)
+	if (!host_running(a->h))
 		scr_redraw(&a->scr);
-}
-
-static void on_signal(st_loop *l, int fd, uint32_t ev, void *ud)
-{
-	app *a = ud;
-	struct signalfd_siginfo si;
-	while (read(fd, &si, sizeof si) == (ssize_t)sizeof si) {
-		if (si.ssi_signo == SIGWINCH && a->terminal)
-			app_resize(a);
-		else if (si.ssi_signo == SIGINT || si.ssi_signo == SIGTERM || si.ssi_signo == SIGHUP)
-			app_quit(a, 0);
-	}
-}
-
-/* ---- bus events and remote members ---- */
-
-static void on_bus(void *ud, const st_envelope *env)
-{
-	app *a = ud;
-	trim_kick();
-	if (!a->ready) {
-		/* The shell is still starting and nothing is drawn yet: keep the
-		 * event for after setup, as Go's buffered subscription does. */
-		a->early_bus = st_xrealloc(a->early_bus, (a->n_early_bus + 1) * sizeof *a->early_bus);
-		a->early_bus[a->n_early_bus++] = st_envelope_clone(env);
-		return;
-	}
-	if (str_is(env->from.actor, "ui") &&
-	    (env->kind == ST_KIND_PTY_OUTPUT || env->kind == ST_KIND_SHELL_START || env->kind == ST_KIND_SHELL_DONE))
-		return; /* drawn locally already */
-	if (trk_observe(&a->track, env) && a->terminal) {
-		status_line l = {0};
-		trk_segments(&a->track, &l);
-		scr_set_status(&a->scr, &l);
-	}
-	if (a->terminal)
-		view_render(&a->view, env);
-	switch (env->kind) {
-	case ST_KIND_OP_STATE: {
-		st_str s = env->body.op_state.state;
-		if ((str_is(s, "completed") || str_is(s, "cancelled") || str_is(s, "rejected") || str_is(s, "unknown")) &&
-		    fg_take(a, env->op) && !streaming(a)) {
-			if (a->terminal)
-				scr_line_start(&a->scr);
-			drain_typed(a);
-			after_submit(a);
-		}
-		break;
-	}
-	case ST_KIND_DONE:
-		if (str_is(env->from.actor, DEFAULT_AGENT))
-			fire_event(a, 2); /* llm.done */
-		break;
-	case ST_KIND_AGENT_STATE:
-		if (str_is(env->body.agent_state.state, "done"))
-			fire_event(a, 3);
-		else if (str_is(env->body.agent_state.state, "failed"))
-			fire_event(a, 4);
-		break;
-	case ST_KIND_CONTROL:
-		if (str_is(env->body.control.action, "quit"))
-			app_quit(a, 0);
-		break;
-	case ST_KIND_MEMBER:
-		if (env->body.member.joined)
-			publish_state(a, true);
-		break;
-	default:
-		break;
-	}
-	if (a->terminal && !a->running && !a->done)
-		a->scr.want_ed = true;
-}
-
-static void on_bus_overflow(void *ud)
-{
-	app *a = ud;
-	if (a->terminal)
-		a->scr.want_ed = true;
-}
-
-static void forward(app *a, const char *to, const st_envelope *env)
-{
-	if (!has_agent(a, to)) {
-		char msg[128];
-		snprintf(msg, sizeof msg, "no agent %s", to);
-		app_error(a, "no_agent", msg);
-		return;
-	}
-	st_envelope *f = st_envelope_clone(env);
-	f->from = a->self;
-	f->to = (st_address){{st_arena_strndup(f->arena, to, strlen(to)), strlen(to)}, 0};
-	f->cause = (st_str){st_arena_strndup(f->arena, env->id.p, env->id.n), env->id.n};
-	char id[ST_ID_LEN + 1];
-	st_new_id(id);
-	f->id = (st_str){st_arena_strndup(f->arena, id, ST_ID_LEN), ST_ID_LEN};
-	f->time = st_now_ns();
-	if (st_send(a->sys, f) < 0) {
-		char msg[512];
-		snprintf(msg, sizeof msg, "%s: %s", to, st_errmsg());
-		app_error(a, "send", msg);
-	}
-}
-
-static void control(app *a, const st_envelope *env)
-{
-	const st_control *b = &env->body.control;
-	char target[128];
-	snprintf(target, sizeof target, "%.*s", (int)b->target.n, b->target.p);
-	if (str_is(b->action, "quit")) {
-		app_quit(a, 0);
-	} else if (str_is(b->action, "cancel")) {
-		if (!strcmp(target, "shell") || (!*target && a->running))
-			st_shell_interrupt(a->sh);
-		else if (!*target)
-			cancel_agent(a, DEFAULT_AGENT);
-		else if (has_agent(a, target))
-			cancel_agent(a, target);
-		else
-			forward(a, DEFAULT_AGENT, env);
-	} else if (str_is(b->action, "stop")) {
-		const char *t = *target ? target : DEFAULT_AGENT;
-		if (has_agent(a, t))
-			cancel_agent(a, t);
-	}
-}
-
-/* Envelopes addressed to "ui": remote members and agents (Go remote). */
-static void ui_handle(app *a, const st_envelope *env0)
-{
-	char p[256];
-	snprintf(p, sizeof p, "%.*s", (int)env0->principal.n, env0->principal.p);
-	char op[256];
-	if (env0->op.n)
-		snprintf(op, sizeof op, "%.*s", (int)env0->op.n, env0->op.p);
-	else
-		snprintf(op, sizeof op, "%.*s", (int)env0->id.n, env0->id.p); /* the request is the operation */
-	st_envelope *env = st_envelope_clone(env0);
-	env->op = (st_str){st_arena_strndup(env->arena, op, strlen(op)), strlen(op)};
-	switch (env->kind) {
-	case ST_KIND_INPUT: {
-		char *text = dupstr(env->body.input.text);
-		char *force = dupstr(env->body.input.force);
-		meta_cmd m;
-		if (parse_meta(text, strlen(text), &m)) {
-			meta_line(a, text, &m, p, op);
-			meta_free(&m);
-		} else {
-			st_arena *ar = st_arena_new(4096);
-			st_route r;
-			if (classify(a, ar, text, force, &r) == 0) {
-				pub_routed(a, p, op, text, &r);
-				dispatch(a, &r, text, p, false);
-			}
-			st_arena_free(ar);
-		}
-		free(text);
-		free(force);
-		after_submit(a);
-		break;
-	}
-	case ST_KIND_ASK: {
-		char *to = env->body.ask.agent.n ? dupstr(env->body.ask.agent) : st_xstrndup(DEFAULT_AGENT, 4);
-		if (!strcmp(to, DEFAULT_AGENT))
-			fg_add(a, op);
-		forward(a, to, env);
-		free(to);
-		break;
-	}
-	case ST_KIND_SPAWN: {
-		const st_spawn *b = &env->body.spawn;
-		bool blank = true;
-		for (size_t i = 0; i < b->task.n; i++)
-			blank &= b->task.p[i] == ' ' || b->task.p[i] == '\t' || b->task.p[i] == '\n';
-		if (b->count < 1 || b->count > MAX_SPAWN || blank) {
-			char msg[64];
-			snprintf(msg, sizeof msg, "spawn needs 1..%d agents and a task", MAX_SPAWN);
-			app_error(a, "spawn", msg);
-			break;
-		}
-		char *task = dupstr(b->task), *model = dupstr(b->model);
-		spawn_task(a, (int)b->count, task, model, p);
-		free(task);
-		free(model);
-		break;
-	}
-	case ST_KIND_DIFF: {
-		char *to = env->body.diff.agent.n ? dupstr(env->body.diff.agent) : st_xstrndup(DEFAULT_AGENT, 4);
-		forward(a, to, env);
-		free(to);
-		break;
-	}
-	case ST_KIND_APPLY: {
-		char *to = env->body.apply.agent.n ? dupstr(env->body.apply.agent) : st_xstrndup(DEFAULT_AGENT, 4);
-		forward(a, to, env);
-		free(to);
-		break;
-	}
-	case ST_KIND_JUDGE_REQ:
-		forward(a, DEFAULT_AGENT, env);
-		break;
-	case ST_KIND_CONTROL:
-		control(a, env);
-		break;
-	case ST_KIND_RESIZE:
-		if (!a->terminal)
-			st_shell_resize(a->sh, env->body.resize.rows, env->body.resize.cols);
-		break;
-	case ST_KIND_PTY_INPUT: {
-		char msg[384];
-		snprintf(msg, sizeof msg, "PTY input is reserved for the session owner's terminal (%s)", p);
-		app_error(a, "denied", msg);
-		break;
-	}
-	default:
-		break;
-	}
-	st_envelope_destroy(env);
-}
-
-static void ui_receive(st_actor *self, const st_envelope *env0)
-{
-	app *a = st_actor_state(self);
-	if (!a->ready) {
-		/* A member attached while the shell starts: run it once set up. */
-		a->early = st_xrealloc(a->early, (a->n_early + 1) * sizeof *a->early);
-		a->early[a->n_early++] = st_envelope_clone(env0);
-		return;
-	}
-	ui_handle(a, env0);
 }
 
 /* ---- run ---- */
 
-typedef struct {
-	const char *session, *model;
-	bool terminal, no_sandbox, no_net;
-	st_shell_startup startup; /* the user's startup files (spec/shell.md) */
-	const char *rcfile;
-} run_opts;
-
-static void startup_timeout(st_loop *l, void *ud)
+static int app_setup(app *a, const st_config *loaded, const host_opts *opts)
 {
-	*(bool *)ud = true;
-	st_loop_stop(l);
-}
-
-static int app_setup(app *a, const run_opts *o)
-{
-	char cwd[PATH_MAX];
-	if (!getcwd(cwd, sizeof cwd)) {
-		st_seterr("getcwd: %s", strerror(errno));
+	host_opts o = *opts;
+	if (!isatty(0) || !isatty(1)) {
+		st_seterr("ui: stdin and stdout must be a terminal (use `sting serve` for a headless session)");
 		return -1;
 	}
-	a->dir = st_xstrndup(cwd, strlen(cwd));
-	char user[128];
-	char pr[160];
-	snprintf(pr, sizeof pr, "human:%s", user_name(user, sizeof user));
-	a->principal = st_xstrndup(pr, strlen(pr));
-	/* a->conf is the loaded configuration with the session flags applied
-	 * (app_run); its model is valid (the loader rejects anything else). */
-	a->model = st_xstrndup(a->conf.model, strlen(a->conf.model));
-	a->hooks = st_hooks_from_config(&a->conf);
-	if (o->session && *o->session) {
-		a->session = st_xstrndup(o->session, strlen(o->session));
-	} else {
-		char *p = st_session_socket_path("default");
-		bool busy = live(p);
-		free(p);
-		char name[32];
-		snprintf(name, sizeof name, busy ? "%d" : "default", (int)getpid());
-		a->session = st_xstrndup(name, strlen(name));
-	}
-	a->track.session = st_xstrndup(a->session, strlen(a->session));
-	a->track.model = st_xstrndup(a->model, strlen(a->model));
-	a->track.cwd = st_xstrndup(a->dir, strlen(a->dir));
-	a->self = A("ui");
-	a->terminal = o->terminal;
-
-	uint16_t rows = 24, cols = 80;
-	if (a->terminal) {
-		if (!isatty(0) || !isatty(1)) {
-			st_seterr("ui: stdin and stdout must be a terminal (use `sting serve` for a headless session)");
-			return -1;
-		}
-		uint16_t r, c;
-		if (st_term_size(1, &r, &c) == 0 && r && c)
-			rows = r, cols = c;
-	}
-	/* Signals arrive on the loop; children get a clean mask (shell.c). */
-	sigset_t set;
-	sigemptyset(&set);
-	sigaddset(&set, SIGWINCH);
-	if (!a->terminal) {
-		sigaddset(&set, SIGINT);
-		sigaddset(&set, SIGTERM);
-		sigaddset(&set, SIGHUP);
-	}
-	sigprocmask(SIG_BLOCK, &set, &a->oldmask);
-	a->masked = true;
-	a->sigfd = signalfd(-1, &set, SFD_CLOEXEC | SFD_NONBLOCK);
-	if (a->sigfd >= 0)
-		st_loop_add_fd(a->loop, a->sigfd, ST_EV_READ, on_signal, a);
-
-	a->env = st_host_env_new();
+	uint16_t rows = 24, cols = 80, r, c;
+	if (st_term_size(1, &r, &c) == 0 && r && c)
+		rows = r, cols = c;
+	o.rows = rows;
+	o.cols = cols;
 	/* Raw mode first: keys typed while a slow rc file runs stay unechoed in
 	 * the tty until the editor reads them. The PTY gets the modes saved
 	 * before the switch (shell.c). */
-	if (a->terminal) {
-		if (st_term_raw(0) < 0)
-			return -1;
-		a->raw = true;
-	}
-	/* The session is reachable before the shell starts (a heavy ~/.bashrc
-	 * can take seconds): members who attach meanwhile get their welcome,
-	 * and what they send runs once setup is done. */
-	a->sys = st_system_new(a->loop);
-	a->sub = st_subscribe(a->sys, 4096, on_bus, on_bus_overflow, a);
-	a->ui = st_actor_spawn(a->sys, "ui", ui_receive, NULL, a, NULL);
-	if (!a->ui)
+	if (st_term_raw(0) < 0)
 		return -1;
-	if (spawn_agent(a, DEFAULT_AGENT) < 0)
+	a->raw = true;
+	a->ht = (host_terminal){.ud = a,
+				.passthrough = t_passthrough,
+				.pty = t_pty,
+				.render = t_render,
+				.after_event = t_after_event,
+				.overflow = t_overflow,
+				.shell_done = t_shell_done,
+				.stream_ended = t_stream_ended,
+				.redraw = t_redraw,
+				.help = t_help,
+				.take_editor_text = t_take_editor_text,
+				.diff_requested = t_diff_requested,
+				.resize = t_resize};
+	o.term = &a->ht;
+	a->h = host_new(a->loop);
+	if (host_start(a->h, loaded, &o) < 0)
 		return -1;
-	char *sock = st_session_socket_path(a->session);
-	a->sess = st_session_serve(a->sys, sock, a->session, a->dir, a->terminal ? a->principal : NULL, 0);
-	if (!a->sess)
-		app_error(a, "session", st_errmsg());
-	free(sock);
-	st_shell_opts so = {.pty = true, .dir = a->dir, .rows = rows, .cols = cols, .startup = o->startup,
-			    .rcfile = o->rcfile, .ud = a, .on_output = on_sh_output, .on_done = on_sh_done,
-			    .on_exit = on_sh_exit};
-	a->sh = st_shell_start(a->loop, &so);
-	if (!a->sh)
-		return -1;
-	bool timed_out = false;
-	uint64_t t = st_loop_timer(a->loop, 30LL * 1000000000, startup_timeout, &timed_out);
-	st_loop_run(a->loop);
-	st_loop_cancel_timer(a->loop, t);
-	if (a->done) {
-		st_seterr("shell exited during startup (status %d)", a->exit);
-		return -1;
-	}
-	if (!a->started) {
-		st_seterr("shell did not start within 30 s");
-		return -1;
-	}
-	publish_state(a, true);
+	const st_shell_state *st = st_shell_last_state(host_shell(a->h));
+	const char *cwd = st && st->cwd ? st->cwd : host_dir(a->h);
+	a->track.session = st_xstrndup(host_session(a->h), strlen(host_session(a->h)));
+	a->track.model = st_xstrndup(host_model(a->h), strlen(host_model(a->h)));
+	a->track.cwd = st_xstrndup(cwd, strlen(cwd));
 
-	if (a->terminal) {
-		char *hist = st_history_default_path();
-		a->ed = st_editor_new(hist, app_route, a);
-		free(hist);
-		a->out = st_out_new(a->loop, 1);
-		a->scr = (screen){.loop = a->loop, .out = a->out, .rows = rows, .cols = cols, .ed = a->ed,
-				  .prompt = app_prompt, .pud = a, .row_ok = true};
-		a->view = (view){.scr = &a->scr, .track = &a->track, .self = a->principal, .fg_agent = DEFAULT_AGENT};
-		st_loop_add_fd(a->loop, 0, ST_EV_READ, on_stdin, a);
-		if (a->startup.n)
-			scr_raw(&a->scr, a->startup.p, a->startup.n);
-		/* Configuration problems above the first prompt (spec/config.md
-		 * "Diagnostics"): errors red, warnings yellow. */
-		for (size_t i = 0; i < a->conf.n_diags; i++) {
-			const st_config_diag *d = &a->conf.diags[i];
-			st_buf b = {0};
-			st_buf_printf(&b, "%s\n", d->line);
-			scr_text(&a->scr, b.p, b.n, d->warning ? SGR_YELLOW : SGR_RED);
-			st_buf_free(&b);
-		}
-		trk_segments(&a->track, &a->scr.status);
-		scr_begin(&a->scr);
-		scr_redraw(&a->scr);
-		scr_settle(&a->scr);
-		st_out_flush(a->out);
+	char *hist = st_history_default_path();
+	a->ed = st_editor_new(hist, app_route, a);
+	free(hist);
+	a->out = st_out_new(a->loop, 1);
+	a->scr = (screen){.loop = a->loop, .out = a->out, .rows = rows, .cols = cols, .ed = a->ed,
+			  .prompt = app_prompt, .pud = a, .row_ok = true};
+	a->view = (view){.scr = &a->scr, .track = &a->track, .self = host_principal(a->h), .fg_agent = DEFAULT_AGENT};
+	st_loop_add_fd(a->loop, 0, ST_EV_READ, on_stdin, a);
+	size_t n;
+	const char *banner = host_startup(a->h, &n);
+	if (n)
+		scr_raw(&a->scr, banner, n);
+	/* Configuration problems above the first prompt (spec/config.md
+	 * "Diagnostics"): errors red, warnings yellow. */
+	const st_config *conf = host_config(a->h);
+	for (size_t i = 0; i < conf->n_diags; i++) {
+		const st_config_diag *d = &conf->diags[i];
+		st_buf b = {0};
+		st_buf_printf(&b, "%s\n", d->line);
+		scr_text(&a->scr, b.p, b.n, d->warning ? SGR_YELLOW : SGR_RED);
+		st_buf_free(&b);
 	}
-	st_buf_free(&a->startup);
-	trim_loop = a->loop;
-	trim_kick();
-	a->ready = true;
-	for (size_t i = 0; i < a->n_early_bus; i++) {
-		on_bus(a, a->early_bus[i]);
-		st_envelope_destroy(a->early_bus[i]);
-	}
-	free(a->early_bus);
-	a->early_bus = NULL;
-	a->n_early_bus = 0;
-	for (size_t i = 0; i < a->n_early; i++) {
-		ui_handle(a, a->early[i]);
-		st_envelope_destroy(a->early[i]);
-	}
-	free(a->early);
-	a->early = NULL;
-	a->n_early = 0;
+	trk_segments(&a->track, &a->scr.status);
+	scr_begin(&a->scr);
+	scr_redraw(&a->scr);
+	scr_settle(&a->scr);
+	st_out_flush(a->out);
+	host_ready(a->h);
 	return 0;
 }
 
-static void app_teardown(app *a)
+static void app_teardown(app *a, bool failed)
 {
 	if (a->raw)
 		st_loop_del_fd(a->loop, 0);
 	if (a->esc_timer)
 		st_loop_cancel_timer(a->loop, a->esc_timer);
 	a->esc_timer = 0;
-	if (a->terminal && a->out) {
+	if (a->out) {
 		a->scr.want_ed = false;
 		scr_end(&a->scr);
 		scr_put(&a->scr, "\r\n");
@@ -2634,190 +1486,53 @@ static void app_teardown(app *a)
 	}
 	if (a->raw)
 		st_term_restore();
-	if (a->sess)
-		st_session_close(a->sess);
-	if (a->sys)
-		st_system_free(a->sys);
-	if (a->sh) {
-		static bool tick;
-		/* An idle bash gets end of input, so it exits as it would at the
-		 * end of a terminal session and a login shell runs
-		 * ~/.bash_logout (spec/shell.md); its output is discarded, the
-		 * screen is gone. 2 s, then (or with a command running) hang up. */
-		if (a->started && !a->sh_exited && !st_shell_busy(a->sh)) {
-			a->closing = true;
-			st_shell_close_input(a->sh);
-			int64_t until = st_mono_ns() + 2000000000LL;
-			while (!a->sh_exited && st_mono_ns() < until) {
-				uint64_t t = st_loop_timer(a->loop, 20 * 1000000, startup_timeout, &tick);
-				st_loop_run(a->loop);
-				st_loop_cancel_timer(a->loop, t);
-			}
-		}
-		/* Hang bash up and let the loop reap it (SIGKILL after 2 s), so
-		 * nothing outlives the session and nothing is left unreaped. */
-		pid_t pid = st_shell_pid(a->sh);
-		st_shell_free(a->sh);
-		a->sh = NULL;
-		int64_t until = st_mono_ns() + 3000000000LL;
-		while (pid > 0 && st_mono_ns() < until && !(kill(pid, 0) < 0 && errno == ESRCH)) {
-			st_loop_timer(a->loop, 20 * 1000000, startup_timeout, &tick);
-			st_loop_run(a->loop);
-		}
-	}
-	if (a->sigfd >= 0) {
-		st_loop_del_fd(a->loop, a->sigfd);
-		close(a->sigfd);
-	}
+	if (a->h)
+		host_free(a->h, failed);
+	a->h = NULL;
 	st_out_free(a->out);
 	st_editor_free(a->ed);
 	st_keydec_free(&a->dec);
 	view_free(&a->view);
-	st_hooks_free(a->hooks);
-	st_host_env_free(a->env);
 	trk_free(&a->track);
 	status_free(&a->scr.status);
-	st_buf_free(&a->state_key);
 	st_buf_free(&a->scr.tmp);
 	st_buf_free(&a->scr.row);
-	while (a->queue) {
-		struct job *j = a->queue;
-		a->queue = j->next;
-		job_free(j);
-	}
-	job_free(a->running);
-	for (size_t i = 0; i < a->nfg; i++)
-		free(a->fg[i]);
-	free(a->fg);
+	st_buf_free(&a->held);
 	for (size_t i = 0; i < a->ntyped; i++)
 		free(a->typed[i]);
 	free(a->typed);
-	for (size_t i = 0; i < a->nagents; i++)
-		free(a->agents[i]);
-	free(a->agents);
-	for (size_t i = 0; i < a->n_early; i++)
-		st_envelope_destroy(a->early[i]);
-	free(a->early);
-	for (size_t i = 0; i < a->n_early_bus; i++)
-		st_envelope_destroy(a->early_bus[i]);
-	free(a->early_bus);
-	free(a->last_cmd);
-	st_buf_free(&a->last_out);
-	st_buf_free(&a->startup);
-	free(a->model);
-	free(a->session);
-	free(a->principal);
-	free(a->dir);
 }
 
-/* Loads the configuration (spec/config.md); NULL after printing a --set
- * problem (the command exits 2). A headless session reports diagnostics on
- * stderr, the terminal above its first prompt (app_setup). */
-static st_config *load_config(const st_config_opts *g, bool print_diags)
-{
-	st_config *c;
-	if (st_config_load(g, &c) < 0) {
-		fprintf(stderr, "sting: %s\n", st_errmsg());
-		return NULL;
-	}
-	if (print_diags)
-		st_config_print_diags(c, stderr, false);
-	return c;
-}
-
-/* Runs a session with the loaded configuration (freed here) plus the
- * session's flags (the command-line layer). Its exit status, or -1 with
- * st_err when it could not start (everything undone, including the signal
- * mask, so the caller may exec bash instead: spec/shell.md rule 6). */
-static int app_run(const run_opts *o, st_config *loaded)
+/* Runs a terminal session with the loaded configuration (freed here) plus
+ * the session's flags (the command-line layer). Its exit status, or -1
+ * with st_err when it could not start (everything undone, including the
+ * signal mask, so the caller may exec bash instead: spec/shell.md rule 6). */
+static int app_run(const host_opts *o, st_config *loaded)
 {
 	st_config_set_current(loaded);
 	app a;
 	memset(&a, 0, sizeof a);
-	a.conf = *loaded;
-	if (o->model && *o->model)
-		a.conf.model = o->model;
-	if (o->no_sandbox)
-		a.conf.sandbox.enabled = false;
-	if (o->no_net)
-		a.conf.sandbox.network = false;
-	a.sigfd = -1;
 	a.loop = st_loop_new();
 	int code;
-	if (app_setup(&a, o) < 0) {
+	if (app_setup(&a, loaded, o) < 0) {
 		char msg[600];
 		snprintf(msg, sizeof msg, "%s", st_errmsg());
-		app_teardown(&a);
+		app_teardown(&a, true);
 		st_loop_free(a.loop);
-		if (a.masked)
-			sigprocmask(SIG_SETMASK, &a.oldmask, NULL);
 		st_seterr("%s", msg);
 		code = -1;
 	} else {
-		while (!a.done)
+		while (!host_done(a.h))
 			st_loop_run(a.loop);
-		code = a.exit;
-		app_teardown(&a);
-		trim_loop = NULL;
-		trim_timer = 0;
+		code = host_exit(a.h);
+		app_teardown(&a, false);
+		host_trim_stop();
 		/* Let the killed shell/agents be reaped before the loop goes. */
 		st_loop_free(a.loop);
 	}
 	st_config_set_current(NULL);
 	st_config_free(loaded);
 	return code;
-}
-
-/* sting serve: --session NAME | --session=NAME | -session NAME, --model ...,
- * --no-sandbox, --no-net */
-static int parse_session_flags(int argc, char **argv, run_opts *o, const char *usage)
-{
-	for (int i = 1; i < argc; i++) {
-		const char *f = argv[i];
-		if (f[0] != '-') {
-			fprintf(stderr, "sting: unknown command \"%s\" (sting help lists them)\n", f);
-			return 2;
-		}
-		const char *name = f + (f[1] == '-' ? 2 : 1);
-		const char *eq = strchr(name, '=');
-		size_t nl = eq ? (size_t)(eq - name) : strlen(name);
-		const char **dst = NULL;
-		if (nl == 7 && !strncmp(name, "session", 7))
-			dst = &o->session;
-		else if (nl == 5 && !strncmp(name, "model", 5))
-			dst = &o->model;
-		else if (nl == 10 && !strncmp(name, "no-sandbox", 10) && !eq) {
-			o->no_sandbox = true;
-			continue;
-		} else if (nl == 6 && !strncmp(name, "no-net", 6) && !eq) {
-			o->no_net = true;
-			continue;
-		} else if ((nl == 1 && name[0] == 'h') || (nl == 4 && !strncmp(name, "help", 4))) {
-			puts(usage);
-			return 0;
-		}
-		if (!dst) {
-			fprintf(stderr, "sting: unknown flag %s\n%s\n", f, usage);
-			return 2;
-		}
-		if (eq) {
-			*dst = eq + 1;
-		} else if (i + 1 < argc) {
-			*dst = argv[++i];
-		} else {
-			fprintf(stderr, "sting: flag needs an argument: %s\n", f);
-			return 2;
-		}
-	}
-	if (o->no_net && o->no_sandbox) {
-		fputs("sting serve: --no-net needs the sandbox\n", stderr);
-		return 2;
-	}
-	if (o->model && *o->model && !st_config_valid_model(o->model)) {
-		fprintf(stderr, "sting serve: --model: model \"%s\" is not anthropic/<id> or openai/<id>\n", o->model);
-		return 2;
-	}
-	return -1;
 }
 
 /* spec/shell.md "Startup files": login wins over --norc, --norc over
@@ -2832,38 +1547,14 @@ int st_terminal_run(const st_terminal_opts *t)
 		fprintf(stderr, "sting: --model: model \"%s\" is not anthropic/<id> or openai/<id>\n", t->model);
 		return 2;
 	}
-	run_opts o = {.terminal = true, .session = t->session, .model = t->model, .no_sandbox = t->no_sandbox,
+	host_opts o = {.session = t->session, .model = t->model, .no_sandbox = t->no_sandbox,
 		      .no_net = t->no_net, .rcfile = t->rcfile};
 	if (t->login)
 		o.startup = t->noprofile ? ST_STARTUP_LOGIN_NOPROFILE : ST_STARTUP_LOGIN;
 	else if (t->norc)
 		o.startup = ST_STARTUP_NORC;
-	st_config *c = load_config(t->globals, false);
+	st_config *c = host_load_config(t->globals, false);
 	return c ? app_run(&o, c) : 2;
-}
-
-int cmd_serve(int argc, char **argv)
-{
-	run_opts o = {.terminal = false};
-	int rc = parse_session_flags(argc, argv, &o,
-				     "usage: sting serve [--session NAME] [--model provider/model] [--no-sandbox] [--no-net]\n"
-				     "Runs the session without a terminal until SIGINT/SIGTERM, /quit or the shell exits.");
-	if (rc >= 0)
-		return rc;
-	st_config *c = load_config(st_config_options(), true);
-	if (!c)
-		return 2;
-	if (!o.session || !*o.session)
-		o.session = "default";
-	char *p = st_session_socket_path(o.session);
-	fprintf(stderr, "sting: serving session %s on %s\n", o.session, p);
-	free(p);
-	rc = app_run(&o, c);
-	if (rc < 0) {
-		fprintf(stderr, "sting serve: %s\n", st_errmsg());
-		return 1;
-	}
-	return rc;
 }
 
 /* ---- sting attach: a remote terminal (Go attach.go) ---- */
@@ -3148,7 +1839,7 @@ static char *find_session(const char *name)
 	if (name && *name)
 		return st_session_socket_path(name);
 	char *p = st_session_socket_path("default");
-	if (live(p))
+	if (host_live(p))
 		return p;
 	char *dir = st_xstrndup(p, strlen(p));
 	free(p);
@@ -3164,7 +1855,7 @@ static char *find_session(const char *name)
 			continue;
 		st_buf full = {0};
 		st_buf_printf(&full, "%s/%s", dir, e->d_name);
-		if (live(full.p)) {
+		if (host_live(full.p)) {
 			alive = st_xrealloc(alive, (n + 1) * sizeof *alive);
 			alive[n++] = full.p;
 		} else {
@@ -3222,7 +1913,7 @@ int cmd_attach(int argc, char **argv)
 	t.code = -1;
 	t.loop = st_loop_new();
 	char user[128], pr[160];
-	snprintf(pr, sizeof pr, "human:%s", user_name(user, sizeof user));
+	snprintf(pr, sizeof pr, "human:%s", host_user_name(user, sizeof user));
 	t.self = pr;
 	st_hello h = {S(pr), S("sting/attach"), S(STING_VERSION), S("")};
 	st_envelope *w = NULL;
@@ -3283,8 +1974,7 @@ int cmd_attach(int argc, char **argv)
 	scr_settle(&t.scr);
 	st_out_flush(t.out);
 	st_loop_add_fd(t.loop, 0, ST_EV_READ, at_stdin, &t);
-	trim_loop = t.loop;
-	trim_kick();
+	host_trim_start(t.loop);
 	while (t.code < 0)
 		st_loop_run(t.loop);
 	t.scr.want_ed = false;
@@ -3307,8 +1997,7 @@ int cmd_attach(int argc, char **argv)
 	st_buf_free(&t.scr.tmp);
 	st_buf_free(&t.scr.row);
 	free(t.pending);
-	trim_loop = NULL;
-	trim_timer = 0;
+	host_trim_stop();
 	st_loop_free(t.loop);
 	return t.code;
 }
