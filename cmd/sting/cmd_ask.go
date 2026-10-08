@@ -10,6 +10,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/lambda-run/Sting/actor"
 	"github.com/lambda-run/Sting/agent"
@@ -248,11 +249,19 @@ func (p *askPrinter) line(s string) {
 }
 
 func (p *askPrinter) toolCall(c types.ToolCall) {
-	args := string(c.Args)
-	if len(args) > 200 {
-		args = args[:200] + "…"
+	p.line(fmt.Sprintf("%s⏺ %s %s%s", dim, c.Name, clipBytes(string(c.Args), 200), reset))
+}
+
+// clipBytes shortens s to at most n bytes without splitting a UTF-8
+// character, marking a cut with "…".
+func clipBytes(s string, n int) string {
+	if len(s) <= n {
+		return s
 	}
-	p.line(fmt.Sprintf("%s⏺ %s %s%s", dim, c.Name, args, reset))
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n] + "…"
 }
 
 func (p *askPrinter) toolResult(r types.ToolResult) {
@@ -268,10 +277,7 @@ func (p *askPrinter) toolResult(r types.ToolResult) {
 			fmt.Fprintf(p.w, "%s  … %d more lines%s\n", dim, len(lines)-show, reset)
 			break
 		}
-		if len(l) > 300 {
-			l = l[:300] + "…"
-		}
-		fmt.Fprintf(p.w, "%s  %s%s\n", dim, l, reset)
+		fmt.Fprintf(p.w, "%s  %s%s\n", dim, clipBytes(l, 300), reset)
 	}
 }
 

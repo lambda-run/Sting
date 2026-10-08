@@ -165,14 +165,6 @@ func (a *app) setup() error {
 		orig := a.raw.Original()
 		termios = &orig
 	}
-	a.sh, err = shell.Start(shell.Options{PTY: true, Dir: o.Dir, Rows: rows, Cols: cols, Termios: termios})
-	if err != nil {
-		return err
-	}
-	st := a.sh.State()
-	a.env = classify.NewHostEnv(classify.State{Cwd: st.Cwd, Path: st.Path, Functions: st.Functions, Aliases: st.Aliases})
-	a.track.cwd = st.Cwd
-
 	a.sys = actor.NewSystem()
 	a.inbox = make(chan types.Envelope, 256)
 	a.bus, _ = a.sys.Subscribe(4096, nil)
@@ -203,6 +195,16 @@ func (a *app) setup() error {
 			a.publish(types.Error{Code: "session", Message: err.Error()})
 		}
 	}()
+	// The session is reachable before the shell starts (a heavy ~/.bashrc
+	// can take seconds): members who attach meanwhile wait in the inbox
+	// and get session.state once the shell is up.
+	a.sh, err = shell.Start(shell.Options{PTY: true, Dir: o.Dir, Rows: rows, Cols: cols, Termios: termios})
+	if err != nil {
+		return err
+	}
+	st := a.sh.State()
+	a.env = classify.NewHostEnv(classify.State{Cwd: st.Cwd, Path: st.Path, Functions: st.Functions, Aliases: st.Aliases})
+	a.track.cwd = st.Cwd
 	a.publishState(true)
 
 	if o.Terminal {
