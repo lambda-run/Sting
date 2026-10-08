@@ -8,7 +8,7 @@ import (
 // systemPrompt is the agent's standing instruction set. It states the
 // harness rules the runtime enforces (sandbox, judge, output caps) so the
 // model plans for them instead of discovering them by failing.
-func systemPrompt(dir string, sandboxed, noNet bool) string {
+func systemPrompt(dir string, sandboxed, noNet bool, bashTimeout int) string {
 	var b strings.Builder
 	b.WriteString(`You are a Sting agent: an autonomous software engineer working inside the Sting harness. You complete the task you are given, completely, and you prove it.
 
@@ -28,8 +28,9 @@ func systemPrompt(dir string, sandboxed, noNet bool) string {
 	}
 	b.WriteString(`- The shell is a persistent non-interactive bash (stdin is /dev/null, TERM=dumb): cwd, variables and functions persist between bash calls. Never start interactive programs (editors, pagers, REPLs, prompts); pass flags such as --yes, -y, --no-pager, or pipe through cat.
 - Every tool output is capped at 64 KiB (head and tail kept). Filter large outputs yourself (grep, head, tail, wc).
-- bash commands have a timeout (timeout_s, default 120 s, max 1800 s); a timed-out command is killed and the shell restarted.
-
+`)
+	fmt.Fprintf(&b, "- bash commands have a timeout (timeout_s, default %d s, max 1800 s); a timed-out command is killed and the shell restarted.\n", bashTimeout)
+	b.WriteString(`
 # Tools
 - bash: run commands to explore, build, test and verify.
 - read: read a file with line numbers (offset/limit for large files).

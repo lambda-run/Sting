@@ -1,17 +1,16 @@
 package main
 
 import (
-	"errors"
 	"flag"
 	"fmt"
 	"os"
 	"os/signal"
-	"strconv"
-	"strings"
 	"syscall"
 
+	"github.com/lambda-run/Sting/config"
 	"github.com/lambda-run/Sting/proc"
 	"github.com/lambda-run/Sting/sandbox"
+	"github.com/lambda-run/Sting/toml"
 )
 
 // The hidden `sting __sandbox-init` entry point is handled by the sandbox
@@ -23,11 +22,15 @@ func init() {
 }
 
 func runSandbox(args []string) int {
+	conf, ok := loadConfig()
+	if !ok {
+		return 2
+	}
 	fs := flag.NewFlagSet("sandbox", flag.ContinueOnError)
 	dir := fs.String("dir", "", "directory to overlay (default: current directory)")
-	size := fs.String("size", "", "tmpfs cap: bytes or a k/m/g/t suffix, 1024-based (default: 50% of MemAvailable)")
+	size := fs.String("size", conf.Sandbox.Size, "tmpfs cap: N% of MemAvailable, or bytes with an optional k, M, G or T suffix, 1024-based (configuration: sandbox.size)")
 	apply := fs.Bool("apply", false, "write the changes to the directory after the command exits")
-	noNet := fs.Bool("no-net", false, "no network: own network namespace (also cuts off the host's abstract Unix sockets)")
+	noNet := fs.Bool("no-net", false, "no network: own network namespace, which also cuts off the host's abstract Unix sockets (sandbox.network = false)")
 	fs.Usage = func() {
 		fmt.Fprintln(fs.Output(), "usage: sting sandbox [--dir D] [--size S] [--apply] [--no-net] -- cmd [args...]")
 		fs.PrintDefaults()
@@ -41,14 +44,12 @@ func runSandbox(args []string) int {
 		fs.Usage()
 		return 2
 	}
-	opts := sandbox.Options{NoNet: *noNet}
-	if *size != "" {
-		opts.SizeBytes, err = parseSize(*size)
-		if err != nil {
-			fmt.Fprintln(os.Stderr, "sting sandbox:", err)
-			return 2
-		}
+	bytes, percent, ok := config.ParseSize(*size)
+	if !ok {
+		fmt.Fprintf(os.Stderr, "sting sandbox: --size: %s is not a size (N%%, or bytes with an optional k, M, G or T suffix)\n", toml.Quote(*size))
+		return 2
 	}
+	opts := sandbox.Options{SizeBytes: bytes, SizePercent: percent, NoNet: *noNet || !conf.Sandbox.Network}
 	if *dir == "" {
 		*dir, err = os.Getwd()
 		if err != nil {
@@ -111,28 +112,4 @@ func runSandbox(args []string) int {
 		return 1
 	}
 	return status
-}
-
-// parseSize reads "1048576", "512k", "64M", "2g", "1T" (1024-based).
-func parseSize(s string) (int64, error) {
-	num := strings.TrimRight(s, "kKmMgGtT")
-	shift := 0
-	switch strings.ToLower(s[len(num):]) {
-	case "":
-	case "k":
-		shift = 10
-	case "m":
-		shift = 20
-	case "g":
-		shift = 30
-	case "t":
-		shift = 40
-	default:
-		return 0, fmt.Errorf("bad size %q", s)
-	}
-	n, err := strconv.ParseInt(num, 10, 64)
-	if err != nil || n <= 0 || n > (1<<62)>>shift {
-		return 0, errors.New("bad size " + strconv.Quote(s))
-	}
-	return n << shift, nil
 }

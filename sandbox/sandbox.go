@@ -38,8 +38,10 @@ import (
 var ErrClosed = errors.New("sandbox: closed")
 
 type Options struct {
-	// SizeBytes caps the tmpfs holding the writes; 0 = 50% of MemAvailable.
-	SizeBytes int64
+	// SizeBytes caps the tmpfs holding the writes; when 0, SizePercent
+	// percent of MemAvailable (0 = 50%) is the cap.
+	SizeBytes   int64
+	SizePercent int
 	// NoNet gives the sandbox its own network namespace with no usable
 	// interface (loopback stays down): no network and no abstract Unix
 	// sockets of the host.
@@ -112,7 +114,11 @@ func New(lower string, opts Options) (*Sandbox, error) {
 	}
 	size := opts.SizeBytes
 	if size == 0 {
-		size, err = defaultSize()
+		pct := opts.SizePercent
+		if pct == 0 {
+			pct = 50
+		}
+		size, err = memShare(pct)
 		if err != nil {
 			return nil, err
 		}
@@ -264,8 +270,9 @@ func homeDir() string {
 	return h
 }
 
-// defaultSize is 50% of MemAvailable (spec/protocol.md section 9).
-func defaultSize() (int64, error) {
+// memShare is pct percent of MemAvailable (spec/protocol.md section 9;
+// sandbox.size in spec/config.md).
+func memShare(pct int) (int64, error) {
 	b, err := os.ReadFile("/proc/meminfo")
 	if err != nil {
 		return 0, fmt.Errorf("sandbox: %w", err)
@@ -280,7 +287,7 @@ func defaultSize() (int64, error) {
 		if err != nil || len(f) < 2 || f[1] != "kB" {
 			break
 		}
-		return kb * 1024 / 2, nil
+		return kb * 1024 / 100 * int64(pct), nil
 	}
 	return 0, errors.New("sandbox: MemAvailable missing from /proc/meminfo")
 }
@@ -369,6 +376,9 @@ func (s *Sandbox) read() {
 func (s *Sandbox) Spawn(spec proc.Spec) (proc.Process, error) {
 	if len(spec.Argv) == 0 {
 		return nil, errors.New("proc: empty argv")
+	}
+	if spec.Path != "" {
+		return nil, errors.New("sandbox: Spec.Path is not supported")
 	}
 	if len(spec.Files) > maxFDs {
 		return nil, fmt.Errorf("sandbox: at most %d files", maxFDs)

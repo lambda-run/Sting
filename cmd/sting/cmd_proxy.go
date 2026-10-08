@@ -17,17 +17,21 @@ func init() {
 }
 
 func runProxy(args []string) int {
+	conf, ok := loadConfig()
+	if !ok {
+		return 2
+	}
 	fs := flag.NewFlagSet("proxy", flag.ContinueOnError)
-	listen := fs.String("listen", "127.0.0.1:8787", "listen address (non-loopback requires --token)")
+	listen := fs.String("listen", conf.Proxy.Listen, "listen address; non-loopback requires --token (configuration: proxy.listen)")
 	token := fs.String("token", os.Getenv("STING_PROXY_TOKEN"), "require Authorization: Bearer <token> (default $STING_PROXY_TOKEN)")
-	per := fs.Int("per-account", 4, "concurrent upstream requests per account")
+	per := fs.Int("per-account", conf.Proxy.PerAccount, "concurrent upstream requests per account (configuration: proxy.per_account)")
 	err := fs.Parse(args)
 	if err != nil {
 		return 2
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	s := proxy.New(auth.NewResolver(), proxy.Options{Token: *token, PerAccount: *per})
+	s := proxy.New(auth.NewResolver(), proxy.Options{Token: *token, PerAccount: *per, Bases: conf.Bases()})
 	fmt.Fprintf(os.Stderr, "sting proxy listening on http://%s (POST /v1/messages, POST /v1/responses, GET /v1/usage, GET /v1/requests)\n", *listen)
 	err = proxy.Serve(ctx, *listen, s)
 	if err != nil {

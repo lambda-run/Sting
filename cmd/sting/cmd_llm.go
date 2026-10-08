@@ -20,8 +20,12 @@ func init() {
 }
 
 func runLLM(args []string) int {
+	conf, ok := loadConfig()
+	if !ok {
+		return 2
+	}
 	fs := flag.NewFlagSet("llm", flag.ContinueOnError)
-	model := fs.String("model", llm.DefaultModel, "provider/model")
+	model := fs.String("model", conf.Model, "provider/model (configuration: model)")
 	asJSON := fs.Bool("json", false, "print envelopes as JSON lines instead of text")
 	system := fs.String("system", "", "system prompt")
 	maxTokens := fs.Int("max-tokens", 1024, "max output tokens")
@@ -80,7 +84,7 @@ func runLLM(args []string) int {
 		}
 		out.Flush()
 	}
-	turn, err := llm.NewClient(auth.NewResolver()).Stream(ctx, req, emit)
+	turn, err := llm.NewClient(auth.NewResolver(), conf.Bases()).Stream(ctx, req, emit)
 	if inThinking {
 		out.WriteString("\x1b[0m")
 	}

@@ -16,8 +16,8 @@ import (
 	"github.com/lambda-run/Sting/agent"
 	"github.com/lambda-run/Sting/auth"
 	"github.com/lambda-run/Sting/classify"
+	"github.com/lambda-run/Sting/config"
 	"github.com/lambda-run/Sting/hooks"
-	"github.com/lambda-run/Sting/judge"
 	"github.com/lambda-run/Sting/llm"
 	"github.com/lambda-run/Sting/session"
 	"github.com/lambda-run/Sting/shell"
@@ -30,14 +30,18 @@ const DefaultAgent = "main"
 
 // Options configures a session.
 type Options struct {
-	Session     string // session name; "" = "default", or "<pid>" if that one is live
-	Principal   string // local principal, "human:<user>"
-	Model       string // "" = $STING_MODEL or llm.DefaultModel
-	Dir         string // project directory; "" = cwd
-	Terminal    bool   // false = headless (`sting serve`)
-	HooksPath   string // "" = hooks.DefaultPath()
-	HistoryPath string // "" = term.HistoryPath()
-	NoSandbox   bool   // agents write straight to the project
+	Session     string         // session name; "" = "default", or "<pid>" if that one is live
+	Principal   string         // local principal, "human:<user>"
+	Dir         string         // project directory; "" = cwd
+	Terminal    bool           // false = headless (`sting serve`)
+	Config      *config.Config // effective configuration, flags applied
+	Diags       []config.Diag  // configuration problems, shown above the first prompt
+	HistoryPath string         // "" = term.HistoryPath()
+	// The user's startup files (spec/shell.md "Startup files").
+	Login     bool
+	NoProfile bool
+	NoRC      bool
+	RCFile    string
 }
 
 // job is a shell command waiting for or holding the PTY shell.
@@ -120,25 +124,9 @@ func (a *app) setup() error {
 	if o.Principal == "" {
 		o.Principal = "human:" + userName()
 	}
-	a.model = o.Model
-	if a.model == "" {
-		a.model = os.Getenv("STING_MODEL")
-	}
-	if a.model == "" {
-		a.model = llm.DefaultModel
-	}
-	_, _, err := llm.SplitModel(a.model)
-	if err != nil {
-		return err
-	}
-	hp := o.HooksPath
-	if hp == "" {
-		hp = hooks.DefaultPath()
-	}
-	a.hooks, err = hooks.Load(hp)
-	if err != nil {
-		return err
-	}
+	cfg := o.Config
+	a.model = cfg.Model
+	a.hooks = cfg.HookSet()
 	a.session = o.Session
 	if a.session == "" {
 		a.session = "default"
@@ -150,9 +138,15 @@ func (a *app) setup() error {
 
 	rows, cols := uint16(24), uint16(80)
 	var termios *syscall.Termios
+	var hist *term.History
 	if o.Terminal {
 		if !term.IsTerminal(0) || !term.IsTerminal(1) {
 			return errors.New("ui: stdin and stdout must be a terminal (use `sting serve` for a headless session)")
+		}
+		var err error
+		hist, err = term.LoadHistory(firstNonEmpty(o.HistoryPath, term.HistoryPath()), cfg.History.Size)
+		if err != nil {
+			return err
 		}
 		r, c, err := term.GetSize(1)
 		if err == nil && r > 0 && c > 0 {
@@ -168,7 +162,7 @@ func (a *app) setup() error {
 	a.sys = actor.NewSystem()
 	a.inbox = make(chan types.Envelope, 256)
 	a.bus, _ = a.sys.Subscribe(4096, nil)
-	_, err = a.sys.Spawn("ui", func() actor.Handler {
+	_, err := a.sys.Spawn("ui", func() actor.Handler {
 		return actor.HandlerFunc(func(c *actor.Context, env types.Envelope) {
 			select {
 			case a.inbox <- env:
@@ -179,7 +173,7 @@ func (a *app) setup() error {
 	if err != nil {
 		return err
 	}
-	a.llm = llm.NewClient(auth.NewResolver())
+	a.llm = llm.NewClient(auth.NewResolver(), cfg.Bases())
 	err = a.spawnAgent(DefaultAgent)
 	if err != nil {
 		return err
@@ -198,7 +192,10 @@ func (a *app) setup() error {
 	// The session is reachable before the shell starts (a heavy ~/.bashrc
 	// can take seconds): members who attach meanwhile wait in the inbox
 	// and get session.state once the shell is up.
-	a.sh, err = shell.Start(shell.Options{PTY: true, Dir: o.Dir, Rows: rows, Cols: cols, Termios: termios})
+	a.sh, err = shell.Start(shell.Options{
+		PTY: true, Dir: o.Dir, Rows: rows, Cols: cols, Termios: termios,
+		Login: o.Login, NoProfile: o.NoProfile, NoRC: o.NoRC, RCFile: o.RCFile,
+	})
 	if err != nil {
 		return err
 	}
@@ -208,10 +205,6 @@ func (a *app) setup() error {
 	a.publishState(true)
 
 	if o.Terminal {
-		hist, err := term.LoadHistory(firstNonEmpty(o.HistoryPath, term.HistoryPath()))
-		if err != nil {
-			return err
-		}
 		a.ed = term.NewEditor(hist)
 		a.w = term.NewWriter(os.Stdout)
 		a.scr = newScreen(a.w, int(rows), int(cols), a.ed, a.prompt)
@@ -226,6 +219,13 @@ func (a *app) setup() error {
 		banner := a.sh.StartupOutput()
 		if len(banner) > 0 {
 			a.scr.raw(banner)
+		}
+		for _, d := range o.Diags {
+			style := sgrYellow
+			if d.Severity == config.Error {
+				style = sgrRed
+			}
+			a.scr.text(d.String()+"\n", style)
 		}
 		a.scr.status = a.track.segments()
 		a.scr.begin()
@@ -655,15 +655,8 @@ func (a *app) shellDone(st shell.State) {
 // ---- agents ----
 
 func (a *app) spawnAgent(name string) error {
-	model := a.model
-	cfg := agent.Config{
-		Name:      name,
-		Model:     model,
-		Dir:       a.opts.Dir,
-		LLM:       a.llm,
-		Judge:     &judge.Judge{LLM: a.llm, Model: model},
-		NoSandbox: a.opts.NoSandbox,
-	}
+	cfg := agent.NewConfig(a.opts.Config, name, a.opts.Dir, a.llm)
+	cfg.Model = a.model
 	_, err := a.sys.Spawn(name, func() actor.Handler { return agent.New(cfg) }, actor.Options{Restart: true})
 	if err != nil {
 		return err

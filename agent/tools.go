@@ -22,11 +22,7 @@ import (
 // tail kept, middle elided and marked).
 const OutputCap = 64 << 10
 
-const (
-	defaultTimeout = 120
-	maxTimeout     = 1800
-	defaultLines   = 2000
-)
+const defaultLines = 2000
 
 const (
 	toolBash  = "bash"
@@ -44,7 +40,7 @@ var toolSpecs = []types.ToolSpec{
 			"Use it to inspect, build, test and verify. The call fails with status cancelled after timeout_s and the shell is restarted.",
 		Schema: json.RawMessage(`{"type":"object","properties":{` +
 			`"cmd":{"type":"string","minLength":1,"description":"bash command line"},` +
-			`"timeout_s":{"type":"integer","minimum":1,"maximum":1800,"description":"seconds before the command is killed (default 120)"}` +
+			`"timeout_s":{"type":"integer","minimum":1,"maximum":1800,"description":"seconds before the command is killed (default: the timeout the system prompt states)"}` +
 			`},"required":["cmd"],"additionalProperties":false}`),
 	},
 	{
@@ -166,12 +162,12 @@ func (w *workspace) relPath(p string) (string, error) {
 	return p, nil
 }
 
-// bash runs one command and returns its result and exit status (-1 when
-// the command did not complete).
-func (w *workspace) bash(ctx context.Context, a bashArgs) (types.ToolResult, int) {
-	timeout := a.TimeoutS
-	if timeout == 0 {
-		timeout = defaultTimeout
+// bash runs one command, with timeout seconds when the call gives no
+// timeout_s, and returns its result and exit status (-1 when the command
+// did not complete).
+func (w *workspace) bash(ctx context.Context, a bashArgs, timeout int) (types.ToolResult, int) {
+	if a.TimeoutS != 0 {
+		timeout = a.TimeoutS
 	}
 	tctx, cancel := context.WithTimeout(ctx, time.Duration(timeout)*time.Second)
 	defer cancel()

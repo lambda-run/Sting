@@ -1,16 +1,15 @@
 // Package hooks implements spec/protocol.md §5: ten hotkey slots (F1-F10,
-// Alt-1..Alt-0), each a stack whose top action fires, plus event hooks,
-// configured from ~/.config/sting/hooks.
+// Alt-1..Alt-0), each a stack whose top action fires, plus event hooks.
+// The stacks come from the [hooks] table of the configuration (package
+// config builds the Set); /hook push and /hook pop change them at run time.
 package hooks
 
 import (
-	"bufio"
 	"errors"
-	"io"
-	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
+
+	"github.com/lambda-run/Sting/toml"
 )
 
 // Slots is the number of hotkey slots.
@@ -28,7 +27,8 @@ const (
 	EventAgentFailed = "agent.failed"
 )
 
-var events = []string{EventShellFail, EventShellDone, EventLLMDone, EventAgentDone, EventAgentFailed}
+// Events lists the event hook names in their canonical order.
+var Events = []string{EventShellFail, EventShellDone, EventLLMDone, EventAgentDone, EventAgentFailed}
 
 // Builtins are the names accepted after "builtin:".
 var Builtins = []string{"help", "diff", "apply", "judge", "agents", "stop", "spawn", "last-output"}
@@ -48,28 +48,28 @@ type Action struct {
 
 func (a Action) String() string { return a.Kind + ":" + a.Arg }
 
-// ParseAction validates an action string.
+// ParseAction validates an action string (surrounding whitespace and the
+// whitespace after the colon are dropped). The error messages are the ones
+// spec/config.md lists for configuration diagnostics.
 func ParseAction(s string) (Action, error) {
 	kind, arg, ok := strings.Cut(strings.TrimSpace(s), ":")
-	if !ok {
-		return Action{}, errors.New("hooks: action " + strconv.Quote(s) + " needs builtin:, shell: or llm:")
-	}
 	arg = strings.TrimSpace(arg)
-	switch kind {
-	case KindBuiltin:
+	switch {
+	case ok && kind == KindBuiltin:
 		for _, b := range Builtins {
 			if b == arg {
 				return Action{Kind: kind, Arg: arg}, nil
 			}
 		}
-		return Action{}, errors.New("hooks: unknown builtin " + strconv.Quote(arg) + " (have " + strings.Join(Builtins, " ") + ")")
-	case KindShell, KindLLM:
-		if arg == "" {
-			return Action{}, errors.New("hooks: empty " + kind + " action")
-		}
+		return Action{}, errors.New("unknown builtin " + toml.Quote(arg))
+	case ok && kind == KindShell && arg == "":
+		return Action{}, errors.New("empty shell command")
+	case ok && kind == KindLLM && arg == "":
+		return Action{}, errors.New("empty prompt")
+	case ok && (kind == KindShell || kind == KindLLM):
 		return Action{Kind: kind, Arg: arg}, nil
 	}
-	return Action{}, errors.New("hooks: unknown action kind " + strconv.Quote(kind))
+	return Action{}, errors.New("action must start with builtin:, shell: or llm:")
 }
 
 // Expand replaces {last} in an llm: prompt with the last command and its
@@ -104,7 +104,7 @@ func (t Target) String() string {
 // bare slot number "1".."10" or an event hook name. Case-insensitive.
 func ParseTarget(s string) (Target, error) {
 	l := strings.ToLower(strings.TrimSpace(s))
-	for _, e := range events {
+	for _, e := range Events {
 		if l == e {
 			return Target{Event: e}, nil
 		}
@@ -125,7 +125,7 @@ func ParseTarget(s string) (Target, error) {
 			return Target{Slot: n}, nil
 		}
 	}
-	return Target{}, errors.New("hooks: unknown trigger " + strconv.Quote(s) + " (F1..F10, alt-1..alt-0, " + strings.Join(events, ", ") + ")")
+	return Target{}, errors.New("hooks: unknown trigger " + strconv.Quote(s) + " (F1..F10, alt-1..alt-0, " + strings.Join(Events, ", ") + ")")
 }
 
 // Set holds every stack. The zero value is empty and usable.
@@ -199,85 +199,10 @@ func (s *Set) Targets() []Target {
 			ts = append(ts, Target{Slot: i})
 		}
 	}
-	for _, e := range events {
+	for _, e := range Events {
 		if len(s.events[e]) > 0 {
 			ts = append(ts, Target{Event: e})
 		}
 	}
 	return ts
-}
-
-// DefaultExplain is F6's default action: explain the last command.
-const DefaultExplain = "llm:Explain what happened in the last command and its output, and how to fix any problem:\n{last}"
-
-// Defaults is the configuration used when no hooks file exists (spec §5).
-func Defaults() *Set {
-	s := &Set{}
-	for _, d := range []struct {
-		slot   int
-		action string
-	}{
-		{1, "builtin:help"}, {2, "builtin:diff"}, {3, "builtin:apply"}, {4, "builtin:judge"},
-		{5, "builtin:agents"}, {6, DefaultExplain}, {10, "builtin:stop"},
-	} {
-		a, err := ParseAction(d.action)
-		if err != nil {
-			panic(err)
-		}
-		s.Push(Target{Slot: d.slot}, a)
-	}
-	return s
-}
-
-// Parse reads "<trigger> = <action>" lines (# comments, blank lines
-// ignored); lines push onto their stack in file order.
-func Parse(r io.Reader) (*Set, error) {
-	s := &Set{}
-	sc := bufio.NewScanner(r)
-	sc.Buffer(make([]byte, 4096), 64<<10)
-	line := 0
-	for sc.Scan() {
-		line++
-		text := strings.TrimSpace(sc.Text())
-		if text == "" || text[0] == '#' {
-			continue
-		}
-		trig, act, ok := strings.Cut(text, "=")
-		if !ok {
-			return nil, errors.New("hooks: line " + strconv.Itoa(line) + ": want <trigger> = <action>")
-		}
-		t, err := ParseTarget(trig)
-		if err != nil {
-			return nil, errors.New("line " + strconv.Itoa(line) + ": " + err.Error())
-		}
-		a, err := ParseAction(act)
-		if err != nil {
-			return nil, errors.New("line " + strconv.Itoa(line) + ": " + err.Error())
-		}
-		s.Push(t, a)
-	}
-	err := sc.Err()
-	if err != nil {
-		return nil, err
-	}
-	return s, nil
-}
-
-// DefaultPath is ~/.config/sting/hooks (spec §5).
-func DefaultPath() string {
-	home, _ := os.UserHomeDir()
-	return filepath.Join(home, ".config", "sting", "hooks")
-}
-
-// Load reads path, or returns Defaults when it does not exist.
-func Load(path string) (*Set, error) {
-	f, err := os.Open(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return Defaults(), nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-	return Parse(f)
 }

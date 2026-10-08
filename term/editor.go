@@ -61,10 +61,14 @@ type search struct {
 	opos  int
 }
 
+// memoryHistory is how many entries a nil History keeps (`sting attach`,
+// which has no history file).
+const memoryHistory = 1000
+
 // NewEditor returns an editor using h (nil = in-memory history).
 func NewEditor(h *History) *Editor {
 	if h == nil {
-		h = &History{}
+		h = &History{max: memoryHistory}
 	}
 	return &Editor{hist: h, hidx: h.Len(), yankAt: -1}
 }

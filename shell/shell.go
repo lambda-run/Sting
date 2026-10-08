@@ -13,6 +13,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"os/user"
 	"strconv"
 	"strings"
 	"sync"
@@ -37,15 +38,22 @@ type State struct {
 // Options configures a shell. PTY selects the interactive form (PTY on
 // fds 0-2, job control); otherwise stdin is /dev/null and stdout+stderr
 // share one pipe, with STING_NO_USER_RC=1 and TERM=dumb (agent shells).
+// Login, NoProfile, NoRC and RCFile select the user's startup files
+// (spec/shell.md "Startup files"); they apply to PTY shells without
+// NoUserRC only.
 type Options struct {
-	PTY      bool
-	Spawner  proc.Spawner // nil = proc.Host{}
-	Dir      string
-	Env      []string // nil = os.Environ()
-	Rows     uint16
-	Cols     uint16
-	Termios  *syscall.Termios // PTY modes; nil = the kernel's defaults for a new PTY
-	NoUserRC bool             // skip ~/.bashrc in PTY mode too
+	PTY       bool
+	Spawner   proc.Spawner // nil = proc.Host{}
+	Dir       string
+	Env       []string // nil = os.Environ()
+	Rows      uint16
+	Cols      uint16
+	Termios   *syscall.Termios // PTY modes; nil = the kernel's defaults for a new PTY
+	NoUserRC  bool             // skip ~/.bashrc in PTY mode too
+	Login     bool             // login session: argv[0] "-bash", /etc/profile and ~/.bash_profile etc.
+	NoProfile bool             // login session without the profile files (--noprofile)
+	NoRC      bool             // non-login session without ~/.bashrc (--norc)
+	RCFile    string           // --rcfile/--init-file FILE, read instead of ~/.bashrc
 }
 
 // Result is the outcome of Exec.
@@ -79,7 +87,9 @@ type Shell struct {
 	opts    Options
 	spawner proc.Spawner
 	nonce   string
-	rcPath  string
+
+	closing   chan struct{} // closed by Close: output nobody will read is dropped
+	closeOnce sync.Once
 
 	out    chan []byte
 	done   chan State
@@ -155,6 +165,7 @@ func Start(opts Options) (*Shell, error) {
 		out:     make(chan []byte, 64),
 		done:    make(chan State, 1),
 		exited:  make(chan int, 1),
+		closing: make(chan struct{}),
 	}
 	if s.spawner == nil {
 		s.spawner = proc.Host{}
@@ -207,7 +218,10 @@ func (s *Shell) launch(dir string) (*incarnation, error) {
 // rcFd is where bash finds sting.bash: `--rcfile /proc/self/fd/5` works on
 // the host and inside a sandbox's namespaces alike, and the rc's first
 // line closes fd 5 so it never reaches a user command (spec/shell.md).
-const rcFd = 5
+const (
+	rcFd   = 5
+	rcPath = "/proc/self/fd/5"
+)
 
 // writeRC returns sting.bash in a memfd (close-on-exec here; the spawn
 // dup2s it to fd 5), or in an already unlinked 0600 temp file where
@@ -240,18 +254,72 @@ func writeRC() (*os.File, error) {
 	return f, nil
 }
 
+// The STING_INJECT values of spec/shell.md "Startup files"; "" is the
+// --rcfile form.
+const (
+	injectNone           = ""
+	injectNoRC           = "norc"
+	injectLogin          = "login"
+	injectLoginNoProfile = "login-noprofile"
+)
+
+// inject returns how bash reads its startup files: user shells in login
+// sessions and with --norc run in posix mode with sting.bash as $ENV.
+func (s *Shell) inject() string {
+	if !s.opts.PTY || s.opts.NoUserRC {
+		return injectNone
+	}
+	switch {
+	case s.opts.Login && s.opts.NoProfile:
+		return injectLoginNoProfile
+	case s.opts.Login:
+		return injectLogin
+	case s.opts.NoRC:
+		return injectNoRC
+	}
+	return injectNone
+}
+
+// argv returns bash's argument vector for the startup mode.
+func (s *Shell) argv() []string {
+	switch s.inject() {
+	case injectLogin, injectLoginNoProfile:
+		return []string{"-bash", "--posix", "-i"}
+	case injectNoRC:
+		return []string{"bash", "--posix", "-i"}
+	}
+	return []string{"bash", "--rcfile", rcPath, "-i"}
+}
+
 func (s *Shell) env() []string {
 	base := s.opts.Env
 	if base == nil {
 		base = os.Environ()
 	}
-	drop := map[string]bool{"STING": true, "STING_NONCE": true, "STING_NO_USER_RC": true}
+	drop := map[string]bool{
+		"STING": true, "STING_NONCE": true, "STING_NO_USER_RC": true,
+		"STING_INJECT": true, "STING_RCFILE": true, "STING_ORIG_ENV": true, "STING_UNEXPORT_HISTFILE": true,
+	}
 	if !s.opts.PTY {
 		drop["TERM"] = true
 	}
-	env := make([]string, 0, len(base)+4)
+	inject := s.inject()
+	if inject != injectNone {
+		drop["ENV"] = true
+	}
+	env := make([]string, 0, len(base)+8)
+	var origEnv, home string
+	hasEnv, hasHistfile := false, false
 	for _, kv := range base {
-		k, _, _ := strings.Cut(kv, "=")
+		k, v, _ := strings.Cut(kv, "=")
+		switch k {
+		case "ENV":
+			origEnv, hasEnv = v, true
+		case "HISTFILE":
+			hasHistfile = true
+		case "HOME":
+			home = v
+		}
 		if !drop[k] {
 			env = append(env, kv)
 		}
@@ -262,6 +330,26 @@ func (s *Shell) env() []string {
 	}
 	if !s.opts.PTY {
 		env = append(env, "TERM=dumb")
+	}
+	if inject == injectNone {
+		if s.opts.PTY && !s.opts.NoUserRC && s.opts.RCFile != "" {
+			env = append(env, "STING_RCFILE="+s.opts.RCFile)
+		}
+		return env
+	}
+	// Posix mode reads only $ENV; sting.bash restores ENV and HISTFILE.
+	env = append(env, "ENV="+rcPath, "STING_INJECT="+inject)
+	if hasEnv {
+		env = append(env, "STING_ORIG_ENV="+origEnv)
+	}
+	if !hasHistfile {
+		if home == "" {
+			u, err := user.Current()
+			if err == nil {
+				home = u.HomeDir
+			}
+		}
+		env = append(env, "HISTFILE="+home+"/.bash_history", "STING_UNEXPORT_HISTFILE=1")
 	}
 	return env
 }
@@ -313,8 +401,14 @@ func (s *Shell) spawn(dir string, rc *os.File) (*incarnation, error) {
 		}
 		return nil, err
 	}
+	argv := s.argv()
+	path := ""
+	if argv[0] != "bash" {
+		path = "bash" // login: argv[0] is "-bash"
+	}
 	p, err := s.spawner.Spawn(proc.Spec{
-		Argv:    []string{"bash", "--rcfile", "/proc/self/fd/" + strconv.Itoa(rcFd), "-i"},
+		Path:    path,
+		Argv:    argv,
 		Env:     s.env(),
 		Dir:     dir,
 		Files:   files,
@@ -402,6 +496,7 @@ func (s *Shell) readOutput(inc *incarnation) {
 		select {
 		case s.out <- chunk:
 		case <-inc.quit:
+		case <-s.closing:
 		}
 	}
 	barrier := func(status int) { s.pair(inc, true, State{}) }
@@ -809,29 +904,46 @@ func (s *Shell) endWith(status int) {
 	close(s.exited)
 }
 
-// Close ends the shell: EOF on the command pipe makes sting.bash exit; a
-// PTY hangup reaches its jobs; SIGKILL follows after the grace period.
+// Close ends the shell. An idle shell gets EOF on the command pipe, so
+// sting.bash exits as with `exit` (a login bash runs ~/.bash_logout);
+// a shell still running a command, or one that has not exited after the
+// grace period, gets a PTY hangup as when a terminal closes; SIGKILL
+// follows after another grace period.
 func (s *Shell) Close() error {
 	s.mu.Lock()
 	inc := s.cur
-	ended := s.ended
+	ended, running := s.ended, s.running
 	s.mu.Unlock()
 	if ended {
 		return nil
 	}
+	s.closeOnce.Do(func() { close(s.closing) })
 	inc.cmdW.Close()
 	if s.opts.PTY {
+		if !running && waitGone(inc, killGrace) {
+			return nil
+		}
 		syscall.Kill(-inc.p.Pid(), syscall.SIGHUP)
 	}
-	select {
-	case <-inc.gone:
+	if waitGone(inc, killGrace) {
 		return nil
-	case <-time.After(killGrace):
 	}
 	signalGroup(inc.p, syscall.SIGKILL)
 	s.closeFiles(inc)
 	<-inc.gone
 	return nil
+}
+
+// waitGone reports whether the incarnation is fully gone within d.
+func waitGone(inc *incarnation, d time.Duration) bool {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-inc.gone:
+		return true
+	case <-timer.C:
+		return false
+	}
 }
 
 // capture keeps the first and last limit/2 bytes of a stream.

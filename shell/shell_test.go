@@ -485,3 +485,65 @@ func TestTypeaheadRecovered(t *testing.T) {
 		t.Fatalf("after drain: %q", out)
 	}
 }
+
+func TestStartupModeArgvEnv(t *testing.T) {
+	base := []string{"HOME=/h", "PATH=/bin", "ENV=/e", "STING_INJECT=login", "STING_RCFILE=/x", "STING_ORIG_ENV=o", "STING_UNEXPORT_HISTFILE=1"}
+	cases := []struct {
+		opts Options
+		argv string
+		add  []string // environment entries after STING_NONCE
+		env  bool     // the inherited ENV survives
+	}{
+		{Options{PTY: true}, "bash --rcfile /proc/self/fd/5 -i", nil, true},
+		{Options{PTY: true, RCFile: "rc"}, "bash --rcfile /proc/self/fd/5 -i", []string{"STING_RCFILE=rc"}, true},
+		{Options{PTY: true, NoRC: true, RCFile: "rc"}, "bash --posix -i", []string{"ENV=/proc/self/fd/5", "STING_INJECT=norc", "STING_ORIG_ENV=/e", "HISTFILE=/h/.bash_history", "STING_UNEXPORT_HISTFILE=1"}, false},
+		{Options{PTY: true, Login: true, NoRC: true}, "-bash --posix -i", []string{"ENV=/proc/self/fd/5", "STING_INJECT=login", "STING_ORIG_ENV=/e", "HISTFILE=/h/.bash_history", "STING_UNEXPORT_HISTFILE=1"}, false},
+		{Options{PTY: true, Login: true, NoProfile: true}, "-bash --posix -i", []string{"ENV=/proc/self/fd/5", "STING_INJECT=login-noprofile", "STING_ORIG_ENV=/e", "HISTFILE=/h/.bash_history", "STING_UNEXPORT_HISTFILE=1"}, false},
+		// Agent shells never read user files, whatever the options.
+		{Options{Login: true, RCFile: "rc"}, "bash --rcfile /proc/self/fd/5 -i", []string{"STING_NO_USER_RC=1", "TERM=dumb"}, true},
+		{Options{PTY: true, NoUserRC: true, Login: true}, "bash --rcfile /proc/self/fd/5 -i", []string{"STING_NO_USER_RC=1"}, true},
+	}
+	for _, c := range cases {
+		c.opts.Env = base
+		s := &Shell{opts: c.opts, nonce: "n"}
+		argv := strings.Join(s.argv(), " ")
+		env := s.env()
+		want := []string{"HOME=/h", "PATH=/bin"}
+		if c.env {
+			want = append(want, "ENV=/e")
+		}
+		want = append(append(want, "STING=1", "STING_NONCE=n"), c.add...)
+		if argv != c.argv || !slices.Equal(env, want) {
+			t.Errorf("%+v:\nargv %q\nenv  %q\nwant %q\n     %q", c.opts, argv, env, c.argv, want)
+		}
+	}
+	// A HISTFILE of the user's own is kept, and stays exported.
+	s := &Shell{opts: Options{PTY: true, Login: true, Env: []string{"HOME=/h", "HISTFILE="}}, nonce: "n"}
+	env := s.env()
+	if slices.ContainsFunc(env, func(kv string) bool {
+		return strings.HasPrefix(kv, "STING_UNEXPORT_HISTFILE") || kv == "HISTFILE=/h/.bash_history"
+	}) {
+		t.Fatalf("user HISTFILE replaced: %q", env)
+	}
+}
+
+// A login shell runs ~/.bash_logout when Sting closes it, as with `exit`.
+func TestLoginShellLogoutOnClose(t *testing.T) {
+	home := t.TempDir()
+	os.WriteFile(filepath.Join(home, ".bash_profile"), []byte("PROFVAR=bp\n"), 0o644)
+	os.WriteFile(filepath.Join(home, ".bash_logout"), []byte("echo bye > \"$HOME/logout-ran\"\n"), 0o644)
+	env := []string{"HOME=" + home, "PATH=" + os.Getenv("PATH"), "TERM=xterm-256color", "LANG=C.UTF-8"}
+	s, err := Start(Options{PTY: true, Env: env, Rows: 24, Cols: 80, Login: true, Dir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, _ := run(t, s, `echo "$PROFVAR $(shopt -q login_shell && echo login)"`)
+	if strings.TrimSpace(out) != "bp login" {
+		t.Fatalf("login shell: %q", out)
+	}
+	s.Close()
+	b, err := os.ReadFile(filepath.Join(home, "logout-ran"))
+	if err != nil || string(b) != "bye\n" {
+		t.Fatalf("~/.bash_logout: %q %v", b, err)
+	}
+}

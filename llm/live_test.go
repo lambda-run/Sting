@@ -19,7 +19,7 @@ func TestLiveToolRoundTrip(t *testing.T) {
 	if models == "" {
 		t.Skip("set STING_LIVE_MODELS to run live provider calls")
 	}
-	c := NewClient(auth.NewResolver())
+	c := NewClient(auth.NewResolver(), Bases{Anthropic: "https://api.anthropic.com", OpenAI: "https://api.openai.com", Codex: "https://chatgpt.com/backend-api/codex"})
 	tool := types.ToolSpec{Name: "add", Description: "Add two integers.", Schema: json.RawMessage(`{"type":"object","properties":{"a":{"type":"integer"},"b":{"type":"integer"}},"required":["a","b"],"additionalProperties":false}`)}
 	for _, m := range splitComma(models) {
 		t.Run(m, func(t *testing.T) {

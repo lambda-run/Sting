@@ -26,8 +26,7 @@ func isolate(t *testing.T) string {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	for _, k := range []string{"XDG_CONFIG_HOME", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "ANTHROPIC_API_KEY", "STING_ANTHROPIC_API_KEY",
-		"OPENAI_API_KEY", "STING_OPENAI_API_KEY", "STING_ANTHROPIC_BASE_URL", "STING_OPENAI_BASE_URL", "STING_CODEX_BASE_URL",
-		"STING_ANTHROPIC_TOKEN_URL", "STING_OPENAI_TOKEN_URL"} {
+		"OPENAI_API_KEY", "STING_OPENAI_API_KEY", "STING_ANTHROPIC_TOKEN_URL", "STING_OPENAI_TOKEN_URL"} {
 		t.Setenv(k, "")
 	}
 	return home
@@ -84,8 +83,7 @@ func TestRoundRobinIdentityAndUsage(t *testing.T) {
 		io.WriteString(w, anthropicSSE)
 	}))
 	defer up.Close()
-	t.Setenv("STING_ANTHROPIC_BASE_URL", up.URL)
-	s, hs := start(t, Options{})
+	s, hs := start(t, Options{Bases: llm.Bases{Anthropic: up.URL}})
 	for range 4 {
 		resp := post(t, hs.URL+"/v1/messages", `{"model":"m","max_tokens":5,"stream":true,"system":"be brief","messages":[]}`, "x-api-key", "client-key-must-not-leak", "anthropic-beta", "files-api-2025-04-14")
 		b, _ := io.ReadAll(resp.Body)
@@ -130,8 +128,7 @@ func TestRateLimitFailoverAndBackoff(t *testing.T) {
 		io.WriteString(w, anthropicSSE)
 	}))
 	defer up.Close()
-	t.Setenv("STING_ANTHROPIC_BASE_URL", up.URL)
-	s, hs := start(t, Options{})
+	s, hs := start(t, Options{Bases: llm.Bases{Anthropic: up.URL}})
 	for range 3 {
 		resp := post(t, hs.URL+"/v1/messages", `{"model":"m","max_tokens":5,"stream":true,"messages":[]}`)
 		io.Copy(io.Discard, resp.Body)
@@ -181,8 +178,7 @@ func TestUnbufferedStreaming(t *testing.T) {
 		io.WriteString(w, anthropicSSE)
 	}))
 	defer up.Close()
-	t.Setenv("STING_ANTHROPIC_BASE_URL", up.URL)
-	_, hs := start(t, Options{})
+	_, hs := start(t, Options{Bases: llm.Bases{Anthropic: up.URL}})
 	resp := post(t, hs.URL+"/v1/messages", `{"model":"m","max_tokens":5,"stream":true,"messages":[]}`)
 	defer resp.Body.Close()
 	br := bufio.NewReader(resp.Body)
@@ -224,8 +220,7 @@ func TestPerAccountConcurrency(t *testing.T) {
 		io.WriteString(w, anthropicSSE)
 	}))
 	defer up.Close()
-	t.Setenv("STING_ANTHROPIC_BASE_URL", up.URL)
-	s, hs := start(t, Options{PerAccount: 2})
+	s, hs := start(t, Options{Bases: llm.Bases{Anthropic: up.URL}, PerAccount: 2})
 	var wg sync.WaitGroup
 	for range 6 {
 		wg.Add(1)
@@ -259,8 +254,7 @@ func TestProxyTokenAndCodexRewrite(t *testing.T) {
 		io.WriteString(w, "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":9,\"output_tokens\":2,\"input_tokens_details\":{\"cached_tokens\":4}}}}\n\n")
 	}))
 	defer up.Close()
-	t.Setenv("STING_CODEX_BASE_URL", up.URL+"/backend-api/codex")
-	s, hs := start(t, Options{Token: "proxy-secret"})
+	s, hs := start(t, Options{Token: "proxy-secret", Bases: llm.Bases{Codex: up.URL + "/backend-api/codex"}})
 	resp := post(t, hs.URL+"/v1/responses", `{"model":"gpt-5.5","stream":true,"input":"hi"}`)
 	resp.Body.Close()
 	if resp.StatusCode != 401 {
@@ -312,8 +306,7 @@ func TestCodexNonStreamAssembly(t *testing.T) {
 		io.WriteString(w, events)
 	}))
 	defer up.Close()
-	t.Setenv("STING_CODEX_BASE_URL", up.URL)
-	s, hs := start(t, Options{})
+	s, hs := start(t, Options{Bases: llm.Bases{Codex: up.URL}})
 	resp := post(t, hs.URL+"/v1/responses", `{"model":"gpt-5.5","input":[{"role":"user","content":"hi"}]}`, "Accept", "application/json")
 	b, _ := io.ReadAll(resp.Body)
 	resp.Body.Close()
@@ -361,8 +354,7 @@ func TestNonStreamingForwardCountsJSONUsage(t *testing.T) {
 		io.WriteString(w, msg)
 	}))
 	defer up.Close()
-	t.Setenv("STING_ANTHROPIC_BASE_URL", up.URL)
-	s, hs := start(t, Options{})
+	s, hs := start(t, Options{Bases: llm.Bases{Anthropic: up.URL}})
 	resp := post(t, hs.URL+"/v1/messages", `{"model":"claude-x","max_tokens":5,"messages":[]}`)
 	b, _ := io.ReadAll(resp.Body)
 	resp.Body.Close()
@@ -389,8 +381,7 @@ func TestUsageAndRequestsJSON(t *testing.T) {
 		io.WriteString(w, anthropicSSE)
 	}))
 	defer up.Close()
-	t.Setenv("STING_ANTHROPIC_BASE_URL", up.URL)
-	s, hs := start(t, Options{})
+	s, hs := start(t, Options{Bases: llm.Bases{Anthropic: up.URL}})
 	before := time.Now().UnixNano()
 	resp := post(t, hs.URL+"/v1/messages?beta=true", `{"model":"claude-x","max_tokens":5,"stream":true,"messages":[]}`)
 	io.Copy(io.Discard, resp.Body)
@@ -527,19 +518,15 @@ func TestStingThroughProxy(t *testing.T) {
 		io.WriteString(w, codexEvents)
 	}))
 	defer up.Close()
-	t.Setenv("STING_ANTHROPIC_BASE_URL", up.URL)
-	t.Setenv("STING_CODEX_BASE_URL", up.URL+"/codex")
 	// The proxy process sees the machine's logins and no API keys.
 	proxyEnv := map[string]string{"HOME": home}
-	s := New(auth.NewResolverEnv(func(k string) string { return proxyEnv[k] }), Options{})
+	s := New(auth.NewResolverEnv(func(k string) string { return proxyEnv[k] }), Options{Bases: llm.Bases{Anthropic: up.URL, Codex: up.URL + "/codex"}})
 	hs := httptest.NewServer(s)
 	defer hs.Close()
 
 	// The Sting client sees only the proxy and placeholder keys.
-	t.Setenv("STING_ANTHROPIC_BASE_URL", hs.URL)
-	t.Setenv("STING_OPENAI_BASE_URL", hs.URL)
 	clientEnv := map[string]string{"HOME": t.TempDir(), "STING_ANTHROPIC_API_KEY": "placeholder", "STING_OPENAI_API_KEY": "placeholder"}
-	c := llm.NewClient(auth.NewResolverEnv(func(k string) string { return clientEnv[k] }))
+	c := llm.NewClient(auth.NewResolverEnv(func(k string) string { return clientEnv[k] }), llm.Bases{Anthropic: hs.URL, OpenAI: hs.URL})
 	msgs := []types.Message{{Role: types.RoleUser, Parts: []types.Part{{Type: types.PartText, Text: "hi"}}}}
 	turn, err := c.Stream(context.Background(), types.ModelRequest{Model: "anthropic/claude-x", System: "agent prompt", MaxTokens: 50, Messages: msgs}, nil)
 	if err != nil || turn.Done.Usage.OutputTokens != 7 || turn.Done.Stop != "end_turn" {
@@ -582,10 +569,9 @@ func TestUpstreamDeadlines(t *testing.T) {
 		io.WriteString(w, `{"id":"m","usage":{"input_tokens":1,"output_tokens":2}}`)
 	}))
 	defer up.Close()
-	t.Setenv("STING_ANTHROPIC_BASE_URL", up.URL)
 	// Scaled down: headers may take far longer than the streaming header
 	// deadline when the request is not streamed (the 30 s bug).
-	s, hs := start(t, Options{StreamHeaderTimeout: 200 * time.Millisecond, NonStreamTimeout: 3 * time.Second})
+	s, hs := start(t, Options{Bases: llm.Bases{Anthropic: up.URL}, StreamHeaderTimeout: 200 * time.Millisecond, NonStreamTimeout: 3 * time.Second})
 	delay <- time.Second
 	resp := post(t, hs.URL+"/v1/messages", `{"model":"m","max_tokens":8192,"messages":[]}`)
 	b, _ := io.ReadAll(resp.Body)
@@ -627,8 +613,7 @@ func TestClientDisconnectCancelsUpstream(t *testing.T) {
 		close(gone)
 	}))
 	defer up.Close()
-	t.Setenv("STING_ANTHROPIC_BASE_URL", up.URL)
-	_, hs := start(t, Options{})
+	_, hs := start(t, Options{Bases: llm.Bases{Anthropic: up.URL}})
 	ctx, cancel := context.WithCancel(context.Background())
 	req, _ := http.NewRequestWithContext(ctx, "POST", hs.URL+"/v1/messages", strings.NewReader(`{"model":"m","max_tokens":5,"messages":[]}`))
 	errc := make(chan error, 1)

@@ -14,6 +14,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/lambda-run/Sting/actor"
+	"github.com/lambda-run/Sting/config"
 	"github.com/lambda-run/Sting/judge"
 	"github.com/lambda-run/Sting/llm"
 	"github.com/lambda-run/Sting/sandbox"
@@ -135,18 +136,33 @@ func start(t *testing.T, model *script, j *script, noSandbox bool) *harness {
 	return startWith(t, model, j, Config{NoSandbox: noSandbox})
 }
 
-// startWith spawns agent a1 over a temp dir; cfg supplies the flags.
+// startWith spawns agent a1 over a temp dir with the default configuration
+// (judge model anthropic/judge-model); cfg supplies NoSandbox and
+// Sandbox.NoNet.
 func startWith(t *testing.T, model *script, j *script, cfg Config) *harness {
+	t.Helper()
+	conf := config.Default()
+	conf.Judge.Model = "anthropic/judge-model"
+	return startConf(t, model, j, cfg, conf)
+}
+
+// startConf is startWith over the configuration conf.
+func startConf(t *testing.T, model *script, j *script, cfg Config, conf *config.Config) *harness {
 	t.Helper()
 	dir := t.TempDir()
 	sys := actor.NewSystem()
 	t.Cleanup(sys.Close)
 	events, cancel := sys.Subscribe(4096, func() { t.Error("test subscriber overflowed") })
 	t.Cleanup(cancel)
-	cfg.Name, cfg.Model, cfg.Dir, cfg.LLM = "a1", "anthropic/test-model", dir, model
+	full := NewConfig(conf, "a1", dir, model)
+	full.Model = "anthropic/test-model"
+	full.NoSandbox = cfg.NoSandbox
+	full.Sandbox.NoNet = cfg.Sandbox.NoNet
+	full.Judge = nil
 	if j != nil {
-		cfg.Judge = &judge.Judge{LLM: j, Model: "anthropic/judge-model"}
+		full.Judge = &judge.Judge{LLM: j, Model: conf.Judge.Model}
 	}
+	cfg = full
 	_, err := sys.Spawn("a1", func() actor.Handler { return New(cfg) }, actor.Options{})
 	if err != nil {
 		t.Fatal(err)
@@ -768,7 +784,7 @@ func probeNet(t *testing.T, cfg Config) types.ToolResult {
 	if finalState(evs).State != types.AgentDone {
 		t.Fatalf("final %+v", finalState(evs))
 	}
-	if cfg.NoNet && !strings.Contains(model.req(0).System, "You have NO network") {
+	if cfg.Sandbox.NoNet && !strings.Contains(model.req(0).System, "You have NO network") {
 		t.Fatal("system prompt does not tell the model it has no network")
 	}
 	return of[types.ToolResult](evs)[0]
@@ -779,7 +795,7 @@ func TestNoNetAgentHasNoNetwork(t *testing.T) {
 	if err != nil {
 		t.Skipf("sandbox unsupported here: %v", err)
 	}
-	off := probeNet(t, Config{NoNet: true})
+	off := probeNet(t, Config{Sandbox: sandbox.Options{NoNet: true}})
 	if off.Status != types.ToolError || strings.Contains(off.Output, "NET_OK") {
 		t.Fatalf("NoNet agent reached the network: %+v", off)
 	}
@@ -794,7 +810,7 @@ func TestNoNetAgentHasNoNetwork(t *testing.T) {
 
 func TestNoNetWithoutSandboxRefused(t *testing.T) {
 	model := &script{}
-	h := startWith(t, model, nil, Config{NoNet: true, NoSandbox: true})
+	h := startWith(t, model, nil, Config{Sandbox: sandbox.Options{NoNet: true}, NoSandbox: true})
 	h.ask("x")
 	evs := h.until(terminal)
 	st := finalState(evs)
@@ -1038,7 +1054,7 @@ func TestRunChecksTimeoutsAndBudget(t *testing.T) {
 	}
 	oldT, oldB := checkTimeout, checksBudget
 	defer func() { checkTimeout, checksBudget = oldT, oldB }()
-	ws, err := newWorkspace(t.TempDir(), true, false)
+	ws, err := newWorkspace(t.TempDir(), true, sandbox.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1087,7 +1103,7 @@ func TestPreTreeShowsOriginal(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		ws, err := newWorkspace(dir, noSandbox, false)
+		ws, err := newWorkspace(dir, noSandbox, sandbox.Options{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1175,5 +1191,58 @@ func TestShellExitRestartsAndErrorTexts(t *testing.T) {
 	}
 	if r[3].Output != "open missing.py: no such file or directory" {
 		t.Errorf("read error %q", r[3].Output)
+	}
+}
+
+func TestNewConfigMapsConfiguration(t *testing.T) {
+	conf := config.Default()
+	cfg := NewConfig(conf, "x", "/d", nil)
+	if cfg.Judge == nil || cfg.Judge.Model != "" || !cfg.SpecChecks || cfg.MaxFailures != 5 || cfg.MaxTokens != 16384 ||
+		cfg.BashTimeout != 120 || cfg.NoSandbox || cfg.Sandbox != (sandbox.Options{SizePercent: 50}) || cfg.Model != "anthropic/claude-haiku-4-5" {
+		t.Fatalf("defaults %+v", cfg)
+	}
+	conf.Judge.Enabled, conf.Sandbox.Network, conf.Sandbox.Size = false, false, "512M"
+	cfg = NewConfig(conf, "x", "/d", nil)
+	if cfg.Judge != nil || cfg.Sandbox != (sandbox.Options{SizeBytes: 512 << 20, NoNet: true}) {
+		t.Fatalf("judge off, no network, 512M: %+v", cfg)
+	}
+	conf.Sandbox.Enabled = false
+	cfg = NewConfig(conf, "x", "/d", nil)
+	if !cfg.NoSandbox || cfg.Sandbox != (sandbox.Options{}) {
+		t.Fatalf("sandbox off: %+v", cfg)
+	}
+}
+
+// TestConfigDrivesAgent runs a task under agent.max_tokens = 777,
+// agent.bash_timeout = 1, judge.max_failures = 2, judge.spec_checks =
+// false and judge.model = "" and checks each one changed the run.
+func TestConfigDrivesAgent(t *testing.T) {
+	conf := config.Default()
+	conf.Agent.MaxTokens, conf.Agent.BashTimeout = 777, 1
+	conf.Judge.MaxFailures, conf.Judge.SpecChecks = 2, false
+	model := &script{steps: []func(context.Context, types.ModelRequest, func(types.Body)) (llm.Turn, error){
+		tools("", call{"bash", `{"cmd":"sleep 5; echo late"}`}),
+		tools("", call{"done", `{"summary":"s","evidence":"e"}`}),
+		tools("", call{"done", `{"summary":"s","evidence":"e"}`}),
+		tools("", call{"done", `{"summary":"s","evidence":"e"}`}),
+	}}
+	j := verdicts("fail", "fail", "pass")
+	h := startConf(t, model, j, Config{NoSandbox: true}, conf)
+	h.ask("x")
+	evs := h.until(terminal)
+	st := finalState(evs)
+	if st.State != types.AgentFailed || !strings.Contains(st.Detail, "2 failed verdicts") {
+		t.Fatalf("final %+v", st)
+	}
+	req := model.req(0)
+	if req.MaxTokens != 777 || !strings.Contains(req.System, "timeout_s, default 1 s, max 1800 s") {
+		t.Fatalf("max_tokens %d, system prompt %q", req.MaxTokens, req.System)
+	}
+	res := of[types.ToolResult](evs)
+	if res[0].Status != types.ToolCancelled || !strings.Contains(res[0].Output, "timed out after 1s") {
+		t.Fatalf("bash result %+v", res[0])
+	}
+	if j.calls() != 2 || j.verifierCalls() != 0 || j.req(0).Model != "anthropic/test-model" {
+		t.Fatalf("judge: %d rubric calls, %d verifier calls, model %q", j.calls(), j.verifierCalls(), j.req(0).Model)
 	}
 }

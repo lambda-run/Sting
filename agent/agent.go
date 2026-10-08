@@ -23,6 +23,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/lambda-run/Sting/actor"
+	"github.com/lambda-run/Sting/config"
 	"github.com/lambda-run/Sting/judge"
 	"github.com/lambda-run/Sting/llm"
 	"github.com/lambda-run/Sting/sandbox"
@@ -30,25 +31,49 @@ import (
 	"github.com/lambda-run/Sting/types"
 )
 
-// Config configures one agent. LLM is required; Judge nil means `done`
-// is checked mechanically only (verdict rubric "mechanical").
+// Config configures one agent; NewConfig fills it from the configuration.
+// LLM is required; Judge nil means `done` is checked mechanically only
+// (verdict rubric "mechanical").
 type Config struct {
-	Name      string
-	Model     string // default model; Ask.Model overrides per task
-	Dir       string // project directory
-	LLM       judge.Streamer
-	Judge     *judge.Judge
-	NoSandbox bool // run directly on Dir (writes hit the disk)
-	NoNet     bool // sandbox without network (own network namespace); needs the sandbox
+	Name        string
+	Model       string // default model; Ask.Model overrides per task
+	Dir         string // project directory
+	LLM         judge.Streamer
+	Judge       *judge.Judge // Model "" = the task's model
+	SpecChecks  bool         // run the verifier's specification checks before the rubric call
+	MaxFailures int          // failed verdicts that end a task as failed
+	MaxTokens   int          // output tokens per model call
+	BashTimeout int          // the bash tool's timeout_s when a call gives none
+	NoSandbox   bool         // run directly on Dir (writes hit the disk)
+	// Sandbox sizes the RAM sandbox; NoNet (no network, own network
+	// namespace) needs the sandbox.
+	Sandbox sandbox.Options
+}
+
+// NewConfig returns the configuration of an agent named name working on
+// dir with client, from c (spec/config.md: model, agent.*, judge.*,
+// sandbox.*).
+func NewConfig(c *config.Config, name, dir string, client judge.Streamer) Config {
+	cfg := Config{
+		Name: name, Model: c.Model, Dir: dir, LLM: client,
+		SpecChecks: c.Judge.SpecChecks, MaxFailures: c.Judge.MaxFailures,
+		MaxTokens: c.Agent.MaxTokens, BashTimeout: c.Agent.BashTimeout,
+		NoSandbox: !c.Sandbox.Enabled,
+	}
+	if c.Judge.Enabled {
+		cfg.Judge = &judge.Judge{LLM: client, Model: c.Judge.Model}
+	}
+	if c.Sandbox.Enabled {
+		bytes, percent, _ := config.ParseSize(c.Sandbox.Size) // validated by config.Load
+		cfg.Sandbox = sandbox.Options{SizeBytes: bytes, SizePercent: percent, NoNet: !c.Sandbox.Network}
+	}
+	return cfg
 }
 
 const (
-	// MaxVerdictFailures failed verdicts end a task as failed.
-	MaxVerdictFailures = 5
-	maxNudges          = 3     // consecutive tool-less turns tolerated
-	maxRetries         = 3     // retryable model errors per call
-	maxTokens          = 16384 // per model turn
-	maxScanFile        = 16 << 20
+	maxNudges   = 3 // consecutive tool-less turns tolerated
+	maxRetries  = 3 // retryable model errors per call
+	maxScanFile = 16 << 20
 )
 
 var retryBase = 500 * time.Millisecond
@@ -478,10 +503,10 @@ func errorBody(err error) types.Error {
 func (a *agent) call(ctx context.Context, r *run, ws *workspace) (llm.Turn, error) {
 	req := types.ModelRequest{
 		Model:     r.model,
-		System:    systemPrompt(ws.dir, ws.sb != nil, a.cfg.NoNet),
+		System:    systemPrompt(ws.dir, ws.sb != nil, a.cfg.Sandbox.NoNet, a.cfg.BashTimeout),
 		Messages:  a.conv,
 		Tools:     Tools(),
-		MaxTokens: maxTokens,
+		MaxTokens: a.cfg.MaxTokens,
 	}
 	emit := func(b types.Body) {
 		d, ok := b.(types.Delta)
@@ -567,7 +592,7 @@ func (a *agent) exec(ctx context.Context, r *run, ws *workspace, call types.Part
 	case toolBash:
 		var args bashArgs
 		json.Unmarshal(call.Args, &args)
-		res, exit := ws.bash(ctx, args)
+		res, exit := ws.bash(ctx, args, a.cfg.BashTimeout)
 		return outcome{res: res, cmd: args.Cmd, exit: exit}
 	case toolRead:
 		var args readArgs
@@ -603,9 +628,9 @@ func (a *agent) done(ctx context.Context, r *run, ws *workspace, args doneArgs) 
 	}
 	r.failures++
 	if err != nil {
-		out := fmt.Sprintf("the judge could not evaluate the claim (%v); this counts as failed verdict %d of %d. Call done again once the work is complete.", err, r.failures, MaxVerdictFailures)
+		out := fmt.Sprintf("the judge could not evaluate the claim (%v); this counts as failed verdict %d of %d. Call done again once the work is complete.", err, r.failures, a.cfg.MaxFailures)
 		a.emit(r.op, types.Error{Code: "judge", Message: err.Error()})
-		if r.failures >= MaxVerdictFailures {
+		if r.failures >= a.cfg.MaxFailures {
 			return types.ToolResult{Status: types.ToolError, Output: out}, types.AgentFailed, "judge errors"
 		}
 		return types.ToolResult{Status: types.ToolError, Output: out}, "", ""
@@ -616,26 +641,34 @@ func (a *agent) done(ctx context.Context, r *run, ws *workspace, args doneArgs) 
 		return types.ToolResult{Status: types.ToolOK, Output: "verdict: pass (rubric " + v.Rubric + ")"}, types.AgentDone, "verdict passed"
 	}
 	out := fmt.Sprintf("verdict: FAIL (%d of %d failed verdicts allowed). The task is not complete. Fix every item below, re-run the build/tests after your last edit, and call done again with the new evidence:\n%s",
-		r.failures, MaxVerdictFailures, judge.Failures(v))
+		r.failures, a.cfg.MaxFailures, judge.Failures(v))
 	failed := judge.CheckFailures(checks)
 	if failed != "" {
 		out += "\n" + failed
 	}
-	if r.failures >= MaxVerdictFailures {
+	if r.failures >= a.cfg.MaxFailures {
 		return types.ToolResult{Status: types.ToolError, Output: out}, types.AgentFailed, fmt.Sprintf("%d failed verdicts", r.failures)
 	}
 	return types.ToolResult{Status: types.ToolError, Output: out}, "", ""
 }
 
 // verdict evaluates a completion claim: the mechanical scan, then, with a
-// judge model, the specification checks and the rubric call. Empty fields
-// of req default to the default rubric, the run's task and the evidence
-// built from the run, the claim, the changes and the check results; an
-// Evidence given in req is used as is and no checks run. cache (nil = no
-// caching) keeps the verifier's checks across done calls of one task.
+// judge model, the specification checks (when enabled) and the rubric
+// call. Empty fields of req default to the default rubric, the run's task
+// and the evidence built from the run, the claim, the changes and the
+// check results; an Evidence given in req is used as is and no checks
+// run. cache (nil = no caching) keeps the verifier's checks across done
+// calls of one task. A judge without a model uses the run's model.
 func (a *agent) verdict(ctx context.Context, cache *checkCache, r *run, ws *workspace, args doneArgs, changes []types.Change, files judge.Files, req types.JudgeRequest) (types.Verdict, []judge.CheckResult, error) {
 	if a.judge == nil {
 		return judge.Mechanical(files.Added), nil, nil
+	}
+	j := *a.judge
+	if j.Model == "" {
+		j.Model = r.model
+	}
+	if j.Model == "" {
+		j.Model = a.cfg.Model
 	}
 	if len(req.Rubric.Criteria) == 0 {
 		req.Rubric = judge.DefaultRubric()
@@ -648,10 +681,10 @@ func (a *agent) verdict(ctx context.Context, cache *checkCache, r *run, ws *work
 		section := ""
 		// A mechanical failure ends the evaluation without any model call,
 		// so the checks would be wasted.
-		if len(judge.Scan(files.Added)) == 0 {
+		if a.cfg.SpecChecks && len(judge.Scan(files.Added)) == 0 {
 			var unavailable string
 			var err error
-			results, unavailable, err = a.specChecks(ctx, cache, ws, req.Task, files)
+			results, unavailable, err = a.specChecks(ctx, &j, cache, ws, req.Task, files)
 			if err != nil {
 				return types.Verdict{}, nil, err
 			}
@@ -659,7 +692,7 @@ func (a *agent) verdict(ctx context.Context, cache *checkCache, r *run, ws *work
 		}
 		req.Evidence = evidence(r, args, changes, files, section)
 	}
-	v, err := a.judge.Evaluate(ctx, req, files.Added)
+	v, err := j.Evaluate(ctx, req, files.Added)
 	return v, results, err
 }
 
@@ -833,7 +866,7 @@ func (a *agent) workspace() (*workspace, error) {
 	if ws != nil {
 		return ws, nil
 	}
-	ws, err := newWorkspace(a.cfg.Dir, a.cfg.NoSandbox, a.cfg.NoNet)
+	ws, err := newWorkspace(a.cfg.Dir, a.cfg.NoSandbox, a.cfg.Sandbox)
 	if err != nil {
 		return nil, err
 	}
@@ -861,8 +894,8 @@ type workspace struct {
 	touched map[string][]byte // no sandbox: original content of files the file tools changed (nil = absent)
 }
 
-func newWorkspace(dir string, noSandbox, noNet bool) (*workspace, error) {
-	if noSandbox && noNet {
+func newWorkspace(dir string, noSandbox bool, sbOpts sandbox.Options) (*workspace, error) {
+	if noSandbox && sbOpts.NoNet {
 		return nil, errors.New("no network requires the sandbox: NoNet and NoSandbox cannot be combined")
 	}
 	if dir == "" {
@@ -881,7 +914,7 @@ func newWorkspace(dir string, noSandbox, noNet bool) (*workspace, error) {
 		}
 		ws.touched = map[string][]byte{}
 	} else {
-		ws.sb, err = sandbox.New(abs, sandbox.Options{NoNet: noNet})
+		ws.sb, err = sandbox.New(abs, sbOpts)
 		if err != nil {
 			return nil, err
 		}

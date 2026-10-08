@@ -21,8 +21,11 @@ type Process interface {
 // Spec describes a process to start. Files[i] becomes fd i in the child
 // (so Files[0..2] are stdin/stdout/stderr); a nil entry leaves that fd
 // closed. Setsid starts a new session; Setctty additionally makes Files[0]
-// its controlling terminal (PTY children).
+// its controlling terminal (PTY children). Path is the program to run when
+// it differs from Argv[0] (a login shell's argv[0] is "-bash"); "" runs
+// Argv[0]. A Path or Argv[0] without a slash is looked up in the PATH of Env.
 type Spec struct {
+	Path    string
 	Argv    []string
 	Env     []string
 	Dir     string
@@ -43,7 +46,10 @@ func (Host) Spawn(spec Spec) (Process, error) {
 	if len(spec.Argv) == 0 {
 		return nil, errors.New("proc: empty argv")
 	}
-	path := spec.Argv[0]
+	path := spec.Path
+	if path == "" {
+		path = spec.Argv[0]
+	}
 	if !strings.Contains(path, "/") {
 		found, err := LookPath(path, spec.Env)
 		if err != nil {

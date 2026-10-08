@@ -1,8 +1,6 @@
 package hooks
 
 import (
-	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -34,10 +32,18 @@ func TestParseAction(t *testing.T) {
 			t.Errorf("%q: %v", in, err)
 		}
 	}
-	for _, in := range []string{"builtin:nope", "shell:", "llm:  ", "run:ls", "ls"} {
+	for in, want := range map[string]string{
+		"builtin:nope":   `unknown builtin "nope"`,
+		"builtin:":       `unknown builtin ""`,
+		"builtin:a\"\tb": `unknown builtin "a\"\tb"`,
+		"shell:":         "empty shell command",
+		"llm:  ":         "empty prompt",
+		"run:ls":         "action must start with builtin:, shell: or llm:",
+		"ls":             "action must start with builtin:, shell: or llm:",
+	} {
 		_, err := ParseAction(in)
-		if err == nil {
-			t.Errorf("%q accepted", in)
+		if err == nil || err.Error() != want {
+			t.Errorf("%q: %v, want %s", in, err, want)
 		}
 	}
 	a, _ := ParseAction("shell: a=b c ")
@@ -46,18 +52,20 @@ func TestParseAction(t *testing.T) {
 	}
 }
 
-func TestParseFileOrderAndStacks(t *testing.T) {
-	src := `# comment
-F3 = builtin:apply
-
-alt-3 = shell:make test   
-F3 = llm:why did {last} fail
-shell.fail = llm:explain {last}
-shell.fail = builtin:last-output
-`
-	s, err := Parse(strings.NewReader(src))
-	if err != nil {
-		t.Fatal(err)
+func TestStacks(t *testing.T) {
+	s := &Set{}
+	for _, p := range []struct {
+		t Target
+		a string
+	}{
+		{Target{Slot: 3}, "builtin:apply"}, {Target{Slot: 3}, "shell:make test"}, {Target{Slot: 3}, "llm:why did {last} fail"},
+		{Target{Event: EventShellFail}, "llm:explain {last}"}, {Target{Event: EventShellFail}, "builtin:last-output"},
+	} {
+		a, err := ParseAction(p.a)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.Push(p.t, a)
 	}
 	st := Strings(s.Stack(Target{Slot: 3}))
 	want := []string{"builtin:apply", "shell:make test", "llm:why did {last} fail"}
@@ -70,7 +78,7 @@ shell.fail = builtin:last-output
 	}
 	_, ok = s.Top(Target{Slot: 1})
 	if ok {
-		t.Fatal("file config must not include defaults")
+		t.Fatal("empty slot fires")
 	}
 	got, err := s.Pop(Target{Slot: 3})
 	if err != nil || got.String() != "llm:why did {last} fail" {
@@ -89,54 +97,6 @@ shell.fail = builtin:last-output
 	ts := s.Targets()
 	if len(ts) != 1 || ts[0].Event != EventShellFail {
 		t.Fatalf("targets %v", ts)
-	}
-}
-
-func TestParseErrorsNameLine(t *testing.T) {
-	for src, want := range map[string]string{
-		"F1 = builtin:help\nbogus line\n":  "line 2",
-		"F1 = builtin:help\nF12 = shell:x": "line 2",
-		"F1 = builtin:frobnicate":          "line 1",
-	} {
-		_, err := Parse(strings.NewReader(src))
-		if err == nil || !strings.Contains(err.Error(), want) {
-			t.Errorf("%q: %v", src, err)
-		}
-	}
-}
-
-func TestLoadDefaultsWhenMissing(t *testing.T) {
-	dir := t.TempDir()
-	s, err := Load(filepath.Join(dir, "nope"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	want := map[int]string{1: "builtin:help", 2: "builtin:diff", 3: "builtin:apply", 4: "builtin:judge", 5: "builtin:agents", 6: DefaultExplain, 10: "builtin:stop"}
-	for slot := 1; slot <= Slots; slot++ {
-		top, ok := s.Top(Target{Slot: slot})
-		if want[slot] == "" {
-			if ok {
-				t.Errorf("slot %d unexpectedly bound to %v", slot, top)
-			}
-			continue
-		}
-		if !ok || top.String() != want[slot] {
-			t.Errorf("slot %d = %v", slot, top)
-		}
-	}
-	path := filepath.Join(dir, "hooks")
-	os.WriteFile(path, []byte("F9 = shell:git status\n"), 0o644)
-	s, err = Load(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(s.Targets()) != 1 {
-		t.Fatalf("file + defaults mixed: %v", s.Targets())
-	}
-	os.WriteFile(path, []byte("F9 = nope\n"), 0o644)
-	_, err = Load(path)
-	if err == nil {
-		t.Fatal("bad file accepted")
 	}
 }
 

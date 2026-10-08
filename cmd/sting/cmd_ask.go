@@ -15,7 +15,6 @@ import (
 	"github.com/lambda-run/Sting/actor"
 	"github.com/lambda-run/Sting/agent"
 	"github.com/lambda-run/Sting/auth"
-	"github.com/lambda-run/Sting/judge"
 	"github.com/lambda-run/Sting/llm"
 	"github.com/lambda-run/Sting/types"
 )
@@ -35,13 +34,17 @@ const (
 )
 
 func runAsk(args []string) int {
+	conf, ok := loadConfig()
+	if !ok {
+		return 2
+	}
 	fs := flag.NewFlagSet("ask", flag.ContinueOnError)
-	model := fs.String("model", llm.DefaultModel, "model as provider/model")
+	model := fs.String("model", conf.Model, "model as provider/model (configuration: model)")
 	dir := fs.String("dir", ".", "project directory the sandbox overlays")
-	noJudge := fs.Bool("no-judge", false, "skip the rubric model call: done is checked mechanically only")
+	noJudge := fs.Bool("no-judge", false, "skip the rubric model call: done is checked mechanically only (judge.enabled = false)")
 	apply := fs.Bool("apply", false, "dump the sandbox to disk when the task passes")
-	noSandbox := fs.Bool("no-sandbox", false, "run directly on --dir (writes hit the disk immediately)")
-	noNet := fs.Bool("no-net", false, "no network for the agent: own network namespace (also cuts off the host's abstract Unix sockets)")
+	noSandbox := fs.Bool("no-sandbox", false, "run directly on --dir (writes hit the disk immediately; sandbox.enabled = false)")
+	noNet := fs.Bool("no-net", false, "no network for the agent: own network namespace, which also cuts off the host's abstract Unix sockets (sandbox.network = false)")
 	fs.Usage = func() {
 		fmt.Fprintln(fs.Output(), `usage: sting ask [--model provider/model] [--dir D] [--no-judge] [--apply] [--no-sandbox] [--no-net] "task"`)
 		fs.PrintDefaults()
@@ -55,21 +58,29 @@ func runAsk(args []string) int {
 		fs.Usage()
 		return 2
 	}
-	if *apply && *noSandbox {
+	// The flags are the top configuration layer.
+	conf.Model = *model
+	if *noJudge {
+		conf.Judge.Enabled = false
+	}
+	if *noSandbox {
+		conf.Sandbox.Enabled = false
+	}
+	if *noNet {
+		conf.Sandbox.Network = false
+	}
+	if *apply && !conf.Sandbox.Enabled {
 		fmt.Fprintln(os.Stderr, "sting ask: --apply needs the sandbox (without it changes are already on disk)")
 		return 2
 	}
-	if *noNet && *noSandbox {
+	if *noNet && !conf.Sandbox.Enabled {
 		fmt.Fprintln(os.Stderr, "sting ask: --no-net needs the sandbox")
 		return 2
 	}
 
 	began := time.Now()
-	client := llm.NewClient(auth.NewResolver())
-	cfg := agent.Config{Name: "ask", Model: *model, Dir: *dir, LLM: client, NoSandbox: *noSandbox, NoNet: *noNet}
-	if !*noJudge {
-		cfg.Judge = &judge.Judge{LLM: client, Model: *model}
-	}
+	client := llm.NewClient(auth.NewResolver(), conf.Bases())
+	cfg := agent.NewConfig(conf, "ask", *dir, client)
 	sys := actor.NewSystem()
 	defer sys.Close()
 	overflowed := make(chan struct{}, 1)

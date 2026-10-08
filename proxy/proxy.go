@@ -51,6 +51,8 @@ type Options struct {
 	// Token, when set, is required as "Authorization: Bearer <token>" or
 	// "x-api-key: <token>" on every request.
 	Token string
+	// Bases are the upstream base URLs (configuration providers.*).
+	Bases llm.Bases
 	// PerAccount bounds concurrent upstream requests per account
 	// (default 4).
 	PerAccount          int
@@ -92,8 +94,7 @@ type account struct {
 	CacheWrite   int64
 }
 
-// New builds a proxy over r. Upstream base URLs honor the same
-// STING_*_BASE_URL overrides as the llm client.
+// New builds a proxy over r with upstreams at opt.Bases.
 func New(r *auth.Resolver, opt Options) *Server {
 	if opt.PerAccount <= 0 {
 		opt.PerAccount = 4
@@ -107,7 +108,7 @@ func New(r *auth.Resolver, opt Options) *Server {
 	if opt.NonStreamTimeout <= 0 {
 		opt.NonStreamTimeout = DefaultNonStreamTimeout
 	}
-	lc := llm.NewClient(r)
+	lc := llm.NewClient(r, opt.Bases)
 	s := &Server{auth: r, bases: lc.BaseURL, opt: opt,
 		accounts: map[string]*account{}, order: map[string][]*account{}, next: map[string]int{}, changed: make(chan struct{}),
 		log: ring{max: MaxLogEntries}}

@@ -15,7 +15,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -73,15 +72,13 @@ func (e *Error) Error() string {
 	return fmt.Sprintf("llm: %s: %s", e.Code, e.Message)
 }
 
-// Base URLs. Overrides (tests, gateways) come from the environment.
-const (
-	anthropicBase = "https://api.anthropic.com"
-	openaiBase    = "https://api.openai.com"
-	// openai/codex codex-rs/model-provider-info/src/lib.rs:80
-	// (CHATGPT_CODEX_BASE_URL); "/responses" appended by
-	// codex-api/src/endpoint/responses.rs:139.
-	codexBase = "https://chatgpt.com/backend-api/codex"
-)
+// Bases are the provider base URLs (spec/config.md providers.*.base_url;
+// the Codex default is codex-rs/model-provider-info/src/lib.rs:80
+// CHATGPT_CODEX_BASE_URL, "/responses" appended as in
+// codex-api/src/endpoint/responses.rs:139).
+type Bases struct {
+	Anthropic, OpenAI, Codex string
+}
 
 // Client streams model calls. Safe for concurrent use.
 type Client struct {
@@ -91,17 +88,15 @@ type Client struct {
 	sleep func(context.Context, time.Duration) error
 }
 
-// NewClient reads STING_ANTHROPIC_BASE_URL, STING_OPENAI_BASE_URL and
-// STING_CODEX_BASE_URL; only those overrides may use http://.
-func NewClient(r *auth.Resolver) *Client {
-	c := &Client{auth: r, bases: map[string]string{"anthropic": anthropicBase, "openai": openaiBase, "codex": codexBase}, sleep: sleepCtx}
-	for k, env := range map[string]string{"anthropic": "STING_ANTHROPIC_BASE_URL", "openai": "STING_OPENAI_BASE_URL", "codex": "STING_CODEX_BASE_URL"} {
-		v := strings.TrimRight(os.Getenv(env), "/")
-		if v != "" {
-			c.bases[k] = v
-			if strings.HasPrefix(v, "http://") {
-				c.http.AllowHTTP = true
-			}
+// NewClient returns a client for the given base URLs (trailing slashes
+// dropped); plain http:// is allowed only when a base URL asks for it.
+func NewClient(r *auth.Resolver, b Bases) *Client {
+	c := &Client{auth: r, bases: map[string]string{}, sleep: sleepCtx}
+	for k, v := range map[string]string{"anthropic": b.Anthropic, "openai": b.OpenAI, "codex": b.Codex} {
+		v = strings.TrimRight(v, "/")
+		c.bases[k] = v
+		if strings.HasPrefix(v, "http://") {
+			c.http.AllowHTTP = true
 		}
 	}
 	return c
@@ -355,10 +350,5 @@ func streamErr(err error) error {
 	return &Error{Code: CodeStream, Message: err.Error()}
 }
 
-// DefaultModel is the model used when none is configured. Verified live
-// against a Claude subscription login on 2026-10-08.
-const DefaultModel = "anthropic/claude-haiku-4-5"
-
-// BaseURL returns the effective base URL for "anthropic", "openai" or
-// "codex" (environment overrides applied).
+// BaseURL returns the base URL for "anthropic", "openai" or "codex".
 func (c *Client) BaseURL(name string) string { return c.bases[name] }

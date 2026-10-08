@@ -27,8 +27,7 @@ func isolate(t *testing.T) string {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	for _, k := range []string{"XDG_CONFIG_HOME", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "ANTHROPIC_API_KEY", "STING_ANTHROPIC_API_KEY",
-		"OPENAI_API_KEY", "STING_OPENAI_API_KEY", "STING_ANTHROPIC_BASE_URL", "STING_OPENAI_BASE_URL", "STING_CODEX_BASE_URL",
-		"STING_ANTHROPIC_TOKEN_URL", "STING_OPENAI_TOKEN_URL"} {
+		"OPENAI_API_KEY", "STING_OPENAI_API_KEY", "STING_ANTHROPIC_TOKEN_URL", "STING_OPENAI_TOKEN_URL"} {
 		t.Setenv(k, "")
 	}
 	return home
@@ -87,9 +86,9 @@ func pieces(args string) string {
 	return b.String()
 }
 
-func newClient(t *testing.T) *Client {
+func newClient(t *testing.T, b Bases) *Client {
 	t.Helper()
-	c := NewClient(auth.NewResolver())
+	c := NewClient(auth.NewResolver(), b)
 	return c
 }
 
@@ -105,9 +104,8 @@ func TestAnthropicStreamChunkBoundaries(t *testing.T) {
 				}
 				json.Unmarshal(b, &gotReq)
 			})
-			t.Setenv("STING_ANTHROPIC_BASE_URL", srv.URL)
 			var got []types.Body
-			turn, err := newClient(t).Stream(context.Background(), types.ModelRequest{
+			turn, err := newClient(t, Bases{Anthropic: srv.URL}).Stream(context.Background(), types.ModelRequest{
 				Model: "anthropic/claude-test-1", System: "sys", MaxTokens: 100,
 				Messages: []types.Message{{Role: types.RoleUser, Parts: []types.Part{{Type: types.PartText, Text: "hi"}}}},
 			}, func(b types.Body) { got = append(got, b) })
@@ -161,14 +159,13 @@ func TestAnthropicThinkingRoundTrip(t *testing.T) {
 	t.Setenv("ANTHROPIC_API_KEY", "sk-test")
 	var body []byte
 	srv := sseServer(t, 4096, ev("message_stop", `{"type":"message_stop"}`), func(r *http.Request, b []byte) { body = b })
-	t.Setenv("STING_ANTHROPIC_BASE_URL", srv.URL)
 	prev := types.Message{Role: types.RoleAssistant, Parts: []types.Part{
 		{Type: types.PartThinking, Text: "Let me think.", Signature: "SIG=="},
 		{Type: types.PartThinking, Name: RedactedThinking, Signature: "OPAQUE"},
 		{Type: types.PartThinking, Text: "openai reasoning", CallID: "rs_1", Signature: "enc"},
 		{Type: types.PartToolCall, CallID: "tu_1", Name: "bash", Args: json.RawMessage(`{"cmd":"ls"}`)},
 	}}
-	_, err := newClient(t).Stream(context.Background(), types.ModelRequest{
+	_, err := newClient(t, Bases{Anthropic: srv.URL}).Stream(context.Background(), types.ModelRequest{
 		Model: "anthropic/claude-sonnet-4-5", MaxTokens: 8000, Thinking: true,
 		Messages: []types.Message{
 			{Role: types.RoleUser, Parts: []types.Part{{Type: types.PartText, Text: "go"}}},
@@ -216,9 +213,8 @@ func TestToolGating(t *testing.T) {
 			// replace the (empty) args with the case's fragments
 			body = strings.Replace(body, ev("content_block_stop", `{"type":"content_block_stop","index":2}`), bigPieces(args)+ev("content_block_stop", `{"type":"content_block_stop","index":2}`), 1)
 			srv := sseServer(t, 4096, body, nil)
-			t.Setenv("STING_ANTHROPIC_BASE_URL", srv.URL)
 			var calls int
-			turn, err := newClient(t).Stream(context.Background(), types.ModelRequest{Model: "anthropic/x", MaxTokens: 10,
+			turn, err := newClient(t, Bases{Anthropic: srv.URL}).Stream(context.Background(), types.ModelRequest{Model: "anthropic/x", MaxTokens: 10,
 				Messages: []types.Message{{Role: types.RoleUser, Parts: []types.Part{{Type: types.PartText, Text: "hi"}}}}},
 				func(b types.Body) {
 					_, ok := b.(types.ToolCall)
@@ -275,8 +271,7 @@ func TestRetry429BeforeStream(t *testing.T) {
 		}
 	}))
 	defer srv.Close()
-	t.Setenv("STING_ANTHROPIC_BASE_URL", srv.URL)
-	c := newClient(t)
+	c := newClient(t, Bases{Anthropic: srv.URL})
 	var waits []time.Duration
 	c.sleep = func(ctx context.Context, d time.Duration) error { waits = append(waits, d); return nil }
 	turn, err := c.Stream(context.Background(), types.ModelRequest{Model: "anthropic/x", MaxTokens: 10}, nil)
@@ -301,8 +296,7 @@ func TestRetryGivesUpWithTypedError(t *testing.T) {
 		io.WriteString(w, `{"error":{"type":"api_error","message":"down"}}`)
 	}))
 	defer srv.Close()
-	t.Setenv("STING_ANTHROPIC_BASE_URL", srv.URL)
-	c := newClient(t)
+	c := newClient(t, Bases{Anthropic: srv.URL})
 	c.sleep = func(context.Context, time.Duration) error { return nil }
 	_, err := c.Stream(context.Background(), types.ModelRequest{Model: "anthropic/x", MaxTokens: 10}, nil)
 	var e *Error
@@ -334,8 +328,7 @@ func TestMidStreamErrorNotRetried(t *testing.T) {
 		// connection drops without message_stop
 	}))
 	defer srv.Close()
-	t.Setenv("STING_ANTHROPIC_BASE_URL", srv.URL)
-	c := newClient(t)
+	c := newClient(t, Bases{Anthropic: srv.URL})
 	c.sleep = func(context.Context, time.Duration) error { t.Fatal("slept"); return nil }
 	turn, err := c.Stream(context.Background(), types.ModelRequest{Model: "anthropic/x", MaxTokens: 10}, nil)
 	var e *Error
@@ -376,10 +369,9 @@ func TestCancellationMidStream(t *testing.T) {
 	}))
 	defer srv.Close()
 	defer close(release)
-	t.Setenv("STING_ANTHROPIC_BASE_URL", srv.URL)
 	ctx, cancel := context.WithCancel(context.Background())
 	start := time.Now()
-	_, err := newClient(t).Stream(ctx, types.ModelRequest{Model: "anthropic/x", MaxTokens: 10}, func(b types.Body) { cancel() })
+	_, err := newClient(t, Bases{Anthropic: srv.URL}).Stream(ctx, types.ModelRequest{Model: "anthropic/x", MaxTokens: 10}, func(b types.Body) { cancel() })
 	var e *Error
 	if !errors.As(err, &e) || e.Code != CodeCancelled || time.Since(start) > 3*time.Second {
 		t.Fatalf("err %v after %v", err, time.Since(start))
@@ -421,8 +413,7 @@ func TestAnthropicOAuthShapeAnd401Refresh(t *testing.T) {
 		io.WriteString(w, ev("message_stop", `{"type":"message_stop"}`))
 	}))
 	defer srv.Close()
-	t.Setenv("STING_ANTHROPIC_BASE_URL", srv.URL)
-	_, err := newClient(t).Stream(context.Background(), types.ModelRequest{Model: "anthropic/x", System: "mine", MaxTokens: 10}, nil)
+	_, err := newClient(t, Bases{Anthropic: srv.URL}).Stream(context.Background(), types.ModelRequest{Model: "anthropic/x", System: "mine", MaxTokens: 10}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -470,9 +461,8 @@ func TestOpenAIStream(t *testing.T) {
 				}
 				json.Unmarshal(b, &req)
 			})
-			t.Setenv("STING_OPENAI_BASE_URL", srv.URL)
 			var got []types.Body
-			turn, err := newClient(t).Stream(context.Background(), types.ModelRequest{
+			turn, err := newClient(t, Bases{OpenAI: srv.URL}).Stream(context.Background(), types.ModelRequest{
 				Model: "openai/gpt-test", System: "sys", MaxTokens: 50, Thinking: true,
 				Tools: []types.ToolSpec{{Name: "read", Description: "r", Schema: json.RawMessage(`{"type":"object"}`)}},
 				Messages: []types.Message{
@@ -518,16 +508,14 @@ func TestOpenAIFailureAndBadArgs(t *testing.T) {
 	isolate(t)
 	t.Setenv("OPENAI_API_KEY", "sk-oai")
 	srv := sseServer(t, 4096, ev("response.failed", `{"type":"response.failed","response":{"status":"failed","error":{"code":"server_error","message":"boom"}}}`), nil)
-	t.Setenv("STING_OPENAI_BASE_URL", srv.URL)
-	_, err := newClient(t).Stream(context.Background(), types.ModelRequest{Model: "openai/m", MaxTokens: 5}, nil)
+	_, err := newClient(t, Bases{OpenAI: srv.URL}).Stream(context.Background(), types.ModelRequest{Model: "openai/m", MaxTokens: 5}, nil)
 	var e *Error
 	if !errors.As(err, &e) || e.Code != CodeProvider || e.Message != "server_error: boom" || e.Retryable {
 		t.Fatalf("err %v", err)
 	}
 	srv2 := sseServer(t, 4096, ev("response.output_item.done", `{"type":"response.output_item.done","item":{"id":"fc","type":"function_call","call_id":"c","name":"read","arguments":"{\"path\":"}}`), nil)
-	t.Setenv("STING_OPENAI_BASE_URL", srv2.URL)
 	var calls int
-	_, err = newClient(t).Stream(context.Background(), types.ModelRequest{Model: "openai/m", MaxTokens: 5}, func(b types.Body) { calls++ })
+	_, err = newClient(t, Bases{OpenAI: srv2.URL}).Stream(context.Background(), types.ModelRequest{Model: "openai/m", MaxTokens: 5}, func(b types.Body) { calls++ })
 	if !errors.As(err, &e) || e.Code != CodeToolArgs || calls != 0 {
 		t.Fatalf("err %v calls %d", err, calls)
 	}
@@ -540,10 +528,9 @@ func TestOpenAIForcedStrictJSON(t *testing.T) {
 	srv := sseServer(t, 5, ev("response.output_text.delta", `{"type":"response.output_text.delta","delta":"{\"ok\":"}`)+
 		ev("response.output_item.done", `{"type":"response.output_item.done","item":{"id":"msg_9","type":"message","content":[{"type":"output_text","text":"{\"ok\": true}"}]}}`)+
 		ev("response.completed", `{"type":"response.completed","response":{"status":"completed"}}`), func(r *http.Request, b []byte) { json.Unmarshal(b, &req) })
-	t.Setenv("STING_OPENAI_BASE_URL", srv.URL)
 	var got []types.Body
 	schema := `{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"],"additionalProperties":false}`
-	turn, err := newClient(t).Stream(context.Background(), types.ModelRequest{Model: "openai/m", MaxTokens: 5, ForceTool: "verdict", Strict: true,
+	turn, err := newClient(t, Bases{OpenAI: srv.URL}).Stream(context.Background(), types.ModelRequest{Model: "openai/m", MaxTokens: 5, ForceTool: "verdict", Strict: true,
 		Tools: []types.ToolSpec{{Name: "verdict", Schema: json.RawMessage(schema)}}}, func(b types.Body) { got = append(got, b) })
 	if err != nil {
 		t.Fatal(err)
@@ -573,8 +560,7 @@ func TestCodexBackendShape(t *testing.T) {
 		hdr = r.Header
 		path = r.URL.Path
 	})
-	t.Setenv("STING_CODEX_BASE_URL", srv.URL+"/backend-api/codex")
-	turn, err := newClient(t).Stream(context.Background(), types.ModelRequest{Model: "openai/gpt-5.5", MaxTokens: 50,
+	turn, err := newClient(t, Bases{Codex: srv.URL + "/backend-api/codex"}).Stream(context.Background(), types.ModelRequest{Model: "openai/gpt-5.5", MaxTokens: 50,
 		Messages: []types.Message{{Role: types.RoleUser, Parts: []types.Part{{Type: types.PartText, Text: "q"}}}}}, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -602,8 +588,7 @@ func TestCodexUsageLimitNotRetried(t *testing.T) {
 		io.WriteString(w, `{"error":{"type":"usage_limit_reached","message":"limit","resets_at":1}}`)
 	}))
 	defer srv.Close()
-	t.Setenv("STING_OPENAI_BASE_URL", srv.URL)
-	_, err := newClient(t).Stream(context.Background(), types.ModelRequest{Model: "openai/m", MaxTokens: 5}, nil)
+	_, err := newClient(t, Bases{OpenAI: srv.URL}).Stream(context.Background(), types.ModelRequest{Model: "openai/m", MaxTokens: 5}, nil)
 	var e *Error
 	if !errors.As(err, &e) || e.Code != CodeRateLimit || e.Retryable || n.Load() != 1 {
 		t.Fatalf("err %v requests %d", err, n.Load())

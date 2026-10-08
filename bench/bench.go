@@ -456,9 +456,8 @@ func benchStream(ctx context.Context) (streamStats, error) {
 	defer srv.Close()
 	// The fixture is plain HTTP on loopback; the API key is a placeholder
 	// the fixture ignores, so no real credential is read.
-	os.Setenv("STING_ANTHROPIC_BASE_URL", srv.URL)
 	os.Setenv("STING_ANTHROPIC_API_KEY", "bench-fixture")
-	c := llm.NewClient(auth.NewResolver())
+	c := llm.NewClient(auth.NewResolver(), llm.Bases{Anthropic: srv.URL})
 	req := types.ModelRequest{Model: "anthropic/bench-fixture", MaxTokens: StreamTokens,
 		Messages: []types.Message{{Role: types.RoleUser, Parts: []types.Part{{Type: types.PartText, Text: "stream"}}}}}
 	start := time.Now()

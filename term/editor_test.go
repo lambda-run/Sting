@@ -161,7 +161,7 @@ func TestEditorContinuation(t *testing.T) {
 
 func TestEditorHistory(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "state", "history")
-	h, err := LoadHistory(path)
+	h, err := LoadHistory(path, 1000)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -186,7 +186,7 @@ func TestEditorHistory(t *testing.T) {
 	if e.Text() != "draft" {
 		t.Fatalf("back to draft: %q", e.Text())
 	}
-	h2, err := LoadHistory(path)
+	h2, err := LoadHistory(path, 1000)
 	if err != nil || h2.Len() != 3 || h2.At(2) != "multi\nline \\n" || h2.At(0) != "first" {
 		t.Fatalf("reload: %v %d", err, h2.Len())
 	}
@@ -209,16 +209,30 @@ func TestHistoryCompaction(t *testing.T) {
 		raw, _ := os.ReadFile(path)
 		return strings.Count(string(raw), "\n")
 	}
-	// Up to 2*HistoryMax lines the file is left alone; memory keeps 1000.
-	write(HistoryMax + 500)
-	h, err := LoadHistory(path)
-	if err != nil || h.Len() != HistoryMax || h.At(0) != "cmd500" || lines() != HistoryMax+500 {
+	// Up to 2*max lines the file is left alone; memory keeps max.
+	const max = 1000
+	write(max + 500)
+	h, err := LoadHistory(path, max)
+	if err != nil || h.Len() != max || h.At(0) != "cmd500" || lines() != max+500 {
 		t.Fatalf("%v %d %q %d", err, h.Len(), h.At(0), lines())
 	}
-	write(2*HistoryMax + 1)
-	h, err = LoadHistory(path)
-	if err != nil || h.Len() != HistoryMax || h.At(0) != "cmd1001" || lines() != HistoryMax {
+	write(2*max + 1)
+	h, err = LoadHistory(path, max)
+	if err != nil || h.Len() != max || h.At(0) != "cmd1001" || lines() != max {
 		t.Fatalf("compaction: %v %d %q %d", err, h.Len(), h.At(0), lines())
+	}
+	// history.size changes the bound; 0 keeps nothing and writes nothing.
+	h, err = LoadHistory(path, 10)
+	if err != nil || h.Len() != 10 || h.At(0) != "cmd1991" {
+		t.Fatalf("size 10: %v %d", err, h.Len())
+	}
+	h, err = LoadHistory(path, 0)
+	if err != nil || h.Len() != 0 {
+		t.Fatalf("size 0: %v %d", err, h.Len())
+	}
+	h.Add("not kept")
+	if h.Len() != 0 || lines() != 10 {
+		t.Fatalf("size 0 recorded: %d %d", h.Len(), lines())
 	}
 }
 

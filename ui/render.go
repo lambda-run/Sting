@@ -21,13 +21,14 @@ import (
 const (
 	colUnknown = -1
 
-	sgrReset = "\x1b[0m"
-	sgrDim   = "\x1b[2m"
-	sgrRed   = "\x1b[31m"
-	sgrGreen = "\x1b[32m"
-	sgrBold  = "\x1b[1m"
-	pasteOn  = "\x1b[?2004h"
-	pasteOff = "\x1b[?2004l"
+	sgrReset  = "\x1b[0m"
+	sgrDim    = "\x1b[2m"
+	sgrRed    = "\x1b[31m"
+	sgrGreen  = "\x1b[32m"
+	sgrYellow = "\x1b[33m"
+	sgrBold   = "\x1b[1m"
+	pasteOn   = "\x1b[?2004h"
+	pasteOff  = "\x1b[?2004l"
 )
 
 // screen draws on the real terminal through one term.Writer. It keeps

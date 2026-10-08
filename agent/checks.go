@@ -43,10 +43,9 @@ type checkCache struct {
 	pre    []judge.Run // nil until the pre-change runs completed
 }
 
-// specChecks writes (or reuses) the verifier's checks and runs each on
-// the pre-change and the post-change tree. unavailable explains why none
-// ran.
-func (a *agent) specChecks(ctx context.Context, cache *checkCache, ws *workspace, task string, files judge.Files) ([]judge.CheckResult, string, error) {
+// specChecks writes (or reuses) j's verifier checks and runs each on the
+// pre-change and the post-change tree. unavailable explains why none ran.
+func (a *agent) specChecks(ctx context.Context, j *judge.Judge, cache *checkCache, ws *workspace, task string, files judge.Files) ([]judge.CheckResult, string, error) {
 	err := sandbox.Supported()
 	if err != nil {
 		return nil, "a throwaway sandbox cannot be created on this host: " + err.Error(), nil
@@ -57,7 +56,7 @@ func (a *agent) specChecks(ctx context.Context, cache *checkCache, ws *workspace
 		c = *cache
 	} else {
 		c.key = key
-		c.checks, c.bad, err = a.judge.SpecChecks(ctx, task, ws.dir, files)
+		c.checks, c.bad, err = j.SpecChecks(ctx, task, ws.dir, files)
 		if err != nil {
 			return nil, "", err
 		}
