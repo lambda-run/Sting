@@ -3404,6 +3404,17 @@ static void cli_line(struct ask_cli *c, const char *fmt, ...)
 	fflush(stdout);
 }
 
+/* Bytes of s[0..n) to print when clipping to max bytes: never splits a
+ * UTF-8 character (Go clipBytes). */
+static size_t utf8_cut(const char *s, size_t n, size_t max)
+{
+	if (n <= max)
+		return n;
+	while (max && ((unsigned char)s[max] & 0xc0) == 0x80)
+		max--;
+	return max;
+}
+
 static void cli_result(struct ask_cli *c, const st_tool_result *r)
 {
 	size_t lines = line_count(r->output.p, r->output.n);
@@ -3416,7 +3427,7 @@ static void cli_result(struct ask_cli *c, const st_tool_result *r)
 	while (n && shown < 12) {
 		const char *nl = memchr(p, '\n', n);
 		size_t len = nl ? (size_t)(nl - p) : n;
-		printf(DIM "  %.*s%s" RESET "\n", (int)(len > 300 ? 300 : len), p, len > 300 ? "…" : "");
+		printf(DIM "  %.*s%s" RESET "\n", (int)utf8_cut(p, len, 300), p, len > 300 ? "…" : "");
 		shown++;
 		if (!nl)
 			break;
@@ -3476,8 +3487,8 @@ static void cli_event(void *ud, const st_envelope *env)
 	}
 	case ST_KIND_TOOL_CALL: {
 		const st_tool_call *t = &env->body.tool_call;
-		cli_line(c, DIM "⏺ %.*s %.*s%s" RESET, (int)t->name.n, t->name.p,
-			 (int)(t->args.n > 200 ? 200 : t->args.n), t->args.p, t->args.n > 200 ? "…" : "");
+		cli_line(c, DIM "⏺ %.*s %.*s%s" RESET, (int)t->name.n, t->name.p, (int)utf8_cut(t->args.p, t->args.n, 200),
+			 t->args.p, t->args.n > 200 ? "…" : "");
 		break;
 	}
 	case ST_KIND_TOOL_RESULT:

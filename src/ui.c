@@ -1278,6 +1278,9 @@ typedef struct app {
 	st_session *sess;
 	tracker track;
 	bool started;
+	bool ready;                /* setup finished: the terminal and the shell are up */
+	st_envelope **early;       /* member envelopes that arrived while the shell started */
+	size_t n_early;
 	st_buf startup;
 
 	/* terminal side */
@@ -2240,6 +2243,8 @@ static void on_bus(void *ud, const st_envelope *env)
 {
 	app *a = ud;
 	trim_kick();
+	if (!a->ready)
+		return; /* the shell is still starting; nothing is drawn yet */
 	if (str_is(env->from.actor, "ui") &&
 	    (env->kind == ST_KIND_PTY_OUTPUT || env->kind == ST_KIND_SHELL_START || env->kind == ST_KIND_SHELL_DONE))
 		return; /* drawn locally already */
@@ -2341,9 +2346,8 @@ static void control(app *a, const st_envelope *env)
 }
 
 /* Envelopes addressed to "ui": remote members and agents (Go remote). */
-static void ui_receive(st_actor *self, const st_envelope *env0)
+static void ui_handle(app *a, const st_envelope *env0)
 {
-	app *a = st_actor_state(self);
 	char p[256];
 	snprintf(p, sizeof p, "%.*s", (int)env0->principal.n, env0->principal.p);
 	char op[256];
@@ -2434,6 +2438,18 @@ static void ui_receive(st_actor *self, const st_envelope *env0)
 	st_envelope_destroy(env);
 }
 
+static void ui_receive(st_actor *self, const st_envelope *env0)
+{
+	app *a = st_actor_state(self);
+	if (!a->ready) {
+		/* A member attached while the shell starts: run it once set up. */
+		a->early = st_xrealloc(a->early, (a->n_early + 1) * sizeof *a->early);
+		a->early[a->n_early++] = st_envelope_clone(env0);
+		return;
+	}
+	ui_handle(a, env0);
+}
+
 /* ---- run ---- */
 
 typedef struct {
@@ -2522,6 +2538,21 @@ static int app_setup(app *a, const run_opts *o)
 			return -1;
 		a->raw = true;
 	}
+	/* The session is reachable before the shell starts (a heavy ~/.bashrc
+	 * can take seconds): members who attach meanwhile get their welcome,
+	 * and what they send runs once setup is done. */
+	a->sys = st_system_new(a->loop);
+	a->sub = st_subscribe(a->sys, 4096, on_bus, on_bus_overflow, a);
+	a->ui = st_actor_spawn(a->sys, "ui", ui_receive, NULL, a, NULL);
+	if (!a->ui)
+		return -1;
+	if (spawn_agent(a, DEFAULT_AGENT) < 0)
+		return -1;
+	char *sock = st_session_socket_path(a->session);
+	a->sess = st_session_serve(a->sys, sock, a->session, a->dir, a->terminal ? a->principal : NULL, 0);
+	if (!a->sess)
+		app_error(a, "session", st_errmsg());
+	free(sock);
 	st_shell_opts so = {.pty = true, .dir = a->dir, .rows = rows, .cols = cols, .ud = a,
 			    .on_output = on_sh_output, .on_done = on_sh_done, .on_exit = on_sh_exit};
 	a->sh = st_shell_start(a->loop, &so);
@@ -2539,19 +2570,6 @@ static int app_setup(app *a, const run_opts *o)
 		st_seterr("shell did not start within 30 s");
 		return -1;
 	}
-
-	a->sys = st_system_new(a->loop);
-	a->sub = st_subscribe(a->sys, 4096, on_bus, on_bus_overflow, a);
-	a->ui = st_actor_spawn(a->sys, "ui", ui_receive, NULL, a, NULL);
-	if (!a->ui)
-		return -1;
-	if (spawn_agent(a, DEFAULT_AGENT) < 0)
-		return -1;
-	char *sock = st_session_socket_path(a->session);
-	a->sess = st_session_serve(a->sys, sock, a->session, a->dir, a->terminal ? a->principal : NULL, 0);
-	if (!a->sess)
-		app_error(a, "session", st_errmsg());
-	free(sock);
 	publish_state(a, true);
 
 	if (a->terminal) {
@@ -2574,6 +2592,14 @@ static int app_setup(app *a, const run_opts *o)
 	st_buf_free(&a->startup);
 	trim_loop = a->loop;
 	trim_kick();
+	a->ready = true;
+	for (size_t i = 0; i < a->n_early; i++) {
+		ui_handle(a, a->early[i]);
+		st_envelope_destroy(a->early[i]);
+	}
+	free(a->early);
+	a->early = NULL;
+	a->n_early = 0;
 	return 0;
 }
 
@@ -2639,6 +2665,9 @@ static void app_teardown(app *a)
 	for (size_t i = 0; i < a->nagents; i++)
 		free(a->agents[i]);
 	free(a->agents);
+	for (size_t i = 0; i < a->n_early; i++)
+		st_envelope_destroy(a->early[i]);
+	free(a->early);
 	free(a->last_cmd);
 	st_buf_free(&a->last_out);
 	st_buf_free(&a->startup);
