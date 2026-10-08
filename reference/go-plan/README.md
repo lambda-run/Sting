@@ -1,8 +1,8 @@
 # Go plan reference library
 
-A local copy of every external package, repository, paper, document and specification that `go-agent-harness-plan/` names or links. That includes the G01–G90 package catalog, the G57/G58 papers, the inherited P01–P31 theory papers cited by URL, projects named only in research search logs, and C-baseline items quoted in the backlog. Everything here is fetched data. Only `manifest.tsv`, `fetch.sh`, `README.md` and `go.mod` are tracked.
+A local copy of every external package, repository, paper, document and specification that `go-agent-harness-plan/` names or links. That includes the G01–G90 package catalog, the G57/G58 papers, the inherited P01–P31 theory papers cited by URL, projects named only in research search logs, and C-baseline items quoted in the backlog. Everything here is fetched data. Only `manifest.tsv`, `fetch.sh` and `README.md` are tracked.
 
-`go.mod` (`module sting.reference`) keeps the cloned Go code out of the worktree's Go module.
+`../go.mod` (`module sting.reference`) keeps all cloned Go code under `reference/` out of the worktree's Go module.
 
 ## Layout
 
