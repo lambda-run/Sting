@@ -207,8 +207,13 @@ func rssKB(pid int, field string) int {
 	return -1
 }
 
+// buildSting builds this module's binary, or returns $STING_BIN: the end-
+// to-end tests drive any implementation of the spec (the C build too).
 func buildSting(t *testing.T) string {
 	t.Helper()
+	if os.Getenv("STING_BIN") != "" {
+		return os.Getenv("STING_BIN")
+	}
 	bin := filepath.Join(t.TempDir(), "sting")
 	cmd := exec.Command("go", "build", "-trimpath", "-ldflags=-s -w", "-o", bin, "../cmd/sting")
 	cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
