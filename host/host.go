@@ -6,18 +6,22 @@ package host
 
 import (
 	"context"
+	"errors"
 	"net"
 	"os"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
 	"github.com/lambda-run/Sting/actor"
+	"github.com/lambda-run/Sting/agent"
 	"github.com/lambda-run/Sting/auth"
 	"github.com/lambda-run/Sting/classify"
 	"github.com/lambda-run/Sting/config"
 	"github.com/lambda-run/Sting/hooks"
 	"github.com/lambda-run/Sting/llm"
+	"github.com/lambda-run/Sting/sandbox/rt"
 	"github.com/lambda-run/Sting/session"
 	"github.com/lambda-run/Sting/shell"
 	"github.com/lambda-run/Sting/types"
@@ -72,6 +76,7 @@ type Host struct {
 	env     *classify.HostEnv
 	hooks   *hooks.Set
 	llm     *llm.Client
+	rt      *rt.Runtime // sandboxes of the session's agents (nil without sandboxes)
 	model   string
 	self    types.Address
 	session string
@@ -153,6 +158,9 @@ func (h *Host) start() error {
 		return err
 	}
 	h.llm = llm.NewClient(auth.NewResolver(), llm.Bases(cfg.Bases()))
+	if cfg.Sandbox.Enabled {
+		h.rt = rt.New(cfg, rt.Options{Project: o.Dir, ShellOptions: agent.ShellOptions, Warn: func(line string) { h.publish(types.Notice{Text: line + "\n"}) }})
+	}
 	err = h.spawnAgent(DefaultAgent)
 	if err != nil {
 		return err
@@ -181,6 +189,21 @@ func (h *Host) start() error {
 	st := h.sh.State()
 	h.env = classify.NewHostEnv(classify.State{Cwd: st.Cwd, Path: st.Path, Functions: st.Functions, Aliases: st.Aliases})
 	h.publishState(true)
+	if h.rt != nil {
+		// The template, the env and the pool start after the first prompt
+		// (spec/env.md 8.4); agents that need them wait.
+		h.rt.Begin()
+		go func() {
+			err := h.rt.Ready()
+			var envErr *rt.EnvError
+			switch {
+			case errors.As(err, &envErr):
+				h.publish(types.Error{Code: "env", Message: err.Error()})
+			case err != nil:
+				h.publish(types.Error{Code: "sandbox", Message: strings.TrimPrefix(err.Error(), "sandbox: ")})
+			}
+		}()
+	}
 	return nil
 }
 
@@ -188,6 +211,9 @@ func (h *Host) start() error {
 func (h *Host) Close() {
 	if h.sys != nil {
 		h.sys.Close()
+	}
+	if h.rt != nil {
+		h.rt.Close()
 	}
 	if h.sh != nil {
 		h.sh.Close()

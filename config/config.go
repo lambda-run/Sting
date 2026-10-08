@@ -377,7 +377,7 @@ func (l *loader) walk(prefix string, t *toml.Table, src func(line int) string, r
 // source; each problem goes to bad and leaves the key unchanged.
 func (l *loader) apply(k *key, v *toml.Value, src string, bad func(msg string)) {
 	var problems []string
-	want := map[valueType]string{typeString: "string", typeInt: "integer", typeBool: "boolean", typeHook: "string or array"}[k.typ]
+	want := map[valueType]string{typeString: "string", typeInt: "integer", typeBool: "boolean", typeHook: "string or array", typeStrings: "array"}[k.typ]
 	switch {
 	case k.typ == typeString && v.Kind == toml.KindString:
 		reason := k.check(v.Str)
@@ -405,6 +405,25 @@ func (l *loader) apply(k *key, v *toml.Value, src string, bad func(msg string)) 
 			if err != nil {
 				problems = append(problems, elem+": "+err.Error())
 			}
+		}
+	case k.typ == typeStrings && v.Kind == toml.KindArray:
+		vals := make([]string, 0, len(v.Array.Values))
+		for i, e := range v.Array.Values {
+			if e.Kind != toml.KindString {
+				problems = append(problems, k.path+"["+strconv.Itoa(i)+"]: expected string, got "+typeName(e))
+				continue
+			}
+			vals = append(vals, e.Str)
+		}
+		if len(problems) > 0 {
+			break
+		}
+		for _, p := range k.checkList(l.cfg, vals) {
+			elem := k.path
+			if p.index >= 0 {
+				elem += "[" + strconv.Itoa(p.index) + "]"
+			}
+			problems = append(problems, elem+": "+p.reason)
 		}
 	default:
 		problems = append(problems, k.path+": expected "+want+", got "+typeName(v))
@@ -434,6 +453,12 @@ func (l *loader) apply(k *key, v *toml.Value, src string, bad func(msg string)) 
 			h.Actions = []string{v.Str}
 		}
 		*k.hook(c) = h
+	case typeStrings:
+		vals := make([]string, len(v.Array.Values))
+		for i, e := range v.Array.Values {
+			vals[i] = e.Str
+		}
+		*k.list(c) = vals
 	}
 	c.src[k.path] = src
 }

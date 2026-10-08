@@ -1,0 +1,138 @@
+sting-pkg-v1
+source alpine
+name alpine-keys
+version 2.6-r0
+arch x86_64
+identity Q12Na4DlPAWad+SRXaeLqWTz/+okA=
+datahash 151eff56462768b7e59f5ba0fbfd132e0a08f194b15d8a4a4767b2a4854a3f65
+index C:Q12Na4DlPAWad+SRXaeLqWTz/+okA=
+index P:alpine-keys
+index V:2.6-r0
+index A:x86_64
+index S:12200
+index I:12961
+index T:Public%20keys%20for%20Alpine%20Linux%20packages
+index U:https://alpinelinux.org
+index L:MIT
+index o:alpine-keys
+index m:Natanael%20Copa%20<ncopa@alpinelinux.org>
+index t:1758215632
+index c:b9f23becced4d7b3ccc0fa0f28530243ccd314a0
+pkginfo replaces%20=%20alpine-base
+tar d root root 0 0 - etc
+tar d root root 0 0 - etc/apk
+tar d root root 0 0 - etc/apk/keys
+tar f root root 0 0 3af08548ef78cfdedcf349880c2c6a1a48763a0e etc/apk/keys/alpine-devel@lists.alpinelinux.org-4a6a0840.rsa.pub
+tar f root root 0 0 3671ae0ec7503b1e193587c1dcdf7b78bc863e42 etc/apk/keys/alpine-devel@lists.alpinelinux.org-5261cecb.rsa.pub
+tar f root root 0 0 95995311236b7a55933642ffa10ce6014f1af7d0 etc/apk/keys/alpine-devel@lists.alpinelinux.org-6165ee59.rsa.pub
+tar d root root 0 0 - usr
+tar d root root 0 0 - usr/share
+tar d root root 0 0 - usr/share/apk
+tar d root root 0 0 - usr/share/apk/keys
+tar d root root 0 0 - usr/share/apk/keys/aarch64
+tar l root root 0 0 ee3f67589910fb07c8b95433205ae6159edf48e7 usr/share/apk/keys/aarch64/alpine-devel@lists.alpinelinux.org-58199dcc.rsa.pub
+tar l root root 0 0 b27afe43551b7c7c82aff7269ad56f3084bb486b usr/share/apk/keys/aarch64/alpine-devel@lists.alpinelinux.org-616ae350.rsa.pub
+tar f root root 0 0 3af08548ef78cfdedcf349880c2c6a1a48763a0e usr/share/apk/keys/alpine-devel@lists.alpinelinux.org-4a6a0840.rsa.pub
+tar f root root 0 0 bfb616658cc05a872568b0c8e398c482e23b60dd usr/share/apk/keys/alpine-devel@lists.alpinelinux.org-5243ef4b.rsa.pub
+tar f root root 0 0 053a92f87fd4532850bb31f0881978efe0532ae5 usr/share/apk/keys/alpine-devel@lists.alpinelinux.org-524d27bb.rsa.pub
+tar f root root 0 0 3671ae0ec7503b1e193587c1dcdf7b78bc863e42 usr/share/apk/keys/alpine-devel@lists.alpinelinux.org-5261cecb.rsa.pub
+tar f root root 0 0 39ac5d72c6ba018a0f74b8b453894edc9db07b5f usr/share/apk/keys/alpine-devel@lists.alpinelinux.org-58199dcc.rsa.pub
+tar f root root 0 0 c8fabeb2eeb992c368c77b9707e0d1ecfd7cf905 usr/share/apk/keys/alpine-devel@lists.alpinelinux.org-58cbb476.rsa.pub
+tar f root root 0 0 329643357d0b78b1ef48ec155325e25f1d7534dd usr/share/apk/keys/alpine-devel@lists.alpinelinux.org-58e4f17d.rsa.pub
+tar f root root 0 0 825090fde25bbc0e71a9cb3076316b5afe459e4d usr/share/apk/keys/alpine-devel@lists.alpinelinux.org-5e69ca50.rsa.pub
+tar f root root 0 0 5d4743128353b6396fad2fa2ba793ace21602295 usr/share/apk/keys/alpine-devel@lists.alpinelinux.org-60ac2099.rsa.pub
+tar f root root 0 0 95995311236b7a55933642ffa10ce6014f1af7d0 usr/share/apk/keys/alpine-devel@lists.alpinelinux.org-6165ee59.rsa.pub
+tar f root root 0 0 58d5ba4b2f3b1e927721d7a6432f298eedf72a6b usr/share/apk/keys/alpine-devel@lists.alpinelinux.org-61666e3f.rsa.pub
+tar f root root 0 0 23d0f2ea1af269c2f66165e0f8a944e96bf011de usr/share/apk/keys/alpine-devel@lists.alpinelinux.org-616a9724.rsa.pub
+tar f root root 0 0 3529ec82670c6d4e20ee3e4968db34b551e91d50 usr/share/apk/keys/alpine-devel@lists.alpinelinux.org-616abc23.rsa.pub
+tar f root root 0 0 55a301064e11c6fe9ba0f2ca17e234f3943ccb61 usr/share/apk/keys/alpine-devel@lists.alpinelinux.org-616ac3bc.rsa.pub
+tar f root root 0 0 de1241307014aae3dba798e900f163408d98d6f4 usr/share/apk/keys/alpine-devel@lists.alpinelinux.org-616adfeb.rsa.pub
+tar f root root 0 0 57f6b93fda4a4496fab62844ddef0eeb168f80b5 usr/share/apk/keys/alpine-devel@lists.alpinelinux.org-616ae350.rsa.pub
+tar f root root 0 0 df02c9adc2906a3aa5e5ad69f50e3953e65710d0 usr/share/apk/keys/alpine-devel@lists.alpinelinux.org-616db30d.rsa.pub
+tar f root root 0 0 7bd0eee2d55893735686932aa47a7c8a66e9153b usr/share/apk/keys/alpine-devel@lists.alpinelinux.org-66ba20fe.rsa.pub
+tar d root root 0 0 - usr/share/apk/keys/armhf
+tar l root root 0 0 53d42db1d37ead867d661efa11f5f2d342591cc8 usr/share/apk/keys/armhf/alpine-devel@lists.alpinelinux.org-524d27bb.rsa.pub
+tar l root root 0 0 6c2f80750d2a5814e679f5e22343ef998389a154 usr/share/apk/keys/armhf/alpine-devel@lists.alpinelinux.org-616a9724.rsa.pub
+tar d root root 0 0 - usr/share/apk/keys/armv7
+tar l root root 0 0 53d42db1d37ead867d661efa11f5f2d342591cc8 usr/share/apk/keys/armv7/alpine-devel@lists.alpinelinux.org-524d27bb.rsa.pub
+tar l root root 0 0 c5b215bbb49cc2a187c571b0236d9a49ee4e7546 usr/share/apk/keys/armv7/alpine-devel@lists.alpinelinux.org-616adfeb.rsa.pub
+tar d root root 0 0 - usr/share/apk/keys/loongarch64
+tar l root root 0 0 a38ee35a9ca1917674761de861c6e2b10381d371 usr/share/apk/keys/loongarch64/alpine-devel@lists.alpinelinux.org-66ba20fe.rsa.pub
+tar d root root 0 0 - usr/share/apk/keys/mips64
+tar l root root 0 0 84265d171f8bbf36cbb4fb3be778deefc8041014 usr/share/apk/keys/mips64/alpine-devel@lists.alpinelinux.org-5e69ca50.rsa.pub
+tar d root root 0 0 - usr/share/apk/keys/ppc64le
+tar l root root 0 0 b76d5d8422db4c99801d748278e32aff6bdf4a0a usr/share/apk/keys/ppc64le/alpine-devel@lists.alpinelinux.org-58cbb476.rsa.pub
+tar l root root 0 0 3d2f733483c96a70bca9cb1ce6a6ab116aa15794 usr/share/apk/keys/ppc64le/alpine-devel@lists.alpinelinux.org-616abc23.rsa.pub
+tar d root root 0 0 - usr/share/apk/keys/riscv64
+tar l root root 0 0 3553db65abda5e9b08b45c1060359ba68afbc981 usr/share/apk/keys/riscv64/alpine-devel@lists.alpinelinux.org-60ac2099.rsa.pub
+tar l root root 0 0 53ab5fb8a472e49f02ea268a3cc65a4ff7bcb5b0 usr/share/apk/keys/riscv64/alpine-devel@lists.alpinelinux.org-616db30d.rsa.pub
+tar d root root 0 0 - usr/share/apk/keys/s390x
+tar l root root 0 0 b236d5dabdb0d08876bf07730b826ae9423b70c4 usr/share/apk/keys/s390x/alpine-devel@lists.alpinelinux.org-58e4f17d.rsa.pub
+tar l root root 0 0 974f716bb4676ce202d5d23d16a6da09f4bf1976 usr/share/apk/keys/s390x/alpine-devel@lists.alpinelinux.org-616ac3bc.rsa.pub
+tar d root root 0 0 - usr/share/apk/keys/x86
+tar l root root 0 0 222e758bb36b738b9fb75e0786aba0694a9d1fae usr/share/apk/keys/x86/alpine-devel@lists.alpinelinux.org-4a6a0840.rsa.pub
+tar l root root 0 0 638f5e571869bdfb5b437c8076f94b7dcacf2d35 usr/share/apk/keys/x86/alpine-devel@lists.alpinelinux.org-5243ef4b.rsa.pub
+tar l root root 0 0 1e376f715929059cebd5a49ede9ee841f02d9bf1 usr/share/apk/keys/x86/alpine-devel@lists.alpinelinux.org-61666e3f.rsa.pub
+tar d root root 0 0 - usr/share/apk/keys/x86_64
+tar l root root 0 0 222e758bb36b738b9fb75e0786aba0694a9d1fae usr/share/apk/keys/x86_64/alpine-devel@lists.alpinelinux.org-4a6a0840.rsa.pub
+tar l root root 0 0 014158f9fc1205372b61eb634fb347bda7eb4907 usr/share/apk/keys/x86_64/alpine-devel@lists.alpinelinux.org-5261cecb.rsa.pub
+tar l root root 0 0 a8a036dd5ccc50395ef83aa7aebe4acfe5efb72e usr/share/apk/keys/x86_64/alpine-devel@lists.alpinelinux.org-6165ee59.rsa.pub
+
+d 0755 - - etc
+d 0755 - - etc/apk
+d 0755 - - etc/apk/keys
+f 0644 451 9c102bcc376af1498d549b77bdbfa815ae86faa1d2d82f040e616b18ef2df2d4 etc/apk/keys/alpine-devel@lists.alpinelinux.org-4a6a0840.rsa.pub
+f 0644 451 12f899e55a7691225603d6fb3324940fc51cd7f133e7ead788663c2b7eecb00c etc/apk/keys/alpine-devel@lists.alpinelinux.org-5261cecb.rsa.pub
+f 0644 800 207e4696d3c05f7cb05966aee557307151f1f00217af4143c1bcaf33b8df733f etc/apk/keys/alpine-devel@lists.alpinelinux.org-6165ee59.rsa.pub
+d 0755 - - usr
+d 0755 - - usr/share
+d 0755 - - usr/share/apk
+d 0755 - - usr/share/apk/keys
+d 0755 - - usr/share/apk/keys/aarch64
+l 0777 - - usr/share/apk/keys/aarch64/alpine-devel@lists.alpinelinux.org-58199dcc.rsa.pub ../alpine-devel@lists.alpinelinux.org-58199dcc.rsa.pub
+l 0777 - - usr/share/apk/keys/aarch64/alpine-devel@lists.alpinelinux.org-616ae350.rsa.pub ../alpine-devel@lists.alpinelinux.org-616ae350.rsa.pub
+f 0644 451 9c102bcc376af1498d549b77bdbfa815ae86faa1d2d82f040e616b18ef2df2d4 usr/share/apk/keys/alpine-devel@lists.alpinelinux.org-4a6a0840.rsa.pub
+f 0644 451 ebf31683b56410ecc4c00acd9f6e2839e237a3b62b5ae7ef686705c7ba0396a9 usr/share/apk/keys/alpine-devel@lists.alpinelinux.org-5243ef4b.rsa.pub
+f 0644 451 1bb2a846c0ea4ca9d0e7862f970863857fc33c32f5506098c636a62a726a847b usr/share/apk/keys/alpine-devel@lists.alpinelinux.org-524d27bb.rsa.pub
+f 0644 451 12f899e55a7691225603d6fb3324940fc51cd7f133e7ead788663c2b7eecb00c usr/share/apk/keys/alpine-devel@lists.alpinelinux.org-5261cecb.rsa.pub
+f 0644 451 73867d92083f2f8ab899a26ccda7ef63dfaa0032a938620eda605558958a8041 usr/share/apk/keys/alpine-devel@lists.alpinelinux.org-58199dcc.rsa.pub
+f 0644 451 9a4cd858d9710963848e6d5f555325dc199d1c952b01cf6e64da2c15deedbd97 usr/share/apk/keys/alpine-devel@lists.alpinelinux.org-58cbb476.rsa.pub
+f 0644 451 780b3ed41786772cbc7b68136546fa3f897f28a23b30c72dde6225319c44cfff usr/share/apk/keys/alpine-devel@lists.alpinelinux.org-58e4f17d.rsa.pub
+f 0644 451 59c01c57b446633249f67c04b115dd6787f4378f183dff2bbf65406df93f176d usr/share/apk/keys/alpine-devel@lists.alpinelinux.org-5e69ca50.rsa.pub
+f 0644 451 db0b49163f07ffba64a5ca198bcf1688610b0bd1f0d8d5afeaf78559d73f2278 usr/share/apk/keys/alpine-devel@lists.alpinelinux.org-60ac2099.rsa.pub
+f 0644 800 207e4696d3c05f7cb05966aee557307151f1f00217af4143c1bcaf33b8df733f usr/share/apk/keys/alpine-devel@lists.alpinelinux.org-6165ee59.rsa.pub
+f 0644 800 128d34d4aec39b0daedea8163cd8dc24dff36fd3d848630ab97eeb1d3084bbb3 usr/share/apk/keys/alpine-devel@lists.alpinelinux.org-61666e3f.rsa.pub
+f 0644 800 10877cce0a935e46ad88cb79e174a2491680508eccda08e92bf04fb9bf37fbc1 usr/share/apk/keys/alpine-devel@lists.alpinelinux.org-616a9724.rsa.pub
+f 0644 800 4a095a9daca86da496a3cd9adcd95ee2197fdbeb84638656d469f05a4d740751 usr/share/apk/keys/alpine-devel@lists.alpinelinux.org-616abc23.rsa.pub
+f 0644 800 0caf5662fde45616d88cfd7021b7bda269a2fcaf311e51c48945a967a609ec0b usr/share/apk/keys/alpine-devel@lists.alpinelinux.org-616ac3bc.rsa.pub
+f 0644 800 ebe717d228555aa58133c202314a451f81e71f174781fd7ff8d8970d6cfa60da usr/share/apk/keys/alpine-devel@lists.alpinelinux.org-616adfeb.rsa.pub
+f 0644 800 d11f6b21c61b4274e182eb888883a8ba8acdbf820dcc7a6d82a7d9fc2fd2836d usr/share/apk/keys/alpine-devel@lists.alpinelinux.org-616ae350.rsa.pub
+f 0644 800 40a216cbd163f22e5f16a9e0929de7cde221b9cbae8e36aa368b1e128afe0a31 usr/share/apk/keys/alpine-devel@lists.alpinelinux.org-616db30d.rsa.pub
+f 0644 800 7cf4cb8314e6ccc985b0d7f1aa0c6e0a81e3588f69a41f383af7a63d1ba61793 usr/share/apk/keys/alpine-devel@lists.alpinelinux.org-66ba20fe.rsa.pub
+d 0755 - - usr/share/apk/keys/armhf
+l 0777 - - usr/share/apk/keys/armhf/alpine-devel@lists.alpinelinux.org-524d27bb.rsa.pub ../alpine-devel@lists.alpinelinux.org-524d27bb.rsa.pub
+l 0777 - - usr/share/apk/keys/armhf/alpine-devel@lists.alpinelinux.org-616a9724.rsa.pub ../alpine-devel@lists.alpinelinux.org-616a9724.rsa.pub
+d 0755 - - usr/share/apk/keys/armv7
+l 0777 - - usr/share/apk/keys/armv7/alpine-devel@lists.alpinelinux.org-524d27bb.rsa.pub ../alpine-devel@lists.alpinelinux.org-524d27bb.rsa.pub
+l 0777 - - usr/share/apk/keys/armv7/alpine-devel@lists.alpinelinux.org-616adfeb.rsa.pub ../alpine-devel@lists.alpinelinux.org-616adfeb.rsa.pub
+d 0755 - - usr/share/apk/keys/loongarch64
+l 0777 - - usr/share/apk/keys/loongarch64/alpine-devel@lists.alpinelinux.org-66ba20fe.rsa.pub ../alpine-devel@lists.alpinelinux.org-66ba20fe.rsa.pub
+d 0755 - - usr/share/apk/keys/mips64
+l 0777 - - usr/share/apk/keys/mips64/alpine-devel@lists.alpinelinux.org-5e69ca50.rsa.pub ../alpine-devel@lists.alpinelinux.org-5e69ca50.rsa.pub
+d 0755 - - usr/share/apk/keys/ppc64le
+l 0777 - - usr/share/apk/keys/ppc64le/alpine-devel@lists.alpinelinux.org-58cbb476.rsa.pub ../alpine-devel@lists.alpinelinux.org-58cbb476.rsa.pub
+l 0777 - - usr/share/apk/keys/ppc64le/alpine-devel@lists.alpinelinux.org-616abc23.rsa.pub ../alpine-devel@lists.alpinelinux.org-616abc23.rsa.pub
+d 0755 - - usr/share/apk/keys/riscv64
+l 0777 - - usr/share/apk/keys/riscv64/alpine-devel@lists.alpinelinux.org-60ac2099.rsa.pub ../alpine-devel@lists.alpinelinux.org-60ac2099.rsa.pub
+l 0777 - - usr/share/apk/keys/riscv64/alpine-devel@lists.alpinelinux.org-616db30d.rsa.pub ../alpine-devel@lists.alpinelinux.org-616db30d.rsa.pub
+d 0755 - - usr/share/apk/keys/s390x
+l 0777 - - usr/share/apk/keys/s390x/alpine-devel@lists.alpinelinux.org-58e4f17d.rsa.pub ../alpine-devel@lists.alpinelinux.org-58e4f17d.rsa.pub
+l 0777 - - usr/share/apk/keys/s390x/alpine-devel@lists.alpinelinux.org-616ac3bc.rsa.pub ../alpine-devel@lists.alpinelinux.org-616ac3bc.rsa.pub
+d 0755 - - usr/share/apk/keys/x86
+l 0777 - - usr/share/apk/keys/x86/alpine-devel@lists.alpinelinux.org-4a6a0840.rsa.pub ../alpine-devel@lists.alpinelinux.org-4a6a0840.rsa.pub
+l 0777 - - usr/share/apk/keys/x86/alpine-devel@lists.alpinelinux.org-5243ef4b.rsa.pub ../alpine-devel@lists.alpinelinux.org-5243ef4b.rsa.pub
+l 0777 - - usr/share/apk/keys/x86/alpine-devel@lists.alpinelinux.org-61666e3f.rsa.pub ../alpine-devel@lists.alpinelinux.org-61666e3f.rsa.pub
+d 0755 - - usr/share/apk/keys/x86_64
+l 0777 - - usr/share/apk/keys/x86_64/alpine-devel@lists.alpinelinux.org-4a6a0840.rsa.pub ../alpine-devel@lists.alpinelinux.org-4a6a0840.rsa.pub
+l 0777 - - usr/share/apk/keys/x86_64/alpine-devel@lists.alpinelinux.org-5261cecb.rsa.pub ../alpine-devel@lists.alpinelinux.org-5261cecb.rsa.pub
+l 0777 - - usr/share/apk/keys/x86_64/alpine-devel@lists.alpinelinux.org-6165ee59.rsa.pub ../alpine-devel@lists.alpinelinux.org-6165ee59.rsa.pub

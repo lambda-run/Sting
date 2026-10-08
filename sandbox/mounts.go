@@ -33,16 +33,16 @@ const (
 // fdcwd is AT_FDCWD as a variable, so it converts to uintptr.
 var fdcwd = atFDCWD
 
-// mountLayers builds the sandbox inside the fresh user+mount namespace, so
-// that every write lands in one size-capped tmpfs:
+// mountLayers builds a host-mode sandbox (spec/protocol.md section 9;
+// spec/env.md 8.6) in the fresh mount namespace cloned from the template,
+// where every inherited mount is already read-only and the user's runtime
+// directory covered, so that every write lands in one size-capped tmpfs:
 //
-//  1. mounts become private and every existing mount read-only, except
-//     the kernel's own trees (/proc, /sys, /dev) which keep their mode;
-//     a fresh proc for the sandbox's pid namespace covers /proc;
+//  1. a fresh proc for the sandbox's pid namespace covers /proc;
 //  2. a tmpfs (size= per reference/todo/docs/git.kernel.org/
 //     Documentation__filesystems__tmpfs.rst:92) is mounted on /tmp; its
 //     subdirectories hold the overlay layers and are bind-mounted on /tmp,
-//     /var/tmp, /dev/shm and the user's runtime directory;
+//     /var/tmp and /dev/shm;
 //  3. $HOME gets RAM overlays whose upper layers are discarded at Close:
 //     one over $HOME, or per entry when submounts lie below it (homePlan);
 //  4. the project gets the overlay that Diff and Apply read, at its own
@@ -53,67 +53,59 @@ var fdcwd = atFDCWD
 // Documentation__filesystems__overlayfs.rst:882-885 ("userxattr ... useful
 // for unprivileged mounting"). It returns O_PATH descriptors of the
 // project's upper layer and overlay root.
-func mountLayers(lower, home, runtimeDir, sizeArg string) (int, int, error) {
+func mountLayers(lower, home, sizeArg string) ([]int, error) {
 	size, err := strconv.ParseInt(sizeArg, 10, 64)
 	if err != nil || size <= 0 {
-		return -1, -1, fmt.Errorf("bad tmpfs size %q", sizeArg)
-	}
-	err = syscall.Mount("", "/", "", syscall.MS_REC|syscall.MS_PRIVATE, "")
-	if err != nil {
-		return -1, -1, mountErr("make mounts private", err)
+		return nil, fmt.Errorf("bad tmpfs size %q", sizeArg)
 	}
 	lowerFD, lowerMode, err := openDir(lower)
 	if err != nil {
-		return -1, -1, err
+		return nil, err
 	}
 	defer syscall.Close(lowerFD)
 	homeFD := -1
 	if home != "" && home != lower {
 		homeFD, _, err = openDir(home)
 		if err != nil {
-			return -1, -1, err
+			return nil, err
 		}
 		defer syscall.Close(homeFD)
 	}
 
 	mounts, err := readMountinfo()
 	if err != nil {
-		return -1, -1, err
+		return nil, err
 	}
 	// overlayfs refuses a lower directory with (locked) mounts below it.
 	inside := pointsBelow(mounts, lower)
 	if len(inside) > 0 {
-		return -1, -1, fmt.Errorf("%s contains mount points (%s)", lower, inside[0])
-	}
-	err = readOnlyHost(mounts)
-	if err != nil {
-		return -1, -1, err
+		return nil, fmt.Errorf("%s contains mount points (%s)", lower, inside[0])
 	}
 	// Init is pid 1 of the sandbox's pid namespace: a /proc for that
 	// namespace hides every host process. The kernel requires the flags
 	// locked on the existing /proc (nosuid, nodev, noexec) on a new one.
 	err = syscall.Mount("proc", "/proc", "proc", syscall.MS_NOSUID|syscall.MS_NODEV|syscall.MS_NOEXEC, "")
 	if err != nil {
-		return -1, -1, mountErr("mount proc", err)
+		return nil, mountErr("mount proc", err)
 	}
 	var plan []string
 	if homeFD >= 0 {
 		plan, err = homePlan(homeFD, home, lower, pointsBelow(mounts, home))
 		if err != nil {
-			return -1, -1, err
+			return nil, err
 		}
 	}
 
 	scratchFD, err := mountScratch(sizeArg)
 	if err != nil {
-		return -1, -1, err
+		return nil, err
 	}
 	defer syscall.Close(scratchFD)
 	scratch := "/proc/self/fd/" + strconv.Itoa(scratchFD)
 	// An overlay root takes its attributes from its upper directory.
 	err = syscall.Chmod(scratch+"/upper", lowerMode)
 	if err != nil {
-		return -1, -1, fmt.Errorf("chmod upper: %w", err)
+		return nil, fmt.Errorf("chmod upper: %w", err)
 	}
 
 	mountHome := func() error {
@@ -157,31 +149,25 @@ func mountLayers(lower, home, runtimeDir, sizeArg string) (int, int, error) {
 		}
 	}
 	if err != nil {
-		return -1, -1, err
-	}
-	if runtimeDir != "" {
-		err = coverRuntimeDir(scratch, runtimeDir)
-		if err != nil {
-			return -1, -1, err
-		}
+		return nil, err
 	}
 
 	upper, err := openPath(scratch + "/upper")
 	if err != nil {
-		return -1, -1, fmt.Errorf("open upper: %w", err)
+		return nil, fmt.Errorf("open upper: %w", err)
 	}
 	merged, err := openPath(lower)
 	if err != nil {
 		syscall.Close(upper)
-		return -1, -1, fmt.Errorf("open overlay: %w", err)
+		return nil, fmt.Errorf("open overlay: %w", err)
 	}
 	err = syscall.Chdir("/")
 	if err != nil {
 		syscall.Close(upper)
 		syscall.Close(merged)
-		return -1, -1, err
+		return nil, err
 	}
-	return upper, merged, nil
+	return []int{upper, merged}, nil
 }
 
 func openDir(p string) (int, uint32, error) {
@@ -434,28 +420,4 @@ func homeOverlay(layer, target, lowerPath string) error {
 		return fmt.Errorf("chmod %s/upper: %w", layer, err)
 	}
 	return overlay(target, fd, layer+"/upper", layer+"/work")
-}
-
-// coverRuntimeDir mounts an empty 0700 directory of the tmpfs over the
-// user's runtime directory, hiding the session socket, ssh/gpg agents and
-// D-Bus. It is the last mount, so it also covers the directory when it
-// lies below $HOME, the project or /tmp; a target missing from the fresh
-// view (below /tmp) is created first.
-func coverRuntimeDir(scratch, dir string) error {
-	empty := scratch + "/run"
-	err := syscall.Mkdir(empty, 0o700)
-	if err == nil {
-		err = syscall.Chmod(empty, 0o700)
-	}
-	if err == nil {
-		err = os.MkdirAll(dir, 0o755)
-	}
-	if err != nil {
-		return fmt.Errorf("cover %s: %w", dir, err)
-	}
-	err = syscall.Mount(empty, dir, "", syscall.MS_BIND, "")
-	if err != nil {
-		return mountErr("cover "+dir, err)
-	}
-	return nil
 }

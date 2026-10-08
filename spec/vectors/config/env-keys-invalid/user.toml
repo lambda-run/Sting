@@ -1,0 +1,20 @@
+[sandbox]
+root = "chroot"
+pool = 17
+ram_budget = "0%"
+
+[env]
+alpine = "3"
+mirror = "dl-cdn.alpinelinux.org/alpine"
+repositories = ["main", "v3 https://example.org/r", "main", "ndx https://example.org/r/Packages.adb", "@t ftp://example.org/x", "Main"]
+packages = ["bash", "nix:/nix/store/short-x", "py thon", "nix:", "!ok", "foo@edge>=1.0", "nix:hello world"]
+nix_cache = "cache.nixos.org"
+nix_keys = ["nokey", ":6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=", "k:AAAA", "k:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY"]
+store = "tmpfs"
+ram_store_max = "25 %"
+scripts = "yes"
+host_paths = ["/", "relative", "/a/../b", "/a/", "/a//b", "/ok"]
+home_files = ["/abs", ".ssh/", "a//b", "./x", "ok/file", ""]
+user = "nobody"
+keep = 0
+index_ttl = 604801

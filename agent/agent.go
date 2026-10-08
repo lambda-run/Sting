@@ -20,6 +20,7 @@ import (
 	"github.com/lambda-run/Sting/judge"
 	"github.com/lambda-run/Sting/llm"
 	"github.com/lambda-run/Sting/sandbox"
+	"github.com/lambda-run/Sting/sandbox/rt"
 	"github.com/lambda-run/Sting/types"
 )
 
@@ -40,6 +41,10 @@ type Config struct {
 	// Sandbox sizes the RAM sandbox; NoNet (no network, own network
 	// namespace) needs the sandbox.
 	Sandbox sandbox.Options
+	// Runtime is the session's sandbox runtime (template, env, pool);
+	// nil starts a private one from Conf with the agent's first sandbox.
+	Runtime *rt.Runtime
+	Conf    *config.Config
 }
 
 // NewConfig returns the configuration of an agent named name working on
@@ -50,7 +55,7 @@ func NewConfig(c *config.Config, name, dir string, client judge.Streamer) Config
 		Name: name, Model: c.Model, Dir: dir, LLM: client,
 		SpecChecks: c.Judge.SpecChecks, MaxFailures: c.Judge.MaxFailures,
 		MaxTokens: c.Agent.MaxTokens, BashTimeout: c.Agent.BashTimeout,
-		NoSandbox: !c.Sandbox.Enabled,
+		NoSandbox: !c.Sandbox.Enabled, Conf: c,
 	}
 	if c.Judge.Enabled {
 		cfg.Judge = &judge.Judge{LLM: client, Model: c.Judge.Model}
@@ -408,8 +413,9 @@ func (a *agent) drive(ctx context.Context, r *run, text string) (types.AgentStat
 	a.state(r.op, types.AgentThinking, "")
 	ws, err := a.workspace()
 	if err != nil {
-		a.emit(r.op, types.Error{Code: "workspace", Message: err.Error()})
-		return types.AgentFailed, err.Error()
+		code, msg := workspaceErr(err, a.cfg.NoSandbox)
+		a.emit(r.op, types.Error{Code: code, Message: msg})
+		return types.AgentFailed, msg
 	}
 	r.task = append(r.task, text)
 	a.appendUser(types.Part{Type: types.PartText, Text: text})
@@ -453,6 +459,11 @@ func (a *agent) drive(ctx context.Context, r *run, text string) (types.AgentStat
 		nudges = 0
 		parts, end, detail := a.runTools(ctx, r, ws, calls)
 		a.appendUser(parts...)
+		if ws.sb != nil && ws.sb.OOMKilled() {
+			// The kernel killed every process of the sandbox: its changes
+			// are lost (spec/env.md 8.5).
+			return types.AgentFailed, rt.OOM(ws.sb)
+		}
 		if end != "" {
 			return end, detail
 		}

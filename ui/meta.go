@@ -24,6 +24,8 @@ const helpText = `Sting: valid bash runs in your shell; anything else goes to th
 /judge [agent]              judge the agent's last task now
 /model provider/model       set the model for new tasks
 /login claude|codex         log in with a subscription account
+/env                        environment, pool, store residency and memory
+/commit AGENT [NAME]        the agent's root changes become a new environment
 /hook push SLOT action      push builtin:… shell:… or llm:… onto F1-F10 / alt-N / an event
 /hook pop SLOT | /hook list
 Hotkeys: F1-F10 and Alt-1..Alt-0 fire the top action of their slot.`

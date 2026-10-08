@@ -1,0 +1,20 @@
+[sandbox]
+root = "host"
+pool = 0
+ram_budget = "8G"
+
+[env]
+alpine = "edge"
+mirror = "http://mirror.example/alpine"
+repositories = ["main", "set -default base=https://mirror.example/alpine", "@edge ${base}/edge/testing", "ndx file:///srv/repo/${APK_ARCH}/APKINDEX.tar.gz", "v2 https://mirror.example/alpine/v3.24 main community", "/srv/local"]
+packages = ["python3>=3.14", "foo@edge", "!bar", "nix:hello", "nix:/nix/store/0c0nkhm8xsxnwg3ccb4lj6dlpc34b1hb-hello-2.12.2"]
+nix_cache = "http://cache.example"
+nix_keys = ["test-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=", "cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY="]
+store = "disk"
+ram_store_max = "100%"
+scripts = false
+host_paths = ["/opt/toolchain", "/data"]
+home_files = [".gitconfig", ".config/git/ignore"]
+user = "self"
+keep = 1000
+index_ttl = 0

@@ -11,6 +11,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/lambda-run/Sting/sandbox/rt/rttest"
 )
 
 // These tests drive the real binary ($STING_BIN or a fresh build) as the
@@ -19,10 +21,11 @@ import (
 
 // stingEnv is a clean environment around a temporary HOME.
 func stingEnv(t *testing.T, home string, extra ...string) []string {
-	return append([]string{
+	env := append([]string{
 		"HOME=" + home, "PATH=" + os.Getenv("PATH"), "TERM=xterm-256color", "LANG=C.UTF-8", "USER=tester",
 		"XDG_RUNTIME_DIR=" + t.TempDir(), "XDG_STATE_HOME=" + t.TempDir(), "XDG_CONFIG_DIRS=" + t.TempDir(),
-	}, extra...)
+	}, rttest.ProcessEnv(t)...)
+	return append(env, extra...)
 }
 
 // runSting runs the binary with argv[0] arg0 on pipes and returns stdout,

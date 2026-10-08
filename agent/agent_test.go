@@ -18,6 +18,7 @@ import (
 	"github.com/lambda-run/Sting/judge"
 	"github.com/lambda-run/Sting/llm"
 	"github.com/lambda-run/Sting/sandbox"
+	"github.com/lambda-run/Sting/sandbox/rt/rttest"
 	"github.com/lambda-run/Sting/types"
 )
 
@@ -143,6 +144,7 @@ func startWith(t *testing.T, model *script, j *script, cfg Config) *harness {
 	t.Helper()
 	conf := config.Default()
 	conf.Judge.Model = "anthropic/judge-model"
+	rttest.Configure(t, conf)
 	return startConf(t, model, j, cfg, conf)
 }
 
@@ -1047,6 +1049,13 @@ func TestSpecChecksDifferential(t *testing.T) {
 	}
 }
 
+// wsConfig is a workspace configuration over dir in the test sandbox mode.
+func wsConfig(t *testing.T, dir string, noSandbox bool) Config {
+	conf := config.Default()
+	rttest.Configure(t, conf)
+	return Config{Name: "w", Dir: dir, NoSandbox: noSandbox, Conf: conf}
+}
+
 func TestRunChecksTimeoutsAndBudget(t *testing.T) {
 	err := sandbox.Supported()
 	if err != nil {
@@ -1054,7 +1063,7 @@ func TestRunChecksTimeoutsAndBudget(t *testing.T) {
 	}
 	oldT, oldB := checkTimeout, checksBudget
 	defer func() { checkTimeout, checksBudget = oldT, oldB }()
-	ws, err := newWorkspace(t.TempDir(), true, sandbox.Options{})
+	ws, err := newWorkspace(wsConfig(t, t.TempDir(), true))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1103,7 +1112,7 @@ func TestPreTreeShowsOriginal(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		ws, err := newWorkspace(dir, noSandbox, sandbox.Options{})
+		ws, err := newWorkspace(wsConfig(t, dir, noSandbox))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1218,6 +1227,7 @@ func TestNewConfigMapsConfiguration(t *testing.T) {
 // false and judge.model = "" and checks each one changed the run.
 func TestConfigDrivesAgent(t *testing.T) {
 	conf := config.Default()
+	rttest.Configure(t, conf)
 	conf.Agent.MaxTokens, conf.Agent.BashTimeout = 777, 1
 	conf.Judge.MaxFailures, conf.Judge.SpecChecks = 2, false
 	model := &script{steps: []func(context.Context, types.ModelRequest, func(types.Body)) (llm.Turn, error){

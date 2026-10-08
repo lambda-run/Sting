@@ -1,0 +1,2 @@
+@SYSTEM@:2:1: error: env.repositories: must have between 1 and 32 repositories, got 0
+@USER@:2:1: error: env.repositories: must use at most 15 tags, got 16

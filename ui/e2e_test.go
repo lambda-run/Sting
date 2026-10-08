@@ -21,6 +21,7 @@ import (
 	"unsafe"
 
 	"github.com/lambda-run/Sting/judge"
+	"github.com/lambda-run/Sting/sandbox/rt/rttest"
 )
 
 // fakeAnthropic is a local Messages API speaking SSE: prose gets a text
@@ -243,6 +244,7 @@ func TestEndToEndPTY(t *testing.T) {
 		"XDG_RUNTIME_DIR=" + t.TempDir(), "ANTHROPIC_API_KEY=test-key",
 		"STING_ANTHROPIC_BASE_URL=" + srv.URL, "STING_MODEL=anthropic/claude-test",
 	}
+	cmd.Env = append(cmd.Env, rttest.ProcessEnv(t)...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = s, s, s
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Setctty: true, Ctty: 0}
 	err := cmd.Start()
@@ -335,6 +337,7 @@ func TestServeAndAttach(t *testing.T) {
 		"XDG_RUNTIME_DIR=" + t.TempDir(), "ANTHROPIC_API_KEY=test-key",
 		"STING_ANTHROPIC_BASE_URL=" + srv.URL, "STING_MODEL=anthropic/claude-test",
 	}
+	env = append(env, rttest.ProcessEnv(t)...)
 	serve := exec.Command(bin, "serve", "--session", "t1")
 	serve.Dir = project
 	serve.Env = env

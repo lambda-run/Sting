@@ -58,6 +58,8 @@ func (c *Config) format(k *key) (val string, set bool) {
 		return strconv.Itoa(*k.num(c)), true
 	case typeBool:
 		return strconv.FormatBool(*k.flag(c)), true
+	case typeStrings:
+		return quoteList(*k.list(c)), true
 	}
 	h := k.hook(c)
 	if !h.Set {
@@ -66,9 +68,14 @@ func (c *Config) format(k *key) (val string, set bool) {
 	if !h.Array {
 		return quote(h.Actions[0]), true
 	}
-	q := make([]string, len(h.Actions))
-	for i, a := range h.Actions {
+	return quoteList(h.Actions), true
+}
+
+// quoteList renders strings as a TOML array: ["a", "b"].
+func quoteList(vs []string) string {
+	q := make([]string, len(vs))
+	for i, a := range vs {
 		q[i] = quote(a)
 	}
-	return "[" + strings.Join(q, ", ") + "]", true
+	return "[" + strings.Join(q, ", ") + "]"
 }

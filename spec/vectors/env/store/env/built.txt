@@ -1,0 +1,19 @@
+sting-env-v1
+arch x86_64
+alpine v3.24
+mirror https://dl-cdn.alpinelinux.org/alpine
+repository - v2 https://dl-cdn.alpinelinux.org/alpine/v3.24/main
+repository - v2 https://dl-cdn.alpinelinux.org/alpine/v3.24/community
+repository @edge v2 https://dl-cdn.alpinelinux.org/alpine/edge/testing
+world alpine-base
+world python3>=3.14
+world foo@edge
+world nix:hello
+world bash
+scripts true
+nix-cache https://cache.nixos.org
+pkg 2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824 busybox-1.37.0-r31
+pkg 486ea46224d1bb4fb680f34f7c9ad96a8f24ec88be73ea8e5a6c65260e9cb8a7 bash-5.3.9-r1
+pkg e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 /nix/store/0c0nkhm8xsxnwg3ccb4lj6dlpc34b1hb-hello-2.12.2
+layer 0d5c0d5c0d5c0d5c0d5c0d5c0d5c0d5c0d5c0d5c0d5c0d5c0d5c0d5c0d5c0d5c
+tree a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90
