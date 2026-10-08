@@ -336,7 +336,9 @@ type ToolSpec struct {
 
 // ModelRequest is one model call. ForceTool makes the model answer only by
 // calling that tool (the judge's typed-constraint output); Strict asks the
-// provider to enforce the tool schema exactly.
+// provider to enforce the tool schema exactly. NoCache sends no prompt-cache
+// markers or cache keys: for one-shot calls such as the judge, whose prefix
+// is never reused, a cache write would cost more than it saves.
 type ModelRequest struct {
 	Model     string     `json:"model"` // "anthropic/<id>" or "openai/<id>"
 	System    string     `json:"system"`
@@ -346,6 +348,7 @@ type ModelRequest struct {
 	Strict    bool       `json:"strict,omitempty"`
 	MaxTokens int        `json:"max_tokens"`
 	Thinking  bool       `json:"thinking,omitempty"`
+	NoCache   bool       `json:"no_cache,omitempty"`
 }
 
 // ---- judge (typed constrained prompts) ----
