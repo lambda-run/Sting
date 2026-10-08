@@ -7,6 +7,59 @@ if (valid_bash(line)) { run(line); return }   # decided from a full Bash AST + c
 llm(line)                                      # agent in a RAM sandbox, completion proven to a judge
 ```
 
+## New to Sting? Start here
+
+Sting is a terminal that also has an AI coding assistant built in. You don't switch modes or open a chat window: you type into one prompt, and Sting works out what you meant.
+
+![When you press Enter, Sting checks whether the line is a real shell command. If it is, it runs in your shell like any terminal. If not, an AI agent does it in a safe copy of your project.](docs/img/what-happens.svg)
+
+- **Type a command** (`ls`, `git status`, `npm test`, `cd src`) and it runs in your normal shell. Your aliases, history and current folder all stay as they are.
+- **Type a request in plain words** ("fix the failing test", "why is the build slow?") and an AI agent takes it on.
+- The prompt shows which way a line will go before you press Enter. To overrule it, start the line with `$ ` to force the shell, or press Alt-Enter to send it to the agent.
+
+### The agent can't break your project
+
+![The agent edits and runs code in a scratch copy held in memory. A judge checks that the work really works and sends it back if not. You look at the changes with /diff and copy them into your project with /apply.](docs/img/safe-changes.svg)
+
+1. The agent works in a **scratch copy** of your project held in memory, so it can edit files and run code without touching the real ones.
+2. When the agent says it's finished, a separate **judge** checks the work, for example by running tests before and after the change. If the work doesn't pass, the agent keeps going.
+3. Type **`/diff`** to see what changed. When you're happy, **`/apply`** copies the changes into your project. Until then, nothing on your disk changes.
+
+### Work together
+
+![You start a session with sting serve; teammates and other terminals join with sting attach and share one shell and its agents.](docs/img/share-session.svg)
+
+Start a shared session with `sting serve --session demo`. Others join from their own terminals with `sting attach demo`. Everyone sees the same screen and can type, and each line shows who typed it.
+
+### Try it
+
+Sting runs on Linux.
+
+```sh
+git clone https://github.com/lambda-run/Sting && cd Sting
+git checkout go && make build      # builds ./bin/sting
+./bin/sting login claude           # or: ./bin/sting login codex, or set ANTHROPIC_API_KEY / OPENAI_API_KEY
+./bin/sting                        # start typing
+```
+
+### Handy commands
+
+| Type this | What it does |
+| --- | --- |
+| `/help` | Show every command and key |
+| `/diff` | Show what the agent changed |
+| `/apply` | Copy the agent's changes into your project |
+| `/stop` | Stop what the agent is doing (its changes are kept) |
+| `/spawn 3 <task>` | Have 3 agents try the same task side by side |
+| `/agents` | See your agents and what each is doing |
+| `/model provider/model` | Pick which AI model new tasks use |
+| Ctrl-C | Clear the line, stop the agent, or interrupt a command |
+| Ctrl-D | Quit (on an empty line) |
+
+The diagrams are in [docs/img/](docs/img/). Open any `.excalidraw` file at [excalidraw.com](https://excalidraw.com) to edit it.
+
+The rest of this README is for people working on Sting itself.
+
 ## Branches
 
 | Branch | Contents |
