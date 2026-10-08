@@ -39,6 +39,9 @@ if [[ -n $STING_INJECT ]]; then
 elif [[ -z $STING_NO_USER_RC ]]; then
 	__sting_rc=${STING_RCFILE:-~/.bashrc}
 	builtin unset STING_RCFILE
+	# bash reads --rcfile relative to the working directory; `.` would
+	# search PATH first for a name without a slash.
+	[[ $__sting_rc == */* ]] || __sting_rc=./$__sting_rc
 	if [[ -e $__sting_rc ]]; then . "$__sting_rc"; fi
 	builtin unset __sting_rc
 fi
