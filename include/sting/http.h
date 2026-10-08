@@ -85,8 +85,15 @@ typedef struct {
 	const char *headers;    /* extra "Name: value\r\n" lines, may be NULL */
 	const char *body;       /* may be NULL */
 	size_t body_n;
-	int64_t idle_timeout_ns; /* no byte for this long fails the request; 0 = 300 s */
+	/* Timeouts (ns); each failure ends the request with on_done(err). */
+	int64_t idle_timeout_ns;    /* no byte for this long (after connecting); 0 = 300 s, <0 = none */
+	int64_t connect_timeout_ns; /* resolve + connect + TLS; 0 = 30 s */
+	int64_t head_timeout_ns;    /* response head, from the start; 0 = none */
+	int64_t total_timeout_ns;   /* whole request, from the start; 0 = none */
 } st_http_request;
+
+/* err prefix of head/total/idle timeouts (connect failures have another). */
+#define ST_HTTP_TIMEOUT "http: timeout: "
 
 /* Copies everything in req. NULL with st_err for a bad URL. */
 st_http *st_http_start(st_loop *l, const st_http_request *req, const st_http_handler *h);

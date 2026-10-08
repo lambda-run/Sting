@@ -24,6 +24,7 @@
 #define MAX_HEAD (64u << 10)
 #define MAX_HEADERS 128
 #define CONNECT_TIMEOUT_NS (30LL * 1000000000)
+#define TIMER_SLICE_NS (1000000000LL) /* deadlines are checked at least this often */
 
 int st_url_parse(const char *url, st_url *out)
 {
@@ -122,7 +123,8 @@ struct st_http {
 	char line[256];
 	size_t line_n;
 	uint64_t timer;
-	int64_t idle_ns, last_ns;
+	int64_t idle_ns, last_ns; /* idle_ns < 0: no idle limit */
+	int64_t start_ns, connect_ns, head_ns, total_ns; /* 0 = no head / total limit */
 	char *rbuf;
 };
 
@@ -223,23 +225,56 @@ static void watch(st_http *h, uint32_t ev)
 
 /* ---- timers ---- */
 
+/* Go time.Duration.String for whole seconds: "15s", "1m0s", "15m0s", "1h0m0s". */
+static void fmt_dur(char *out, size_t n, int64_t ns)
+{
+	long long s = ns / 1000000000;
+	if (s < 60)
+		snprintf(out, n, "%llds", s);
+	else if (s < 3600)
+		snprintf(out, n, "%lldm%llds", s / 60, s % 60);
+	else
+		snprintf(out, n, "%lldh%lldm%llds", s / 3600, s / 60 % 60, s % 60);
+}
+
+/* Deadlines, all from st_http_start: connect (until the TLS handshake is
+ * done), head (until the response head arrived), total (whole request);
+ * plus idle (no byte for idle_ns), not counted while paused. */
 static void on_timer(st_loop *l, void *ud)
 {
 	st_http *h = ud;
 	h->timer = 0;
-	int64_t limit = h->state <= S_HANDSHAKE ? CONNECT_TIMEOUT_NS : h->idle_ns;
-	int64_t idle = st_mono_ns() - h->last_ns;
-	if (h->paused || idle < limit) {
-		/* re-check at least every idle period: the state (and so the
-		 * limit) may change before the next check */
-		int64_t next = h->paused ? limit : limit - idle;
-		h->timer = st_loop_timer(l, next < h->idle_ns ? next : h->idle_ns, on_timer, h);
+	int64_t now = st_mono_ns(), el = now - h->start_ns;
+	char d[32], msg[400];
+	if (h->state <= S_HANDSHAKE && el >= h->connect_ns) {
+		fmt_dur(d, sizeof d, h->connect_ns);
+		snprintf(msg, sizeof msg, "http: %s:%s: no connection within %s", h->url.host, h->url.port, d);
+		finish(h, msg);
 		return;
 	}
-	char msg[400];
-	snprintf(msg, sizeof msg, "http: %s:%s: timed out after %llds without data", h->url.host, h->url.port,
-		 (long long)(limit / 1000000000));
-	finish(h, msg);
+	if ((h->head_ns && h->state < S_BODY && el >= h->head_ns) || (h->total_ns && el >= h->total_ns)) {
+		fmt_dur(d, sizeof d, h->head_ns && h->state < S_BODY && el >= h->head_ns ? h->head_ns : h->total_ns);
+		snprintf(msg, sizeof msg, ST_HTTP_TIMEOUT "%s:%s: no response within %s", h->url.host, h->url.port, d);
+		finish(h, msg);
+		return;
+	}
+	if (h->idle_ns > 0 && h->state > S_HANDSHAKE && !h->paused && now - h->last_ns >= h->idle_ns) {
+		fmt_dur(d, sizeof d, h->idle_ns);
+		snprintf(msg, sizeof msg, ST_HTTP_TIMEOUT "%s:%s: no data for %s", h->url.host, h->url.port, d);
+		finish(h, msg);
+		return;
+	}
+	/* next check: the nearest deadline that can still apply, at most a slice */
+	int64_t next = TIMER_SLICE_NS;
+	if (h->state <= S_HANDSHAKE && h->connect_ns - el < next)
+		next = h->connect_ns - el;
+	if (h->head_ns && h->state < S_BODY && h->head_ns - el < next)
+		next = h->head_ns - el;
+	if (h->total_ns && h->total_ns - el < next)
+		next = h->total_ns - el;
+	if (h->idle_ns > 0 && !h->paused && h->idle_ns - (now - h->last_ns) < next)
+		next = h->idle_ns - (now - h->last_ns);
+	h->timer = st_loop_timer(l, next > 0 ? next : 0, on_timer, h);
 }
 
 static void touch(st_http *h)
@@ -777,7 +812,10 @@ st_http *st_http_start(st_loop *l, const st_http_request *req, const st_http_han
 	h->loop = l;
 	h->h = *hd;
 	h->fd = -1;
-	h->idle_ns = req->idle_timeout_ns > 0 ? req->idle_timeout_ns : 300LL * 1000000000;
+	h->idle_ns = req->idle_timeout_ns ? req->idle_timeout_ns : 300LL * 1000000000;
+	h->connect_ns = req->connect_timeout_ns > 0 ? req->connect_timeout_ns : CONNECT_TIMEOUT_NS;
+	h->head_ns = req->head_timeout_ns > 0 ? req->head_timeout_ns : 0;
+	h->total_ns = req->total_timeout_ns > 0 ? req->total_timeout_ns : 0;
 	h->rbuf = st_xmalloc(READ_BUF);
 	const char *method = req->method ? req->method : "GET";
 	bool default_port = !strcmp(h->url.port, h->url.tls ? "443" : "80");
@@ -796,7 +834,8 @@ st_http *st_http_start(st_loop *l, const st_http_request *req, const st_http_han
 	h->state = S_RESOLVE;
 	h->stage = ST_HTTP_STAGE_CONNECT;
 	touch(h);
-	h->timer = st_loop_timer(l, h->idle_ns < CONNECT_TIMEOUT_NS ? h->idle_ns : CONNECT_TIMEOUT_NS, on_timer, h);
+	h->start_ns = h->last_ns;
+	h->timer = st_loop_timer(l, 0, on_timer, h); /* computes the first real check */
 	if (start_resolve(h) < 0) {
 		destroy(h);
 		return NULL;

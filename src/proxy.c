@@ -754,7 +754,15 @@ static void up_done(void *ud, const char *err, st_http_stage stage)
 	if (err && !c->status) {
 		if (c->acct)
 			c->acct->errors++;
-		send_error(c, 502, "Bad Gateway", "api_error", err);
+		char msg[600];
+		const char *within = strstr(err, "no response within ");
+		if (!strncmp(err, ST_HTTP_TIMEOUT, strlen(ST_HTTP_TIMEOUT)) && within) {
+			snprintf(msg, sizeof msg, "upstream sent no response within %s", within + 19);
+			send_error(c, 504, "Gateway Timeout", "api_error", msg);
+		} else {
+			snprintf(msg, sizeof msg, "upstream: %s", err);
+			send_error(c, 502, "Bad Gateway", "api_error", msg);
+		}
 		return;
 	}
 	/* a retryable status held back from the client */
@@ -1031,8 +1039,16 @@ static void forward(conn *c)
 	}
 	if (c->acct)
 		c->acct->requests++;
+	/* Upstream deadlines (proxy/proxy.go): connect + TLS 15 s; a streamed
+	 * upstream request must send its head within 60 s and then runs as long
+	 * as the client stays connected; a non-streamed one sends its head only
+	 * after the whole completion, so it gets no head deadline and 15 min in
+	 * total. A client disconnect cancels the upstream request (conn_close). */
+	bool streamed = c->stream_req || c->assemble;
 	st_http_request rq = {.method = "POST", .url = url, .headers = hdr.p, .body = body.p, .body_n = body.n,
-			      .idle_timeout_ns = 600LL * 1000000000};
+			      .connect_timeout_ns = 15LL * 1000000000, .idle_timeout_ns = -1,
+			      .head_timeout_ns = streamed ? 60LL * 1000000000 : 0,
+			      .total_timeout_ns = streamed ? 0 : 15LL * 60 * 1000000000};
 	st_http_handler h = {.ud = c, .on_head = up_head, .on_body = up_body, .on_done = up_done};
 	c->status = 0;
 	c->up = st_http_start(c->p->loop, &rq, &h);

@@ -231,7 +231,7 @@ static void test_failures(void)
 	int64_t t0 = st_mono_ns();
 	go(&r4, url, "GET", NULL, 200LL * 1000000);
 	int64_t took = st_mono_ns() - t0;
-	CHECK(r4.done == 1 && strstr(r4.err, "timed out") && r4.stage == ST_HTTP_STAGE_BODY);
+	CHECK(r4.done == 1 && strstr(r4.err, ST_HTTP_TIMEOUT) && strstr(r4.err, "no data for") && r4.stage == ST_HTTP_STAGE_BODY);
 	CHECK(took >= 200LL * 1000000 && took < 3LL * 1000000000);
 	fs_stop(&s4);
 
@@ -313,6 +313,47 @@ static void test_cancel_early(void)
 	usleep(300000); /* let detached resolver threads finish and free their jobs */
 }
 
+/* head and total deadlines: the head limit stops applying once the head is
+ * in; the total limit always applies; a slow but steady body passes when only
+ * the head limit is set. */
+static void test_deadlines(void)
+{
+	fake_server s = {.nresp = 3};
+	s.resp[0] = FS("", 0, 0, true); /* never answers */
+	/* 38-byte head at once, the body 400 / 800 ms later */
+	s.resp[1] = FS("HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nabcdef", 38, 400000, false);
+	s.resp[2] = FS("HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nabcdef", 38, 800000, false);
+	CHECK(fs_start(&s) == 0);
+	char url[128];
+	url_of(url, sizeof url, &s, "/");
+	struct { int64_t head, total; bool ok; } cases[] = {{300LL * 1000000, 0, false},
+							   {300LL * 1000000, 0, true},
+							   {0, 600LL * 1000000, false}};
+	for (size_t i = 0; i < ST_ARRAY_LEN(cases); i++) {
+		run r = {0};
+		r.loop = st_loop_new();
+		st_http_request rq = {.method = "GET", .url = url, .idle_timeout_ns = -1,
+				      .head_timeout_ns = cases[i].head, .total_timeout_ns = cases[i].total};
+		st_http_handler h = {.ud = &r, .on_head = r_head, .on_body = r_body, .on_done = r_done};
+		int64_t t0 = st_mono_ns();
+		r.h = st_http_start(r.loop, &rq, &h);
+		uint64_t g = st_loop_timer(r.loop, 10LL * 1000000000, guard, &r);
+		st_loop_run(r.loop);
+		st_loop_cancel_timer(r.loop, g);
+		st_loop_free(r.loop);
+		int64_t took = st_mono_ns() - t0;
+		if (cases[i].ok) {
+			CHECK(r.done == 1 && !r.err[0] && r.body.n == 6 && took > 350LL * 1000000);
+		} else {
+			int64_t lim = cases[i].head ? cases[i].head : cases[i].total;
+			CHECK(r.done == 1 && !strncmp(r.err, ST_HTTP_TIMEOUT, strlen(ST_HTTP_TIMEOUT)) &&
+			      strstr(r.err, "no response within 0s") && took >= lim && took < lim + 1500LL * 1000000);
+		}
+		st_buf_free(&r.body);
+	}
+	fs_stop(&s);
+}
+
 int main(void)
 {
 	test_urls();
@@ -322,6 +363,7 @@ int main(void)
 	test_failures();
 	test_cancel_and_pause();
 	test_cancel_early();
+	test_deadlines();
 	if (failures) {
 		fprintf(stderr, "test_http: %d failure(s)\n", failures);
 		return 1;
