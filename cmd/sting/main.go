@@ -109,6 +109,10 @@ func usage() {
 	names := make([]string, 0, len(commands)+2)
 	summaries := map[string]string{"help": "print this help", "version": "print the version"}
 	for n, c := range commands {
+		// Commands named __* are internal entry points, not listed.
+		if strings.HasPrefix(n, "__") {
+			continue
+		}
 		summaries[n] = c.summary
 	}
 	for n := range summaries {
