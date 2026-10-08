@@ -5,7 +5,6 @@ import (
 	"strings"
 
 	"github.com/lambda-run/Sting/hooks"
-	"github.com/lambda-run/Sting/llm"
 )
 
 // Config is the effective configuration: every key of spec/config.md.
@@ -105,9 +104,15 @@ const (
 // "<file>:<line>", "$NAME" or "--set"; "" for a key that is not set.
 func (c *Config) Source(path string) string { return c.src[path] }
 
+// Bases are the providers' base URLs; llm.Bases has the same shape, so
+// callers convert with llm.Bases(c.Bases()).
+type Bases struct {
+	Anthropic, OpenAI, Codex string
+}
+
 // Bases returns the providers' base URLs for llm.NewClient and the proxy.
-func (c *Config) Bases() llm.Bases {
-	return llm.Bases{Anthropic: c.Providers.Anthropic.BaseURL, OpenAI: c.Providers.OpenAI.BaseURL, Codex: c.Providers.Codex.BaseURL}
+func (c *Config) Bases() Bases {
+	return Bases{Anthropic: c.Providers.Anthropic.BaseURL, OpenAI: c.Providers.OpenAI.BaseURL, Codex: c.Providers.Codex.BaseURL}
 }
 
 // HookSet builds the hotkey and event stacks from the [hooks] table.

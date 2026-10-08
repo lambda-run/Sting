@@ -14,6 +14,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/lambda-run/Sting/host"
 	"github.com/lambda-run/Sting/term"
 	"github.com/lambda-run/Sting/types"
 )
@@ -512,7 +513,7 @@ func (v *view) changes(b types.Changes) {
 		s.line("["+b.Agent+"] no changes", sgrDim)
 		return
 	}
-	kept := applicable(b.Entries)
+	kept := host.Applicable(b.Entries)
 	head := "[" + b.Agent + "] " + strconv.Itoa(kept) + " change(s)"
 	if kept < len(b.Entries) {
 		head += ", " + strconv.Itoa(len(b.Entries)-kept) + " ignored"

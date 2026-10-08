@@ -232,6 +232,29 @@ func (s *System) Send(env types.Envelope) error {
 	return nil
 }
 
+// Unsupported answers env, whose kind this actor does not handle, with
+// error{unsupported} to its sender (spec/protocol.md section 2). Errors are
+// never answered with errors.
+func (c *Context) Unsupported(env types.Envelope) {
+	if env.Kind == types.KindError {
+		return
+	}
+	reply := types.New(c.Self, env.From, env.Op, types.Error{
+		Code:    "unsupported",
+		Message: fmt.Sprintf("%s does not handle %s", c.Self.Actor, env.Kind),
+	})
+	reply.Cause = env.ID
+	if env.From.Actor != "" {
+		reply.To.Inc = 0
+		err := c.Sys.Send(reply)
+		if err == nil {
+			return
+		}
+	}
+	reply.To = env.From
+	c.Sys.Publish(reply)
+}
+
 // replyStale tells the sender its envelope targeted a dead incarnation.
 // Errors are never answered with errors (no ping-pong of rejections).
 func (s *System) replyStale(env types.Envelope, cur uint64) {

@@ -1246,3 +1246,20 @@ func TestConfigDrivesAgent(t *testing.T) {
 		t.Fatalf("judge: %d rubric calls, %d verifier calls, model %q", j.calls(), j.verifierCalls(), j.req(0).Model)
 	}
 }
+
+func TestUnsupportedKindAnswered(t *testing.T) {
+	h := start(t, &script{}, nil, true)
+	env := types.New(types.Address{Actor: "test"}, types.Address{Actor: "a1"}, "", types.Notice{Text: "hi"})
+	err := h.sys.Send(env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	evs := h.until(func(e types.Envelope) bool {
+		b, ok := e.Body.(types.Error)
+		return ok && b.Code == "unsupported"
+	})
+	got := evs[len(evs)-1]
+	if got.Cause != env.ID || got.From.Actor != "a1" {
+		t.Fatalf("unsupported reply %+v, want cause %s from a1", got, env.ID)
+	}
+}

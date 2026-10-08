@@ -79,7 +79,7 @@ func runAsk(args []string) int {
 	}
 
 	began := time.Now()
-	client := llm.NewClient(auth.NewResolver(), conf.Bases())
+	client := llm.NewClient(auth.NewResolver(), llm.Bases(conf.Bases()))
 	cfg := agent.NewConfig(conf, "ask", *dir, client)
 	sys := actor.NewSystem()
 	defer sys.Close()
