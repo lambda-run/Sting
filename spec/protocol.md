@@ -1,0 +1,126 @@
+# Sting protocol and runtime contract (normative)
+
+Message shapes live in exactly one place: `types/types.go` on the `go` branch, mirrored by `include/sting/types.h` on the `c` branch. This file fixes their encoding and the behavior around them. Where it is silent, the implementation must choose the conservative option and record the choice in its README.
+
+## 1. Wire encoding
+
+JSON Lines: one `Envelope` per line, `\n`-terminated, at most 4 MiB per line (rejected before parsing).
+
+- Fields appear in declaration order. Fields tagged `omitempty` are omitted when zero (`""`, `0`, `false`, empty or null slice); all others are always present (empty slices encode as `null` when nil).
+- Strings: escape `"` and `\`; escape `\b \f \n \r \t`; other bytes below 0x20 as `\u00XX` with lowercase hex; U+2028 and U+2029 as `\u2028` / `\u2029`; invalid UTF-8 bytes become U+FFFD; nothing else is escaped (no HTML escaping, `<>&` stay literal, non-ASCII stays UTF-8).
+- `[]byte` fields are standard base64 with padding.
+- `ToolCall.args` is embedded compact JSON (no whitespace outside strings).
+- Integers in decimal; the wire carries no floats.
+- Decoders reject unknown envelope fields, unknown body fields and unknown kinds.
+
+Conformance: decoding then re-encoding every line of `spec/vectors/envelopes.jsonl` must reproduce it byte for byte, in both implementations.
+
+## 2. Actors
+
+An actor has a name, an incarnation counter, a bounded mailbox and a control lane.
+
+- **Mailbox** bounds both count (default 1024) and bytes (default 1 MiB, payload sizes as encoded). A send that does not fit fails immediately with a full error; it never blocks the sender. `PTYOutput`, `Delta` and `TokenRate` may be coalesced (concatenated / replaced) by the runtime when full; commands are never dropped silently.
+- **Control lane**: `Control` envelopes go to a separate small queue processed before the mailbox. It always accepts (a full control lane replaces the oldest entry of the same action/target). Stop and cancel must work while every worker is busy.
+- **Incarnation fencing**: when an actor restarts its incarnation increments. Envelopes addressed to an older incarnation are rejected (`error{code:"stale"}` back to the sender) and never delivered; replies to a superseded operation are logged, never applied.
+- **Supervision**: a crashing actor (panic / handler error) restarts at most 3 times in 10 s, then stays failed and emits `agent.state{failed}` or `error`.
+- **Ordering**: per sender-recipient pair FIFO. No global order is promised.
+- **Operations**: an operation (`Envelope.Op`) moves through `received → accepted → running → completed | rejected | cancelled | unknown` (`op.state`). A timeout yields `unknown`, never `rejected` or `completed`.
+
+Straight-pipe rendering: model deltas and PTY output reach the terminal through exactly one writer (the UI) with no intermediate re-layout. The UI flushes its output buffer with one `write(2)` per flush, at most every 8 ms or when 16 KiB are buffered, and immediately when the producer goes idle.
+
+## 3. Sessions and multiplayer
+
+`sting serve` hosts a session on a Unix socket (`$XDG_RUNTIME_DIR/sting/<session>.sock`, falling back to `/tmp/sting-<uid>/<session>.sock`; directory 0700). `sting attach [session]` and agents connect to it. The plain `sting` command runs the same session in-process with the local terminal as its first client.
+
+- Handshake: the client sends `hello{principal, client, version}`; the server replies `welcome{session, cwd, members}` and broadcasts `member{joined:true}`. Over the Unix socket the peer uid from `SO_PEERCRED` must equal the session owner's uid; a mismatched uid is refused. `hello.token` is required only for transports other than the owner's Unix socket.
+- Principals: `human:<name>` or `agent:<name>`. The server stamps `Envelope.Principal` from the authenticated connection; client-supplied values are overwritten.
+- Every member may submit `input`, `agent.ask`, `agent.spawn`, `sandbox.*` and `control`. Only the session owner's terminal gets PTY passthrough for interactive programs; other members receive the same `pty.out` stream.
+- The server broadcasts every event to every member through a per-member bounded queue (default 4096 envelopes). A member whose queue overflows is disconnected with `error{code:"slow_consumer"}`; it never slows the session.
+
+## 4. The inverted terminal (UI)
+
+- **Edit mode**: Sting's own line editor. Emacs keys (Ctrl-A/E/B/F/K/U/W/Y/L, Alt-B/F/D), arrows, Home/End, Delete, history (Up/Down, Ctrl-R incremental search), bracketed paste, multi-line buffer for `more`. Enter submits for classification; Alt-Enter submits with `Force: llm`; Ctrl-C clears the line; Ctrl-D on an empty line quits.
+- **Prompt**: `<cwd basename> <indicator> ` where the indicator shows the route the current buffer would take as you type (`$` shell, `?` llm, `…` more), recomputed on each keystroke.
+- **Passthrough mode**: while a shell command runs (`spec/shell.md`).
+- **Stream mode**: while the foreground agent streams. Text deltas are written as they arrive; thinking deltas are dim; each tool call prints one dim line `⏺ name args…` and its result one line `⎿ status, N lines`. Ctrl-C cancels the agent's current operation (`control{cancel}`). Typing during a stream queues the line.
+- **Status line**: the last terminal row, redrawn with synchronized output (`CSI ? 2026 h … CSI ? 2026 l`): agents and their states, token burn rate (`tokens` events), sandbox change count.
+- **Meta-commands** (exact first word, never classified): `/help`, `/quit`, `/agents`, `/spawn N task…`, `/stop [agent]`, `/diff [agent]`, `/apply [agent] [paths…]`, `/judge [agent]`, `/model provider/model`, `/login claude|codex`, `/hook push SLOT action`, `/hook pop SLOT`, `/hook list`.
+
+## 5. Hooks and hotkeys
+
+Ten slots. Slot n (1–10) is bound to F n and to Alt-n (Alt-0 = slot 10). Each slot is a stack; pressing the key fires the top action. `/hook push` and `/hook pop` change a stack and emit `hook.stack`; firing emits `hook.fire`.
+
+Actions: `builtin:<name>` (`help diff apply judge agents stop spawn last-output`), `shell:<command>` (run as if typed, forced shell), `llm:<prompt>` (ask the default agent; `{last}` expands to the last command and its output, capped at 8 KiB).
+
+Event hooks run in addition to slots: `shell.fail` (non-zero `shell.done`), `shell.done`, `llm.done`, `agent.done`, `agent.failed`.
+
+Config: `~/.config/sting/hooks` (one per line, `#` comments): `<trigger> = <action>`, where trigger is `F1`…`F10`, `alt-1`…`alt-0`, or an event hook name. Lines push onto their slot in file order. Defaults when no file exists: F1 help, F2 diff, F3 apply, F4 judge, F5 agents, F6 `llm:{last}` (explain the last command), F10 stop.
+
+## 6. Models
+
+One normalized stream per model call: `llm.delta*`, `llm.tool*`, then exactly one of `llm.done` or `error`. Adapters speak HTTP/1.1 + SSE directly (no vendor SDKs).
+
+- **Anthropic** Messages API, streaming. **OpenAI** Responses API, streaming. Model ids are `anthropic/<model>` and `openai/<model>`.
+- **Tool-call gating**: argument fragments accumulate inside the adapter (bounded at 1 MiB per call); a `llm.tool` envelope is produced only after the provider marks that content block / output item complete and the arguments parse as a JSON object. Fragments are never executable and never shown as calls.
+- **Retries**: the agent loop is the single retry owner. Adapters never retry. Connect failures before any byte was sent may be retried (max 3, exponential backoff from 500 ms); HTTP 429/529/5xx before streaming started may be retried honoring `retry-after`; anything after the response started streaming is reported as `error{retryable:false}` with the partial turn recorded.
+- **Usage**: the provider-reported usage is copied into `llm.done.usage`; nothing is estimated in its place.
+
+## 7. Credentials and token routing
+
+Credential sources, first match wins per provider:
+
+1. `STING_ANTHROPIC_API_KEY` / `ANTHROPIC_API_KEY`, `STING_OPENAI_API_KEY` / `OPENAI_API_KEY`.
+2. Sting's own store `~/.config/sting/auth.json` (0600), written by `sting login claude|codex`.
+3. Existing subscription logins created by Claude Code and the Codex CLI on this machine.
+
+Subscription (OAuth) requests must reproduce exactly what the reference clients send: endpoints, client ids, scopes, PKCE flow, refresh flow, required headers and any required system-prompt preamble. Take them from the cloned sources (`reference/todo/repos/` on `main`, i.e. `/home/secemp9/Sting/reference/todo/repos/` locally: oh-my-pi, openai/codex, anthropics/claude-code), cite file and line in code comments, never from memory. Tokens are refreshed before expiry and on 401, and the refreshed token is written back to the store it came from.
+
+`sting proxy [--listen 127.0.0.1:8787]` exposes the same routing to other programs: `POST /v1/messages` (Anthropic-compatible) and `POST /v1/responses` (OpenAI-compatible) forward with injected credentials, streaming bodies through unbuffered; `GET /v1/usage` returns running token totals per account; it binds loopback only unless `--listen` says otherwise and then requires `Authorization: Bearer <proxy token>`. Multiple accounts per provider are used round-robin with per-account concurrency limits and 429 backoff.
+
+## 8. Agents, tools and the completion gate
+
+An agent is an actor owning: a sandbox (§9), an agent shell inside it, a conversation, and a model. Tools (JSON Schema, validated before execution):
+
+| tool | args | effect |
+| --- | --- | --- |
+| `bash` | `cmd`, `timeout_s` (default 120, max 1800) | run in the agent shell; output capped at 64 KiB (head and tail kept, middle elided and marked) |
+| `read` | `path`, `offset`, `limit` | read a file in the sandbox |
+| `write` | `path`, `content` | create or overwrite a file |
+| `edit` | `path`, `old`, `new` | replace exactly one occurrence; zero or several matches is an error |
+| `done` | `summary`, `evidence` | claim completion |
+
+A `done` call never ends the task by itself. It triggers the judge (§10). A failed verdict is returned to the agent as the tool result, listing every failed or unknown criterion, and the loop continues; after 5 failed verdicts the agent stops in state `failed`. Only a passing verdict yields `agent.state{done}`.
+
+`/spawn N task` starts N agents on the same task, each with its own sandbox, run concurrently (bounded by provider concurrency), each judged independently; `/apply <agent>` dumps the chosen one.
+
+## 9. RAM sandboxes
+
+Linux, unprivileged: user namespace mapping the caller's uid/gid to themselves, private mount namespace, a `tmpfs` (size cap, default 50% of free RAM) holding `upper/` and `work/`, and an `overlay` mount (`lowerdir=<project>,upperdir=…,workdir=…,userxattr`) mounted over `<project>` inside the namespace, so agents see the project at its real path while every write lands in RAM. Processes started in the sandbox inherit the namespace; the sandbox lives as long as its init process.
+
+- **Diff**: walk `upper/`. Regular files and symlinks are `add` (absent below) or `modify`; a character device 0/0 is a whiteout (`delete`); a directory with xattr `user.overlay.opaque=y` is `opaque`.
+- **Apply** (dump to disk): replay the diff onto the destination (default: the lower directory) in a deterministic order: deletes deepest-first, opaque directories emptied, then directories, then files written to a temp name in the same directory and renamed into place, preserving mode bits and symlink targets.
+- **Destroy**: kill the sandbox process group; the tmpfs disappears with the namespace.
+
+Hosts without unprivileged user namespaces or overlayfs fail sandbox creation with a precise error; there is no silent fallback to running unsandboxed.
+
+## 10. Judge
+
+The judge is separate from the agent it evaluates and runs a fresh model call with no access to the agent's conversation except the evidence it is given.
+
+1. **Mechanical checks** (always, before any model call), over lines added in the sandbox diff: `TODO`, `FIXME`, `XXX`, `placeholder`, `not implemented`, `unimplemented!`, `NotImplementedError`, `panic("TODO`, `pass  # TODO`, `...` as a whole statement; tests marked skipped/ignored in added lines. Each hit fails criterion `no-placeholders` with file:line evidence.
+2. **Rubric call**: the rubric's criteria become a JSON Schema whose properties are criterion ids, each `{result: pass|fail|unknown, evidence: string}`, all required, no additional properties. Anthropic: forced tool use with that schema as `input_schema`. OpenAI: `text.format` `json_schema` with `strict: true`. The prompt states each criterion's requirement and what counts as evidence.
+3. **Verdict**: `pass` only if every mandatory criterion is `pass`. `unknown` counts as failing.
+
+Default rubric `complete`: `task-done` (the stated task is fully done; evidence: diff and command output), `no-placeholders` (mechanical), `tests-run` (tests or the build were executed after the last edit and passed; evidence: the command and its exit status from the transcript), `claims-supported` (every claim in `done.summary` is backed by a command result or diff hunk).
+
+## 11. Measurement
+
+`sting bench` prints JSON lines `{name, value, unit, conditions}`:
+
+- `rss_idle_kb`, `rss_peak_kb`: `VmRSS`/`VmHWM` from `/proc/self/status` after startup, after 10 000 classifications, after a streamed model call against a local SSE fixture.
+- `classify_ns`: mean over the conformance vectors.
+- `parse_mb_s`: bash parser throughput over `spec/vectors/bash/*.sh`.
+- `actor_msgs_s`: envelopes per second through a 2-actor ping-pong.
+- `stream_tokens_s`: tokens per second through the SSE adapter from the local fixture.
+
+Footprint claims always name the profile and conditions measured; nothing is reported that was not measured.

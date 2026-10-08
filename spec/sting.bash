@@ -1,0 +1,42 @@
+# Sting shell bootstrap (spec/shell.md). Both implementations embed this file
+# verbatim and start: bash --rcfile <this file> -i   (interactive, on a PTY)
+#                or: bash --rcfile <this file> -i   with STING_NO_TTY=1 (agents, pipes)
+# fd 3: commands from Sting, NUL-terminated. fd 4: state reports to Sting.
+
+exec {__sting_in}<&3 {__sting_out}>&4
+exec 3<&- 4>&-
+
+if [[ -z $STING_NO_USER_RC && -r ~/.bashrc ]]; then
+	. ~/.bashrc
+fi
+shopt -s expand_aliases
+unset PROMPT_COMMAND
+PS1= PS2=
+
+# One report per finished command: the PTY barrier first, then the state.
+__sting_report() {
+	local -a __sting_f __sting_a
+	local IFS=$'\036'
+	mapfile -t __sting_f < <(compgen -A function)
+	mapfile -t __sting_a < <(compgen -a)
+	printf '\033]6973;%s;%d\007' "$STING_NONCE" "$1"
+	printf '%d\037%s\037%s\037%s\037%s\0' "$1" "$PWD" "$PATH" "${__sting_f[*]}" "${__sting_a[*]}" >&"$__sting_out"
+}
+
+__sting_loop() {
+	local __sting_cmd
+	__sting_report "${1:-0}"
+	while IFS= read -r -d '' -u "$__sting_in" __sting_cmd; do
+		eval "$__sting_cmd" {__sting_in}<&- {__sting_out}>&-
+		__sting_report "$?"
+	done
+	__sting_eof=1
+}
+
+__sting_eof=
+__sting_loop 0
+# A user `return` leaves the loop early: report it and keep serving.
+while [[ -z $__sting_eof ]]; do
+	__sting_loop "$?"
+done
+exit 0
