@@ -54,9 +54,17 @@ func TestSplitGlobal(t *testing.T) {
 func TestDefaultsMatchTemplate(t *testing.T) {
 	c := Default()
 	if c.Model != "anthropic/claude-haiku-4-5" || c.Agent != (Agent{16384, 120}) || c.Judge != (Judge{true, "", true, 5}) ||
-		c.Sandbox != (Sandbox{true, true, "50%"}) || c.Proxy != (Proxy{"127.0.0.1:8787", 4}) || c.History.Size != 1000 ||
+		c.Sandbox != (Sandbox{true, true, "50%", "env", 2, "50%"}) || c.Proxy != (Proxy{"127.0.0.1:8787", 4}) || c.History.Size != 1000 ||
 		c.Providers.Codex.BaseURL != "https://chatgpt.com/backend-api/codex" {
 		t.Fatalf("%+v", c)
+	}
+	e := c.Env
+	if e.Alpine != "3.24" || e.Mirror != "https://dl-cdn.alpinelinux.org/alpine" || !slices.Equal(e.Repositories, []string{"main", "community"}) ||
+		len(e.Packages) != 15 || e.Packages[0] != "alpine-base" || e.Packages[14] != "make" || e.NixCache != "https://cache.nixos.org" ||
+		!slices.Equal(e.NixKeys, []string{"cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY="}) || e.Store != "ram" ||
+		e.RAMStoreMax != "25%" || !e.Scripts || len(e.HostPaths) != 0 || !slices.Equal(e.HomeFiles, []string{".gitconfig"}) ||
+		e.User != "root" || e.Keep != 5 || e.IndexTTL != 3600 {
+		t.Fatalf("%+v", e)
 	}
 	s := c.HookSet()
 	want := map[int]string{1: "builtin:help", 2: "builtin:diff", 3: "builtin:apply", 4: "builtin:judge", 5: "builtin:agents",

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -10,11 +11,13 @@ import (
 	"github.com/lambda-run/Sting/config"
 	"github.com/lambda-run/Sting/proc"
 	"github.com/lambda-run/Sting/sandbox"
+	"github.com/lambda-run/Sting/sandbox/rt"
 	"github.com/lambda-run/Sting/toml"
 )
 
-// The hidden `sting __sandbox-init` entry point is handled by the sandbox
-// package's init function, before main runs, so every binary linking the
+// The hidden `sting __env-template`, `sting __sandbox-init` and
+// `sting __sandbox-build` entry points are handled by the sandbox
+// package's init functions, before main runs, so every binary linking the
 // package (tests included) can start sandboxes.
 
 func init() {
@@ -57,8 +60,28 @@ func runSandbox(args []string) int {
 			return 1
 		}
 	}
+	return oneShot(conf, "", *dir, opts, argv, *apply)
+}
 
-	sb, err := sandbox.New(*dir, opts)
+// oneShot runs argv in a sandbox over dir from a template of its own (for
+// env mode on ENV env, "" = the ref default, built on demand with the
+// section 7 report on stderr), with the caller's stdio, then lists the
+// project changes on stderr and applies them when apply is set
+// (`sting sandbox`, `sting env run|shell`). It returns argv's status.
+func oneShot(conf *config.Config, env, dir string, opts sandbox.Options, argv []string, apply bool) int {
+	r := rt.Start(conf, rt.Options{Env: env, Report: os.Stderr})
+	defer r.Close()
+	err := r.Ready()
+	var envErr *rt.EnvError
+	if errors.As(err, &envErr) {
+		fmt.Fprintln(os.Stderr, "sting: env:", err)
+		return 1
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "sting:", err)
+		return 1
+	}
+	sb, err := r.Sandbox(dir, opts)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "sting:", err)
 		return 1
@@ -69,9 +92,13 @@ func runSandbox(args []string) int {
 	// for it, not for us.
 	sigs := make(chan os.Signal, 1)
 	signal.Notify(sigs, syscall.SIGINT, syscall.SIGQUIT)
+	envv := os.Environ()
+	if sb.IsEnv() {
+		envv = sb.Environ(os.Getenv("TERM")) // no host variable passes through
+	}
 	p, err := sb.Spawn(proc.Spec{
 		Argv:  argv,
-		Env:   os.Environ(),
+		Env:   envv,
 		Dir:   sb.Lower(),
 		Files: []*os.File{os.Stdin, os.Stdout, os.Stderr},
 	})
@@ -81,6 +108,10 @@ func runSandbox(args []string) int {
 	}
 	status, err := p.Wait()
 	signal.Stop(sigs)
+	if sb.OOMKilled() {
+		fmt.Fprintln(os.Stderr, "sting: sandbox: "+rt.OOM(sb))
+		return 137
+	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "sting:", err)
 		return 1
@@ -98,7 +129,7 @@ func runSandbox(args []string) int {
 			fmt.Fprintf(os.Stderr, "%s %s\n", c.Op, c.Path)
 		}
 	}
-	if *apply {
+	if apply {
 		n, err := sb.Apply(nil, "")
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "sting:", err)

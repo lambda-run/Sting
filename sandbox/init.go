@@ -14,10 +14,12 @@ import (
 	"github.com/lambda-run/Sting/proc"
 )
 
-// initArg is argv[1] of the sandbox init process. Any binary linking this
-// package can create sandboxes: New re-executes /proc/self/exe with this
-// argument and the package's init function turns that process into the
-// sandbox init before main (or a test binary's TestMain) runs.
+// initArg is argv[1] of the sandbox init process and templateArg (see
+// template.go) that of the template. Any binary linking this package can
+// create sandboxes: StartTemplate re-executes /proc/self/exe as the
+// template, the template executes its own executable as each sandbox's
+// init, and the package's init function turns those processes into the
+// template or the init before main (or a test binary's TestMain) runs.
 const initArg = "__sandbox-init"
 
 // controlFD is the init process's end of the control socket.
@@ -37,8 +39,14 @@ const (
 )
 
 func init() {
-	if len(os.Args) == 6 && os.Args[1] == initArg {
-		os.Exit(runInit(os.Args[2], os.Args[3], os.Args[4], os.Args[5]))
+	if len(os.Args) < 2 {
+		return
+	}
+	switch os.Args[1] {
+	case initArg:
+		os.Exit(runInit(os.Args[2:]))
+	case templateArg:
+		os.Exit(runTemplate())
 	}
 }
 
@@ -54,7 +62,10 @@ type initState struct {
 	kids map[int]bool // pids spawned on request, not yet reported
 }
 
-func runInit(lower, home, runtimeDir, sizeArg string) int {
+// runInit is the sandbox init, started by the template (spec/env.md 8.2,
+// 8.6). Arguments: "env" SIZE PROJECT TREE IDENTITY HOME [HOSTPATH...] or
+// "host" SIZE PROJECT HOME.
+func runInit(args []string) int {
 	syscall.CloseOnExec(controlFD)
 	c, err := newConn(os.NewFile(controlFD, "control"))
 	if err != nil {
@@ -69,9 +80,17 @@ func runInit(lower, home, runtimeDir, sizeArg string) int {
 	// caught (not ignored) so exec restores defaults in children.
 	signal.Notify(make(chan os.Signal, 1), syscall.SIGINT, syscall.SIGQUIT, syscall.SIGTSTP, syscall.SIGTTIN, syscall.SIGTTOU, syscall.SIGHUP)
 
-	upper, merged, err := mountLayers(lower, home, runtimeDir, sizeArg)
+	var fds []int
+	switch {
+	case len(args) >= 6 && args[0] == "env":
+		fds, err = mountEnvLayers(args[1], args[2], args[3], args[4], args[5], args[6:])
+	case len(args) == 4 && args[0] == "host":
+		fds, err = mountLayers(args[2], args[3], args[1])
+	default:
+		err = errProtocol
+	}
 	if err == nil {
-		// Init got CAP_SYS_ADMIN (ambient, see New) only to mount. Children
+		// Init holds the namespace's capabilities only to mount. Children
 		// copy the credentials of the thread that forks them, so every
 		// spawn runs on this thread with all capabilities dropped and
 		// no_new_privs set: sandbox processes can never unmount the
@@ -91,9 +110,8 @@ func runInit(lower, home, runtimeDir, sizeArg string) int {
 	}
 	// Setup garbage (mountinfo, directory listings) is not needed again.
 	debug.FreeOSMemory()
-	err = st.send(enc{opReady}, upper, merged)
-	syscall.Close(upper)
-	syscall.Close(merged)
+	err = st.send(enc{opReady}, fds...)
+	closeFDs(fds)
 	if err != nil {
 		return 1
 	}
@@ -305,6 +323,19 @@ func (st *initState) shutdown() {
 // ABI as used by the Go runtime ($GOROOT/src/syscall/exec_linux.go:172-187,
 // 512-528): header {version, pid}, two {effective, permitted, inheritable}.
 func dropCaps() error {
+	// The bounding set first (it needs CAP_SETPCAP): a uid-0 exec would
+	// otherwise regain every capability it allows.
+	const prCapbsetDrop, prCapAmbient, prCapAmbientClearAll = 24, 47, 4
+	for c := uintptr(0); c < 64; c++ {
+		_, _, errno := syscall.RawSyscall(syscall.SYS_PRCTL, prCapbsetDrop, c, 0)
+		if errno == syscall.EINVAL {
+			break // past the last capability
+		}
+		if errno != 0 {
+			return fmt.Errorf("drop bounding capability %d: %w", c, errno)
+		}
+	}
+	syscall.RawSyscall6(syscall.SYS_PRCTL, prCapAmbient, prCapAmbientClearAll, 0, 0, 0, 0)
 	const linuxCapabilityVersion3 = 0x20080522
 	hdr := [2]uint32{linuxCapabilityVersion3, 0}
 	var data [6]uint32

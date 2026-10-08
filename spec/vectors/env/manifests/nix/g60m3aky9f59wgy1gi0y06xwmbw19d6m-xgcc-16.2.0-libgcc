@@ -1,0 +1,10 @@
+sting-pkg-v1
+source nix
+path /nix/store/g60m3aky9f59wgy1gi0y06xwmbw19d6m-xgcc-16.2.0-libgcc
+narhash sha256:02crsn39w9wxan1z3dz9g1zb76l09jb462qzb3q8r8zic4p2k6rg
+narsize 202272
+
+d 0555 - - nix/store/g60m3aky9f59wgy1gi0y06xwmbw19d6m-xgcc-16.2.0-libgcc
+d 0555 - - nix/store/g60m3aky9f59wgy1gi0y06xwmbw19d6m-xgcc-16.2.0-libgcc/lib
+f 0444 132 69a56a9993b7729b29b274e65016031c81f2397f176ed5ad44d59bd50425e0bd nix/store/g60m3aky9f59wgy1gi0y06xwmbw19d6m-xgcc-16.2.0-libgcc/lib/libgcc_s.so
+f 0444 201488 0369097c820223d782bba35565cd67d36bd3f93797ff72532d92fc8446e98b69 nix/store/g60m3aky9f59wgy1gi0y06xwmbw19d6m-xgcc-16.2.0-libgcc/lib/libgcc_s.so.1

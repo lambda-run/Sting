@@ -1,0 +1,29 @@
+sting-pkg-v1
+source alpine
+name busybox-binsh
+version 1.37.0-r31
+arch aarch64
+identity Q1ax93IqPnu5fQTo75Bv1ywGZ7pdA=
+datahash 01e4c8cf14988e2746aa37ebfd7bc25d6c3596cb39e024102b5ea52d4542e8a9
+index C:Q1ax93IqPnu5fQTo75Bv1ywGZ7pdA=
+index P:busybox-binsh
+index V:1.37.0-r31
+index A:aarch64
+index S:1547
+index I:1
+index T:busybox%20ash%20/bin/sh
+index U:https://busybox.net/
+index L:GPL-2.0-only
+index o:busybox
+index m:Sören%20Tempel%20<soeren+alpine@soeren-tempel.net>
+index t:1768059508
+index c:c3ef5d10e6ef6528852c51f0564963e2f8c1be19
+index k:100
+index D:busybox=1.37.0-r31
+index p:/bin/sh%20cmd:sh=1.37.0-r31
+pkginfo replaces%20=%20busybox-initscripts
+tar d root root 0 0 - bin
+tar l root root 0 0 a5c7d37c33446cd290736b35b626bb75ad3933c4 bin/sh
+
+d 0755 - - bin
+l 0777 - - bin/sh /bin/busybox

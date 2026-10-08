@@ -32,6 +32,9 @@ func requireSandbox(t testing.TB) {
 func newSandbox(t testing.TB, lower string, opts Options) *Sandbox {
 	t.Helper()
 	requireSandbox(t)
+	if envMode {
+		return newEnvSandbox(t, lower, opts)
+	}
 	s, err := New(lower, opts)
 	if err != nil {
 		t.Fatal(err)
@@ -481,7 +484,7 @@ func TestSpawnStatusSignalsAndErrors(t *testing.T) {
 	}
 	// Pid is in the caller's pid namespace (the sandbox's numbering is
 	// private), so host tools and process-group signals work with it.
-	sandboxNS := nsInode(s.init.Pid, "pid")
+	sandboxNS := nsInode(s.pid, "pid")
 	if sandboxNS == 0 || sandboxNS == nsInode(os.Getpid(), "pid") || nsInode(p.Pid(), "pid") != sandboxNS {
 		t.Fatalf("pid %d is not a host pid of a process in the sandbox's pid namespace", p.Pid())
 	}
@@ -580,7 +583,9 @@ func TestInteractiveBashOnPTY(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	master.WriteString("echo ctty=$(ps -o tty= -p $$) job=$(sleep 0 & wait; echo ok) sum=$((6*7)) > out.txt; cat out.txt; exit 3\n")
+	// tty_nr (field 7 of /proc/<pid>/stat) is non-zero with a controlling
+	// terminal; portable to busybox (env mode's test tree).
+	master.WriteString("echo ctty=$([ $(sed 's/.*) //' /proc/$$/stat | cut -d' ' -f5) != 0 ] && echo pts/) job=$(sleep 0 & wait; echo ok) sum=$((6*7)) > out.txt; cat out.txt; exit 3\n")
 	done := make(chan []byte)
 	go func() {
 		var buf bytes.Buffer
@@ -662,7 +667,7 @@ func TestCloseLeavesNothing(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	initPid := s.init.Pid
+	initPid := s.pid
 	userNS, mntNS := nsInode(initPid, "user"), nsInode(initPid, "mnt")
 	if userNS == 0 || userNS == nsInode(os.Getpid(), "user") || mntNS == nsInode(os.Getpid(), "mnt") {
 		t.Fatalf("init not in its own namespaces (user %d mnt %d)", userNS, mntNS)
@@ -775,7 +780,7 @@ func BenchmarkNew(b *testing.B) {
 			b.Fatal(err)
 		}
 		b.StopTimer()
-		r, h := statusKB(s.init.Pid)
+		r, h := statusKB(s.pid)
 		rss, hwm = max(rss, r), max(hwm, h)
 		s.Close()
 		b.StartTimer()
@@ -832,7 +837,7 @@ func TestDiffAndApplyAfterInitDied(t *testing.T) {
 	lower := t.TempDir()
 	s := newSandbox(t, lower, Options{SizeBytes: 1 << 20})
 	run(t, s, "echo kept > out.txt")
-	err := s.init.Kill()
+	err := syscall.Kill(s.pid, syscall.SIGKILL)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -905,6 +910,7 @@ func mustNotExist(t testing.TB, paths ...string) {
 // (diffable), $HOME, /tmp, /var/tmp and /dev/shm (discarded); every other
 // path is read-only.
 func TestAllWritesInRAMElseReadOnly(t *testing.T) {
+	hostOnly(t)
 	requireSandbox(t)
 	home := t.TempDir()
 	t.Setenv("HOME", home)
@@ -965,6 +971,7 @@ func TestAllWritesInRAMElseReadOnly(t *testing.T) {
 // portals, ...): its directories get per-entry RAM overlays, its plain
 // files stay read-only, and the submounts stay reachable read-only.
 func TestHomeWithSubmounts(t *testing.T) {
+	hostOnly(t)
 	requireSandbox(t)
 	home := homeDir()
 	if home == "" {
@@ -1028,6 +1035,7 @@ func TestProjectContainingMountsRejected(t *testing.T) {
 // empty directory, and sandbox processes run with no_new_privs and no
 // capabilities.
 func TestContainment(t *testing.T) {
+	hostOnly(t)
 	requireSandbox(t)
 	// On disk, outside /tmp (which the sandbox replaces anyway).
 	wd, _ := os.Getwd()
@@ -1103,6 +1111,7 @@ func TestContainment(t *testing.T) {
 // With NoNet the sandbox has no network and no access to the host's
 // abstract Unix sockets.
 func TestNoNet(t *testing.T) {
+	hostOnly(t)
 	requireSandbox(t)
 	abstract := "@sting-test-" + strconv.Itoa(os.Getpid())
 	ln, err := net.Listen("unix", abstract)

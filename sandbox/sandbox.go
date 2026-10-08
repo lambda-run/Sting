@@ -1,29 +1,35 @@
 // Package sandbox runs processes whose writes all land in RAM
-// (spec/protocol.md section 9).
+// (spec/protocol.md section 9, spec/env.md section 8).
 //
-// New re-executes the current binary as the sandbox init inside a fresh
-// user + mount namespace (the caller's uid/gid mapped to themselves). Init
-// makes every existing mount read-only (except /proc, /sys and /dev),
-// mounts one size-capped tmpfs that backs /tmp, /var/tmp and /dev/shm,
-// overlays $HOME with a RAM layer that is discarded at Close, and overlays
-// the project at its real path (lower = the project, upper on the tmpfs,
-// userxattr). It then starts processes on request. Diff lists the
-// project's upper layer; Apply replays it onto a real directory; Close
-// kills every process in the sandbox, after which the namespace and its
-// tmpfs disappear.
+// A Template (StartTemplate) is the session's template process: the sting
+// binary re-executed as `sting __env-template` in its own user and mount
+// namespace. In env mode (sandbox.root = "env") its root is a small tmpfs
+// holding the store tiers, the identity layers, device nodes, a full
+// /proc, the projects and env.host_paths; in host mode it keeps the host
+// root with every mount read-only and the user's runtime directory
+// covered. Template.New clones a sandbox from it: the template starts its
+// own executable as `sting __sandbox-init` with new mount and pid
+// namespaces (plus network for NoNet) in the sandbox's cgroup leaf, and
+// that init mounts one size-capped tmpfs holding every upper layer: env
+// mode overlays the env tree as the root and the project at its real
+// path, then pivots into it; host mode overlays $HOME (discarded at
+// Close) and the project. The init then starts processes on request.
+// Diff lists the project's upper layer; Apply replays it onto a real
+// directory; Close kills every process in the sandbox, after which the
+// namespace and its tmpfs disappear.
 //
 // Containment (spec/protocol.md section 9): the sandbox has its own pid
 // namespace and /proc, so host processes are invisible and unreachable;
 // the user's runtime directory (session socket, ssh/gpg agents, D-Bus) is
-// covered by an empty directory; sandbox processes hold no capabilities
-// and run with no_new_privs. Options.NoNet adds a network namespace.
+// covered (host mode) or absent (env mode); sandbox processes hold no
+// capabilities and run with no_new_privs. Options.NoNet adds a network
+// namespace.
 package sandbox
 
 import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -31,6 +37,7 @@ import (
 	"sync"
 	"syscall"
 
+	"github.com/lambda-run/Sting/cgroup"
 	"github.com/lambda-run/Sting/proc"
 )
 
@@ -39,22 +46,36 @@ var ErrClosed = errors.New("sandbox: closed")
 
 type Options struct {
 	// SizeBytes caps the tmpfs holding the writes; when 0, SizePercent
-	// percent of MemAvailable (0 = 50%) is the cap.
+	// percent of MemAvailable (0 = 50%) is the cap. The template's budget
+	// caps both.
 	SizeBytes   int64
 	SizePercent int
 	// NoNet gives the sandbox its own network namespace with no usable
 	// interface (loopback stays down): no network and no abstract Unix
 	// sockets of the host.
 	NoNet bool
+	// Env mode: the materialized tree (a directory of a store tier) and
+	// the id of its env (which names its identity layer).
+	Tree  string
+	EnvID string
 }
 
 // Sandbox is a running RAM overlay over one directory.
 type Sandbox struct {
 	lower  string
-	init   *os.Process
+	env    bool
+	tmpl   *Template
+	own    bool // tmpl was started for this sandbox alone (New)
+	pid    int  // the init's pid in the caller's pid namespace
+	pidfd  int
 	c      *conn
 	upper  int // O_PATH fds received from init, guarded by fdmu
 	merged int
+	rupper int // env mode: the root's upper layer (-1 in host mode)
+	size   int64
+	leaf   *cgroup.Leaf
+	envID  string
+	tree   string
 
 	fdmu      sync.RWMutex
 	fdsClosed bool
@@ -68,9 +89,13 @@ type Sandbox struct {
 	procs map[int]*process
 	root  *os.Root
 
+	oomOnce sync.Once
+	oom     chan struct{} // closed when the cgroup killed the sandbox
+
+	exitOnce  sync.Once
 	closeOnce sync.Once
 	closeErr  error
-	exited    chan struct{} // closed after init has been waited for
+	exited    chan struct{} // closed after init has exited
 	initErr   error
 }
 
@@ -92,9 +117,51 @@ var supported = sync.OnceValue(func() error {
 // computed once per process.
 func Supported() error { return supported() }
 
-// New starts a sandbox over the directory lower (made absolute with
-// symlinks resolved; see Lower).
+// New starts a host-mode sandbox over the directory lower (made absolute
+// with symlinks resolved; see Lower) from a template of its own, which
+// Close ends too.
 func New(lower string, opts Options) (*Sandbox, error) {
+	t, err := StartTemplate(TemplateConfig{})
+	if err != nil {
+		return nil, err
+	}
+	s, err := t.New(lower, opts)
+	if err != nil {
+		t.Close()
+		return nil, err
+	}
+	s.own = true
+	return s, nil
+}
+
+// Size resolves the sandbox size S: opts.SizeBytes, or SizePercent (0 =
+// 50) percent of MemAvailable now, capped at the template's budget
+// (spec/env.md 8.5).
+func (t *Template) Size(opts Options) (int64, error) {
+	size := opts.SizeBytes
+	if size == 0 {
+		pct := opts.SizePercent
+		if pct == 0 {
+			pct = 50
+		}
+		var err error
+		size, err = memShare(pct)
+		if err != nil {
+			return 0, err
+		}
+	}
+	if size <= 0 {
+		return 0, fmt.Errorf("sandbox: bad size %d", size)
+	}
+	if t.cfg.Budget > 0 && size > t.cfg.Budget {
+		size = t.cfg.Budget
+	}
+	return size, nil
+}
+
+// New clones a sandbox over the directory lower (made absolute with
+// symlinks resolved; see Lower) from the template.
+func (t *Template) New(lower string, opts Options) (*Sandbox, error) {
 	abs, err := filepath.Abs(lower)
 	if err == nil {
 		abs, err = filepath.EvalSymlinks(abs)
@@ -112,104 +179,171 @@ func New(lower string, opts Options) (*Sandbox, error) {
 	if abs == "/" {
 		return nil, errors.New("sandbox: cannot overlay the root directory")
 	}
-	size := opts.SizeBytes
-	if size == 0 {
-		pct := opts.SizePercent
-		if pct == 0 {
-			pct = 50
+	tree := ""
+	if t.cfg.Env {
+		if reserved(abs) {
+			return nil, errors.New("sandbox: " + abs + ": reserved inside the sandbox")
 		}
-		size, err = memShare(pct)
+		if opts.Tree == "" || opts.EnvID == "" {
+			return nil, errors.New("sandbox: no environment tree")
+		}
+		tree, err = t.insideTree(opts.Tree)
 		if err != nil {
 			return nil, err
 		}
+		mounts, err := readMountinfo()
+		if err != nil {
+			return nil, fmt.Errorf("sandbox: %w", err)
+		}
+		inside := pointsBelow(mounts, abs)
+		if len(inside) > 0 {
+			return nil, fmt.Errorf("sandbox: %s contains mount points (%s)", abs, inside[0])
+		}
 	}
-	if size < 0 {
-		return nil, fmt.Errorf("sandbox: negative size %d", size)
-	}
-
-	fds, err := syscall.Socketpair(syscall.AF_UNIX, syscall.SOCK_SEQPACKET|syscall.SOCK_CLOEXEC, 0)
+	size, err := t.Size(opts)
 	if err != nil {
-		return nil, fmt.Errorf("sandbox: socketpair: %w", err)
+		return nil, err
 	}
-	hostEnd := os.NewFile(uintptr(fds[0]), "sandbox-control")
-	initEnd := os.NewFile(uintptr(fds[1]), "sandbox-init-control")
-
-	uid, gid := os.Getuid(), os.Getgid()
-	cmd := exec.Command("/proc/self/exe", initArg, abs, homeDir(), runtimeDir(), strconv.FormatInt(size, 10))
-	cmd.Args[0] = "sting-sandbox"
-	cmd.Dir = "/"
-	// Init needs only PATH (proc.LookPath's fallback, as for proc.Host);
-	// one P keeps its runtime small (about 1 MB less RSS than default).
-	cmd.Env = []string{"GOMAXPROCS=1", "PATH=" + os.Getenv("PATH")}
-	cmd.ExtraFiles = []*os.File{initEnd} // fd 3 == controlFD
-	// A pid namespace hides and shields host processes (init is its pid 1;
-	// spec/protocol.md section 9, Containment); NoNet adds an empty
-	// network namespace.
-	flags := uintptr(syscall.CLONE_NEWUSER | syscall.CLONE_NEWNS | syscall.CLONE_NEWPID)
-	if opts.NoNet {
-		flags |= syscall.CLONE_NEWNET
+	var leaf *cgroup.Leaf
+	var fds []int
+	if t.cg != nil {
+		leaf, err = t.cg.NewLeaf(t.nextLeaf(), uint64(size))
+		if err != nil {
+			return nil, errors.New("sandbox: " + err.Error())
+		}
+		fds = append(fds, leaf.FD())
 	}
-	cmd.SysProcAttr = &syscall.SysProcAttr{
-		Cloneflags:                 flags,
-		UidMappings:                []syscall.SysProcIDMap{{ContainerID: uid, HostID: uid, Size: 1}},
-		GidMappings:                []syscall.SysProcIDMap{{ContainerID: gid, HostID: gid, Size: 1}},
-		GidMappingsEnableSetgroups: false,
-		// The caller's uid is not 0 inside the namespace, so exec would
-		// drop the namespace's capabilities. Keep, as ambient capabilities,
-		// what the mounts need: CAP_SYS_ADMIN (0x15) and CAP_DAC_OVERRIDE
-		// (0x1; overlayfs creates its work/work directory with mode 0)
-		// (reference/go-plan/repos/go.googlesource.com__sys/unix/zerrors_linux.go:719,696).
-		// Init drops both before starting any sandbox process.
-		AmbientCaps: []uintptr{0x15, 0x1},
-	}
-	err = cmd.Start()
-	initEnd.Close()
+	req := enc{tSpawn}.str(abs).str(tree).str(opts.EnvID).num(b2u(opts.NoNet)).num(uint64(size)).num(b2u(leaf != nil))
+	ctl, pidfd, pid, err := t.spawn(req, fds...)
 	if err != nil {
-		hostEnd.Close()
-		return nil, cloneErr(err)
+		if leaf != nil {
+			leaf.Destroy()
+		}
+		return nil, err
 	}
-	c, err := newConn(hostEnd)
+	c, err := newConn(ctl)
 	if err != nil {
-		cmd.Process.Kill()
-		cmd.Wait()
+		syscall.Close(pidfd)
+		if leaf != nil {
+			leaf.Destroy()
+		}
 		return nil, fmt.Errorf("sandbox: %w", err)
 	}
 	s := &Sandbox{
-		lower:    abs,
-		init:     cmd.Process,
-		c:        c,
-		upper:    -1,
-		merged:   -1,
+		lower: abs, env: t.cfg.Env, tmpl: t, pid: pid, pidfd: pidfd, c: c,
+		upper: -1, merged: -1, rupper: -1, size: size, leaf: leaf, envID: opts.EnvID, tree: opts.Tree,
 		spawned:  make(chan *process, 1),
 		spawnErr: make(chan error, 1),
 		dead:     make(chan struct{}),
 		procs:    map[int]*process{},
+		oom:      make(chan struct{}),
 		exited:   make(chan struct{}),
 	}
-	go func() {
-		s.initErr = cmd.Wait()
-		close(s.exited)
-	}()
+	t.register(pid, s)
+	if leaf != nil {
+		leaf.WatchOOM(func() { s.oomOnce.Do(func() { close(s.oom) }) })
+	}
 
 	m, err := c.recv()
+	want := 2
+	if s.env {
+		want = 3
+	}
 	switch {
 	case err != nil:
 		err = fmt.Errorf("sandbox: init exited during setup: %v", err)
 	case len(m.data) > 0 && m.data[0] == opFail:
 		d := dec{b: m.data[1:]}
 		err = errors.New("sandbox: " + d.str())
-	case len(m.data) != 1 || m.data[0] != opReady || len(m.fds) != 2:
+	case len(m.data) != 1 || m.data[0] != opReady || len(m.fds) != want:
 		err = errProtocol
 	}
 	if err != nil {
 		closeFDs(m.fds)
 		c.close()
+		syscall.Kill(pid, syscall.SIGKILL)
 		<-s.exited
+		s.release()
 		return nil, err
 	}
 	s.upper, s.merged = m.fds[0], m.fds[1]
+	if s.env {
+		s.rupper = m.fds[2]
+	}
 	go s.read()
 	return s, nil
+}
+
+// initExited records the init's exit (status -1: the template is gone).
+func (s *Sandbox) initExited(status int) {
+	s.exitOnce.Do(func() {
+		if status != 0 {
+			s.initErr = fmt.Errorf("exit status %d", status)
+		}
+		close(s.exited)
+	})
+}
+
+// release frees what outlives the init: its pidfd, its cgroup leaf and a
+// template of its own.
+func (s *Sandbox) release() {
+	syscall.Close(s.pidfd)
+	if s.leaf != nil {
+		s.leaf.Destroy()
+	}
+	if s.own {
+		s.tmpl.Close()
+	}
+}
+
+// OOM is closed when the kernel killed the sandbox for exceeding its
+// memory limit (spec/env.md 8.5); never closed without cgroups.
+func (s *Sandbox) OOM() <-chan struct{} { return s.oom }
+
+// OOMKilled reports whether the kernel killed the sandbox for exceeding
+// its memory limit (spec/env.md 8.5); false without cgroups.
+func (s *Sandbox) OOMKilled() bool {
+	select {
+	case <-s.oom:
+		return true
+	default:
+	}
+	if s.leaf == nil {
+		return false
+	}
+	killed, err := s.leaf.OOMKilled()
+	return err == nil && killed
+}
+
+// SizeBytes is the sandbox size S: its tmpfs size and memory limit.
+func (s *Sandbox) SizeBytes() int64 { return s.size }
+
+// EnvID and Tree are the env and the materialized tree an env-mode
+// sandbox runs on ("" in host mode).
+func (s *Sandbox) EnvID() string { return s.envID }
+func (s *Sandbox) Tree() string  { return s.tree }
+
+// IsEnv reports whether the sandbox runs on an env (sandbox.root = "env").
+func (s *Sandbox) IsEnv() bool { return s.env }
+
+// Template is the template the sandbox was cloned from.
+func (s *Sandbox) Template() *Template { return s.tmpl }
+
+// envPath is PATH inside every env sandbox (spec/env.md 4.3).
+const envPath = "/nix/profile/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+// Environ is the environment of processes started in an env sandbox
+// (spec/env.md 8.2), with TERM when term is not empty; nil in host mode,
+// where callers pass their own.
+func (s *Sandbox) Environ(term string) []string {
+	if !s.env {
+		return nil
+	}
+	env := []string{"PATH=" + envPath, "HOME=" + s.tmpl.home, "USER=" + s.tmpl.user, "LOGNAME=" + s.tmpl.user, "SHELL=/bin/bash", "LANG=C.UTF-8"}
+	if term != "" {
+		env = append(env, "TERM="+term)
+	}
+	return env
 }
 
 // runtimeDir is the caller's $XDG_RUNTIME_DIR, else /run/user/<uid>, when
@@ -390,6 +524,9 @@ func (s *Sandbox) Spawn(spec proc.Spec) (proc.Process, error) {
 			return nil, fmt.Errorf("sandbox: %w", err)
 		}
 		dir = wd
+		if s.env && !under(wd, s.lower) {
+			dir = s.lower // only the project comes from the host
+		}
 	}
 	var flags uint64
 	if spec.Setsid || spec.Setctty {
@@ -399,6 +536,9 @@ func (s *Sandbox) Spawn(spec proc.Spec) (proc.Process, error) {
 		flags |= flagSetctty
 	}
 	env := spec.Env
+	if env == nil && s.env {
+		env = s.Environ(os.Getenv("TERM")) // no host variable passes through
+	}
 	if env == nil {
 		env = os.Environ() // like os.StartProcess in proc.Host
 	}
@@ -510,8 +650,12 @@ func (s *Sandbox) lockFDs() error {
 func (s *Sandbox) Close() error {
 	s.closeOnce.Do(func() {
 		s.wmu.Lock()
-		s.c.send(enc{opShutdown})
+		err := s.c.send(enc{opShutdown})
 		s.wmu.Unlock()
+		if err != nil {
+			// Init is gone or wedged: its pid namespace ends with it.
+			pidfdSignal(s.pidfd, syscall.SIGKILL)
+		}
 		<-s.exited
 		s.c.close()
 		<-s.dead
@@ -525,12 +669,24 @@ func (s *Sandbox) Close() error {
 		s.mu.Unlock()
 		syscall.Close(s.upper)
 		syscall.Close(s.merged)
+		if s.rupper >= 0 {
+			syscall.Close(s.rupper)
+		}
 		s.fdmu.Unlock()
+		s.release()
 		if s.initErr != nil {
 			s.closeErr = fmt.Errorf("sandbox: init: %w", s.initErr)
 		}
 	})
 	return s.closeErr
+}
+
+func pidfdSignal(pidfd int, sig syscall.Signal) error {
+	_, _, errno := syscall.Syscall6(sysPidfdSendSignal, uintptr(pidfd), uintptr(sig), 0, 0, 0, 0)
+	if errno != 0 {
+		return errno
+	}
+	return nil
 }
 
 // process is a child of the sandbox init.

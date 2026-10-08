@@ -15,6 +15,7 @@ import (
 var metaNames = map[string]bool{
 	"help": true, "quit": true, "agents": true, "spawn": true, "stop": true, "diff": true,
 	"apply": true, "judge": true, "model": true, "login": true, "hook": true,
+	"env": true, "commit": true,
 }
 
 // ParseMeta recognizes a line whose exact first word is a meta-command.
@@ -114,7 +115,49 @@ func (h *Host) meta(name string, args []string, principal string, op types.ID) {
 		h.runShell(shellQuote(exe)+" login "+args[0], principal, true)
 	case "hook":
 		h.hookCmd(args, principal)
+	case "env":
+		if h.rt == nil {
+			h.PublishAs(principal, op, types.Notice{Text: "env: none (sandbox.enabled = false)\npool: off\n"})
+			return
+		}
+		h.PublishAs(principal, op, types.Notice{Text: h.rt.Status()})
+	case "commit":
+		h.commit(args, principal, op)
 	}
+}
+
+// commit runs /commit AGENT [NAME] (spec/env.md section 9) in the
+// background: hashing the agent's root changes takes a while.
+func (h *Host) commit(args []string, principal string, op types.ID) {
+	if len(args) < 1 || len(args) > 2 {
+		h.PublishAs(principal, op, types.Error{Code: "usage", Message: "/commit AGENT [NAME]"})
+		return
+	}
+	ag, name := args[0], ""
+	if len(args) == 2 {
+		name = args[1]
+	}
+	if !h.hasAgent(ag) {
+		h.PublishAs(principal, op, types.Error{Code: "commit", Message: "/commit: no agent " + strconv.Quote(ag)})
+		return
+	}
+	if h.rt == nil || !h.rt.IsEnv() {
+		h.PublishAs(principal, op, types.Error{Code: "commit", Message: "/commit: " + ag + " does not run in an environment (sandbox.root = \"host\")"})
+		return
+	}
+	sb := h.rt.Lookup(ag)
+	if sb == nil {
+		h.PublishAs(principal, op, types.Error{Code: "commit", Message: "/commit: " + ag + " has no sandbox yet"})
+		return
+	}
+	go func() {
+		notice, err := h.rt.Commit(sb, ag, name)
+		if err != nil {
+			h.PublishAs(principal, op, types.Error{Code: "commit", Message: err.Error()})
+			return
+		}
+		h.PublishAs(principal, op, types.Notice{Text: notice + "\n"})
+	}()
 }
 
 func first(args []string) string {

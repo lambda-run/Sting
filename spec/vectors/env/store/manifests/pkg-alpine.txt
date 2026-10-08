@@ -1,0 +1,39 @@
+sting-pkg-v1
+source alpine
+name busybox
+version 1.37.0-r31
+arch x86_64
+identity Q1+Wl3hY0cOxq8PMNrd2Ad6lJm4Gk=
+datahash 4f2a0b1c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f
+index C:Q1+Wl3hY0cOxq8PMNrd2Ad6lJm4Gk=
+index P:busybox
+index V:1.37.0-r31
+index T:Size%20optimized%20toolbox%20of%20many%20common%20UNIX%20utilities
+index D:so:libc.musl-x86_64.so.1
+pkginfo replaces%20=%20busybox-initscripts
+pkginfo triggers%20=%20/bin%20/usr/bin%20/sbin%20/usr/sbin%20/lib/modules/*
+script post-install 2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824 5
+script trigger 486ea46224d1bb4fb680f34f7c9ad96a8f24ec88be73ea8e5a6c65260e9cb8a7 5
+tar d root root 0 0 - bin
+tar f root root 0 0 da39a3ee5e6b4b0d3255bfef95601890afd80709 bin/busybox
+tar l root root 0 0 a9993e364706816aba3e25717850c26c9cd0d89d bin/sh
+tar h root wheel 0 10 da39a3ee5e6b4b0d3255bfef95601890afd80709 bin/bb%20copy
+tar d root shadow 0 42 - etc/secret%20dir
+
+d 0755 - - bin
+f 0755 0 e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 bin/bb%20copy
+f 0755 0 e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 bin/busybox
+l 0777 - - bin/sh /bin/busybox
+d 2750 - - etc/secret%20dir
+d 1777 - - usr
+f 0644 5 486ea46224d1bb4fb680f34f7c9ad96a8f24ec88be73ea8e5a6c65260e9cb8a7 usr-x
+f 0644 5 486ea46224d1bb4fb680f34f7c9ad96a8f24ec88be73ea8e5a6c65260e9cb8a7 usr.d
+f 0644 5 486ea46224d1bb4fb680f34f7c9ad96a8f24ec88be73ea8e5a6c65260e9cb8a7 usr/100%25
+d 0700 - - usr/bin
+f 4755 5 2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824 usr/bin/su
+f 0644 5 486ea46224d1bb4fb680f34f7c9ad96a8f24ec88be73ea8e5a6c65260e9cb8a7 usr/cafÃ©
+f 0644 5 486ea46224d1bb4fb680f34f7c9ad96a8f24ec88be73ea8e5a6c65260e9cb8a7 usr/del%7F
+l 0777 - - usr/link target%20with%20space%25
+f 0644 5 486ea46224d1bb4fb680f34f7c9ad96a8f24ec88be73ea8e5a6c65260e9cb8a7 usr/nl%0Ax
+f 0644 5 486ea46224d1bb4fb680f34f7c9ad96a8f24ec88be73ea8e5a6c65260e9cb8a7 usr/rawÿ€
+f 0644 5 486ea46224d1bb4fb680f34f7c9ad96a8f24ec88be73ea8e5a6c65260e9cb8a7 usr/tab%09here

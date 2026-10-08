@@ -140,7 +140,13 @@ func (w *workspace) runChecks(ctx context.Context, checks []judge.Check, pre boo
 // pre-change tree restores the original content of the files the file
 // tools changed (changes made through bash cannot be undone).
 func (w *workspace) throwaway(pre bool) (*sandbox.Sandbox, map[string]string, error) {
-	tb, err := sandbox.New(w.dir, sandbox.Options{NoNet: true})
+	var tb *sandbox.Sandbox
+	var err error
+	if w.rt != nil {
+		tb, err = w.rt.Sandbox(w.dir, sandbox.Options{NoNet: true})
+	} else {
+		tb, err = sandbox.New(w.dir, sandbox.Options{NoNet: true})
+	}
 	if err != nil {
 		return nil, nil, err
 	}
@@ -247,7 +253,7 @@ func changedPaths(before, after map[string]string, err error) string {
 // runCheck runs one check in a fresh pipe shell and returns the run.
 func (w *workspace) runCheck(ctx context.Context, tb *sandbox.Sandbox, c judge.Check) judge.Run {
 	r := judge.Run{Status: judge.CheckNotRun, Exit: -1}
-	sh, err := shell.Start(shell.Options{Spawner: tb, Dir: w.dir, NoUserRC: true, Env: append(agentEnv(), "PYTHONDONTWRITEBYTECODE=1")})
+	sh, err := shell.Start(shell.Options{Spawner: tb, Dir: w.dir, NoUserRC: true, Env: append(sandboxEnv(tb), "PYTHONDONTWRITEBYTECODE=1")})
 	if err != nil {
 		r.Note = "check shell: " + err.Error()
 		return r

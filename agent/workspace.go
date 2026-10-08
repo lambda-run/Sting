@@ -12,8 +12,10 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/lambda-run/Sting/config"
 	"github.com/lambda-run/Sting/judge"
 	"github.com/lambda-run/Sting/sandbox"
+	"github.com/lambda-run/Sting/sandbox/rt"
 	"github.com/lambda-run/Sting/shell"
 	"github.com/lambda-run/Sting/types"
 )
@@ -26,7 +28,7 @@ func (a *agent) workspace() (*workspace, error) {
 	if ws != nil {
 		return ws, nil
 	}
-	ws, err := newWorkspace(a.cfg.Dir, a.cfg.NoSandbox, a.cfg.Sandbox)
+	ws, err := newWorkspace(a.cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -45,6 +47,9 @@ func (a *agent) workspace() (*workspace, error) {
 // root confining file tools to the project, and the agent shell.
 type workspace struct {
 	sb        *sandbox.Sandbox // nil without a sandbox
+	rt        *rt.Runtime      // where sb came from (nil without a sandbox)
+	ownRT     bool             // rt was started for this workspace alone
+	name      string
 	sh        *shell.Shell
 	shellOpts shell.Options // how sh was started (restarts reuse it)
 	root      *os.Root
@@ -54,7 +59,8 @@ type workspace struct {
 	touched map[string][]byte // no sandbox: original content of files the file tools changed (nil = absent)
 }
 
-func newWorkspace(dir string, noSandbox bool, sbOpts sandbox.Options) (*workspace, error) {
+func newWorkspace(cfg Config) (*workspace, error) {
+	dir, noSandbox, sbOpts := cfg.Dir, cfg.NoSandbox, cfg.Sandbox
 	if noSandbox && sbOpts.NoNet {
 		return nil, errors.New("no network requires the sandbox: NoNet and NoSandbox cannot be combined")
 	}
@@ -65,35 +71,81 @@ func newWorkspace(dir string, noSandbox bool, sbOpts sandbox.Options) (*workspac
 	if err != nil {
 		return nil, err
 	}
-	ws := &workspace{dir: abs}
-	opts := shell.Options{Dir: abs, NoUserRC: true, Env: agentEnv()}
+	ws := &workspace{dir: abs, name: cfg.Name}
 	if noSandbox {
 		ws.root, err = os.OpenRoot(abs)
 		if err != nil {
 			return nil, err
 		}
 		ws.touched = map[string][]byte{}
-	} else {
-		ws.sb, err = sandbox.New(abs, sbOpts)
+		ws.shellOpts = shell.Options{Dir: abs, NoUserRC: true, Env: agentEnv()}
+		ws.sh, err = shell.Start(ws.shellOpts)
 		if err != nil {
-			return nil, err
+			ws.close()
+			return nil, fmt.Errorf("agent shell: %w", err)
 		}
-		ws.dir = ws.sb.Lower()
-		ws.root, err = ws.sb.Root()
-		if err != nil {
-			ws.sb.Close()
-			return nil, err
-		}
-		opts.Spawner = ws.sb
-		opts.Dir = ws.dir
+		return ws, nil
 	}
-	ws.shellOpts = opts
-	ws.sh, err = shell.Start(opts)
+	ws.rt = cfg.Runtime
+	if ws.rt == nil {
+		conf := cfg.Conf
+		if conf == nil {
+			conf = config.Default()
+			conf.Sandbox.Root = "host"
+		}
+		ws.rt = rt.Start(conf, rt.Options{ShellOptions: ShellOptions})
+		ws.ownRT = true
+	}
+	ws.sb, ws.sh, err = ws.rt.Agent(abs, sbOpts)
 	if err != nil {
 		ws.close()
-		return nil, fmt.Errorf("agent shell: %w", err)
+		return nil, err
+	}
+	ws.rt.Register(cfg.Name, ws.sb)
+	ws.dir = ws.sb.Lower()
+	ws.shellOpts = ShellOptions(ws.sb)
+	if ws.sh == nil {
+		ws.sh, err = shell.Start(ws.shellOpts)
+		if err != nil {
+			ws.close()
+			return nil, fmt.Errorf("agent shell: %w", err)
+		}
+	}
+	ws.root, err = ws.sb.Root()
+	if err != nil {
+		ws.close()
+		return nil, err
 	}
 	return ws, nil
+}
+
+// ShellOptions is how an agent shell starts in sb (spec/shell.md "Agent
+// shells"; spec/env.md 8.2 for the environment in env mode); the session's
+// pool parks sandboxes with this shell running.
+func ShellOptions(sb *sandbox.Sandbox) shell.Options {
+	return shell.Options{Spawner: sb, Dir: sb.Lower(), NoUserRC: true, Env: sandboxEnv(sb)}
+}
+
+// sandboxEnv is the environment of processes the agent starts in sb.
+func sandboxEnv(sb *sandbox.Sandbox) []string {
+	if sb.IsEnv() {
+		return sb.Environ("dumb")
+	}
+	return agentEnv()
+}
+
+// workspaceErr is the error event and failure detail for a workspace
+// that could not start (spec/env.md 8: error{code:"env"} for the env,
+// error{code:"sandbox"} for the sandbox).
+func workspaceErr(err error, noSandbox bool) (string, string) {
+	var envErr *rt.EnvError
+	switch {
+	case errors.As(err, &envErr):
+		return "env", err.Error()
+	case noSandbox:
+		return "workspace", err.Error()
+	}
+	return "sandbox", strings.TrimPrefix(err.Error(), "sandbox: ")
 }
 
 // agentEnv is the environment minus the harness's own API keys.
@@ -120,7 +172,13 @@ func (w *workspace) close() {
 		w.sh.Close()
 	}
 	if w.sb != nil {
+		w.rt.Unregister(w.name, w.sb)
 		w.sb.Close() // owns root
+	}
+	if w.ownRT {
+		w.rt.Close()
+	}
+	if w.sb != nil {
 		return
 	}
 	if w.root != nil {

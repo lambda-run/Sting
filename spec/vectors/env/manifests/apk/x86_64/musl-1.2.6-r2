@@ -1,0 +1,28 @@
+sting-pkg-v1
+source alpine
+name musl
+version 1.2.6-r2
+arch x86_64
+identity Q1D35YJ+ThpzYxvtont4QxqLokDgU=
+datahash 0f293ea7f88ef294e128e478d1389d2705d207f56a7a7ff88ee8a48a027ade24
+index C:Q1D35YJ+ThpzYxvtont4QxqLokDgU=
+index P:musl
+index V:1.2.6-r2
+index A:x86_64
+index S:415475
+index I:670312
+index T:the%20musl%20c%20library%20(libc)%20implementation
+index U:https://musl.libc.org/
+index L:MIT
+index o:musl
+index m:Natanael%20Copa%20<ncopa@alpinelinux.org>
+index t:1775900007
+index c:f5640d3a10f664c9119720c60515265d3d6f6d01
+index p:so:libc.musl-x86_64.so.1=1
+tar d root root 0 0 - lib
+tar f root root 0 0 1c36e90298092e128f24de888da03bc09dce6b8a lib/ld-musl-x86_64.so.1
+tar l root root 0 0 ef2277245372a40e26c61249af4a2ee82cec2552 lib/libc.musl-x86_64.so.1
+
+d 0755 - - lib
+f 0755 670312 38d022ce7425ff105ccfb53598f606e6e5f5f0a34bfbc793d65e6f34c9d72806 lib/ld-musl-x86_64.so.1
+l 0777 - - lib/libc.musl-x86_64.so.1 ld-musl-x86_64.so.1

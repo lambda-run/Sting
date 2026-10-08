@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/lambda-run/Sting/sandbox/rt/rttest"
 	"github.com/lambda-run/Sting/term"
 )
 
@@ -123,6 +124,7 @@ func TestHostAndGuestTranscript(t *testing.T) {
 		"XDG_RUNTIME_DIR=" + t.TempDir(), "ANTHROPIC_API_KEY=test-key",
 		"STING_ANTHROPIC_BASE_URL=" + srv.URL, "STING_MODEL=anthropic/claude-test",
 	}
+	env = append(env, rttest.ProcessEnv(t)...)
 	const rows, cols = 30, 110
 	base := filepath.Base(project)
 	host, hlog, hostDone := startOnPTY(t, bin, project, env, rows, cols)

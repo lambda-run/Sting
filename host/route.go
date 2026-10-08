@@ -94,6 +94,7 @@ func (h *Host) ShellDone(st shell.State) {
 func (h *Host) spawnAgent(name string) error {
 	cfg := agent.NewConfig(h.opts.Config, name, h.opts.Dir, h.llm)
 	cfg.Model = h.model
+	cfg.Runtime = h.rt
 	_, err := h.sys.Spawn(name, func() actor.Handler { return agent.New(cfg) }, actor.Options{Restart: true})
 	if err != nil {
 		return err

@@ -13,6 +13,7 @@ type Config struct {
 	Agent     Agent
 	Judge     Judge
 	Sandbox   Sandbox
+	Env       Env
 	Providers Providers
 	Proxy     Proxy
 	History   History
@@ -41,9 +42,30 @@ type Judge struct {
 
 // Sandbox is the [sandbox] table.
 type Sandbox struct {
-	Enabled bool
-	Network bool
-	Size    string // validated by ParseSize
+	Enabled   bool
+	Network   bool
+	Size      string // validated by ParseSize
+	Root      string // "env" or "host"
+	Pool      int    // parked sandboxes
+	RAMBudget string // validated by ParseSize; percent of MemTotal
+}
+
+// Env is the [env] table (spec/env.md).
+type Env struct {
+	Alpine       string   // "N.N" or "edge"
+	Mirror       string   // http:// or https:// URL
+	Repositories []string // names or apk repositories lines
+	Packages     []string // world entries
+	NixCache     string   // http:// or https:// URL
+	NixKeys      []string // name:base64 of 32 bytes
+	Store        string   // "ram" or "disk"
+	RAMStoreMax  string   // validated by ParseSize; percent of MemTotal
+	Scripts      bool
+	HostPaths    []string // absolute paths
+	HomeFiles    []string // paths relative to $HOME
+	User         string   // "root" or "self"
+	Keep         int      // generations kept per ref
+	IndexTTL     int      // seconds
 }
 
 // Providers holds the [providers.*] tables.
@@ -145,6 +167,7 @@ const (
 	typeInt
 	typeBool
 	typeHook
+	typeStrings // array of strings
 )
 
 // key is one known path: a table or a leaf with its type, validation,
@@ -161,6 +184,10 @@ type key struct {
 	num    func(*Config) *int
 	flag   func(*Config) *bool
 	hook   func(*Config) *Hook
+	list   func(*Config) *[]string
+	// checkList validates an array of strings: per-element reasons
+	// (index ≥ 0) and whole-key reasons (index -1), in report order.
+	checkList func(c *Config, vals []string) []listProblem
 }
 
 // keys is every known path, tables before their keys, in the order of
@@ -191,6 +218,24 @@ func buildKeys() []*key {
 		{path: "sandbox.enabled", typ: typeBool, flag: func(c *Config) *bool { return &c.Sandbox.Enabled }},
 		{path: "sandbox.network", typ: typeBool, flag: func(c *Config) *bool { return &c.Sandbox.Network }},
 		{path: "sandbox.size", typ: typeString, check: checkSize, str: func(c *Config) *string { return &c.Sandbox.Size }},
+		{path: "sandbox.root", typ: typeString, check: checkOneOf("env", "host"), str: func(c *Config) *string { return &c.Sandbox.Root }},
+		{path: "sandbox.pool", typ: typeInt, min: 0, max: 16, num: func(c *Config) *int { return &c.Sandbox.Pool }},
+		{path: "sandbox.ram_budget", typ: typeString, check: checkSize, str: func(c *Config) *string { return &c.Sandbox.RAMBudget }},
+		{path: "env", typ: typeTable, header: true},
+		{path: "env.alpine", typ: typeString, check: checkAlpine, str: func(c *Config) *string { return &c.Env.Alpine }},
+		{path: "env.mirror", typ: typeString, check: checkURL, str: func(c *Config) *string { return &c.Env.Mirror }},
+		{path: "env.repositories", typ: typeStrings, checkList: checkRepositories, list: func(c *Config) *[]string { return &c.Env.Repositories }},
+		{path: "env.packages", typ: typeStrings, checkList: eachElem(checkPackage), list: func(c *Config) *[]string { return &c.Env.Packages }},
+		{path: "env.nix_cache", typ: typeString, check: checkURL, str: func(c *Config) *string { return &c.Env.NixCache }},
+		{path: "env.nix_keys", typ: typeStrings, checkList: eachElem(checkNixKey), list: func(c *Config) *[]string { return &c.Env.NixKeys }},
+		{path: "env.store", typ: typeString, check: checkOneOf("ram", "disk"), str: func(c *Config) *string { return &c.Env.Store }},
+		{path: "env.ram_store_max", typ: typeString, check: checkSize, str: func(c *Config) *string { return &c.Env.RAMStoreMax }},
+		{path: "env.scripts", typ: typeBool, flag: func(c *Config) *bool { return &c.Env.Scripts }},
+		{path: "env.host_paths", typ: typeStrings, checkList: eachElem(checkHostPath), list: func(c *Config) *[]string { return &c.Env.HostPaths }},
+		{path: "env.home_files", typ: typeStrings, checkList: eachElem(checkHomeFile), list: func(c *Config) *[]string { return &c.Env.HomeFiles }},
+		{path: "env.user", typ: typeString, check: checkOneOf("root", "self"), str: func(c *Config) *string { return &c.Env.User }},
+		{path: "env.keep", typ: typeInt, min: 1, max: 1000, num: func(c *Config) *int { return &c.Env.Keep }},
+		{path: "env.index_ttl", typ: typeInt, min: 0, max: 604800, num: func(c *Config) *int { return &c.Env.IndexTTL }},
 		{path: "providers", typ: typeTable},
 		{path: "providers.anthropic", typ: typeTable, header: true},
 		{path: "providers.anthropic.base_url", typ: typeString, env: "STING_ANTHROPIC_BASE_URL", check: checkURL, str: func(c *Config) *string { return &c.Providers.Anthropic.BaseURL }},
