@@ -33,6 +33,7 @@ typedef enum {
 	ST_KIND_HELLO,       /* "hello" */
 	ST_KIND_WELCOME,     /* "welcome" */
 	ST_KIND_MEMBER,      /* "member" */
+	ST_KIND_SESSION,     /* "session.state" */
 	ST_KIND_INPUT,       /* "input" */
 	ST_KIND_ROUTE,       /* "route" */
 	ST_KIND_SHELL_RUN,   /* "shell.run" */
@@ -82,9 +83,22 @@ typedef struct {
 	st_str cwd;          /* "cwd" */
 	st_member *members;  /* "members" (null when NULL) */
 	size_t n_members;
+	st_str principal;    /* "principal": assigned to this connection, unique in the session */
 } st_welcome;
 
 typedef struct { st_member member; /* "member" */ bool joined; /* "joined" */ } st_member_event;
+
+/* Session-wide state every terminal renders (status-bar model, indicator
+ * classifier environment): sent after welcome, broadcast on change. */
+typedef struct {
+	st_str model;         /* "model" */
+	st_str cwd;           /* "cwd" */
+	st_str path;          /* "path" */
+	st_str *functions;    /* "functions", omitempty */
+	size_t n_functions;
+	st_str *aliases;      /* "aliases", omitempty */
+	size_t n_aliases;
+} st_session_state;
 
 /* ---- input routing ---- */
 
@@ -240,7 +254,12 @@ typedef struct {
 /* ---- RAM sandbox ---- */
 
 /* ChangeOp: "add" "modify" "delete" "opaque" */
-typedef struct { st_str path; /* "path" */ st_str op; /* "op" */ int64_t size; /* "size", omitempty */ } st_change;
+typedef struct {
+	st_str path;   /* "path" */
+	st_str op;     /* "op" */
+	int64_t size;  /* "size", omitempty */
+	bool ignored;  /* "ignored", omitempty: matches the project's ignore rules */
+} st_change;
 
 typedef struct { st_str agent; /* "agent" */ } st_diff_request;
 typedef struct { st_str agent; /* "agent" */ st_change *entries; /* "entries" */ size_t n_entries; } st_changes;
@@ -290,6 +309,7 @@ typedef struct st_envelope {
 		st_hello hello;
 		st_welcome welcome;
 		st_member_event member;
+		st_session_state session;
 		st_input input;
 		st_routed route;
 		st_shell_run_body shell_run;
