@@ -206,6 +206,7 @@ typedef struct {
 	bool strict;           /* "strict", omitempty */
 	int64_t max_tokens;    /* "max_tokens" */
 	bool thinking;         /* "thinking", omitempty */
+	bool no_cache;         /* "no_cache", omitempty: no cache markers/keys (one-shot calls like the judge) */
 } st_model_request;
 
 /* ---- judge ---- */
