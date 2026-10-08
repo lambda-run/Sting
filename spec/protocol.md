@@ -97,6 +97,8 @@ A `done` call never ends the task by itself. It triggers the judge (§10). A fai
 
 Linux, unprivileged: user namespace mapping the caller's uid/gid to themselves, private mount namespace, a `tmpfs` (size cap, default 50% of free RAM) holding `upper/` and `work/`, and an `overlay` mount (`lowerdir=<project>,upperdir=…,workdir=…,userxattr`) mounted over `<project>` inside the namespace, so agents see the project at its real path while every write lands in RAM. Processes started in the sandbox inherit the namespace; the sandbox lives as long as its init process.
 
+Nothing a sandboxed process writes reaches the host disk: `/tmp`, `/var/tmp` and `/dev/shm` are fresh tmpfs mounts; `$HOME` gets its own overlay with a tmpfs upper layer that is discarded at close (not part of Diff/Apply; when the project lies under `$HOME` the project overlay is stacked on top at its path); every other mount is remounted read-only, except `/proc`, `/sys` and the device filesystems, whose nodes stay writable. Only the project's upper layer can be dumped to disk.
+
 - **Diff**: walk `upper/`. Regular files and symlinks are `add` (absent below) or `modify`; a character device 0/0 is a whiteout (`delete`); a directory with xattr `user.overlay.opaque=y` is `opaque`.
 - **Apply** (dump to disk): replay the diff onto the destination (default: the lower directory) in a deterministic order: deletes deepest-first, opaque directories emptied, then directories, then files written to a temp name in the same directory and renamed into place, preserving mode bits and symlink targets.
 - **Destroy**: kill the sandbox process group; the tmpfs disappears with the namespace.
