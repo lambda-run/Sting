@@ -77,6 +77,8 @@ for f in *; do	more	incomplete
 ls |	more	incomplete	
 echo "hi	more	incomplete	
 cat <<EOF	more	incomplete	
+cat <<EOF\nhello	more	incomplete	
+frob; cat <<EOF | wc\nhi	llm	unresolved	frob
 git commit -m "fix the	more	incomplete	
 while true	more	incomplete	
 case x in	more	incomplete	
