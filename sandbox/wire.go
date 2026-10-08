@@ -20,6 +20,7 @@ import (
 //
 //	host -> init
 //	  opSpawn    flags, dir, argc, argv..., envc, env..., nfiles, present[nfiles]  (fds: present files in order)
+//	  opAck                                  after opPid, once the host has read the pidfd
 //	  opShutdown
 //	init -> host
 //	  opReady    (fds: upper dir, merged root)
@@ -30,6 +31,7 @@ import (
 const (
 	opSpawn    = 'S'
 	opShutdown = 'Q'
+	opAck      = 'A'
 	opReady    = 'R'
 	opFail     = 'F'
 	opPid      = 'P'

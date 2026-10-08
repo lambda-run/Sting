@@ -27,8 +27,9 @@ func runSandbox(args []string) int {
 	dir := fs.String("dir", "", "directory to overlay (default: current directory)")
 	size := fs.String("size", "", "tmpfs cap: bytes or a k/m/g/t suffix, 1024-based (default: 50% of MemAvailable)")
 	apply := fs.Bool("apply", false, "write the changes to the directory after the command exits")
+	noNet := fs.Bool("no-net", false, "no network: own network namespace (also cuts off the host's abstract Unix sockets)")
 	fs.Usage = func() {
-		fmt.Fprintln(fs.Output(), "usage: sting sandbox [--dir D] [--size S] [--apply] -- cmd [args...]")
+		fmt.Fprintln(fs.Output(), "usage: sting sandbox [--dir D] [--size S] [--apply] [--no-net] -- cmd [args...]")
 		fs.PrintDefaults()
 	}
 	err := fs.Parse(args)
@@ -40,7 +41,7 @@ func runSandbox(args []string) int {
 		fs.Usage()
 		return 2
 	}
-	var opts sandbox.Options
+	opts := sandbox.Options{NoNet: *noNet}
 	if *size != "" {
 		opts.SizeBytes, err = parseSize(*size)
 		if err != nil {

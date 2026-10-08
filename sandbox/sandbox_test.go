@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -381,8 +382,11 @@ func TestSpawnStatusSignalsAndErrors(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if parentOf(p.Pid()) <= 0 {
-		t.Fatalf("pid %d is not a host pid", p.Pid())
+	// Pid is in the caller's pid namespace (the sandbox's numbering is
+	// private), so host tools and process-group signals work with it.
+	sandboxNS := nsInode(s.init.Pid, "pid")
+	if sandboxNS == 0 || sandboxNS == nsInode(os.Getpid(), "pid") || nsInode(p.Pid(), "pid") != sandboxNS {
+		t.Fatalf("pid %d is not a host pid of a process in the sandbox's pid namespace", p.Pid())
 	}
 	err = p.Signal(syscall.SIGTERM)
 	if err != nil {
@@ -919,5 +923,131 @@ func TestProjectContainingMountsRejected(t *testing.T) {
 	want := "sandbox: /sys/fs contains mount points (" + inside[0] + ")"
 	if err == nil || err.Error() != want {
 		t.Fatalf("got %v, want %q", err, want)
+	}
+}
+
+// Containment (spec/protocol.md section 9): host processes are invisible
+// and cannot be signalled, the runtime directory (session socket) is an
+// empty directory, and sandbox processes run with no_new_privs and no
+// capabilities.
+func TestContainment(t *testing.T) {
+	requireSandbox(t)
+	// On disk, outside /tmp (which the sandbox replaces anyway).
+	wd, _ := os.Getwd()
+	rt, err := os.MkdirTemp(wd, ".sting-rt-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(rt) })
+	t.Setenv("XDG_RUNTIME_DIR", rt)
+	os.Mkdir(filepath.Join(rt, "sting"), 0o700)
+	sock := filepath.Join(rt, "sting", "default.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	accepted := make(chan struct{}, 1)
+	go func() {
+		c, err := ln.Accept()
+		if err == nil {
+			c.Close()
+			accepted <- struct{}{}
+		}
+	}()
+	victim := exec.Command("sleep", "100")
+	err = victim.Start()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer victim.Process.Kill()
+	host := strconv.Itoa(victim.Process.Pid)
+	self := strconv.Itoa(os.Getpid())
+
+	s := newSandbox(t, t.TempDir(), Options{SizeBytes: 1 << 20})
+	out, status := runStatus(t, s, strings.Join([]string{
+		"for p in " + host + " " + self + "; do test -e /proc/$p && echo VISIBLE $p; kill -0 $p 2>/dev/null && echo SIGNALLED $p; done",
+		"echo procs: $(ls /proc | grep -c '^[0-9]')",
+		"ls -A " + rt + " | grep -q . && echo RUNTIME-NOT-EMPTY",
+		"stat -c 'runtime %a' " + rt,
+		"python3 -c 'import socket,sys; s=socket.socket(socket.AF_UNIX); s.connect(sys.argv[1]); print(\"CONNECTED\")' " + sock + " 2>/dev/null",
+		"grep -E '^(NoNewPrivs|CapInh|CapPrm|CapEff|CapBnd|CapAmb):' /proc/self/status",
+		"echo pid1: $(cat /proc/1/comm)",
+	}, "\n"))
+	t.Logf("sandbox view:\n%s", out)
+	if status != 0 {
+		t.Fatalf("status %d", status)
+	}
+	for _, bad := range []string{"VISIBLE", "SIGNALLED", "RUNTIME-NOT-EMPTY", "CONNECTED"} {
+		if strings.Contains(out, bad) {
+			t.Fatalf("containment broken (%s)", bad)
+		}
+	}
+	// init, bash, ls/grep pipeline: a handful, never the host's hundreds.
+	if !strings.Contains(out, "runtime 700\n") || !strings.Contains(out, "NoNewPrivs:\t1\n") || !strings.Contains(out, "pid1: exe\n") {
+		t.Fatal("missing runtime dir cover, no_new_privs or pid namespace")
+	}
+	for _, set := range []string{"CapInh", "CapPrm", "CapEff", "CapAmb"} {
+		if !strings.Contains(out, set+":\t0000000000000000") {
+			t.Fatalf("%s not empty", set)
+		}
+	}
+	select {
+	case <-accepted:
+		t.Fatal("session socket accepted a connection from the sandbox")
+	default:
+	}
+	// The victim is still alive on the host.
+	if victim.Process.Signal(syscall.Signal(0)) != nil {
+		t.Fatal("host process died")
+	}
+}
+
+// With NoNet the sandbox has no network and no access to the host's
+// abstract Unix sockets.
+func TestNoNet(t *testing.T) {
+	requireSandbox(t)
+	abstract := "@sting-test-" + strconv.Itoa(os.Getpid())
+	ln, err := net.Listen("unix", abstract)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			c.Close()
+		}
+	}()
+	probe := `import socket, sys
+def try_(name, fam, addr):
+    s = socket.socket(fam, socket.SOCK_STREAM)
+    s.settimeout(2)
+    try:
+        s.connect(addr); print(name, "CONNECTED")
+    except OSError as e:
+        print(name, "failed", e.errno)
+try_("abstract", socket.AF_UNIX, "\0" + sys.argv[1][1:])
+try_("inet", socket.AF_INET, ("1.1.1.1", 53))
+`
+	script := "python3 -c '" + strings.ReplaceAll(probe, "'", `'\''`) + "' " + abstract + "; cat /proc/net/dev | tail -n +3 | cut -d: -f1"
+	for _, noNet := range []bool{false, true} {
+		s := newSandbox(t, t.TempDir(), Options{SizeBytes: 1 << 20, NoNet: noNet})
+		out, _ := runStatus(t, s, script)
+		t.Logf("NoNet=%v:\n%s", noNet, out)
+		abstractOK := strings.Contains(out, "abstract CONNECTED")
+		if noNet && (abstractOK || strings.Contains(out, "inet CONNECTED")) {
+			t.Fatal("NoNet sandbox reached the host network or abstract socket")
+		}
+		if !noNet && !abstractOK {
+			t.Fatal("control: without NoNet the abstract socket should be reachable")
+		}
+		if noNet && !strings.HasSuffix(out, "inet failed 101\n    lo\n") {
+			t.Fatal("NoNet: want ENETUNREACH and only the (down) loopback interface")
+		}
+		s.Close()
 	}
 }

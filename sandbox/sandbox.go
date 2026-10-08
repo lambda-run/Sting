@@ -12,8 +12,11 @@
 // kills every process in the sandbox, after which the namespace and its
 // tmpfs disappear.
 //
-// Processes share the host pid namespace and /proc and hold no
-// capabilities.
+// Containment (spec/protocol.md section 9): the sandbox has its own pid
+// namespace and /proc, so host processes are invisible and unreachable;
+// the user's runtime directory (session socket, ssh/gpg agents, D-Bus) is
+// covered by an empty directory; sandbox processes hold no capabilities
+// and run with no_new_privs. Options.NoNet adds a network namespace.
 package sandbox
 
 import (
@@ -37,6 +40,10 @@ var ErrClosed = errors.New("sandbox: closed")
 type Options struct {
 	// SizeBytes caps the tmpfs holding the writes; 0 = 50% of MemAvailable.
 	SizeBytes int64
+	// NoNet gives the sandbox its own network namespace with no usable
+	// interface (loopback stays down): no network and no abstract Unix
+	// sockets of the host.
+	NoNet bool
 }
 
 // Sandbox is a running RAM overlay over one directory.
@@ -122,15 +129,22 @@ func New(lower string, opts Options) (*Sandbox, error) {
 	initEnd := os.NewFile(uintptr(fds[1]), "sandbox-init-control")
 
 	uid, gid := os.Getuid(), os.Getgid()
-	cmd := exec.Command("/proc/self/exe", initArg, abs, homeDir(), strconv.FormatInt(size, 10))
+	cmd := exec.Command("/proc/self/exe", initArg, abs, homeDir(), runtimeDir(), strconv.FormatInt(size, 10))
 	cmd.Args[0] = "sting-sandbox"
 	cmd.Dir = "/"
 	// Init needs only PATH (proc.LookPath's fallback, as for proc.Host);
 	// one P keeps its runtime small (about 1 MB less RSS than default).
 	cmd.Env = []string{"GOMAXPROCS=1", "PATH=" + os.Getenv("PATH")}
 	cmd.ExtraFiles = []*os.File{initEnd} // fd 3 == controlFD
+	// A pid namespace hides and shields host processes (init is its pid 1;
+	// spec/protocol.md section 9, Containment); NoNet adds an empty
+	// network namespace.
+	flags := uintptr(syscall.CLONE_NEWUSER | syscall.CLONE_NEWNS | syscall.CLONE_NEWPID)
+	if opts.NoNet {
+		flags |= syscall.CLONE_NEWNET
+	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{
-		Cloneflags:                 syscall.CLONE_NEWUSER | syscall.CLONE_NEWNS,
+		Cloneflags:                 flags,
 		UidMappings:                []syscall.SysProcIDMap{{ContainerID: uid, HostID: uid, Size: 1}},
 		GidMappings:                []syscall.SysProcIDMap{{ContainerID: gid, HostID: gid, Size: 1}},
 		GidMappingsEnableSetgroups: false,
@@ -190,6 +204,46 @@ func New(lower string, opts Options) (*Sandbox, error) {
 	s.upper, s.merged = m.fds[0], m.fds[1]
 	go s.read()
 	return s, nil
+}
+
+// runtimeDir is the caller's $XDG_RUNTIME_DIR, else /run/user/<uid>, when
+// it is a directory other than "/", else "": the sandbox covers it with an
+// empty directory, hiding the session socket and the user's agents.
+func runtimeDir() string {
+	d := os.Getenv("XDG_RUNTIME_DIR")
+	if d == "" {
+		d = "/run/user/" + strconv.Itoa(os.Getuid())
+	}
+	d, err := filepath.Abs(d)
+	if err == nil {
+		d, err = filepath.EvalSymlinks(d)
+	}
+	if err != nil || d == "/" || !isDir(d) {
+		return ""
+	}
+	return d
+}
+
+// pidfdPid reads the pid a pidfd refers to, in this process's pid
+// namespace, from the "Pid:" line of its /proc/self/fdinfo entry (-1 once
+// the process is reaped).
+func pidfdPid(pidfd int) (int, error) {
+	b, err := os.ReadFile("/proc/self/fdinfo/" + strconv.Itoa(pidfd))
+	if err != nil {
+		return 0, err
+	}
+	for line := range strings.Lines(string(b)) {
+		v, ok := strings.CutPrefix(line, "Pid:")
+		if !ok {
+			continue
+		}
+		pid, err := strconv.Atoi(strings.TrimSpace(v))
+		if err != nil || pid <= 0 {
+			break
+		}
+		return pid, nil
+	}
+	return 0, errors.New("pidfd fdinfo has no live Pid (Linux >= 5.4 required)")
 }
 
 // homeDir is the caller's $HOME (absolute, symlinks resolved) when it is
@@ -271,7 +325,7 @@ func (s *Sandbox) read() {
 			}
 			// Registered before Spawn sees it, so an opExit that follows
 			// immediately still finds it.
-			p := &process{pid: pid, pidfd: m.fds[0], done: make(chan struct{})}
+			p := &process{pidfd: m.fds[0], done: make(chan struct{})}
 			s.mu.Lock()
 			s.procs[pid] = p
 			s.mu.Unlock()
@@ -310,7 +364,8 @@ func (s *Sandbox) read() {
 // becomes fd i (nil = closed), Argv[0] without a slash is looked up in the
 // PATH from Env (inside the sandbox), Setsid/Setctty as documented on
 // proc.Spec. An empty Dir means the caller's current directory, resolved
-// inside the sandbox.
+// inside the sandbox. Pid reports the process's pid in the caller's pid
+// namespace (the sandbox numbers it differently).
 func (s *Sandbox) Spawn(spec proc.Spec) (proc.Process, error) {
 	if len(spec.Argv) == 0 {
 		return nil, errors.New("proc: empty argv")
@@ -362,6 +417,18 @@ func (s *Sandbox) Spawn(spec proc.Spec) (proc.Process, error) {
 	}
 	select {
 	case p := <-s.spawned:
+		// Init reaps nothing until the ack, so the child (alive or a
+		// zombie) still has its pid and the pidfd resolves it.
+		hostPid, perr := pidfdPid(p.pidfd)
+		err = s.c.send(enc{opAck})
+		if perr != nil {
+			p.Signal(syscall.SIGKILL)
+			return nil, fmt.Errorf("sandbox: spawn: %w", perr)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("sandbox: spawn: %w", err)
+		}
+		p.pid = hostPid
 		return p, nil
 	case err := <-s.spawnErr:
 		return nil, err

@@ -6,7 +6,6 @@ import (
 	"os/signal"
 	"runtime"
 	"runtime/debug"
-	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -30,16 +29,16 @@ const controlFD = 3
 const (
 	sysPidfdSendSignal = 424
 	sysPidfdOpen       = 434
-	// unix/zerrors_linux.go:2963
-	prSetChildSubreaper = 0x24
+	// unix/zerrors_linux.go:2990
+	prSetNoNewPrivs = 0x26
 	// O_PATH, absent from package syscall: unix/zerrors_linux_amd64.go:194,
 	// zerrors_linux_arm64.go:196, zerrors_linux_riscv64.go:191.
 	oPath = 0x200000
 )
 
 func init() {
-	if len(os.Args) == 5 && os.Args[1] == initArg {
-		os.Exit(runInit(os.Args[2], os.Args[3], os.Args[4]))
+	if len(os.Args) == 6 && os.Args[1] == initArg {
+		os.Exit(runInit(os.Args[2], os.Args[3], os.Args[4], os.Args[5]))
 	}
 }
 
@@ -55,30 +54,36 @@ type initState struct {
 	kids map[int]bool // pids spawned on request, not yet reported
 }
 
-func runInit(lower, home, sizeArg string) int {
+func runInit(lower, home, runtimeDir, sizeArg string) int {
 	syscall.CloseOnExec(controlFD)
 	c, err := newConn(os.NewFile(controlFD, "control"))
 	if err != nil {
 		return 1
 	}
 	st := &initState{c: c, kids: map[int]bool{}}
-	_, _, errno := syscall.RawSyscall(syscall.SYS_PRCTL, prSetChildSubreaper, 1, 0)
-	if errno != 0 {
-		st.send(enc{opFail}.str("prctl(PR_SET_CHILD_SUBREAPER): " + errno.Error()))
+	if os.Getpid() != 1 {
+		st.send(enc{opFail}.str("init is not pid 1 of a new pid namespace"))
 		return 1
 	}
 	// Terminal signals for the caller's process group must not kill init;
 	// caught (not ignored) so exec restores defaults in children.
 	signal.Notify(make(chan os.Signal, 1), syscall.SIGINT, syscall.SIGQUIT, syscall.SIGTSTP, syscall.SIGTTIN, syscall.SIGTTOU, syscall.SIGHUP)
 
-	upper, merged, err := mountLayers(lower, home, sizeArg)
+	upper, merged, err := mountLayers(lower, home, runtimeDir, sizeArg)
 	if err == nil {
 		// Init got CAP_SYS_ADMIN (ambient, see New) only to mount. Children
 		// copy the credentials of the thread that forks them, so every
-		// spawn runs on this thread with all capabilities dropped: sandbox
-		// processes can never unmount the overlay to reach the disk.
+		// spawn runs on this thread with all capabilities dropped and
+		// no_new_privs set: sandbox processes can never unmount the
+		// overlay to reach the disk, nor gain privileges through exec.
 		runtime.LockOSThread()
 		err = dropCaps()
+	}
+	if err == nil {
+		_, _, errno := syscall.RawSyscall6(syscall.SYS_PRCTL, prSetNoNewPrivs, 1, 0, 0, 0, 0)
+		if errno != 0 {
+			err = fmt.Errorf("prctl(PR_SET_NO_NEW_PRIVS): %w", errno)
+		}
 	}
 	if err != nil {
 		st.send(enc{opFail}.str(err.Error()))
@@ -236,14 +241,26 @@ func (st *initState) spawn(m message) {
 		return
 	}
 	st.kids[pid] = true
-	st.send(enc{opPid}.num(uint64(pid)), int(pidfd))
+	err = st.send(enc{opPid}.num(uint64(pid)), int(pidfd))
 	syscall.Close(int(pidfd))
+	if err != nil {
+		return
+	}
+	// Hold off reaping (mu stays held) until the host has resolved the
+	// child's pid through the pidfd: a reaped child no longer has one.
+	// The host sends nothing else in between (its Spawn holds the write
+	// side), so any other message here means the connection is gone.
+	ack, err := st.c.recv()
+	closeFDs(ack.fds)
+	if err != nil || len(ack.data) != 1 || ack.data[0] != opAck {
+		st.c.close()
+	}
 }
 
-// reap collects exited children (as a child subreaper that includes
-// orphaned descendants) and reports the ones spawned on request. Caller
-// holds st.mu.
-// It returns false once init has no children left at all (ECHILD).
+// reap collects exited children (as pid 1 of the namespace that includes
+// every orphaned process in it) and reports the ones spawned on request.
+// Caller holds st.mu. It returns false once init has no children left at
+// all (ECHILD).
 func (st *initState) reap(flags int) bool {
 	for {
 		var ws syscall.WaitStatus
@@ -268,94 +285,19 @@ func (st *initState) reap(flags int) bool {
 	}
 }
 
-// shutdown kills every descendant. Init is a child subreaper, so orphans
-// re-parent to it; killing its children until wait4 reports ECHILD covers
-// the whole tree, including processes that double-forked or called setsid.
+// shutdown kills every other process of the pid namespace (kill(-1) from
+// its pid 1 reaches all of them, whatever their session or parent) and
+// reaps until none is left; everything orphaned re-parents to init, so
+// ECHILD means the namespace is empty.
 func (st *initState) shutdown() {
 	st.mu.Lock()
 	defer st.mu.Unlock()
-	self := os.Getpid()
 	for {
-		kids := children(self)
-		if len(kids) == 0 {
-			if !st.reap(syscall.WNOHANG) {
-				return
-			}
-			// The children files can miss entries while the list
-			// changes; the full scan is authoritative.
-			kids = scanChildren(self)
-		}
-		for _, k := range kids {
-			syscall.Kill(k, syscall.SIGKILL)
-		}
-		st.reap(0)
-	}
-}
-
-// children lists init's children from /proc/self/task/*/children (one file
-// per thread; needs CONFIG_PROC_CHILDREN), falling back to scanChildren.
-func children(self int) []int {
-	tasks, err := os.ReadDir("/proc/self/task")
-	if err != nil {
-		return scanChildren(self)
-	}
-	var out []int
-	for _, t := range tasks {
-		b, err := os.ReadFile("/proc/self/task/" + t.Name() + "/children")
-		if err != nil {
-			return scanChildren(self)
-		}
-		for _, f := range strings.Fields(string(b)) {
-			p, err := strconv.Atoi(f)
-			if err == nil {
-				out = append(out, p)
-			}
+		syscall.Kill(-1, syscall.SIGKILL)
+		if !st.reap(0) {
+			return
 		}
 	}
-	return out
-}
-
-// scanChildren lists processes whose parent is self by reading every
-// /proc/<pid>/stat.
-func scanChildren(self int) []int {
-	d, err := os.Open("/proc")
-	if err != nil {
-		return nil
-	}
-	names, _ := d.Readdirnames(-1)
-	d.Close()
-	var out []int
-	for _, n := range names {
-		p, err := strconv.Atoi(n)
-		if err != nil {
-			continue
-		}
-		if parentOf(p) == self {
-			out = append(out, p)
-		}
-	}
-	return out
-}
-
-func parentOf(pid int) int {
-	b, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat")
-	if err != nil {
-		return -1
-	}
-	// Fields after the parenthesized comm: state ppid ...
-	i := strings.LastIndexByte(string(b), ')')
-	if i < 0 {
-		return -1
-	}
-	f := strings.Fields(string(b[i+1:]))
-	if len(f) < 2 {
-		return -1
-	}
-	ppid, err := strconv.Atoi(f[1])
-	if err != nil {
-		return -1
-	}
-	return ppid
 }
 
 // dropCaps clears the permitted, effective and inheritable capability sets
