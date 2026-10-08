@@ -20,6 +20,7 @@ Both implementations follow [spec/](spec/README.md) and are checked against the 
 ## What works
 
 - **Inverted terminal.** Bash-AST classifier ([spec/classify.md](spec/classify.md)): lines that parse and whose commands all resolve run in a long-lived interactive bash on a PTY (job control, full-screen programs, `cd`, aliases, functions and `$?` persist); prose, questions, contractions and unresolved words go to the agent; open constructs continue on `> `. Live route indicator while typing, `$ ` forces the shell, Alt-Enter forces the agent.
+- **Your shell.** `sting` can be the login shell (`chsh`), `$SHELL`, tmux's `default-shell` or a terminal's command ([spec/shell.md](spec/shell.md)): on an interactive terminal it starts the inverted terminal, reading the startup files bash would (`/etc/profile` and `~/.bash_profile` for a login shell, `~/.bashrc` otherwise, `--norc`, `--noprofile`, `--rcfile`; `~/.bash_logout` on exit); everything else (`-c`, scripts, `ssh host cmd`, `scp`, no terminal) is handed to bash unchanged. If the terminal cannot start, it says why and runs bash.
 - **Rendering.** Direct TTY writes, no TUI framework: one `write(2)` per flush (≤ 8 ms or 16 KiB), synchronized output, Unicode 14 cell widths, explicit row breaks. The status line shows session, model, agents, the token burn rate (only while a call is active), token totals, sandbox change count and cwd; when the terminal is too narrow it drops whole segments in a fixed order instead of cutting text.
 - **Agents.** Tool loop (`bash`, `read`, `write`, `edit`, `done`) over Anthropic Messages, OpenAI Responses and the ChatGPT/Codex backend, using API keys or existing Claude/Codex subscription logins. `/spawn N task` runs agents in parallel.
 - **RAM sandboxes.** Rootless user + mount + PID namespaces; the project is an overlay with a tmpfs upper layer at its real path; `$HOME`, `/tmp`, `/var/tmp`, `/dev/shm` writes stay in RAM; the rest is read-only; no capabilities, `no_new_privs`, hidden runtime dir, optional `--no-net`. `/diff` lists changes, `/apply` dumps them to disk. Changes the project ignores (`git check-ignore`) and tool caches (`__pycache__`, `.pytest_cache`, …) are listed dimmed but not applied or judged unless named explicitly.
@@ -36,7 +37,7 @@ git checkout go && make build && ./bin/sting      # Go
 git checkout c  && make && ./bin/sting            # C
 ```
 
-Subcommands: `classify`, `ast`, `ask` (headless agent task), `llm` (one model turn), `proxy`, `login claude|codex`, `serve`, `attach`, `sandbox`, `bench`, `config path|show|check|init`, `toml` (TOML → tagged JSON). Global options `--config FILE` and `--set KEY=VALUE` go before the subcommand. Linux only for now (user namespaces, overlayfs).
+Subcommands: `classify`, `ast`, `ask` (headless agent task), `llm` (one model turn), `proxy`, `login claude|codex`, `serve`, `attach`, `sandbox`, `bench`, `config path|show|check|init`, `toml` (TOML → tagged JSON), `shell` (always the terminal), `help`, `version`. Global options `--config FILE` and `--set KEY=VALUE` go before the subcommand or the terminal options (`--session NAME`, `--model M`, `--no-sandbox`, `--no-net`, `-l`/`--login`, `-i`, `--noprofile`, `--norc`, `--rcfile FILE`). Linux only for now (user namespaces, overlayfs).
 
 ## Measured on this host
 
