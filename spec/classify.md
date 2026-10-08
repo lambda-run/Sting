@@ -39,7 +39,7 @@ A command word **resolves** when it is dynamic, or names a function defined earl
 
 First matching rule wins.
 
-1. **Force.** `Input.Force` of `shell` or `llm` returns that route with reason `forced` (no parsing). Text starting with `$ ` (dollar, space): strip those two bytes; if the rest is incomplete (rule 4 applies) return `more`/`incomplete`, otherwise `shell`/`forced`.
+1. **Force.** `Input.Force` of `shell` or `llm` returns that route with reason `forced` (no parsing). Text starting with `$ ` (dollar, space): strip those two bytes; if the rest is incomplete (rule 4 applies) return `more`/`incomplete`, otherwise `shell`/`forced`. `Routed.text` keeps the prefix (the continuation buffer needs it); whoever runs a `shell`/`forced` result removes a leading `$ ` before executing.
 2. **Blank.** Only spaces, tabs and newlines: `none`/`empty`.
 3. **Comment.** Parses with zero statements and at least one comment: `llm`/`comment`.
 4. **Incomplete.**
