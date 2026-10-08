@@ -648,7 +648,7 @@ struct agent {
 	st_system *sys;
 	st_loop *loop;
 	char *name, *model, *judge_model, *dir;
-	bool no_judge, no_sandbox;
+	bool no_judge, no_sandbox, no_net;
 	int64_t size;
 	struct meter *meter;
 	struct ws *ws;
@@ -768,7 +768,7 @@ static void append_assistant(struct agent *a, const st_message *m)
 
 /* ---- system prompt (same text as Go agent/prompt.go) ---- */
 
-static void system_prompt(st_buf *b, const char *dir, bool sandboxed)
+static void system_prompt(st_buf *b, const char *dir, bool sandboxed, bool no_net)
 {
 	st_buf_puts(b, "You are a Sting agent: an autonomous software engineer working inside the Sting harness. You complete the task you are given, completely, and you prove it.\n\n# Environment\n");
 	st_buf_printf(b, "- Project directory: %s. Relative tool paths resolve against it; the bash shell starts there.\n", dir);
@@ -776,6 +776,8 @@ static void system_prompt(st_buf *b, const char *dir, bool sandboxed)
 		st_buf_puts(b, "- You run in a RAM sandbox: an overlay over the project. Everything you write lands in memory as a proposal; the real disk is untouched until a human applies your changes. Write freely inside the project, but do not rely on files outside it persisting.\n");
 	else
 		st_buf_puts(b, "- You run WITHOUT a sandbox: every write and command takes effect on the real filesystem immediately. Be careful.\n");
+	if (no_net)
+		st_buf_puts(b, "- You have NO network: package downloads, git fetch/clone and any network access fail. Work with what is installed and present in the project.\n");
 	st_buf_puts(b,
 		    "- The shell is a persistent non-interactive bash (stdin is /dev/null, TERM=dumb): cwd, variables and functions persist between bash calls. Never start interactive programs (editors, pagers, REPLs, prompts); pass flags such as --yes, -y, --no-pager, or pipe through cat.\n"
 		    "- Every tool output is capped at 64 KiB (head and tail kept). Filter large outputs yourself (grep, head, tail, wc).\n"
@@ -858,10 +860,15 @@ static struct ws *ws_open(struct agent *a)
 		return NULL;
 	}
 	w->dir = abs;
+	if (a->no_sandbox && a->no_net) {
+		st_seterr("no network requires the sandbox: NoNet and NoSandbox cannot be combined");
+		ws_free(w);
+		return NULL;
+	}
 	if (a->no_sandbox) {
 		w->view = xdup(abs);
 	} else {
-		st_sandbox_opts so = {.size_bytes = a->size};
+		st_sandbox_opts so = {.size_bytes = a->size, .no_net = a->no_net};
 		w->sb = st_sandbox_new(abs, &so);
 		if (!w->sb) {
 			ws_free(w);
@@ -1685,7 +1692,7 @@ static void start_turn(struct agent *a)
 	inject_pending(a, r);
 	emit_state(a, r->op, "thinking", NULL);
 	st_buf sys = {0};
-	system_prompt(&sys, a->ws->dir, a->ws->sb != NULL);
+	system_prompt(&sys, a->ws->dir, a->ws->sb != NULL, a->no_net);
 	size_t nt;
 	const st_tool_spec *tools = st_agent_tools(&nt);
 	st_model_request req = {
@@ -2164,6 +2171,7 @@ st_actor *st_agent_spawn(st_system *sys, const st_agent_config *cfg)
 	a->no_judge = cfg->no_judge;
 	a->no_sandbox = cfg->no_sandbox;
 	a->size = cfg->sandbox_size;
+	a->no_net = cfg->no_net;
 	a->conv_arena = st_arena_new(65536);
 	a->meter = meter_get(sys);
 	a->self = st_actor_spawn(sys, a->name, receive, stop, a, NULL);
@@ -2419,8 +2427,21 @@ static void drain_children(st_loop *l)
 
 static void ask_usage(void)
 {
-	fprintf(stderr, "usage: sting ask [--model provider/model] [--dir D] [--no-judge] [--apply] "
-			"[--no-sandbox] \"task\"\n");
+	fputs("usage: sting ask [--model provider/model] [--dir D] [--no-judge] [--apply] "
+	      "[--no-sandbox] [--no-net] \"task\"\n"
+	      "  -apply\n"
+	      "    \tdump the sandbox to disk when the task passes\n"
+	      "  -dir string\n"
+	      "    \tproject directory the sandbox overlays (default \".\")\n"
+	      "  -model string\n"
+	      "    \tmodel as provider/model (default \"" DEFAULT_MODEL "\")\n"
+	      "  -no-judge\n"
+	      "    \tskip the rubric model call: done is checked mechanically only\n"
+	      "  -no-net\n"
+	      "    \tno network for the agent: own network namespace (also cuts off the host's abstract Unix sockets)\n"
+	      "  -no-sandbox\n"
+	      "    \trun directly on --dir (writes hit the disk immediately)\n",
+	      stderr);
 }
 
 int cmd_ask(int argc, char **argv)
@@ -2428,27 +2449,53 @@ int cmd_ask(int argc, char **argv)
 	st_agent_config cfg = {.name = "ask", .model = DEFAULT_MODEL, .dir = "."};
 	bool apply = false;
 	st_buf task = {0};
-	for (int i = 1; i < argc; i++) {
-		const char *a = argv[i];
-		if (!strcmp(a, "--model") && i + 1 < argc)
-			cfg.model = argv[++i];
-		else if (!strcmp(a, "--dir") && i + 1 < argc)
-			cfg.dir = argv[++i];
-		else if (!strcmp(a, "--no-judge"))
-			cfg.no_judge = true;
-		else if (!strcmp(a, "--apply"))
-			apply = true;
-		else if (!strcmp(a, "--no-sandbox"))
-			cfg.no_sandbox = true;
-		else if (!strcmp(a, "-h") || !strcmp(a, "--help") || (a[0] == '-' && a[1] == '-' && a[2])) {
-			ask_usage();
-			st_buf_free(&task);
-			return 2;
-		} else {
-			if (task.n)
-				st_buf_putc(&task, ' ');
-			st_buf_puts(&task, a);
+	int i = 1;
+	/* Flags as Go's flag package takes them: -x or --x, values as
+	 * "-x v" or "-x=v"; parsing stops at "--" or the first argument. */
+	for (; i < argc && argv[i][0] == '-' && argv[i][1]; i++) {
+		if (!strcmp(argv[i], "--")) {
+			i++;
+			break;
 		}
+		const char *name = argv[i] + (argv[i][1] == '-' ? 2 : 1);
+		const char *eq = strchr(name, '=');
+		size_t nl = eq ? (size_t)(eq - name) : strlen(name);
+		const char *val = eq ? eq + 1 : NULL;
+#define IS(lit) (nl == sizeof(lit) - 1 && !strncmp(name, lit, nl))
+		if ((IS("model") || IS("dir")) && !val) {
+			if (i + 1 >= argc) {
+				fprintf(stderr, "flag needs an argument: -%.*s\n", (int)nl, name);
+				ask_usage();
+				return 2;
+			}
+			val = argv[++i];
+		}
+		if (IS("h") || IS("help")) {
+			ask_usage();
+			return 2;
+		} else if (IS("model")) {
+			cfg.model = val;
+		} else if (IS("dir")) {
+			cfg.dir = val;
+		} else if (IS("no-judge") && !val) {
+			cfg.no_judge = true;
+		} else if (IS("apply") && !val) {
+			apply = true;
+		} else if (IS("no-sandbox") && !val) {
+			cfg.no_sandbox = true;
+		} else if (IS("no-net") && !val) {
+			cfg.no_net = true;
+		} else {
+			fprintf(stderr, "flag provided but not defined: -%.*s\n", (int)nl, name);
+			ask_usage();
+			return 2;
+		}
+#undef IS
+	}
+	for (; i < argc; i++) {
+		if (task.n)
+			st_buf_putc(&task, ' ');
+		st_buf_puts(&task, argv[i]);
 	}
 	size_t tn = task.n;
 	while (tn && (task.p[tn - 1] == ' ' || task.p[tn - 1] == '\n'))
@@ -2460,6 +2507,11 @@ int cmd_ask(int argc, char **argv)
 	}
 	if (apply && cfg.no_sandbox) {
 		fprintf(stderr, "sting ask: --apply needs the sandbox (without it changes are already on disk)\n");
+		st_buf_free(&task);
+		return 2;
+	}
+	if (cfg.no_net && cfg.no_sandbox) {
+		fprintf(stderr, "sting ask: --no-net needs the sandbox\n");
 		st_buf_free(&task);
 		return 2;
 	}
@@ -2505,10 +2557,10 @@ int cmd_ask(int argc, char **argv)
 		printf(")\n");
 	}
 	printf("changes (%zu):\n", c.n_changes);
-	for (size_t i = 0; i < c.n_changes; i++) {
-		printf("  %-6s %s", c.changes[i].op.p, c.changes[i].path.p);
-		if (c.changes[i].size > 0)
-			printf(" (%lld bytes)", (long long)c.changes[i].size);
+	for (size_t k = 0; k < c.n_changes; k++) {
+		printf("  %-6s %s", c.changes[k].op.p, c.changes[k].path.p);
+		if (c.changes[k].size > 0)
+			printf(" (%lld bytes)", (long long)c.changes[k].size);
 		printf("\n");
 	}
 	if (c.applied)

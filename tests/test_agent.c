@@ -65,6 +65,12 @@ static void serve_one(int c)
 		if (req.n >= head + need)
 			break;
 	}
+	if (!head) {
+		/* a bare connect (the no-net probe), not a model request */
+		st_buf_free(&req);
+		close(c);
+		return;
+	}
 	pthread_mutex_lock(&srv.mu);
 	size_t idx = srv.next++;
 	if (srv.n_requests < MAX_SCRIPT) {
@@ -581,6 +587,52 @@ static void test_no_sandbox(void)
 	harness_free(&h);
 }
 
+/* ---- no_net: the agent's bash cannot reach a TCP listener on the host's
+ * loopback (the fake model server itself), the default agent can; the
+ * model is told; no_net without the sandbox is refused ---- */
+static bool net_probe(bool no_net)
+{
+	make_project();
+	script_reset();
+	char args[256];
+	snprintf(args, sizeof args,
+		 "{\"cmd\":\"(exec 3<>/dev/tcp/127.0.0.1/%d) 2>/dev/null && echo NET_OK\"}", srv.port);
+	script_tool("bash", args);
+	script_tool("done", "{\"summary\":\"s\",\"evidence\":\"e\"}");
+	st_agent_config cfg = base_cfg;
+	cfg.dir = project;
+	cfg.no_judge = true;
+	cfg.no_net = no_net;
+	harness h;
+	run_task(&h, &cfg, "probe the network");
+	run_loop(&h);
+	CHECK(!strcmp(h.final, "done"));
+	bool told = strstr(request(0), "You have NO network") != NULL;
+	CHECK(told == no_net);
+	bool ok = strstr(h.log.p ? h.log.p : "", "NET_OK\\n") != NULL;
+	harness_free(&h);
+	return ok;
+}
+
+static void test_no_net(void)
+{
+	CHECK(!net_probe(true));
+	CHECK(net_probe(false));
+
+	script_reset();
+	st_agent_config cfg = base_cfg;
+	cfg.dir = project;
+	cfg.no_net = true;
+	cfg.no_sandbox = true;
+	harness h;
+	run_task(&h, &cfg, "x");
+	run_loop(&h);
+	CHECK(!strcmp(h.final, "failed"));
+	CHECK(logged(&h, "no network requires the sandbox: NoNet and NoSandbox cannot be combined"));
+	CHECK(srv.n_requests == 0);
+	harness_free(&h);
+}
+
 /* ---- bash timeout restarts the shell; output cap keeps head and tail ---- */
 static void test_timeout_and_cap(void)
 {
@@ -625,6 +677,7 @@ int main(int argc, char **argv)
 	test_cancel();
 	test_timeout_and_cap();
 	test_no_sandbox();
+	test_no_net();
 	script_reset();
 	char cmd[700];
 	snprintf(cmd, sizeof cmd, "rm -rf %s", root);

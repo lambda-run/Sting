@@ -38,6 +38,7 @@ typedef struct {
 	const char *dir;         /* project directory (default: cwd) */
 	bool no_judge;           /* done is accepted unjudged (sting ask --no-judge) */
 	bool no_sandbox;         /* run on the real filesystem (tests, explicit opt-out) */
+	bool no_net;             /* sandbox without network (needs the sandbox) */
 	int64_t sandbox_size;    /* 0 = 50% of MemAvailable */
 } st_agent_config;
 

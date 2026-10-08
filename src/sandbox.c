@@ -1515,37 +1515,68 @@ static int parse_size(const char *s, int64_t *out)
 	return 0;
 }
 
+static void sandbox_usage(void)
+{
+	fputs("usage: sting sandbox [--dir D] [--size S] [--apply] [--no-net] -- cmd [args...]\n"
+	      "  -apply\n"
+	      "    \twrite the changes to the directory after the command exits\n"
+	      "  -dir string\n"
+	      "    \tdirectory to overlay (default: current directory)\n"
+	      "  -no-net\n"
+	      "    \tno network: own network namespace (also cuts off the host's abstract Unix sockets)\n"
+	      "  -size string\n"
+	      "    \ttmpfs cap: bytes or a k/m/g/t suffix, 1024-based (default: 50% of MemAvailable)\n",
+	      stderr);
+}
+
 int cmd_sandbox(int argc, char **argv)
 {
 	const char *dir = ".";
 	st_sandbox_opts opts = {0};
 	bool apply = false;
 	int i = 1;
-	for (; i < argc; i++) {
-		const char *a = argv[i];
-		if (!strcmp(a, "--")) {
+	/* Flags as Go's flag package takes them: -x or --x, values as
+	 * "-x v" or "-x=v"; parsing stops at "--" or the first argument. */
+	for (; i < argc && argv[i][0] == '-' && argv[i][1]; i++) {
+		if (!strcmp(argv[i], "--")) {
 			i++;
 			break;
 		}
-		if (!strcmp(a, "--apply")) {
+		const char *name = argv[i] + (argv[i][1] == '-' ? 2 : 1);
+		const char *eq = strchr(name, '=');
+		size_t nl = eq ? (size_t)(eq - name) : strlen(name);
+		const char *val = eq ? eq + 1 : NULL;
+		bool takes = (nl == 3 && !strncmp(name, "dir", 3)) || (nl == 4 && !strncmp(name, "size", 4));
+		if (takes && !val) {
+			if (i + 1 >= argc) {
+				fprintf(stderr, "flag needs an argument: -%.*s\n", (int)nl, name);
+				sandbox_usage();
+				return 2;
+			}
+			val = argv[++i];
+		}
+		if ((nl == 1 && name[0] == 'h') || (nl == 4 && !strncmp(name, "help", 4))) {
+			sandbox_usage();
+			return 2;
+		} else if (nl == 5 && !strncmp(name, "apply", 5) && !val) {
 			apply = true;
-		} else if (!strcmp(a, "--no-net")) {
+		} else if (nl == 6 && !strncmp(name, "no-net", 6) && !val) {
 			opts.no_net = true;
-		} else if (!strcmp(a, "--dir") && i + 1 < argc) {
-			dir = argv[++i];
-		} else if (!strcmp(a, "--size") && i + 1 < argc) {
-			if (parse_size(argv[++i], &opts.size_bytes) < 0) {
-				fprintf(stderr, "sting sandbox: bad size %s (bytes or k/m/g/t suffix)\n",
-					argv[i]);
+		} else if (nl == 3 && !strncmp(name, "dir", 3)) {
+			dir = val;
+		} else if (nl == 4 && !strncmp(name, "size", 4)) {
+			if (parse_size(val, &opts.size_bytes) < 0) {
+				fprintf(stderr, "sting sandbox: bad size %s (bytes or k/m/g/t suffix)\n", val);
 				return 2;
 			}
 		} else {
-			break;
+			fprintf(stderr, "flag provided but not defined: -%.*s\n", (int)nl, name);
+			sandbox_usage();
+			return 2;
 		}
 	}
 	if (i >= argc) {
-		fprintf(stderr,
-			"usage: sting sandbox [--dir D] [--size S] [--no-net] [--apply] -- cmd...\n");
+		sandbox_usage();
 		return 2;
 	}
 	st_sandbox *sb = st_sandbox_new(dir, &opts);
