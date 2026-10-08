@@ -9,7 +9,7 @@ go run ./tools/bashcorpus -ref ../../reference/todo/repos -out spec/vectors/bash
 sting ast [--recover] [file|-]                                                     # one record, same encoder
 ```
 
-`-ref` is the directory that holds the `mvdan__sh` and `savannah.gnu.org__bash` clones. The clones exist only in the checkout that fetched them: `/home/secemp9/Sting/reference/todo/repos`, which is `../../reference/todo/repos` from `worktrees/go`. In any other checkout, run `reference/todo/fetch.sh` first; the default `-ref reference/todo/repos` then works.
+`-ref` is the directory that holds the `mvdan__sh` and `savannah.gnu.org__bash` clones. The clones exist only in the checkout that fetched them: run `reference/todo/fetch.sh` first; the default `-ref reference/todo/repos` then works (from a separate worktree, point `-ref` at the checkout that holds the clones).
 
 The generator is deterministic. Two runs over the same reference clones produce byte-identical `corpus.jsonl`, `core.jsonl` and `coverage.tsv`, and it rewrites `core.jsonl` identically to the committed file. `go test ./classify` re-encodes every `core.jsonl` input and fails on any byte difference. It also classifies every `core.jsonl` input, plus every `corpus.jsonl` input when that file has been generated (skipped with `-short`).
 
