@@ -2,6 +2,8 @@ package llm
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"io"
 	"runtime"
@@ -77,6 +79,7 @@ type oRequest struct {
 	MaxOutputTokens   int             `json:"max_output_tokens,omitempty"`
 	Reasoning         *oReasoning     `json:"reasoning,omitempty"`
 	Include           []string        `json:"include,omitempty"`
+	PromptCacheKey    string          `json:"prompt_cache_key,omitempty"`
 	Store             bool            `json:"store"`
 	Stream            bool            `json:"stream"`
 }
@@ -99,6 +102,7 @@ func (o *openaiStream) request(base string, cred *auth.Credential) (*h1.Request,
 	// (PIM api/openai-codex-responses.ts:1519; OMP ai/src/providers/
 	// openai-codex/request-transformer.ts:416-417, :542-544).
 	body.Include = []string{"reasoning.encrypted_content"}
+	body.PromptCacheKey = PromptCacheKey(r)
 	if o.codex {
 		// The Codex backend rejects output caps (OMP request-transformer.ts:
 		// 546-547; CDX codex-api/src/common.rs:279-305 has no such field) and
@@ -160,6 +164,13 @@ func (o *openaiStream) request(base string, cred *auth.Credential) (*h1.Request,
 		{"Accept", "text/event-stream"},
 	}
 	hdr = append(hdr, OpenAIAuth(cred)...)
+	if o.codex && body.PromptCacheKey != "" {
+		// "ChatGPT derives cache affinity from the Responses session-id
+		// header" (codex-rs/core/src/client.rs:595-603); codex-rs sends the
+		// prompt cache key there (codex-api/src/endpoint/responses.rs:90,
+		// requests/headers.rs:5-13).
+		hdr = append(hdr, [2]string{"session-id", body.PromptCacheKey})
+	}
 	if !o.codex {
 		return &h1.Request{Method: "POST", URL: base + "/v1/responses", Header: hdr, Body: data}, nil
 	}
@@ -391,4 +402,41 @@ func (o *openaiStream) itemDone(turn *Turn, it *oOutItem, emit func(types.Body))
 		turn.Message.Parts = append(turn.Message.Parts, types.Part{Type: types.PartThinking, Text: text.String(), CallID: it.ID, Signature: it.Encrypted})
 	}
 	return nil
+}
+
+// PromptCacheKey derives the Responses API prompt_cache_key for a
+// conversation: stable across its turns, different between conversations.
+// OpenAI routes requests with the same key to the same prompt cache
+// (docs/developers.openai.com/prompt-caching.md:204, :216); codex-rs sends
+// one key per session (codex-rs/core/src/client.rs:581-593). A
+// ModelRequest carries no conversation id, so the key is computed from what
+// never changes within one: SHA-256 over model, NUL, system, NUL, and the
+// text of the first message's first text part, formatted as an RFC 9562
+// UUIDv8 (version nibble 8, variant 10). "" when there is no message text.
+func PromptCacheKey(r types.ModelRequest) string {
+	first := ""
+	if len(r.Messages) > 0 {
+		for _, p := range r.Messages[0].Parts {
+			if p.Type == types.PartText {
+				first = p.Text
+				break
+			}
+		}
+	}
+	if first == "" {
+		return ""
+	}
+	h := sha256.New()
+	h.Write([]byte(r.Model))
+	h.Write([]byte{0})
+	h.Write([]byte(r.System))
+	h.Write([]byte{0})
+	h.Write([]byte(first))
+	var sum [sha256.Size]byte
+	h.Sum(sum[:0])
+	u := sum[:16]
+	u[6] = u[6]&0x0f | 0x80
+	u[8] = u[8]&0x3f | 0x80
+	x := hex.EncodeToString(u)
+	return x[0:8] + "-" + x[8:12] + "-" + x[12:16] + "-" + x[16:20] + "-" + x[20:32]
 }

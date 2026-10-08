@@ -89,6 +89,7 @@ type aTool struct {
 	Description string          `json:"description,omitempty"`
 	InputSchema json.RawMessage `json:"input_schema"`
 	Strict      bool            `json:"strict,omitempty"`
+	Cache       *aCache         `json:"cache_control,omitempty"`
 }
 
 type aRequest struct {
@@ -167,10 +168,6 @@ func (a *anthropicStream) request(base string, cred *auth.Credential) (*h1.Reque
 	if r.System != "" {
 		body.System = append(body.System, aBlock{Type: "text", Text: strp(r.System)})
 	}
-	if len(body.System) > 0 {
-		// Prompt caching breakpoint on the stable prefix.
-		body.System[len(body.System)-1].Cache = &aCache{Type: "ephemeral"}
-	}
 	for _, m := range r.Messages {
 		am := aMessage{Role: string(m.Role)}
 		for _, p := range m.Parts {
@@ -191,13 +188,6 @@ func (a *anthropicStream) request(base string, cred *auth.Credential) (*h1.Reque
 		}
 		body.Messages = append(body.Messages, am)
 	}
-	n := len(body.Messages)
-	if n > 0 {
-		last := &body.Messages[n-1].Content[len(body.Messages[n-1].Content)-1]
-		if last.Type == "text" || last.Type == "tool_result" || last.Type == "tool_use" {
-			last.Cache = &aCache{Type: "ephemeral"}
-		}
-	}
 	forced := r.ForceTool != ""
 	canForce := !hasPrefixAny(a.model, noForcedTool)
 	for _, t := range r.Tools {
@@ -207,6 +197,7 @@ func (a *anthropicStream) request(base string, cred *auth.Credential) (*h1.Reque
 		}
 		body.Tools = append(body.Tools, aTool{Name: t.Name, Description: t.Description, InputSchema: schema, Strict: r.Strict})
 	}
+	placeBreakpoints(&body)
 	if forced {
 		if canForce {
 			// api-messages.md:1358-1406: {type:"tool", name}.
@@ -491,5 +482,64 @@ func (a *anthropicStream) parse(ctx context.Context, body io.Reader, emit func(t
 			return turn, e
 		}
 		// ping and unknown events are ignored (streaming.md:305-320).
+	}
+}
+
+// MaxBreakpoints is Anthropic's limit on cache_control markers per request
+// (docs/platform.claude.com/prompt-caching.md:580).
+const MaxBreakpoints = 4
+
+// placeBreakpoints marks the request for prompt caching
+// (docs/platform.claude.com/prompt-caching.md). The policy, in order, at
+// most MaxBreakpoints markers, all {"type":"ephemeral"} (5-minute TTL):
+//
+//  1. the last tool definition: tools are first in the cache order
+//     (tools -> system -> messages, :657), so tools stay cached even if
+//     the system text changes;
+//  2. the last system block (after the Claude Code identity block for
+//     OAuth): caches tools + system;
+//  3. the last user message and 4. the user message before it, each on its
+//     last block that is not thinking/redacted_thinking (those cannot carry
+//     cache_control, :645). The newest marker writes the whole
+//     conversation; the previous one sits exactly where the previous request
+//     of the same conversation wrote, so the read hits even when a turn adds
+//     more than the 20-block lookback window (:553-588).
+//
+// This matches oh-my-pi's head anchoring (packages/ai/src/providers/
+// anthropic.ts:4050-4118: last tool + last stable system block) and its two
+// trailing message anchors (anthropic.ts:3851-3990); pi-mono marks the
+// system blocks and the last user message (packages/ai/src/api/
+// anthropic-messages.ts:1167-1190, 1483-1510, 1604-1609). Prefixes below
+// the model's minimum cacheable length (512-4096 tokens, :606-615) are
+// processed uncached without an error (:617), so no token counting is done
+// and the markup is identical for every model. Nothing in the request
+// depends on time or map order, so prefixes are byte-stable across turns.
+func placeBreakpoints(body *aRequest) {
+	used := 0
+	mark := func() *aCache {
+		used++
+		return &aCache{Type: "ephemeral"}
+	}
+	if len(body.Tools) > 0 {
+		body.Tools[len(body.Tools)-1].Cache = mark()
+	}
+	if len(body.System) > 0 {
+		body.System[len(body.System)-1].Cache = mark()
+	}
+	users := 0
+	for i := len(body.Messages) - 1; i >= 0 && users < 2 && used < MaxBreakpoints; i-- {
+		m := &body.Messages[i]
+		if m.Role != string(types.RoleUser) {
+			continue
+		}
+		users++
+		for j := len(m.Content) - 1; j >= 0; j-- {
+			b := &m.Content[j]
+			if b.Type == "thinking" || b.Type == "redacted_thinking" {
+				continue
+			}
+			b.Cache = mark()
+			break
+		}
 	}
 }
