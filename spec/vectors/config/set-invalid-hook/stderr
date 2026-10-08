@@ -1,0 +1,1 @@
+sting: --set hooks.f2=["builtin:diff", "builtin:nope"]: hooks.f2[1]: unknown builtin "nope"

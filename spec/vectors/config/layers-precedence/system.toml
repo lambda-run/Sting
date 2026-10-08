@@ -1,0 +1,6 @@
+# Most important system directory.
+[agent]
+max_tokens = 1000
+
+[judge]
+max_failures = 7

@@ -1,0 +1,5 @@
+@USER@:1:12: warning: unknown key "providers.mistral"
+@USER@:5:2: warning: unknown key "hook" (did you mean "hooks"?)
+@USER@:10:7: warning: unknown key "hooks.on.shell.fial" (did you mean "hooks.on.shell.fail"?)
+@USER@:11:1: warning: unknown key "hooks.on.start"
+@USER@:13:3: warning: unknown key "judges" (did you mean "judge"?)

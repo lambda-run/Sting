@@ -1,0 +1,22 @@
+model = "anthropic/"
+
+[agent]
+max_tokens = 0
+bash_timeout = 1801
+
+[judge]
+model = "mistral/large"
+max_failures = 101
+
+[sandbox]
+size = "101%"
+
+[providers.anthropic]
+base_url = "ftp://api.anthropic.com"
+
+[proxy]
+listen = "localhost"
+per_account = 65
+
+[history]
+size = -1

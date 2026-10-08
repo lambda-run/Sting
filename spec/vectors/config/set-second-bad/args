@@ -1,0 +1,4 @@
+--set
+model=openai/ok
+--set
+sandbox.size=50

@@ -1,0 +1,2 @@
+--set
+providers.mistral.base_url=https://x

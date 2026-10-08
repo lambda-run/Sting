@@ -1,0 +1,14 @@
+[providers.mistral]
+base_url = "https://api.mistral.ai"
+model = "large"
+
+[hook]
+f1 = "builtin:help"
+
+[hooks.on]
+"shell.fail" = "llm:quoted key"
+shell.fial = "llm:typo"
+start = "llm:x"
+
+[[judges]]
+x = 1

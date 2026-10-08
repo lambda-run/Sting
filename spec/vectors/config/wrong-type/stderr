@@ -1,0 +1,16 @@
+@USER@:1:1: error: model: expected string, got integer
+@USER@:2:1: error: history: expected table, got integer
+@USER@:5:1: error: agent.max_tokens: expected integer, got string
+@USER@:6:1: error: agent.bash_timeout: expected integer, got float
+@USER@:9:1: error: judge.enabled: expected boolean, got string
+@USER@:10:1: error: judge.max_failures: expected integer, got datetime
+@USER@:11:1: error: judge.model: expected string, got array
+@USER@:14:1: error: sandbox.size: expected string, got integer
+@USER@:15:1: error: sandbox.network: expected boolean, got integer
+@USER@:18:1: error: providers.openai.base_url: expected string, got table
+@USER@:21:1: error: proxy.per_account: expected integer, got float
+@USER@:22:1: error: proxy.listen: expected string, got datetime
+@USER@:25:1: error: hooks.f1: expected string or array, got integer
+@USER@:26:1: error: hooks.f2[1]: expected string, got integer
+@USER@:26:1: error: hooks.f2[2]: expected string, got boolean
+@USER@:27:1: error: hooks.f3: expected string or array, got table

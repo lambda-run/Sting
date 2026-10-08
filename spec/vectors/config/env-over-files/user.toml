@@ -1,0 +1,4 @@
+model = "anthropic/from-user"
+
+[providers.openai]
+base_url = "https://user.example"

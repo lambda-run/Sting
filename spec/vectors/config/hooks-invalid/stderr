@@ -1,0 +1,8 @@
+@USER@:3:1: error: hooks.f3: unknown builtin "x"
+@USER@:4:1: error: hooks.f4[1]: empty shell command
+@USER@:4:1: error: hooks.f4[2]: empty prompt
+@USER@:4:1: error: hooks.f4[3]: action must start with builtin:, shell: or llm:
+@USER@:4:1: error: hooks.f4[4]: unknown builtin ""
+@USER@:5:1: error: hooks.f5: action must start with builtin:, shell: or llm:
+@USER@:6:1: error: hooks.f10: unknown builtin "\"quoted\"\tname"
+@USER@:9:5: error: hooks.on.llm.done: action must start with builtin:, shell: or llm:

@@ -1,0 +1,5 @@
+[sandbox]
+size = "8589934592G"
+
+[proxy]
+listen = ":80"

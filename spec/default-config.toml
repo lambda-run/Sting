@@ -80,6 +80,6 @@ f10 = "builtin:stop"
 
 # Event hooks run in addition to the slots, with the same action syntax:
 # shell.fail (a command exited non-zero), shell.done, llm.done,
-# agent.done, agent.failed. For example:
-#   shell.fail = "llm:Why did this fail?\n{last}"
+# agent.done, agent.failed.
 [hooks.on]
+# shell.fail = "llm:Why did this fail?\n{last}"
