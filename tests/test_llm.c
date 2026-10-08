@@ -311,8 +311,8 @@ static void test_anthropic_stream(void)
 	const char *body = req ? strstr(req, "\r\n\r\n") + 4 : "";
 	CHECK(!strncmp(body, "{\"model\":\"claude-test\",\"max_tokens\":512,\"messages\":[{\"role\":\"user\",\"content\":"
 			     "[{\"type\":\"text\",\"text\":\"hi there\",\"cache_control\":{\"type\":\"ephemeral\"}}]}],"
-			     "\"tools\":[{\"name\":\"bash\",\"description\":\"run\",\"input_schema\":{\"type\":\"object\"}}],"
-			     "\"stream\":true}",
+			     "\"tools\":[{\"name\":\"bash\",\"description\":\"run\",\"input_schema\":{\"type\":\"object\"},"
+			     "\"cache_control\":{\"type\":\"ephemeral\"}}],\"stream\":true}",
 		       400));
 	close(s.lfd);
 	for (int i = 0; i < FS_MAX; i++)
@@ -557,7 +557,7 @@ static void test_openai_stream(void)
 			    "[{\"type\":\"input_text\",\"text\":\"hi there\"}]}],\"tools\":[{\"type\":\"function\","
 			    "\"name\":\"bash\",\"description\":\"run\",\"parameters\":{\"type\":\"object\"},\"strict\":"
 			    "false}],\"tool_choice\":\"auto\",\"max_output_tokens\":512,\"include\":"
-			    "[\"reasoning.encrypted_content\"],\"store\":false,\"stream\":true}"));
+			    "[\"reasoning.encrypted_content\"],\"prompt_cache_key\":\"753b7e08-3d42-8ebe-961b-c1127d56a480\",\"store\":false,\"stream\":true}"));
 	close(s.lfd);
 	for (int i = 0; i < FS_MAX; i++)
 		free(s.req[i]);
@@ -911,12 +911,19 @@ static void test_proxy(void)
 			   "\"failed\",\"error\":{\"code\":\"server_error\",\"message\":\"boom\"}}}\n\n";
 	st_buf fr = {0};
 	st_buf_printf(&fr, "HTTP/1.1 200 OK\r\nContent-Length: %zu\r\n\r\n%s", strlen(fsse), fsse);
-	fake_server up = {.nresp = 5};
+	/* a stream whose upstream connection stays open after message_stop */
+	char *held = sse_resp("event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"m\","
+			      "\"usage\":{\"input_tokens\":7,\"output_tokens\":1}}}\n\nevent: message_delta\ndata: "
+			      "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":"
+			      "{\"output_tokens\":2}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n");
+	held[strlen(held) - 5] = '\0'; /* drop the final 0-chunk: the body never ends */
+	fake_server up = {.nresp = 6};
 	up.resp[0] = FS(r429, 0, 0, false);
 	up.resp[1] = FS(ok, 0, 0, false);
 	up.resp[2] = FS(ok, 0, 0, false);
 	up.resp[3] = FS(cr.p, 50, 1000, false);
 	up.resp[4] = FS(fr.p, 0, 0, false);
+	up.resp[5] = FS(held, 0, 0, true);
 	CHECK(fs_listen(&up) == 0);
 	set_base("STING_ANTHROPIC_BASE_URL", &up);
 	set_base("STING_CODEX_BASE_URL", &up);
@@ -1021,6 +1028,36 @@ static void test_proxy(void)
 	st_arena_free(a);
 	resp = proxy_req(port, "GET /v1/requests?since=3 HTTP/1.1\r\nHost: x\r\nx-api-key: sekret\r\n\r\n");
 	CHECK(strstr(resp, "{\"requests\":[{\"seq\":4,") && strstr(resp, ",{\"seq\":5,") && !strstr(resp, "\"seq\":3"));
+	/* the client reads up to message_stop and hangs up while the upstream
+	 * connection is still open: the tokens still count for the account */
+	req = post("/v1/messages", "Authorization: Bearer sekret\r\n",
+		   "{\"model\":\"m\",\"stream\":true,\"max_tokens\":8,\"messages\":[]}");
+	{
+		int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+		struct sockaddr_in sa = {.sin_family = AF_INET, .sin_port = htons((uint16_t)port),
+					 .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+		CHECK(connect(fd, (struct sockaddr *)&sa, sizeof sa) == 0);
+		ssize_t w = send(fd, req, strlen(req), MSG_NOSIGNAL);
+		(void)w;
+		static char got[8192];
+		size_t gn = 0;
+		ssize_t r;
+		while (gn < sizeof got - 1 && (r = read(fd, got + gn, sizeof got - 1 - gn)) > 0) {
+			gn += (size_t)r;
+			got[gn] = '\0';
+			if (strstr(got, "message_stop"))
+				break;
+		}
+		CHECK(strstr(got, "message_stop") != NULL);
+		close(fd);
+	}
+	free(req);
+	usleep(200000);
+	resp = proxy_req(port, "GET /v1/usage HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer sekret\r\n\r\n");
+	CHECK(strstr(resp, "\"account\":\"sting#0\",\"account_id\":\"\",\"requests\":3,\"errors\":0,\"input_tokens\":27,"
+			   "\"output_tokens\":8,") != NULL);
+	resp = proxy_req(port, "GET /v1/requests?since=5 HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer sekret\r\n\r\n");
+	CHECK(strstr(resp, "\"seq\":6,") && strstr(resp, "\"stream\":true,\"status\":200,\"input_tokens\":7,\"output_tokens\":2,"));
 	kill(pid, SIGTERM);
 	waitpid(pid, NULL, 0);
 	shutdown(up.lfd, SHUT_RDWR);
@@ -1041,6 +1078,7 @@ static void test_proxy(void)
 		free(up.req[k]);
 	free(r429);
 	free(ok);
+	free(held);
 	free(at);
 	st_buf_free(&cr);
 	st_buf_free(&fr);
@@ -1115,6 +1153,194 @@ static void test_login(void)
 	free(tokr);
 }
 
+/* ---- prompt caching: golden request bodies shared with the Go adapter ----
+ * tests/testdata/ holds copies of worktrees/go/llm/testdata (the *.json files: exact
+ * wire bytes + "\n"), produced there by conversation() in llm/cache_test.go. */
+
+typedef struct {
+	st_part parts[64];
+	st_message msgs[24];
+	st_tool_spec tools[2];
+	char ids[12][8], sigs[12][16];
+	st_model_request req;
+} convo;
+
+#define STR(lit) ((st_str){(char *)(lit), sizeof(lit) - 1})
+
+/* Turn n (1-based): the task, then n-1 rounds of thinking + text + tool call
+ * and the tool result (llm/cache_test.go conversation). */
+static void conversation(convo *c, const char *model, int n)
+{
+	memset(c, 0, sizeof *c);
+	c->tools[0] = (st_tool_spec){STR("bash"), STR("Run a command."),
+				     STR("{\"type\":\"object\",\"properties\":{\"cmd\":{\"type\":\"string\"}},\"required\":[\"cmd\"]}")};
+	c->tools[1] = (st_tool_spec){STR("done"), STR("Claim completion."),
+				     STR("{\"type\":\"object\",\"properties\":{\"summary\":{\"type\":\"string\"}},"
+					 "\"required\":[\"summary\"]}")};
+	size_t np = 0, nm = 0;
+	c->parts[np] = (st_part){.type = STR("text"), .text = STR("Fix calc.py so add returns the sum.")};
+	c->msgs[nm++] = (st_message){STR("user"), &c->parts[np++], 1};
+	for (int i = 0; i < n - 1; i++) {
+		snprintf(c->ids[i], sizeof c->ids[i], "call_%c", 'a' + i);
+		snprintf(c->sigs[i], sizeof c->sigs[i], "SIG%s", c->ids[i]);
+		st_str id = {c->ids[i], strlen(c->ids[i])};
+		c->msgs[nm++] = (st_message){STR("assistant"), &c->parts[np], 3};
+		c->parts[np++] = (st_part){.type = STR("thinking"), .text = STR("Look first."),
+					   .signature = {c->sigs[i], strlen(c->sigs[i])}};
+		c->parts[np++] = (st_part){.type = STR("text"), .text = STR("Checking.")};
+		c->parts[np++] = (st_part){.type = STR("tool_call"), .call_id = id, .name = STR("bash"),
+					   .args = STR("{\"cmd\":\"cat calc.py\"}")};
+		c->msgs[nm++] = (st_message){STR("user"), &c->parts[np], 1};
+		c->parts[np++] = (st_part){.type = STR("tool_result"), .call_id = id, .name = STR("bash"),
+					   .status = STR("ok"), .text = STR("def add(a, b):\n    return a - b\n")};
+	}
+	c->req = (st_model_request){.model = {(char *)model, strlen(model)}, .system = STR("You are Sting's agent."),
+				    .messages = c->msgs, .n_messages = nm, .tools = c->tools, .n_tools = 2,
+				    .max_tokens = 4096};
+}
+
+/* Send req to a fake server answering 400 and return the request (head + body). */
+static char *capture(const st_model_request *req, const char *base_env)
+{
+	fake_server s = {.nresp = 1};
+	char *r400 = http_resp("400 Bad Request", NULL, "application/json", "{}");
+	s.resp[0] = FS(r400, 0, 0, false);
+	CHECK(fs_start(&s) == 0);
+	set_base(base_env, &s);
+	res r = {0};
+	r.loop = st_loop_new();
+	st_llm_handler h = {.ud = &r, .on_delta = on_delta, .on_tool = on_tool, .on_finish = on_finish};
+	r.call = st_llm_stream(r.loop, req, &h);
+	CHECK(r.call != NULL);
+	if (r.call)
+		st_loop_run(r.loop);
+	st_loop_free(r.loop);
+	shutdown(s.lfd, SHUT_RDWR);
+	pthread_join(s.th, NULL);
+	close(s.lfd);
+	char *got = s.req[0];
+	s.req[0] = NULL;
+	for (int i = 0; i < FS_MAX; i++)
+		free(s.req[i]);
+	free(r400);
+	res_free(&r);
+	return got;
+}
+
+static void golden(const char *name, const char *req)
+{
+	char path[256];
+	snprintf(path, sizeof path, "tests/testdata/%s", name);
+	FILE *f = fopen(path, "rb");
+	CHECK(f != NULL);
+	if (!f)
+		return;
+	static char want[65536];
+	size_t n = fread(want, 1, sizeof want - 1, f);
+	fclose(f);
+	want[n] = '\0';
+	CHECK(n && want[n - 1] == '\n');
+	want[--n] = '\0';
+	const char *body = req ? strstr(req, "\r\n\r\n") : NULL;
+	body = body ? body + 4 : "";
+	if (strcmp(body, want)) {
+		fprintf(stderr, "%s differs from golden:\n got  %s\n want %s\n", name, body, want);
+		failures++;
+	}
+}
+
+static int count_markers(const char *s)
+{
+	int n = 0;
+	while ((s = strstr(s, ",\"cache_control\":{\"type\":\"ephemeral\"}")))
+		n++, s++;
+	return n;
+}
+
+static void test_cache_goldens(void)
+{
+	reset_env();
+	setenv("ANTHROPIC_API_KEY", "tok", 1);
+	convo *c = calloc(1, sizeof *c);
+	conversation(c, "anthropic/claude-haiku-4-5", 1);
+	char *got = capture(&c->req, "STING_ANTHROPIC_BASE_URL");
+	golden("anthropic_apikey_turn1.json", got);
+	free(got);
+	conversation(c, "anthropic/claude-haiku-4-5", 3);
+	got = capture(&c->req, "STING_ANTHROPIC_BASE_URL");
+	golden("anthropic_apikey_turn3.json", got);
+	free(got);
+
+	/* markers: tools + system + the last two user turns, never more than 4;
+	 * without the markers turn n is a byte prefix of turn n+1 */
+	char *prev = NULL;
+	for (int n = 1; n <= 12; n++) {
+		conversation(c, "anthropic/claude-sonnet-4-6", n);
+		got = capture(&c->req, "STING_ANTHROPIC_BASE_URL");
+		char *body = got ? strstr(got, "\r\n\r\n") + 4 : NULL;
+		CHECK(body && count_markers(body) == (n + 2 < 4 ? n + 2 : 4));
+		/* strip markers, cut at the end of "messages" */
+		st_buf b = {0};
+		for (const char *p = body ? body : ""; *p;) {
+			const char *m = strstr(p, ",\"cache_control\":{\"type\":\"ephemeral\"}");
+			size_t k = m ? (size_t)(m - p) : strlen(p);
+			st_buf_put(&b, p, k);
+			p += k;
+			if (m)
+				p += strlen(",\"cache_control\":{\"type\":\"ephemeral\"}");
+		}
+		char *tools = b.p ? strstr(b.p, "],\"tools\":") : NULL;
+		if (tools)
+			*tools = '\0';
+		if (prev)
+			CHECK(b.p && !strncmp(b.p, prev, strlen(prev)));
+		free(prev);
+		prev = b.p;
+		free(got);
+	}
+	free(prev);
+
+	/* OAuth: identity block unmarked, the system block marked */
+	unsetenv("ANTHROPIC_API_KEY");
+	char cpath[512], file[256];
+	snprintf(cpath, sizeof cpath, "%s/.claude/.credentials.json", home);
+	snprintf(file, sizeof file, "{\"claudeAiOauth\":{\"accessToken\":\"tok\",\"refreshToken\":\"r\",\"expiresAt\":%lld}}",
+		 (long long)(st_now_ns() / 1000000) + 3600000);
+	write_file(cpath, file, 0600);
+	conversation(c, "anthropic/claude-haiku-4-5", 2);
+	got = capture(&c->req, "STING_ANTHROPIC_BASE_URL");
+	golden("anthropic_oauth_turn2.json", got);
+	free(got);
+
+	/* OpenAI API key and Codex: prompt_cache_key; Codex also session-id */
+	setenv("OPENAI_API_KEY", "tok", 1);
+	conversation(c, "openai/gpt-5.5", 2);
+	c->parts[1].call_id = STR("rs_1"); /* an OpenAI reasoning item */
+	got = capture(&c->req, "STING_OPENAI_BASE_URL");
+	golden("openai_apikey_turn2.json", got);
+	CHECK(got && !strcasestr(got, "\r\nsession-id:"));
+	free(got);
+	unsetenv("OPENAI_API_KEY");
+	snprintf(cpath, sizeof cpath, "%s/.codex/auth.json", home);
+	write_file(cpath, "{\"tokens\":{\"access_token\":\"tok\",\"refresh_token\":\"r\",\"account_id\":\"acct\"}}", 0600);
+	got = capture(&c->req, "STING_CODEX_BASE_URL");
+	golden("codex_turn2.json", got);
+	CHECK(got && strstr(got, "\r\nsession-id: ed483e63-4e6e-8a21-ac2c-f4d910d02ffb\r\n") &&
+	      strstr(got, "\r\nChatGPT-Account-ID: acct\r\n"));
+	free(got);
+	/* the key is stable across turns and differs between tasks */
+	conversation(c, "openai/gpt-5.5", 7);
+	got = capture(&c->req, "STING_CODEX_BASE_URL");
+	CHECK(got && strstr(got, "\"prompt_cache_key\":\"ed483e63-4e6e-8a21-ac2c-f4d910d02ffb\""));
+	free(got);
+	conversation(c, "openai/gpt-5.5", 1);
+	c->parts[0].text = STR("another task");
+	got = capture(&c->req, "STING_CODEX_BASE_URL");
+	CHECK(got && strstr(got, "\"prompt_cache_key\":\"") && !strstr(got, "ed483e63-4e6e-8a21-ac2c-f4d910d02ffb"));
+	free(got);
+	free(c);
+}
+
 int main(void)
 {
 	snprintf(home, sizeof home, "/tmp/sting-test-llm-XXXXXX");
@@ -1131,6 +1357,7 @@ int main(void)
 	test_sources_and_single_flight();
 	test_proxy();
 	test_login();
+	test_cache_goldens();
 	char cmd[512];
 	snprintf(cmd, sizeof cmd, "rm -rf '%s'", home);
 	CHECK(system(cmd) == 0);

@@ -87,6 +87,7 @@ struct st_llm_call {
 	st_loop *loop;
 	st_llm_handler h;
 	bool openai, codex, json_mode;
+	char cache_key[37]; /* OpenAI prompt_cache_key, "" when none */
 	char *model; /* provider-less id */
 	st_arena *arena; /* request copy + finished parts */
 	st_model_request req;
@@ -474,29 +475,19 @@ static void anthropic_body(st_llm_call *c, st_buf *body, char *betas, size_t bet
 	jw_cstr(&w, "model", c->model);
 	st_jw_key(&w, "max_tokens");
 	st_jw_int(&w, max_tokens);
-	int nsys = (oauth ? 1 : 0) + (has(r->system) ? 1 : 0);
-	if (nsys) {
-		st_jw_key(&w, "system");
-		st_jw_arr(&w);
-		if (oauth) {
-			st_part p = {.type = S("text"), .text = S(CLAUDE_CODE_IDENTITY)};
-			anthropic_block(&w, &p, nsys == 1); /* cache breakpoint on the stable prefix */
-		}
-		if (has(r->system)) {
-			st_part p = {.type = S("text"), .text = r->system};
-			anthropic_block(&w, &p, true);
-		}
-		st_jw_end_arr(&w);
-	}
-	/* Locate the last emitted block (cache breakpoint). */
-	const st_part *last = NULL;
+	/* Merge consecutive same-role messages (the API wants alternation) into
+	 * a flat list of emitted blocks, then place the cache breakpoints. */
+	typedef struct {
+		const st_part *part;
+		size_t msg; /* index of the merged message */
+		bool mark;
+	} blk;
+	size_t nb = 0, nmsg = 0;
 	for (size_t i = 0; i < r->n_messages; i++)
-		for (size_t k = 0; k < r->messages[i].n_parts; k++)
-			if (anthropic_block_ok(&r->messages[i].parts[k]))
-				last = &r->messages[i].parts[k];
-	st_jw_key(&w, "messages");
-	st_jw_arr(&w);
-	const st_str *open_role = NULL;
+		nb += r->messages[i].n_parts;
+	blk *b = st_xcalloc(nb ? nb : 1, sizeof *b);
+	const st_str **roles = st_xcalloc(r->n_messages ? r->n_messages : 1, sizeof *roles);
+	nb = 0;
 	for (size_t i = 0; i < r->n_messages; i++) {
 		const st_message *m = &r->messages[i];
 		bool any = false;
@@ -504,31 +495,69 @@ static void anthropic_body(st_llm_call *c, st_buf *body, char *betas, size_t bet
 			any = anthropic_block_ok(&m->parts[k]);
 		if (!any)
 			continue;
-		/* consecutive same-role messages merge */
-		if (!open_role || open_role->n != m->role.n || memcmp(open_role->p, m->role.p, m->role.n)) {
-			if (open_role) {
+		const st_str *prev = nmsg ? roles[nmsg - 1] : NULL;
+		if (!prev || prev->n != m->role.n || memcmp(prev->p, m->role.p, m->role.n))
+			roles[nmsg++] = &m->role;
+		for (size_t k = 0; k < m->n_parts; k++)
+			if (anthropic_block_ok(&m->parts[k]))
+				b[nb++] = (blk){&m->parts[k], nmsg - 1, false};
+	}
+	/* Breakpoints (llm/anthropic.go placeBreakpoints; docs/platform.claude.com/
+	 * prompt-caching.md): at most 4 {"type":"ephemeral"} markers, the last
+	 * key of their object: 1. the last tool, 2. the last system block,
+	 * 3.+4. the last two user messages, each on its last block that is not
+	 * thinking (thinking blocks cannot carry cache_control, :645). Prefixes
+	 * below the model's minimum are silently uncached (:617). */
+	int used = (r->n_tools ? 1 : 0) + ((oauth || has(r->system)) ? 1 : 0);
+	int users = 0;
+	for (size_t mi = nmsg; mi-- > 0 && users < 2 && used < 4;) {
+		if (!eq(*roles[mi], "user"))
+			continue;
+		users++;
+		for (size_t j = nb; j-- > 0;) {
+			if (b[j].msg != mi || eq(b[j].part->type, "thinking"))
+				continue;
+			b[j].mark = true;
+			used++;
+			break;
+		}
+	}
+	int nsys = (oauth ? 1 : 0) + (has(r->system) ? 1 : 0);
+	if (nsys) {
+		st_jw_key(&w, "system");
+		st_jw_arr(&w);
+		if (oauth) {
+			st_part p = {.type = S("text"), .text = S(CLAUDE_CODE_IDENTITY)};
+			anthropic_block(&w, &p, nsys == 1);
+		}
+		if (has(r->system)) {
+			st_part p = {.type = S("text"), .text = r->system};
+			anthropic_block(&w, &p, true);
+		}
+		st_jw_end_arr(&w);
+	}
+	st_jw_key(&w, "messages");
+	st_jw_arr(&w);
+	for (size_t j = 0; j < nb; j++) {
+		if (!j || b[j].msg != b[j - 1].msg) {
+			if (j) {
 				st_jw_end_arr(&w);
 				st_jw_end_obj(&w);
 			}
 			st_jw_obj(&w);
-			jw_str(&w, "role", m->role);
+			jw_str(&w, "role", *roles[b[j].msg]);
 			st_jw_key(&w, "content");
 			st_jw_arr(&w);
-			open_role = &m->role;
 		}
-		for (size_t k = 0; k < m->n_parts; k++) {
-			const st_part *p = &m->parts[k];
-			if (!anthropic_block_ok(p))
-				continue;
-			bool cache = p == last && !eq(p->type, "thinking");
-			anthropic_block(&w, p, cache);
-		}
+		anthropic_block(&w, b[j].part, b[j].mark);
 	}
-	if (open_role) {
+	if (nb) {
 		st_jw_end_arr(&w);
 		st_jw_end_obj(&w);
 	}
 	st_jw_end_arr(&w);
+	free(b);
+	free(roles);
 	if (r->n_tools) {
 		st_jw_key(&w, "tools");
 		st_jw_arr(&w);
@@ -547,6 +576,8 @@ static void anthropic_body(st_llm_call *c, st_buf *body, char *betas, size_t bet
 				st_jw_key(&w, "strict");
 				st_jw_bool(&w, true);
 			}
+			if (i + 1 == r->n_tools)
+				cache_control(&w);
 			st_jw_end_obj(&w);
 		}
 		st_jw_end_arr(&w);
@@ -572,6 +603,47 @@ static void anthropic_body(st_llm_call *c, st_buf *body, char *betas, size_t bet
 }
 
 /* ---- OpenAI request (openai.go) ---- */
+
+/* Responses API prompt_cache_key (llm/openai.go PromptCacheKey): OpenAI
+ * routes requests with the same key to the same prompt cache
+ * (docs/developers.openai.com/prompt-caching.md:204, :216); codex-rs sends
+ * one key per session (codex-rs/core/src/client.rs:581-593). A request has
+ * no conversation id, so the key is derived from what never changes within
+ * one: SHA-256 of model, NUL, system, NUL, the first message's first text
+ * part, formatted as an RFC 9562 UUIDv8. out = "" when there is no text. */
+static int prompt_cache_key(const st_model_request *r, char out[37])
+{
+	out[0] = '\0';
+	const st_part *first = NULL;
+	for (size_t k = 0; r->n_messages && k < r->messages[0].n_parts && !first; k++)
+		if (eq(r->messages[0].parts[k].type, "text"))
+			first = &r->messages[0].parts[k];
+	if (!first || !has(first->text))
+		return 0;
+	st_buf in = {0};
+	st_buf_put(&in, r->model.p, r->model.n);
+	st_buf_putc(&in, '\0');
+	st_buf_put(&in, r->system.p, r->system.n);
+	st_buf_putc(&in, '\0');
+	st_buf_put(&in, first->text.p, first->text.n);
+	uint8_t sum[32];
+	int rc = st_sha256(in.p, in.n, sum);
+	st_buf_free(&in);
+	if (rc < 0)
+		return -1;
+	sum[6] = (uint8_t)((sum[6] & 0x0f) | 0x80);
+	sum[8] = (uint8_t)((sum[8] & 0x3f) | 0x80);
+	static const char hex[] = "0123456789abcdef";
+	char *o = out;
+	for (int i = 0; i < 16; i++) {
+		if (i == 4 || i == 6 || i == 8 || i == 10)
+			*o++ = '-';
+		*o++ = hex[sum[i] >> 4];
+		*o++ = hex[sum[i] & 15];
+	}
+	*o = '\0';
+	return 0;
+}
 
 static void openai_item(st_jw *w, const st_str role, const st_part *p)
 {
@@ -737,6 +809,10 @@ static int openai_body(st_llm_call *c, st_buf *body)
 	st_jw_arr(&w);
 	st_jw_cstr(&w, "reasoning.encrypted_content");
 	st_jw_end_arr(&w);
+	if (prompt_cache_key(r, c->cache_key) < 0)
+		return -1;
+	if (c->cache_key[0])
+		jw_cstr(&w, "prompt_cache_key", c->cache_key);
 	st_jw_key(&w, "store");
 	st_jw_bool(&w, false);
 	st_jw_key(&w, "stream");
@@ -1386,6 +1462,10 @@ static void send_request(st_llm_call *c)
 				      "OpenAI-Beta: responses=experimental\r\noriginator: " CODEX_ORIGINATOR
 				      "\r\nUser-Agent: " CODEX_ORIGINATOR "/0.0.0 (%s; %s) sting\r\n",
 				      os, arch);
+			/* "ChatGPT derives cache affinity from the Responses session-id"
+			 * (llm/openai.go request): the same key as the header. */
+			if (c->cache_key[0])
+				st_buf_printf(&hdr, "session-id: %s\r\n", c->cache_key);
 		}
 	}
 	st_http_request rq = {.method = "POST", .url = url, .headers = hdr.p, .body = body.p, .body_n = body.n,

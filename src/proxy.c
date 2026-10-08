@@ -130,6 +130,7 @@ struct conn {
 	st_sse sse;
 	st_buf json;
 	st_usage usage;
+	bool counted; /* usage added to the account totals */
 	/* request log */
 	bool is_api;
 	int64_t start_ns, first_byte_ns, end_ns;
@@ -145,6 +146,7 @@ struct conn {
 };
 
 static void conn_close(conn *c);
+static void account_usage(conn *c);
 static void dispatch(proxy *p);
 static void forward(conn *c);
 
@@ -361,6 +363,10 @@ static void log_request(conn *c)
 
 static void conn_close(conn *c)
 {
+	/* A client that read the final event and hung up before the upstream
+	 * connection closed still consumed tokens: count them. */
+	if (c->streaming && c->acct)
+		account_usage(c);
 	if (c->is_api)
 		log_request(c);
 	if (c->queued)
@@ -489,8 +495,9 @@ static int usage_event(void *ud, const char *event, const char *data, size_t n)
 static void account_usage(conn *c)
 {
 	account *a = c->acct;
-	if (!a)
+	if (!a || c->counted)
 		return;
+	c->counted = true;
 	if (c->json.n) { /* non-streaming JSON response: top-level usage */
 		st_arena *ar = st_arena_new(c->json.n + 512);
 		st_json *v = st_json_parse(ar, c->json.p, c->json.n);
