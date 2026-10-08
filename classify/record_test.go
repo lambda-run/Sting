@@ -68,24 +68,32 @@ func TestCoreRecords(t *testing.T) {
 	}
 }
 
-// TestCorpusClassify runs the classifier over every corpus input, which
+// TestCorpusClassify runs the classifier over every vector input, which
 // includes hundreds of parse errors whose recovered files hold partial
-// nodes: it must never panic, and every incomplete parse must route to
-// more, contraction, unresolved or syntax_error.
+// nodes: it must never panic, and parse success or failure must agree
+// with the route. core.jsonl is committed; corpus.jsonl is a generated
+// artifact (go run ./tools/bashcorpus) and is used when present.
 func TestCorpusClassify(t *testing.T) {
-	if testing.Short() {
-		t.Skip("corpus is large")
-	}
 	env, _ := loadVectors(t)
-	readCorpus(t, "../spec/vectors/bash/corpus.jsonl", func(src string, _ []byte, rec corpusRecord) {
-		r := Classify(types.Input{Text: src}, env)
-		if rec.OK && (r.Reason == types.ReasonSyntax || r.Reason == types.ReasonIncomplete || r.Reason == types.ReasonContraction) {
-			t.Errorf("%.80q parsed but classified %s/%s", src, r.Route, r.Reason)
-		}
-		if !rec.OK && (r.Reason == types.ReasonResolved || r.Reason == types.ReasonProse || r.Reason == types.ReasonQuestion) {
-			t.Errorf("%.80q failed to parse but classified %s/%s", src, r.Route, r.Reason)
-		}
-	})
+	paths := []string{"../spec/vectors/bash/core.jsonl"}
+	_, err := os.Stat("../spec/vectors/bash/corpus.jsonl")
+	switch {
+	case err == nil && !testing.Short():
+		paths = append(paths, "../spec/vectors/bash/corpus.jsonl")
+	case err != nil:
+		t.Log("corpus.jsonl not generated; checking core.jsonl only")
+	}
+	for _, p := range paths {
+		readCorpus(t, p, func(src string, _ []byte, rec corpusRecord) {
+			r := Classify(types.Input{Text: src}, env)
+			if rec.OK && (r.Reason == types.ReasonSyntax || r.Reason == types.ReasonIncomplete || r.Reason == types.ReasonContraction) {
+				t.Errorf("%.80q parsed but classified %s/%s", src, r.Route, r.Reason)
+			}
+			if !rec.OK && (r.Reason == types.ReasonResolved || r.Reason == types.ReasonProse || r.Reason == types.ReasonQuestion) {
+				t.Errorf("%.80q failed to parse but classified %s/%s", src, r.Route, r.Reason)
+			}
+		})
+	}
 }
 
 func TestRecordShapes(t *testing.T) {
