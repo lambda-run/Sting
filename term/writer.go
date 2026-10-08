@@ -145,16 +145,21 @@ func DrawStatus(out []byte, rows, cols int, text string) []byte {
 	out = append(out, SyncBegin+"\x1b7\x1b["...)
 	out = strconv.AppendInt(out, int64(rows), 10)
 	out = append(out, ";1H\x1b[2K\x1b[7m"...)
+	// The last column stays unwritten: no pending wrap on the bottom row,
+	// and a terminal that draws something wider than counted still never
+	// wraps (which would scroll the whole screen).
 	w := 0
+	var prev rune
 	for _, r := range text {
-		rw := RuneWidth(r)
-		if r < 0x20 || w+rw > cols {
+		rw := Width(prev, r)
+		if r < 0x20 || w+rw > cols-1 {
 			break
 		}
 		out = appendRune(out, r)
 		w += rw
+		prev = r
 	}
-	for ; w < cols; w++ {
+	for ; w < cols-1; w++ {
 		out = append(out, ' ')
 	}
 	return append(out, "\x1b[0m\x1b8"+SyncEnd...)

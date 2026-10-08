@@ -62,27 +62,6 @@ func Authorize(peerUID, ownerUID uint32) error {
 	return nil
 }
 
-// PeerUID returns the uid of the process on the other end of conn
-// (SO_PEERCRED).
-func PeerUID(conn *net.UnixConn) (uint32, error) {
-	raw, err := conn.SyscallConn()
-	if err != nil {
-		return 0, err
-	}
-	var cred *syscall.Ucred
-	var credErr error
-	err = raw.Control(func(fd uintptr) {
-		cred, credErr = syscall.GetsockoptUcred(int(fd), syscall.SOL_SOCKET, syscall.SO_PEERCRED)
-	})
-	if err != nil {
-		return 0, err
-	}
-	if credErr != nil {
-		return 0, fmt.Errorf("session: SO_PEERCRED: %w", credErr)
-	}
-	return cred.Uid, nil
-}
-
 // ValidPrincipal checks the "human:<name>" / "agent:<name>" form.
 func ValidPrincipal(p string) error {
 	kind, name, ok := strings.Cut(p, ":")
@@ -138,6 +117,7 @@ type server struct {
 	session string
 	cwd     string
 	owner   uint32
+	userNS  string // readlink /proc/self/ns/user
 	self    types.Address
 
 	mu      sync.Mutex
@@ -150,6 +130,10 @@ type server struct {
 // owned by this uid with no group/other access); a stale socket is
 // replaced, a live one is an error.
 func Serve(ctx context.Context, sys *actor.System, path string, session string, cwd string) error {
+	ownNS, err := UserNamespace(os.Getpid())
+	if err != nil {
+		return err
+	}
 	ln, err := listen(path)
 	if err != nil {
 		return err
@@ -159,6 +143,7 @@ func Serve(ctx context.Context, sys *actor.System, path string, session string, 
 		session: session,
 		cwd:     cwd,
 		owner:   uint32(os.Getuid()),
+		userNS:  ownNS,
 		self:    types.Address{Actor: "session"},
 		members: map[*member]struct{}{},
 	}
@@ -263,12 +248,18 @@ func (s *server) broadcast(env types.Envelope) {
 func (s *server) handle(conn *net.UnixConn) {
 	defer s.wg.Done()
 	defer conn.Close()
-	uid, err := PeerUID(conn)
+	peer, err := PeerCred(conn)
 	if err == nil {
-		err = Authorize(uid, s.owner)
+		defer peer.Close()
+		err = Authorize(peer.UID, s.owner)
 	}
 	if err != nil {
 		writeOne(conn, types.New(s.self, types.Address{}, "", types.Error{Code: "denied", Message: err.Error()}))
+		return
+	}
+	err = s.sameNamespace(peer)
+	if err != nil {
+		writeOne(conn, types.New(s.self, types.Address{}, "", types.Error{Code: "foreign_namespace", Message: err.Error()}))
 		return
 	}
 	r := bufio.NewReaderSize(conn, readChunk)
@@ -492,24 +483,31 @@ func Dial(path string, hello types.Hello) (*Client, types.Welcome, error) {
 		return nil, types.Welcome{}, err
 	}
 	c := &Client{conn: conn, r: bufio.NewReaderSize(conn, readChunk), self: types.Address{Actor: hello.Principal}}
-	err = c.Send(types.New(c.self, types.Address{Actor: "session"}, "", hello))
-	if err != nil {
-		conn.Close()
-		return nil, types.Welcome{}, err
-	}
+	// The server may refuse (denied, foreign_namespace) before reading
+	// hello and close the socket, failing this write with EPIPE; its
+	// refusal is still readable, so read the reply either way.
+	sendErr := c.Send(types.New(c.self, types.Address{Actor: "session"}, "", hello))
 	conn.SetReadDeadline(time.Now().Add(helloTimeout))
 	env, err := c.Recv()
 	conn.SetReadDeadline(time.Time{})
+	if err == nil {
+		b, refused := env.Body.(types.Error)
+		if refused {
+			conn.Close()
+			return nil, types.Welcome{}, fmt.Errorf("session: refused: %s: %s", b.Code, b.Message)
+		}
+	}
+	if sendErr != nil {
+		conn.Close()
+		return nil, types.Welcome{}, fmt.Errorf("session: hello: %w", sendErr)
+	}
 	if err != nil {
 		conn.Close()
 		return nil, types.Welcome{}, fmt.Errorf("session: handshake: %w", err)
 	}
-	switch b := env.Body.(type) {
-	case types.Welcome:
-		return c, b, nil
-	case types.Error:
-		conn.Close()
-		return nil, types.Welcome{}, fmt.Errorf("session: refused: %s: %s", b.Code, b.Message)
+	w, ok := env.Body.(types.Welcome)
+	if ok {
+		return c, w, nil
 	}
 	conn.Close()
 	return nil, types.Welcome{}, fmt.Errorf("session: handshake: unexpected %s", env.Kind)

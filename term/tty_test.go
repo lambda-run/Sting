@@ -82,13 +82,11 @@ func TestMain(m *testing.M) {
 	switch mode {
 	case "panic":
 		os.Stdin.Read(make([]byte, 1)) // parent has seen raw mode
-		done := make(chan struct{})
 		go func() {
-			defer close(done)
 			defer r.Recover()
 			panic("boom")
 		}()
-		<-done
+		select {} // the panic ends the process
 	case "signal":
 		time.Sleep(10 * time.Second)
 	}

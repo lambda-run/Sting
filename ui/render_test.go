@@ -28,49 +28,56 @@ func flush(scr *screen) {
 
 func TestScreenText(t *testing.T) {
 	scr, out, _ := testScreen(10)
+	// Tabs expand, controls drop, and rows break one column before the
+	// edge (9 usable cells of 10).
 	scr.text("ab\ncd\te\x07f", "")
 	flush(scr)
-	if out.b.String() != "ab\r\ncd      ef" {
-		t.Fatalf("%q", out.b.String())
+	if out.b.String() != "ab\r\ncd      e\r\nf" || scr.col != 1 || string(scr.row) != "f" {
+		t.Fatalf("%q col %d row %q", out.b.String(), scr.col, scr.row)
 	}
-	if scr.col != 10 {
-		t.Fatalf("col %d", scr.col)
+	// A wide character that does not fit goes to the next row whole.
+	scr.text("1234567世", "")
+	if scr.col != 2 || string(scr.row) != "世" {
+		t.Fatalf("wide wrap col %d row %q", scr.col, scr.row)
 	}
-	scr.text("g", "") // wraps
-	if scr.col != 1 {
-		t.Fatalf("after wrap col %d", scr.col)
+	// A text-default emoji keeps room for a VS16 that may arrive in the
+	// next delta, so the pair is never split across rows.
+	scr.text("\n12345678❤", "") // col 8 + 2 reserved > 9 usable
+	scr.text("\ufe0f", "")
+	if scr.col != 2 || string(scr.row) != "❤\ufe0f" {
+		t.Fatalf("VS16 split: col %d row %q", scr.col, scr.row)
 	}
 	scr.raw([]byte("partial"))
-	if scr.col != colUnknown {
-		t.Fatal("raw bytes must make the column unknown")
+	if scr.col != colUnknown || scr.rowOK {
+		t.Fatal("raw bytes must make the row unknown")
 	}
 	flush(scr)
 	out.b.Reset()
 	scr.text("x", "")
 	flush(scr)
 	if out.b.String() != "\r\nx" {
-		t.Fatalf("text after raw must start a line: %q", out.b.String())
+		t.Fatalf("text after raw must start a row: %q", out.b.String())
 	}
 }
 
 func TestEditorStepsAroundStreamLine(t *testing.T) {
 	scr, out, ed := testScreen(40)
-	scr.text("hello", "")
+	scr.text("hello", sgrDim)
 	ed.SetText("queued")
 	scr.wantEd = true
 	flush(scr)
 	got := out.b.String()
-	if !strings.HasPrefix(got, "hello"+term.SyncBegin+"\r\n") || !strings.Contains(got, "p $ queued") || !strings.HasSuffix(got, term.SyncEnd) {
+	if !strings.HasPrefix(got, sgrDim+"hello"+sgrReset+term.SyncBegin+"\r\n") || !strings.Contains(got, "p $ queued") || !strings.HasSuffix(got, term.SyncEnd) {
 		t.Fatalf("editor below partial line: %q", got)
 	}
 	out.b.Reset()
 	scr.text(" world", "")
 	flush(scr)
 	got = out.b.String()
-	// Erase the editor, go back up to column 6 of the stream line, continue.
-	i := strings.Index(got, "\x1b[A\x1b[6G world")
-	if i < 0 || !strings.HasPrefix(got, term.SyncBegin) {
-		t.Fatalf("stream did not resume on its line: %q", got)
+	// Erase the editor, go back up, reprint the partial row (with its
+	// style) so the terminal places the cursor, continue.
+	if !strings.HasPrefix(got, term.SyncBegin) || !strings.Contains(got, "\x1b[A\r\x1b[K"+sgrDim+"hello"+sgrReset+" world") {
+		t.Fatalf("stream did not resume on its row: %q", got)
 	}
 }
 

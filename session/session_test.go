@@ -4,9 +4,11 @@ import (
 	"bufio"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -249,7 +251,7 @@ func TestForeignUIDRefused(t *testing.T) {
 	if Authorize(1000, 1000) != nil {
 		t.Fatal("owner refused")
 	}
-	// PeerUID reports this process's uid for a local connection.
+	// PeerCred reports this process's uid and pid for a local connection.
 	dir := t.TempDir()
 	ln, err := net.ListenUnix("unix", &net.UnixAddr{Name: filepath.Join(dir, "p.sock"), Net: "unix"})
 	if err != nil {
@@ -268,12 +270,78 @@ func TestForeignUIDRefused(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer conn.Close()
-	uid, err := PeerUID(conn)
+	peer, err := PeerCred(conn)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if uid != uint32(os.Getuid()) {
-		t.Fatalf("peer uid %d, want %d", uid, os.Getuid())
+	defer peer.Close()
+	if peer.UID != uint32(os.Getuid()) || peer.PID != int32(os.Getpid()) {
+		t.Fatalf("peer %+v, want uid %d pid %d", peer, os.Getuid(), os.Getpid())
+	}
+}
+
+func TestSameNamespace(t *testing.T) {
+	own := "user:[4026531837]"
+	cases := []struct {
+		pid   int32
+		ns    string
+		nsErr error
+		want  string
+	}{
+		{42, own, nil, ""},
+		{42, "user:[4026532999]", nil, "is in user namespace user:[4026532999]"},
+		{42, "", os.ErrPermission, "cannot read its user namespace"},
+		{0, own, nil, "not visible"},
+	}
+	for _, c := range cases {
+		err := SameNamespace(c.pid, c.ns, c.nsErr, own)
+		if c.want == "" && err != nil || c.want != "" && (err == nil || !strings.Contains(err.Error(), c.want)) {
+			t.Errorf("pid %d ns %q err %v: got %v, want %q", c.pid, c.ns, c.nsErr, err, c.want)
+		}
+	}
+}
+
+// dialEnv makes the test binary act as a session client (see TestMain).
+const dialEnv = "STING_SESSION_TEST_DIAL"
+
+func TestMain(m *testing.M) {
+	path := os.Getenv(dialEnv)
+	if path == "" {
+		os.Exit(m.Run())
+	}
+	c, w, err := Dial(path, types.Hello{Principal: "agent:child", Client: "test"})
+	if err != nil {
+		fmt.Println(err)
+		os.Exit(3)
+	}
+	c.Close()
+	fmt.Println("welcome", w.Session)
+	os.Exit(0)
+}
+
+// TestForeignUserNamespaceRefused connects from two child processes with
+// the same uid: one in the session's user namespace (accepted) and one in
+// a fresh user namespace made by `unshare -Ur` (refused), the position a
+// sandboxed agent is in.
+func TestForeignUserNamespaceRefused(t *testing.T) {
+	probe, err := exec.Command("unshare", "-Ur", "true").CombinedOutput()
+	if err != nil {
+		t.Skipf("unprivileged user namespaces unavailable: %v %s", err, probe)
+	}
+	_, path, _ := start(t)
+	run := func(argv ...string) (string, error) {
+		cmd := exec.Command(argv[0], argv[1:]...)
+		cmd.Env = append(os.Environ(), dialEnv+"="+path)
+		out, err := cmd.CombinedOutput()
+		return strings.TrimSpace(string(out)), err
+	}
+	out, err := run(os.Args[0])
+	if err != nil || out != "welcome test" {
+		t.Fatalf("same-namespace client: %v: %s", err, out)
+	}
+	out, err = run("unshare", "-Ur", os.Args[0])
+	if err == nil || !strings.Contains(out, "refused: foreign_namespace") || !strings.Contains(out, "is in user namespace") {
+		t.Fatalf("foreign-namespace client: %v: %s", err, out)
 	}
 }
 

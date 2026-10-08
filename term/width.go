@@ -1,35 +1,81 @@
 package term
 
-import "unicode"
+import (
+	"sort"
+	"unicode"
+)
 
-// RuneWidth is the number of terminal columns r occupies as the editor
-// draws it: 0 for combining and zero-width marks, 2 for East Asian wide
-// and fullwidth characters and emoji, 2 for control characters (drawn as
-// ^X), otherwise 1.
+//go:generate go run gen_width.go
+
+type rng struct{ lo, hi rune }
+
+func inTable(t []rng, r rune) bool {
+	i := sort.Search(len(t), func(i int) bool { return t[i].hi >= r })
+	return i < len(t) && t[i].lo <= r
+}
+
+// RuneWidth is the number of cells r takes on its own, wcwidth(3) style
+// with Unicode 9+ emoji widths (tables generated from the Unicode
+// Character Database by gen_width.go):
+//
+//   - 2 for East Asian Wide/Fullwidth, Emoji_Presentation and regional
+//     indicators, and for control characters (the editor draws them ^X);
+//   - 0 for nonspacing and enclosing marks (incl. variation selectors),
+//     format characters (ZWJ, ZWNJ, ZWSP…; not U+00AD) and Hangul medial
+//     vowels and final consonants;
+//   - 1 otherwise, East Asian Ambiguous included.
+//
+// Where terminals disagree (regional indicators, emoji sequences) the
+// count is the widest any of them draws, so layout that trusts it never
+// overflows a row: overestimates only end a row early.
 func RuneWidth(r rune) int {
 	switch {
 	case r < 0x20 || r == 0x7f:
 		return 2
 	case r < 0x300:
 		return 1
-	case unicode.In(r, unicode.Mn, unicode.Me, unicode.Cf) || (r >= 0xfe00 && r <= 0xfe0f):
+	case r >= 0x1160 && r <= 0x11ff, r >= 0xd7b0 && r <= 0xd7ff:
 		return 0
-	}
-	for _, w := range wide {
-		if r >= w[0] && r <= w[1] {
-			return 2
-		}
+	case unicode.In(r, unicode.Mn, unicode.Me) || (r != 0xad && unicode.Is(unicode.Cf, r)):
+		return 0
+	case inTable(wideTable, r):
+		return 2
 	}
 	return 1
 }
 
-// wide lists the East Asian Wide (W) and Fullwidth (F) blocks plus the
-// emoji planes, coarsely by block.
-var wide = [][2]rune{
-	{0x1100, 0x115f}, {0x231a, 0x231b}, {0x2329, 0x232a}, {0x23e9, 0x23ec},
-	{0x2e80, 0x303e}, {0x3041, 0x33ff}, {0x3400, 0x4dbf}, {0x4e00, 0x9fff},
-	{0xa000, 0xa4cf}, {0xa960, 0xa97f}, {0xac00, 0xd7a3}, {0xf900, 0xfaff},
-	{0xfe10, 0xfe19}, {0xfe30, 0xfe6f}, {0xff00, 0xff60}, {0xffe0, 0xffe6},
-	{0x1f300, 0x1f64f}, {0x1f900, 0x1f9ff}, {0x1fa70, 0x1faff},
-	{0x20000, 0x2fffd}, {0x30000, 0x3fffd},
+// Width is the number of cells r adds after prev: RuneWidth(r), except
+// that U+FE0F after a text-default emoji (❤ ⚠ ✔ …) adds 1, because it
+// selects the 2-cell emoji presentation in terminals that honour it.
+func Width(prev, r rune) int {
+	if r == 0xfe0f && inTable(textEmojiTable, prev) {
+		return 1
+	}
+	return RuneWidth(r)
+}
+
+// Reserve is the cells to keep free on a row before placing r: its width
+// after prev, or 2 for a text-default emoji, whose VS16 may still follow
+// (possibly in a later chunk) and must stay on the same row. Runes that
+// only modify the previous cell (marks, VS16) need no room: they never
+// start a new row.
+func Reserve(prev, r rune) int {
+	if RuneWidth(r) == 0 {
+		return 0
+	}
+	if inTable(textEmojiTable, r) {
+		return 2
+	}
+	return Width(prev, r)
+}
+
+// StringWidth is the cells s takes, by Width.
+func StringWidth(s string) int {
+	n := 0
+	var prev rune
+	for _, r := range s {
+		n += Width(prev, r)
+		prev = r
+	}
+	return n
 }

@@ -48,8 +48,9 @@ type Editor struct {
 	search *search
 
 	// display state of the last Render
-	rows   int // rows drawn
-	curRow int // cursor row relative to the first row
+	rows      int   // rows drawn
+	curRow    int   // cursor row relative to the first row
+	rowStarts []int // byte offset of each rendered row in Render's output (reused)
 }
 
 type search struct {
@@ -474,6 +475,12 @@ const ContPrompt = "> "
 // Render appends the escape sequences that redraw the prompt and buffer
 // in place to out. promptStyle/prompt are the SGR prefix and the visible
 // text of the first-line prompt; cols is the terminal width.
+//
+// Rows are broken explicitly and the last column is never written, so the
+// terminal never wraps on its own and the row count is exact even where
+// its character widths differ from ours. The cursor is placed by
+// reprinting its row up to the cursor, so the terminal computes the
+// column itself.
 func (e *Editor) Render(out []byte, promptStyle, prompt string, cols int) []byte {
 	if cols < 2 {
 		cols = 80
@@ -482,14 +489,27 @@ func (e *Editor) Render(out []byte, promptStyle, prompt string, cols int) []byte
 		promptStyle, prompt = "", e.SearchPrompt()
 	}
 	out = e.toStart(out)
+	e.rowStarts = append(e.rowStarts[:0], len(out))
 	row, col := 0, 0
-	crow, ccol := -1, 0
+	var prev rune
+	style := ""
+	crow, curOff := -1, 0
+	atCursor := false
+	newRow := func() {
+		out = append(out, "\x1b[K\r\n"...)
+		row++
+		col = 0
+		prev = 0
+		e.rowStarts = append(e.rowStarts, len(out))
+	}
 	put := func(r rune) {
-		w := RuneWidth(r)
-		if col+w > cols {
-			out = append(out, "\x1b[K\r\n"...)
-			row++
-			col = 0
+		w := Width(prev, r)
+		if col > 0 && col+Reserve(prev, r) > cols-1 {
+			newRow()
+			out = append(out, style...)
+		}
+		if atCursor {
+			crow, curOff, atCursor = row, len(out), false
 		}
 		if r < 0x20 || r == 0x7f {
 			out = append(out, '^', byte(r)^0x40)
@@ -497,43 +517,37 @@ func (e *Editor) Render(out []byte, promptStyle, prompt string, cols int) []byte
 			out = appendRune(out, r)
 		}
 		col += w
+		prev = r
 	}
-	if promptStyle != "" {
-		out = append(out, promptStyle...)
-	}
+	style = promptStyle
+	out = append(out, style...)
 	for _, r := range prompt {
 		put(r)
 	}
-	if promptStyle != "" {
+	if style != "" {
 		out = append(out, "\x1b[0m"...)
 	}
+	style = ""
 	for i, r := range e.buf {
-		if i == e.pos {
-			crow, ccol = row, col
-		}
+		atCursor = i == e.pos
 		if r == '\n' {
-			out = append(out, "\x1b[K\r\n"...)
-			row++
-			col = 0
-			out = append(out, "\x1b[2m"...)
+			if atCursor {
+				crow, curOff, atCursor = row, len(out), false
+			}
+			newRow()
+			style = "\x1b[2m"
+			out = append(out, style...)
 			for _, p := range ContPrompt {
 				put(p)
 			}
 			out = append(out, "\x1b[0m"...)
+			style = ""
 			continue
 		}
 		put(r)
 	}
-	if col >= cols {
-		out = append(out, "\r\n"...)
-		row++
-		col = 0
-	}
 	if crow < 0 {
-		crow, ccol = row, col
-	}
-	if crow == row && ccol >= cols {
-		crow, ccol = row, 0
+		crow, curOff = row, len(out)
 	}
 	out = append(out, "\x1b[K"...)
 	// Clear rows left over from a taller previous render.
@@ -543,11 +557,8 @@ func (e *Editor) Render(out []byte, promptStyle, prompt string, cols int) []byte
 	end := max(row, e.rows-1)
 	out = cursorUp(out, end-crow)
 	out = append(out, '\r')
-	if ccol > 0 {
-		out = append(out, "\x1b["...)
-		out = strconv.AppendInt(out, int64(ccol), 10)
-		out = append(out, 'C')
-	}
+	out = append(out, out[e.rowStarts[crow]:curOff]...)
+	out = append(out, "\x1b[0m"...)
 	e.rows = row + 1
 	e.curRow = crow
 	return out

@@ -262,24 +262,55 @@ func TestEditorSearch(t *testing.T) {
 func TestEditorRenderWrap(t *testing.T) {
 	e := NewEditor(nil)
 	e.SetText(strings.Repeat("x", 25))
-	out := e.Render(nil, "", "p $ ", 10) // 4 + 25 = 29 cols -> 3 rows
-	if e.rows != 3 || e.curRow != 2 {
+	// 9 usable columns (the last is never written): 4 + 25 = 29 -> 9+9+9+2.
+	out := e.Render(nil, "", "p $ ", 10)
+	if e.rows != 4 || e.curRow != 3 {
 		t.Fatalf("rows %d cur %d out %q", e.rows, e.curRow, out)
 	}
+	// The cursor is placed by reprinting its row up to the cursor.
+	if !strings.HasSuffix(string(out), "\x1b[K\rxx\x1b[0m") {
+		t.Fatalf("cursor placement %q", out)
+	}
 	e.SetText("ab")
+	e.pos = 1
 	out = e.Render(nil, "", "p $ ", 10)
-	// Redraw goes up from row 2, then clears the two stale rows.
-	if !strings.HasPrefix(string(out), "\x1b[2A\r") || strings.Count(string(out), "\r\n\x1b[K") != 2 || e.rows != 1 {
+	// Redraw goes up from row 3, clears the three stale rows, comes back
+	// up and reprints "p $ a" to land between a and b.
+	if !strings.HasPrefix(string(out), "\x1b[3A\r") || strings.Count(string(out), "\r\n\x1b[K") != 3 || e.rows != 1 || !strings.HasSuffix(string(out), "\x1b[3A\rp $ a\x1b[0m") {
 		t.Fatalf("shrink redraw %q", out)
 	}
-	e.SetText(strings.Repeat("世", 3)) // 4 + 6 = 10 -> exactly full row, cursor wraps
+	e.SetText(strings.Repeat("世", 3)) // 4 + 6 = 10 > 9: the third one wraps
+	out = e.Render(nil, "", "p $ ", 10)
+	if e.rows != 2 || e.curRow != 1 || !strings.Contains(string(out), "p $ 世世\x1b[K\r\n世") {
+		t.Fatalf("wide wrap rows %d cur %d %q", e.rows, e.curRow, out)
+	}
+	e.SetText("⚠️⚠️⚠️⚠️") // VS16 emoji: 2 cells each
 	e.Render(nil, "", "p $ ", 10)
-	if e.rows != 2 || e.curRow != 1 {
-		t.Fatalf("wide exact fill rows %d cur %d", e.rows, e.curRow)
+	if e.rows != 2 {
+		t.Fatalf("VS16 emoji rows %d", e.rows)
 	}
 	out = e.Finish(nil)
 	if string(out) != "\r\n" || e.rows != 0 {
 		t.Fatalf("finish %q", out)
+	}
+}
+
+func TestRuneWidth(t *testing.T) {
+	for r, want := range map[rune]int{
+		'a': 1, 'é': 1, '\u0301': 0, '\u200d': 0, '\u200b': 0, '\u00ad': 1, '\ufe0f': 0,
+		'世': 2, 'Ａ': 2, '한': 2, '\u1161': 0, '✅': 2, '❌': 2, '⚠': 1, '❤': 1,
+		'👨': 2, '🇫': 2, '…': 1, '│': 1, '\x01': 2, '⌚': 2,
+	} {
+		got := RuneWidth(r)
+		if got != want {
+			t.Errorf("RuneWidth(%U) = %d, want %d", r, got, want)
+		}
+	}
+	for s, want := range map[string]int{"⚠️": 2, "❤️x": 3, "a\ufe0f": 1, "e\u0301": 1, "👨‍👩‍👧": 6, "🇫🇷": 4, "ok ✅": 5} {
+		got := StringWidth(s)
+		if got != want {
+			t.Errorf("StringWidth(%q) = %d, want %d", s, got, want)
+		}
 	}
 }
 
@@ -347,7 +378,7 @@ func TestWriterFlushPolicy(t *testing.T) {
 
 func TestStatusAndRegion(t *testing.T) {
 	out := string(DrawStatus(nil, 24, 10, "agents: 1 thinking"))
-	if !strings.HasPrefix(out, SyncBegin) || !strings.HasSuffix(out, SyncEnd) || !strings.Contains(out, "\x1b[24;1H") || !strings.Contains(out, "agents: 1 ") || strings.Contains(out, "thinking") {
+	if !strings.HasPrefix(out, SyncBegin) || !strings.HasSuffix(out, SyncEnd) || !strings.Contains(out, "\x1b[24;1H") || !strings.Contains(out, "\x1b[7magents: 1\x1b[0m") || strings.Contains(out, "thinking") {
 		t.Fatalf("status %q", out)
 	}
 	if string(SetScrollRegion(nil, 24)) != "\n\x1b[A\x1b7\x1b[1;23r\x1b8" {

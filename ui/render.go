@@ -38,10 +38,13 @@ type screen struct {
 	prompt     func() (style, text string)
 
 	edShown  bool
-	edBelow  bool // editor drawn on the row below a partial output line
-	wantEd   bool // editor should be visible when the frame settles
-	col      int  // output cursor column, colUnknown after raw bytes
-	statusOn bool // scroll region set and status row owned by us
+	edBelow  bool   // editor drawn on the row below a partial output line
+	wantEd   bool   // editor should be visible when the frame settles
+	col      int    // cells used on the current output row (term.Width), colUnknown after raw bytes
+	row      []byte // bytes of the current output row from its start, for reprinting
+	rowOK    bool   // row is complete (false after raw bytes or a resize)
+	prev     rune   // last rune on the row (for term.Width's VS16 rule)
+	statusOn bool   // scroll region set and status row owned by us
 	status   string
 	syncOpen bool
 }
@@ -50,7 +53,7 @@ func newScreen(w *term.Writer, rows, cols int, ed *term.Editor, prompt func() (s
 	if rows == 0 || cols == 0 {
 		rows, cols = 24, 80
 	}
-	return &screen{w: w, rows: int(rows), cols: int(cols), ed: ed, prompt: prompt}
+	return &screen{w: w, rows: int(rows), cols: int(cols), ed: ed, prompt: prompt, rowOK: true}
 }
 
 func (s *screen) put(str string) { s.w.WriteString(str) }
@@ -117,12 +120,19 @@ func (s *screen) resize(rows, cols int) {
 	}
 	s.hideEditor()
 	s.rows, s.cols = rows, cols
+	// A resizing terminal may reflow the current row: never reprint it.
+	s.rowOK = s.col == 0
 	if s.statusOn {
 		s.w.Set(term.ResetScrollRegion(s.w.Bytes(), rows))
 		s.begin()
 	}
 }
 
+// hideEditor removes the line editor. If it sat below a partial stream
+// row, the cursor goes back up and that row is reprinted from its start,
+// so the terminal itself puts the cursor after the last character: no
+// column arithmetic that could disagree with how it drew wide or
+// combining characters.
 func (s *screen) hideEditor() {
 	if !s.edShown {
 		return
@@ -134,11 +144,21 @@ func (s *screen) hideEditor() {
 		return
 	}
 	s.edBelow = false
-	if s.col > 0 && s.col < s.cols {
-		s.put("\x1b[A\x1b[" + strconv.Itoa(s.col+1) + "G")
+	if s.rowOK && s.col > 0 {
+		s.put("\x1b[A\r\x1b[K")
+		s.w.Write(s.row)
 		return
 	}
-	s.col = 0
+	// The row's content is unknown (raw PTY bytes): continue on the
+	// editor's row instead.
+	s.newRow("")
+}
+
+// newRow records that the cursor is at the start of a fresh row on which
+// style is active.
+func (s *screen) newRow(style string) {
+	s.col, s.prev, s.rowOK = 0, 0, true
+	s.row = append(s.row[:0], style...)
 }
 
 func (s *screen) showEditor() {
@@ -180,15 +200,15 @@ func (s *screen) submitted() {
 		s.edShown = false
 		s.edBelow = false
 	}
-	s.col = 0
+	s.newRow("")
 }
 
 func (s *screen) lineStart() {
 	s.hideEditor()
 	if s.col != 0 {
 		s.put(sgrReset + "\r\n")
-		s.col = 0
 	}
+	s.newRow("")
 }
 
 // raw writes PTY bytes unchanged.
@@ -199,66 +219,80 @@ func (s *screen) raw(b []byte) {
 	s.hideEditor()
 	s.w.Write(b)
 	if b[len(b)-1] == '\n' {
-		s.col = 0
-	} else {
-		s.col = colUnknown
+		s.newRow("")
+		return
 	}
+	s.col, s.rowOK = colUnknown, false
 }
 
+// maxRow bounds the bytes kept for reprinting the current row; a row with
+// more (combining-mark floods) is simply not reprinted.
+const maxRow = 4 << 10
+
 // text streams model text: newlines become CRLF (the terminal is raw),
-// tabs expand, other control characters are dropped.
+// tabs expand, other control characters are dropped. Rows are broken
+// explicitly one column before the edge: the terminal never wraps on its
+// own and never holds a pending wrap, so the row structure is exactly
+// what we wrote even if it draws some character narrower or wider than
+// term.Width says (widths err on the wide side).
 func (s *screen) text(t, style string) {
 	if t == "" {
 		return
 	}
 	s.hideEditor()
-	if s.col == colUnknown {
+	if s.col != 0 && !s.rowOK {
 		s.put("\r\n")
-		s.col = 0
-	}
-	if style != "" {
-		s.put(style)
+		s.newRow("")
 	}
 	b := s.w.Bytes()
+	b = append(b, style...)
+	s.row = append(s.row, style...)
+	emit := func(r rune) {
+		w := term.Width(s.prev, r)
+		if s.col > 0 && s.col+term.Reserve(s.prev, r) > s.cols-1 {
+			b = append(b, '\r', '\n')
+			s.newRow(style)
+		}
+		b = utf8.AppendRune(b, r)
+		if s.rowOK && len(s.row) < maxRow {
+			s.row = utf8.AppendRune(s.row, r)
+		} else {
+			s.rowOK = false
+		}
+		s.col += w
+		s.prev = r
+	}
 	for _, r := range t {
 		switch {
 		case r == '\n':
 			b = append(b, '\r', '\n')
-			s.col = 0
-			continue
+			s.newRow(style)
 		case r == '\t':
-			n := 8 - s.col%8
-			for range n {
-				b = append(b, ' ')
+			for range 8 - s.col%8 {
+				emit(' ')
 			}
-			s.col += n
-			continue
 		case r < 0x20 || r == 0x7f || (r >= 0x80 && r < 0xa0):
-			continue
+		default:
+			emit(r)
 		}
-		w := term.RuneWidth(r)
-		if s.col+w > s.cols {
-			s.col = 0
-		}
-		b = utf8.AppendRune(b, r)
-		s.col += w
+	}
+	if style != "" {
+		b = append(b, sgrReset...)
+		s.row = append(s.row, sgrReset...)
 	}
 	s.w.Set(b)
-	if style != "" {
-		s.put(sgrReset)
-	}
 }
 
-// line prints one full line (cut to the width) in style.
+// line prints one full line (cut to the width, last column unused) in style.
 func (s *screen) line(t, style string) {
 	s.lineStart()
-	t = cut(oneLine(t), s.cols)
+	t = cut(oneLine(t), s.cols-1)
 	if style != "" {
 		s.put(style + t + sgrReset + "\r\n")
 	} else {
 		s.put(t + "\r\n")
 	}
-	s.col = 0
+	s.newRow("")
 }
 
 // block prints multi-line text, each line cut to the width.
@@ -282,20 +316,18 @@ func oneLine(t string) string {
 
 // cut shortens t to at most n display columns, marking the cut with "…".
 func cut(t string, n int) string {
-	total := 0
-	for _, r := range t {
-		total += term.RuneWidth(r)
-	}
-	if total <= n {
+	if term.StringWidth(t) <= n {
 		return t
 	}
 	w := 0
+	var prev rune
 	for i, r := range t {
-		rw := term.RuneWidth(r)
+		rw := term.Width(prev, r)
 		if w+rw > n-1 {
 			return t[:i] + "…"
 		}
 		w += rw
+		prev = r
 	}
 	return t
 }
