@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Recreate the Sting reference library from manifest.tsv (idempotent).
 #
-#   ./reference/fetch.sh            fetch everything missing (parallel)
-#   JOBS=4 ./reference/fetch.sh     limit parallelism (default 8)
-#   ./reference/fetch.sh --pin      print "id<TAB>pin" for every fetched item
+#   ./reference/todo/fetch.sh            fetch everything missing (parallel)
+#   JOBS=4 ./reference/todo/fetch.sh     limit parallelism (default 8)
+#   ./reference/todo/fetch.sh --pin      print "id<TAB>pin" for every fetched item
 #
 # Rows with status not-found are skipped. Existing local paths are never refetched.
 # Hints recognised in the `note` column (semicolon separated, anywhere in the note):

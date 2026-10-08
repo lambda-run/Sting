@@ -2,7 +2,7 @@
 
 Local, pinned copies of every external project, spec, doc page and paper that
 `todo.md` names or directly implies. Only `manifest.tsv`, `fetch.sh` and this
-README are tracked by git; everything else under `reference/` is ignored.
+README are tracked by git; everything else under `reference/todo/` is ignored.
 
 ## Layout
 
@@ -11,7 +11,7 @@ README are tracked by git; everything else under `reference/` is ignored.
 | `repos/<owner>__<repo>/` | shallow (`--depth 1`) git checkouts, detached at the pinned commit |
 | `papers/<ID>-<slug>.pdf` + `.txt` | arXiv PDFs and `pdftotext -layout` text |
 | `docs/<host>/<slug>.{html,md,rst,json}` | web docs/specs; `.html` pages also have a pandoc `gfm` `.md` |
-| `manifest.tsv` | one row per reference: `id kind name canonical_url local_path pinned mentioned_in status note` |
+| `manifest.tsv` | one row per reference: `id kind name canonical_url local_path pinned mentioned_in status note`; `local_path` is relative to this directory |
 | `fetch.sh` | rebuilds the library from `manifest.tsv` |
 
 `pinned` is the commit SHA for repos and `sha256:` of the stored file for papers/docs.
@@ -19,9 +19,9 @@ README are tracked by git; everything else under `reference/` is ignored.
 ## Refresh
 
 ```sh
-./reference/fetch.sh          # fetch everything missing; existing paths are skipped (idempotent)
-JOBS=4 ./reference/fetch.sh   # less parallelism (default 8)
-./reference/fetch.sh --pin    # print current id<TAB>pin for everything on disk
+./reference/todo/fetch.sh          # fetch everything missing; existing paths are skipped (idempotent)
+JOBS=4 ./reference/todo/fetch.sh   # less parallelism (default 8)
+./reference/todo/fetch.sh --pin    # print current id<TAB>pin for everything on disk
 ```
 
 Repos are re-fetched at the pinned SHA (`git fetch --depth 1 origin <sha>`; verified

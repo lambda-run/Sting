@@ -27,4 +27,4 @@ Both implementations (`go` branch = primary, `c` branch = parity and footprint) 
 
 ## References
 
-`reference/` on each branch holds the cloned packages, papers and docs named by that branch's plan (`main`: todo.md references such as oh-my-pi, openai/codex, rubrify, hermes-agent, rlm, nac, ghostty, GNU bash, mvdan/sh, overlayfs docs, judge papers). Only `manifest.tsv`, `fetch.sh` and `README.md` are tracked; run `reference/fetch.sh` to rebuild.
+`reference/<plan>/` holds the cloned packages, papers and docs each plan names: `reference/todo/` (on `main`, merged into both branches: oh-my-pi, openai/codex, claude-code, rubrify, hermes-agent, rlm, nac, ghostty, GNU bash, mvdan/sh, overlayfs/tmpfs/zram docs, judge papers), `reference/go-plan/` (on `go`) and `reference/c-design/` (on `c`). Only each `manifest.tsv`, `fetch.sh` and `README.md` are tracked; run `reference/<plan>/fetch.sh` to rebuild. Clones exist only in the worktree that fetched them.
