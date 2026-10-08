@@ -82,6 +82,7 @@ The text rules of `spec/env.md` sections 2.4-2.5 and 2.9, independent of any pac
 - `esc.tsv`: input bytes (hex) and `esc(input)` (hex), including every escaped byte class and bytes ≥ 0x80 passed through.
 - `fmtsize.tsv`, `duration.tsv`: `fmtsize(n)` and the duration format of section 7 (truncation, unit boundaries, the int64 maximum).
 - `refnames.tsv`: ref names and `ok` or the exact error of section 2.9.
+- `ramname.tsv`: disk-tier absolute paths and their RAM-tier directory name `<D>` (section 2.1), computed with `sha256sum`.
 - `manifests/<case>.in` → `<case>.txt` (the canonical text) and `<case>.id` (its id and `\n`): package (Alpine, Nix, an empty metadata field), layer (`scripts`, `commit`, with `w` and `o`) and tree manifests (setuid/setgid/sticky modes, an empty tree). Entries in the inputs are unsorted; the texts are sorted by unescaped path bytes (`usr` < `usr-x` < `usr.d` < `usr/…`), with paths and targets holding spaces, tabs, newlines, `%`, 0x7f, UTF-8 and invalid UTF-8.
 - `apply/<case>.in` → `.txt`/`.id`: the tree manifest after applying the input manifests in order to an empty root (section 2.5): missing ancestors as `d 0755`, a directory that stays a directory keeping its contents and taking the new mode, type changes replacing subtrees, `w` (also of a missing path), `o`.
 - `env/<case>.in` → `.txt`, `.id` and `.key` (the build key of section 2.6): a built env with tagged repositories, `nix:` entries and `nix-cache`, one without scripts, and a committed env.
