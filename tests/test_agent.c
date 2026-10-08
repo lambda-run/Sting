@@ -442,6 +442,36 @@ static size_t count(const char *hay, const char *needle)
 
 static const st_agent_config base_cfg = {.name = "ag", .model = "anthropic/fake-model"};
 
+/* ---- a kind the agent does not handle is answered, not dropped ---- */
+static void on_unsupported(void *ud, const st_envelope *env)
+{
+	harness *h = ud;
+	if (env->kind == ST_KIND_ERROR && env->body.error.code.n == 11 &&
+	    !memcmp(env->body.error.code.p, "unsupported", 11)) {
+		snprintf(h->final, sizeof h->final, "unsupported");
+		st_loop_stop(h->loop);
+	}
+}
+
+static void test_unsupported(void)
+{
+	harness h;
+	memset(&h, 0, sizeof h);
+	h.loop = st_loop_new();
+	h.sys = st_system_new(h.loop);
+	st_subscribe(h.sys, 1 << 10, on_unsupported, NULL, &h);
+	st_actor *a = st_agent_spawn(h.sys, &base_cfg);
+	CHECK(a != NULL);
+	h.addr = st_actor_address(a);
+	st_notice n = {{"hi", 2}};
+	CHECK(st_send(h.sys, st_envelope_new((st_address){{"test", 4}, 0}, h.addr, NULL, ST_KIND_NOTICE,
+					      &n)) == 0);
+	st_loop_timer(h.loop, 10LL * 1000000000, deadline, NULL);
+	run_loop(&h);
+	CHECK(!strcmp(h.final, "unsupported"));
+	harness_free(&h);
+}
+
 /* ---- tool turns, sandbox, judge pass, apply ---- */
 static void test_tool_turns(void)
 {
@@ -1278,6 +1308,7 @@ int main(int argc, char **argv)
 	test_judge_fail_pass();
 	test_five_failures();
 	test_config_keys();
+	test_unsupported();
 	test_nudges();
 	test_cancel();
 	test_timeout_and_cap();

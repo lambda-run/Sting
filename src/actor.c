@@ -232,6 +232,22 @@ static void reply_stale(st_system *s, const st_envelope *env, uint64_t cur)
 	st_publish(s, error_env(addr(name, cur), env->from, &env->op, &env->id, "stale", msg));
 }
 
+void st_actor_unsupported(st_actor *a, const st_envelope *env)
+{
+	if (env->kind == ST_KIND_ERROR)
+		return;
+	char msg[256];
+	snprintf(msg, sizeof msg, "%s does not handle %s", a->name, st_kind_names[env->kind]);
+	st_address to = env->from;
+	if (env->from.actor.n) {
+		to.inc = 0;
+		st_envelope *r = error_env(addr(a->name, a->inc), to, &env->op, &env->id, "unsupported", msg);
+		if (st_send(a->sys, r) == 0)
+			return;
+	}
+	st_publish(a->sys, error_env(addr(a->name, a->inc), env->from, &env->op, &env->id, "unsupported", msg));
+}
+
 static void finish_stop(st_actor *a)
 {
 	st_stop_fn fn = a->stop_fn;

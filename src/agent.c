@@ -3275,6 +3275,7 @@ static void receive(st_actor *self, const st_envelope *env)
 		judge_on_demand(a, op, &env->body.judge_req);
 		break;
 	default:
+		st_actor_unsupported(self, env);
 		break;
 	}
 }
