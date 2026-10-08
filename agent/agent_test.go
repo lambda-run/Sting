@@ -1106,3 +1106,74 @@ func TestPreTreeShowsOriginal(t *testing.T) {
 		}
 	}
 }
+
+// Ignored changes (here a __pycache__ file, ignored by the built-in
+// tool-cache list) are listed in the change list but never reach the
+// judge: not in its change list, diff, file contents or mechanical scan
+// (its TODO would fail the verdict otherwise), with and without a sandbox.
+// The transcript still shows the tool call that wrote it.
+func TestJudgeExcludesIgnoredChanges(t *testing.T) {
+	for _, noSandbox := range []bool{true, false} {
+		if !noSandbox && sandbox.Supported() != nil {
+			continue
+		}
+		model := &script{steps: []func(context.Context, types.ModelRequest, func(types.Body)) (llm.Turn, error){
+			tools("",
+				call{"write", `{"path":"pkg/m.py","content":"def f():\n    return 1\n"}`},
+				call{"write", `{"path":"pkg/__pycache__/m.cpython-312.pyc","content":"TODO cached bytecode\n"}`}),
+			tools("", call{"done", `{"summary":"f returns 1","evidence":"wrote pkg/m.py"}`}),
+		}}
+		j := verdicts("pass")
+		h := startWith(t, model, j, Config{NoSandbox: noSandbox})
+		h.ask("write f")
+		evs := h.finish()
+		if finalState(evs).State != types.AgentDone || j.calls() != 1 {
+			t.Fatalf("noSandbox=%v: final %+v after %d judge calls (an ignored TODO must not fail the scan)", noSandbox, finalState(evs), j.calls())
+		}
+		ev := j.req(0).Messages[0].Parts[0].Text
+		if !strings.Contains(ev, "\nadd pkg/m.py") || !strings.Contains(ev, "=== pkg/m.py (2 lines)") || !strings.Contains(ev, "+++ b/pkg/m.py") {
+			t.Errorf("noSandbox=%v: the real change is missing from the evidence", noSandbox)
+		}
+		if strings.Contains(ev, "add pkg/__pycache__") || strings.Contains(ev, "=== pkg/__pycache__") || strings.Contains(ev, "+++ b/pkg/__pycache__") || strings.Contains(ev, "+TODO cached bytecode") {
+			t.Errorf("noSandbox=%v: ignored change reached the judge:\n%s", noSandbox, ev)
+		}
+		// The change list published to members still names it, marked.
+		ch := of[types.Changes](evs)
+		found := false
+		for _, c := range ch[len(ch)-1].Entries {
+			if strings.HasSuffix(c.Path, ".pyc") {
+				found = c.Ignored
+			}
+		}
+		if !found {
+			t.Errorf("noSandbox=%v: ignored change not listed as ignored: %+v", noSandbox, ch[len(ch)-1].Entries)
+		}
+	}
+}
+
+// A bash call that ends the shell (`exit 7`) reports the status, a fresh
+// shell replaces it in the last reported cwd, and the next call works; file-tool
+// path errors name the operation "open" (parity with the C build).
+func TestShellExitRestartsAndErrorTexts(t *testing.T) {
+	model := &script{steps: []func(context.Context, types.ModelRequest, func(types.Body)) (llm.Turn, error){
+		tools("",
+			call{"bash", `{"cmd":"mkdir -p sub && cd sub"}`},
+			call{"bash", `{"cmd":"echo before; exit 7"}`},
+			call{"bash", `{"cmd":"pwd; echo after"}`},
+			call{"read", `{"path":"missing.py"}`}),
+		tools("", call{"done", `{"summary":"s","evidence":"e"}`}),
+	}}
+	h := start(t, model, nil, true)
+	h.ask("x")
+	evs := h.until(terminal)
+	r := of[types.ToolResult](evs)
+	if r[1].Status != types.ToolError || r[1].Output != "before\n\n[shell exited with status 7; restarted]" {
+		t.Errorf("exit result %+v", r[1])
+	}
+	if r[2].Status != types.ToolOK || !strings.Contains(r[2].Output, "/sub\nafter\n") {
+		t.Errorf("after restart (last cwd kept) %+v", r[2])
+	}
+	if r[3].Output != "open missing.py: no such file or directory" {
+		t.Errorf("read error %q", r[3].Output)
+	}
+}

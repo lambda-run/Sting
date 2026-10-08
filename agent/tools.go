@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/lambda-run/Sting/shell"
 	"github.com/lambda-run/Sting/types"
 )
 
@@ -181,6 +182,8 @@ func (w *workspace) bash(ctx context.Context, a bashArgs) (types.ToolResult, int
 		return types.ToolResult{Status: types.ToolCancelled, Output: out + "\n[cancelled by the user; shell restarted]", Truncated: res.Truncated}, -1
 	case res.Cancelled:
 		return types.ToolResult{Status: types.ToolCancelled, Output: out + fmt.Sprintf("\n[timed out after %ds; shell restarted in %s]", timeout, res.State.Cwd), Truncated: res.Truncated}, -1
+	case errors.Is(err, shell.ErrExited):
+		return types.ToolResult{Status: types.ToolError, Output: out + w.restartShell(res.State.Cwd), Truncated: res.Truncated}, -1
 	case err != nil:
 		return types.ToolResult{Status: types.ToolError, Output: out + "\n[shell error: " + err.Error() + "]", Truncated: res.Truncated}, -1
 	}
@@ -333,6 +336,40 @@ func lineCount(s string) int {
 	return n
 }
 
+// errResult reports a file-tool failure. Path errors name the operation
+// the way the C build does: os.Root reports "openat", C reports "open".
 func errResult(err error) types.ToolResult {
+	var pe *fs.PathError
+	if errors.As(err, &pe) && pe.Op == "openat" {
+		err = &fs.PathError{Op: "open", Path: pe.Path, Err: pe.Err}
+	}
 	return types.ToolResult{Status: types.ToolError, Output: err.Error()}
+}
+
+// restartShell replaces an agent shell whose bash exited (the model ran
+// `exit`) with a fresh one in its last cwd (the project root when that is
+// gone) and returns the note for the tool result.
+func (w *workspace) restartShell(cwd string) string {
+	status := -1
+	select {
+	case st, ok := <-w.sh.Exited():
+		if ok {
+			status = st
+		}
+	case <-time.After(2 * time.Second):
+	}
+	w.sh.Close()
+	opts := w.shellOpts
+	if cwd != "" {
+		opts.Dir = cwd
+	}
+	sh, err := shell.Start(opts)
+	if err != nil && opts.Dir != w.shellOpts.Dir {
+		sh, err = shell.Start(w.shellOpts)
+	}
+	if err != nil {
+		return fmt.Sprintf("\n[shell exited with status %d; restart failed: %v]", status, err)
+	}
+	w.sh = sh
+	return fmt.Sprintf("\n[shell exited with status %d; restarted]", status)
 }

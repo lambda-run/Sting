@@ -851,10 +851,11 @@ func (a *agent) workspace() (*workspace, error) {
 // workspace is where tools act: a sandbox (or the real directory), a
 // root confining file tools to the project, and the agent shell.
 type workspace struct {
-	sb   *sandbox.Sandbox // nil without a sandbox
-	sh   *shell.Shell
-	root *os.Root
-	dir  string
+	sb        *sandbox.Sandbox // nil without a sandbox
+	sh        *shell.Shell
+	shellOpts shell.Options // how sh was started (restarts reuse it)
+	root      *os.Root
+	dir       string
 
 	mu      sync.Mutex
 	touched map[string][]byte // no sandbox: original content of files the file tools changed (nil = absent)
@@ -893,6 +894,7 @@ func newWorkspace(dir string, noSandbox, noNet bool) (*workspace, error) {
 		opts.Spawner = ws.sb
 		opts.Dir = ws.dir
 	}
+	ws.shellOpts = opts
 	ws.sh, err = shell.Start(opts)
 	if err != nil {
 		ws.close()
