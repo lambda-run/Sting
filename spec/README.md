@@ -1,0 +1,30 @@
+# Sting shared contract
+
+Both implementations (`go` branch = primary, `c` branch = parity and footprint) build exactly this. Changes land on `main` first and are merged into both branches.
+
+| File | Fixes |
+| --- | --- |
+| [classify.md](classify.md) | `valid_bash`: Bash AST + command resolution → shell, model or continuation |
+| [shell.md](shell.md), [sting.bash](sting.bash) | persistent bash on a PTY, command/barrier/state records |
+| [protocol.md](protocol.md) | wire encoding, actors, sessions/multiplayer, UI, hooks, models, token routing, agents, RAM sandboxes, judge, measurement |
+| `vectors/classify.tsv` | classifier conformance |
+| `vectors/envelopes.jsonl` | byte-exact wire conformance (generated from `types/types.go`) |
+| `vectors/bash/` | Bash AST corpus and Go-generated JSON ASTs the C parser must reproduce |
+
+## Decisions
+
+1. **Bash AST decides validity.** Go parses with `mvdan.cc/sh/v3/syntax` (pinned v3.14.1, standard library only); C ports that parser and must match its AST JSON on the corpus. A line runs as bash only when it parses and every command word resolves (keyword, builtin, alias, function, executable); the prose and question rules catch English that happens to start with a real command. Other languages get the same treatment through their own full-fidelity parsers, not a generic tree.
+2. **One shell, really persistent.** User commands run in a long-lived interactive bash on a PTY; commands arrive on fd 3, completion barriers on the PTY, state on fd 4. Job control, full-screen programs, `cd` and aliases behave like a normal terminal.
+3. **Linux rendering = direct TTY writes.** No TUI framework, no libghostty: raw termios, one buffer, one `write(2)` per flush, synchronized output for redraws. This works on any box and over SSH and keeps the renderer out of the RSS budget. A native GPU front end (Metal on macOS) consumes the same envelope stream later.
+4. **Types in one file.** `types/types.go` declares every message; C mirrors it in `include/sting/types.h`; `vectors/envelopes.jsonl` proves they agree byte for byte.
+5. **Actors with fences.** Bounded mailboxes (count and bytes), a control lane that stop/cancel always get through, incarnation numbers that reject stale completions, bounded restarts.
+6. **Agents run in RAM.** Rootless user+mount namespace, tmpfs upper layer, overlayfs over the project at its real path. Writes are proposals until `/apply` dumps them to disk. ZFS-in-RAM is not available on this host and is not used.
+7. **No SDKs, no dependency trees.** Model adapters are HTTP/1.1 + SSE by hand. Go: standard library plus `mvdan.cc/sh/v3`. C: libc, OpenSSL (TLS only, loaded CA certs on demand via the hashed cert directory).
+8. **Subscription tokens through the harness.** API keys, Sting's own OAuth store, or existing Claude Code / Codex CLI logins; `sting proxy` exposes the same routing to other tools, with per-account concurrency for throughput. OAuth details are copied from the cloned reference sources, never from memory.
+9. **Completion is judged, not claimed.** An agent's `done` triggers mechanical placeholder checks plus a separate rubric model call with a strict JSON Schema (rubrify-style typed constraints); unknown counts as fail.
+10. **Go style.** No `if x := f(); cond {` init statements; `go vet` plus `tools/noinlineerr` enforce it.
+11. **Footprint honesty.** Measured Go floor on this host: 3.0 MB RSS for an idle hello-world, 11 MB after one TLS request (go1.26.0, `-ldflags=-s -w`). The sub-2 MB target applies to the C build; Go reports its measured numbers.
+
+## References
+
+`reference/<plan>/` holds the cloned packages, papers and docs each plan names: `reference/todo/` (on `main`, merged into both branches: oh-my-pi, openai/codex, claude-code, rubrify, hermes-agent, rlm, nac, ghostty, GNU bash, mvdan/sh, overlayfs/tmpfs/zram docs, judge papers), `reference/go-plan/` (on `go`) and `reference/c-design/` (on `c`). Only each `manifest.tsv`, `fetch.sh` and `README.md` are tracked; run `reference/<plan>/fetch.sh` to rebuild. Clones exist only in the worktree that fetched them.
