@@ -1,17 +1,19 @@
-// Package sandbox runs processes over a project directory whose writes land
-// in RAM (spec/protocol.md section 9).
+// Package sandbox runs processes whose writes all land in RAM
+// (spec/protocol.md section 9).
 //
 // New re-executes the current binary as the sandbox init inside a fresh
 // user + mount namespace (the caller's uid/gid mapped to themselves). Init
-// mounts a size-capped tmpfs over the project path, stacks an overlay on
-// top (lower = the project, upper/work on the tmpfs, userxattr), and then
-// starts processes on request, so they see the project at its real path
-// while every write goes to memory. Diff lists the upper layer; Apply
-// replays it onto a real directory; Close kills every process in the
-// sandbox, after which the namespace and its tmpfs disappear.
+// makes every existing mount read-only (except /proc, /sys and /dev),
+// mounts one size-capped tmpfs that backs /tmp, /var/tmp and /dev/shm,
+// overlays $HOME with a RAM layer that is discarded at Close, and overlays
+// the project at its real path (lower = the project, upper on the tmpfs,
+// userxattr). It then starts processes on request. Diff lists the
+// project's upper layer; Apply replays it onto a real directory; Close
+// kills every process in the sandbox, after which the namespace and its
+// tmpfs disappear.
 //
-// Processes share the host pid namespace, /proc and the rest of the
-// filesystem: only the project directory is virtualized.
+// Processes share the host pid namespace and /proc and hold no
+// capabilities.
 package sandbox
 
 import (
@@ -120,7 +122,7 @@ func New(lower string, opts Options) (*Sandbox, error) {
 	initEnd := os.NewFile(uintptr(fds[1]), "sandbox-init-control")
 
 	uid, gid := os.Getuid(), os.Getgid()
-	cmd := exec.Command("/proc/self/exe", initArg, abs, strconv.FormatInt(size, 10))
+	cmd := exec.Command("/proc/self/exe", initArg, abs, homeDir(), strconv.FormatInt(size, 10))
 	cmd.Args[0] = "sting-sandbox"
 	cmd.Dir = "/"
 	// Init needs only PATH (proc.LookPath's fallback, as for proc.Host);
@@ -188,6 +190,24 @@ func New(lower string, opts Options) (*Sandbox, error) {
 	s.upper, s.merged = m.fds[0], m.fds[1]
 	go s.read()
 	return s, nil
+}
+
+// homeDir is the caller's $HOME (absolute, symlinks resolved) when it is
+// a directory other than "/", else "": the sandbox overlays it with a
+// discarded RAM layer; without one, writes there fail read-only.
+func homeDir() string {
+	h := os.Getenv("HOME")
+	if h == "" {
+		return ""
+	}
+	h, err := filepath.Abs(h)
+	if err == nil {
+		h, err = filepath.EvalSymlinks(h)
+	}
+	if err != nil || h == "/" || !isDir(h) {
+		return ""
+	}
+	return h
 }
 
 // defaultSize is 50% of MemAvailable (spec/protocol.md section 9).

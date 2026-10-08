@@ -728,3 +728,164 @@ func TestDiffAndApplyAfterInitDied(t *testing.T) {
 		t.Fatalf("diff after close: %v", err)
 	}
 }
+
+// runStatus runs a script in the sandbox and returns its output and exit
+// status without judging them.
+func runStatus(t testing.TB, s *Sandbox, script string) (string, int) {
+	t.Helper()
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	p, err := s.Spawn(proc.Spec{
+		Argv:  []string{"bash", "-c", script},
+		Env:   []string{"PATH=" + os.Getenv("PATH"), "LC_ALL=C"},
+		Dir:   s.Lower(),
+		Files: []*os.File{nil, w, w},
+	})
+	w.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	out.ReadFrom(r)
+	status, err := p.Wait()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out.String(), status
+}
+
+// mustNotExist fails if any path exists on the host.
+func mustNotExist(t testing.TB, paths ...string) {
+	t.Helper()
+	for _, p := range paths {
+		_, err := os.Lstat(p)
+		if !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("%s reached the host (%v)", p, err)
+		}
+	}
+}
+
+// With a $HOME free of submounts, every write lands in RAM: the project
+// (diffable), $HOME, /tmp, /var/tmp and /dev/shm (discarded); every other
+// path is read-only.
+func TestAllWritesInRAMElseReadOnly(t *testing.T) {
+	requireSandbox(t)
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	os.WriteFile(filepath.Join(home, "existing.txt"), []byte("host home\n"), 0o644)
+	lower := filepath.Join(home, "proj")
+	os.Mkdir(lower, 0o755)
+	writeTree(t, lower)
+	wd, _ := os.Getwd()
+	other, err := os.MkdirTemp(wd, ".sting-rofs-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(other) })
+	tag := strconv.Itoa(os.Getpid())
+	scratch := []string{home + "/x" + tag, "/tmp/x" + tag, "/var/tmp/x" + tag, "/dev/shm/x" + tag}
+
+	s := newSandbox(t, lower, Options{SizeBytes: 8 << 20})
+	script := "set -e\n"
+	for _, p := range scratch {
+		script += "echo ram > " + p + "; cat " + p + "\n"
+	}
+	script += "cat " + home + "/existing.txt; echo changed >> " + home + "/existing.txt\n" +
+		"echo new > new.txt\n" +
+		"echo > /dev/null; echo ok-devnull\n" +
+		"if echo x > " + other + "/x; then echo WROTE-OTHER; fi\n" +
+		"if echo x > /x" + tag + "; then echo WROTE-ROOT; fi\n"
+	out, status := runStatus(t, s, script)
+	if status != 0 || strings.Count(out, "ram\n") != len(scratch) || !strings.Contains(out, "host home") || !strings.Contains(out, "ok-devnull") {
+		t.Fatalf("status %d output:\n%s", status, out)
+	}
+	if strings.Contains(out, "WROTE") || strings.Count(out, "Read-only file system") != 2 {
+		t.Fatalf("writes outside RAM were not refused read-only:\n%s", out)
+	}
+	mustNotExist(t, append(scratch, other+"/x", "/x"+tag, filepath.Join(lower, "new.txt"))...)
+	b, _ := os.ReadFile(filepath.Join(home, "existing.txt"))
+	if string(b) != "host home\n" {
+		t.Fatalf("host home file changed: %q", b)
+	}
+	changes, err := s.Diff()
+	if err != nil || len(changes) != 1 || changes[0].Path != "new.txt" {
+		t.Fatalf("project diff: %v %v", changes, err)
+	}
+	n, err := s.Apply(nil, "")
+	if err != nil || n != 1 {
+		t.Fatalf("apply: %d %v", n, err)
+	}
+	s.Close()
+
+	// Discarded at Close: a fresh sandbox sees none of it.
+	s2 := newSandbox(t, lower, Options{SizeBytes: 1 << 20})
+	out, _ = runStatus(t, s2, "for p in "+strings.Join(scratch, " ")+"; do test -e $p && echo LEFT $p; done; cat "+home+"/existing.txt; cat new.txt")
+	if strings.Contains(out, "LEFT") || out != "host home\nnew\n" {
+		t.Fatalf("second sandbox sees:\n%s", out)
+	}
+}
+
+// The real $HOME of this host has submounts below it (on a desktop: FUSE,
+// portals, ...): its directories get per-entry RAM overlays, its plain
+// files stay read-only, and the submounts stay reachable read-only.
+func TestHomeWithSubmounts(t *testing.T) {
+	requireSandbox(t)
+	home := homeDir()
+	if home == "" {
+		t.Skip("no usable $HOME")
+	}
+	mounts, err := readMountinfo()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sub string
+	for _, p := range pointsBelow(mounts, home) {
+		if isDir(p) {
+			sub = p
+			break
+		}
+	}
+	if sub == "" {
+		t.Skip("$HOME has no reachable submounts on this host")
+	}
+	dir, err := os.MkdirTemp(home, ".sting-home-test-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	lower := t.TempDir()
+	s := newSandbox(t, lower, Options{SizeBytes: 8 << 20})
+	tag := strconv.Itoa(os.Getpid())
+	out, status := runStatus(t, s, strings.Join([]string{
+		"echo ram > " + dir + "/f && cat " + dir + "/f",
+		"if touch " + home + "/.sting-plain-" + tag + "; then echo WROTE-HOME-FILE; fi",
+		"ls " + sub + " >/dev/null && echo listed-submount",
+		"if touch " + sub + "/.sting-" + tag + "; then echo WROTE-SUBMOUNT; fi",
+	}, "\n"))
+	if status != 0 || !strings.Contains(out, "ram\n") || !strings.Contains(out, "listed-submount") ||
+		strings.Contains(out, "WROTE") || strings.Count(out, "Read-only file system") != 2 {
+		t.Fatalf("submount %s, status %d, output:\n%s", sub, status, out)
+	}
+	mustNotExist(t, dir+"/f", home+"/.sting-plain-"+tag, sub+"/.sting-"+tag)
+}
+
+// overlayfs cannot use a lower directory with mounts below it; New says so.
+func TestProjectContainingMountsRejected(t *testing.T) {
+	requireSandbox(t)
+	mounts, err := readMountinfo()
+	if err != nil {
+		t.Fatal(err)
+	}
+	inside := pointsBelow(mounts, "/sys/fs")
+	if len(inside) == 0 {
+		t.Skip("no mounts below /sys/fs on this host")
+	}
+	_, err = New("/sys/fs", Options{SizeBytes: 1 << 20})
+	want := "sandbox: /sys/fs contains mount points (" + inside[0] + ")"
+	if err == nil || err.Error() != want {
+		t.Fatalf("got %v, want %q", err, want)
+	}
+}

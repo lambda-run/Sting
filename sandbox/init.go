@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/signal"
 	"runtime"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -37,8 +38,8 @@ const (
 )
 
 func init() {
-	if len(os.Args) == 4 && os.Args[1] == initArg {
-		os.Exit(runInit(os.Args[2], os.Args[3]))
+	if len(os.Args) == 5 && os.Args[1] == initArg {
+		os.Exit(runInit(os.Args[2], os.Args[3], os.Args[4]))
 	}
 }
 
@@ -54,7 +55,7 @@ type initState struct {
 	kids map[int]bool // pids spawned on request, not yet reported
 }
 
-func runInit(lower, sizeArg string) int {
+func runInit(lower, home, sizeArg string) int {
 	syscall.CloseOnExec(controlFD)
 	c, err := newConn(os.NewFile(controlFD, "control"))
 	if err != nil {
@@ -70,7 +71,7 @@ func runInit(lower, sizeArg string) int {
 	// caught (not ignored) so exec restores defaults in children.
 	signal.Notify(make(chan os.Signal, 1), syscall.SIGINT, syscall.SIGQUIT, syscall.SIGTSTP, syscall.SIGTTIN, syscall.SIGTTOU, syscall.SIGHUP)
 
-	upper, merged, err := mountLayers(lower, sizeArg)
+	upper, merged, err := mountLayers(lower, home, sizeArg)
 	if err == nil {
 		// Init got CAP_SYS_ADMIN (ambient, see New) only to mount. Children
 		// copy the credentials of the thread that forks them, so every
@@ -83,6 +84,8 @@ func runInit(lower, sizeArg string) int {
 		st.send(enc{opFail}.str(err.Error()))
 		return 1
 	}
+	// Setup garbage (mountinfo, directory listings) is not needed again.
+	debug.FreeOSMemory()
 	err = st.send(enc{opReady}, upper, merged)
 	syscall.Close(upper)
 	syscall.Close(merged)
@@ -118,80 +121,6 @@ func runInit(lower, sizeArg string) int {
 	return 0
 }
 
-// mountLayers builds the sandbox inside the fresh user+mount namespace:
-// mounts become private, a tmpfs is mounted over lower (holding upper/ and
-// work/), and the overlay is stacked on top of it at the same path, so the
-// tmpfs is reachable only through the descriptors returned (upper dir,
-// overlay root, both O_PATH). Overlay options and the user.overlay.* xattr
-// namespace follow reference/todo/docs/git.kernel.org/
-// Documentation__filesystems__overlayfs.rst:882-885 ("userxattr ... useful
-// for unprivileged mounting"); tmpfs size= per
-// Documentation__filesystems__tmpfs.rst:92.
-func mountLayers(lower, sizeArg string) (int, int, error) {
-	size, err := strconv.ParseInt(sizeArg, 10, 64)
-	if err != nil || size <= 0 {
-		return -1, -1, fmt.Errorf("bad tmpfs size %q", sizeArg)
-	}
-	err = syscall.Mount("", "/", "", syscall.MS_REC|syscall.MS_PRIVATE, "")
-	if err != nil {
-		return -1, -1, mountErr("make mounts private", err)
-	}
-	var lst syscall.Stat_t
-	err = syscall.Stat(lower, &lst)
-	if err != nil {
-		return -1, -1, fmt.Errorf("stat %s: %w", lower, err)
-	}
-	lowerFD, err := openPath(lower)
-	if err != nil {
-		return -1, -1, fmt.Errorf("open %s: %w", lower, err)
-	}
-	defer syscall.Close(lowerFD)
-
-	err = syscall.Mount("tmpfs", lower, "tmpfs", syscall.MS_NOSUID|syscall.MS_NODEV, "mode=0700,size="+sizeArg)
-	if err != nil {
-		return -1, -1, mountErr("mount tmpfs", err)
-	}
-	tmpFD, err := openPath(lower)
-	if err != nil {
-		return -1, -1, fmt.Errorf("open tmpfs: %w", err)
-	}
-	defer syscall.Close(tmpFD)
-	tmp := "/proc/self/fd/" + strconv.Itoa(tmpFD)
-	for _, d := range []string{"/upper", "/work"} {
-		err = syscall.Mkdir(tmp+d, 0o700)
-		if err != nil {
-			return -1, -1, fmt.Errorf("mkdir tmpfs%s: %w", d, err)
-		}
-	}
-	// The overlay root takes its attributes from upper/.
-	err = syscall.Chmod(tmp+"/upper", lst.Mode&0o7777)
-	if err != nil {
-		return -1, -1, fmt.Errorf("chmod upper: %w", err)
-	}
-	opts := "lowerdir=/proc/self/fd/" + strconv.Itoa(lowerFD) +
-		",upperdir=" + tmp + "/upper,workdir=" + tmp + "/work,userxattr"
-	err = syscall.Mount("overlay", lower, "overlay", 0, opts)
-	if err != nil {
-		return -1, -1, mountErr("mount overlay", err)
-	}
-	upper, err := openPath(tmp + "/upper")
-	if err != nil {
-		return -1, -1, fmt.Errorf("open upper: %w", err)
-	}
-	merged, err := openPath(lower)
-	if err != nil {
-		syscall.Close(upper)
-		return -1, -1, fmt.Errorf("open overlay: %w", err)
-	}
-	err = syscall.Chdir("/")
-	if err != nil {
-		syscall.Close(upper)
-		syscall.Close(merged)
-		return -1, -1, err
-	}
-	return upper, merged, nil
-}
-
 func openPath(p string) (int, error) {
 	return syscall.Open(p, oPath|syscall.O_DIRECTORY|syscall.O_CLOEXEC, 0)
 }
@@ -203,7 +132,7 @@ func mountErr(what string, err error) error {
 	case syscall.EPERM, syscall.EACCES:
 		if readSysctl("kernel/apparmor_restrict_unprivileged_userns") == "1" {
 			msg += " (AppArmor restricts unprivileged user namespaces: kernel.apparmor_restrict_unprivileged_userns=1)"
-		} else if what == "mount overlay" {
+		} else if strings.HasPrefix(what, "mount overlay") {
 			msg += " (kernel " + kernelRelease() + " does not allow overlayfs in a user namespace; Linux >= 5.11 is required)"
 		} else {
 			msg += " (no CAP_SYS_ADMIN in the new user namespace)"
@@ -211,7 +140,7 @@ func mountErr(what string, err error) error {
 	case syscall.ENODEV:
 		msg += " (filesystem type not available in this kernel)"
 	case syscall.EINVAL:
-		if what == "mount overlay" {
+		if strings.HasPrefix(what, "mount overlay") {
 			msg += " (overlayfs rejected the options or the lower filesystem; userxattr needs Linux >= 5.11, kernel is " + kernelRelease() + ")"
 		}
 	}
