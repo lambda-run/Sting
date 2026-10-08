@@ -38,7 +38,7 @@ typedef struct {
 	pthread_t th;
 	fs_resp resp[FS_MAX];
 	int nresp;
-	int served;
+	int served; /* connections accepted */
 	char *req[FS_MAX];
 	size_t req_n[FS_MAX];
 } fake_server;
@@ -64,6 +64,8 @@ static void *fs_thread(void *ud)
 		int fd = accept(s->lfd, NULL, NULL);
 		if (fd < 0)
 			return NULL;
+		/* counted on accept: a client that got its response has been counted */
+		__atomic_store_n(&s->served, i + 1, __ATOMIC_SEQ_CST);
 		int one = 1;
 		setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
 		size_t cap = 1 << 16, n = 0;
@@ -105,7 +107,6 @@ static void *fs_thread(void *ud)
 				;
 		}
 		close(fd);
-		__atomic_store_n(&s->served, i + 1, __ATOMIC_SEQ_CST);
 	}
 	return NULL;
 }

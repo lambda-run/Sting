@@ -30,9 +30,9 @@ build/gen/sting_bash.h: spec/sting.bash
 build/obj/shell.o: build/gen/sting_bash.h
 build/obj/shell.o: CFLAGS += -Ibuild/gen
 
-build/tests/%: tests/%.c $(LIBOBJ)
+build/tests/%: tests/%.c $(LIBOBJ) $(wildcard tests/*.h)
 	@mkdir -p $(@D)
-	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $^ $(LDLIBS)
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $(filter %.c %.o,$^) $(LDLIBS)
 
 # Tests run from the repo root so they can read spec/vectors/.
 test: $(TESTS) bin/sting

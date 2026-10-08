@@ -862,6 +862,15 @@ static const char *proxy_req(int port, const char *req)
 	return buf;
 }
 
+static char *post(const char *path, const char *auth, const char *body)
+{
+	st_buf b = {0};
+	st_buf_printf(&b, "POST %s HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nx-api-key: client-secret\r\n%s"
+			  "Content-Length: %zu\r\n\r\n%s",
+		      path, auth, strlen(body), body);
+	return b.p;
+}
+
 static void test_proxy(void)
 {
 	reset_env();
@@ -871,17 +880,46 @@ static void test_proxy(void)
 	snprintf(path, sizeof path, "%s/sting/auth.json", cfg);
 	write_file(path, "{\"anthropic\":[{\"kind\":\"api_key\",\"access\":\"k2\"}]}", 0600);
 	setenv("STING_ANTHROPIC_API_KEY", "k1", 1);
+	char payload[256];
+	snprintf(payload, sizeof payload, "{\"exp\":%lld,\"https://api.openai.com/auth\":{\"chatgpt_account_id\":\"acct-9\"}}",
+		 (long long)(st_now_ns() / 1000000000 + 3600));
+	char *at = jwt(payload), codex[2048], cpath[512];
+	snprintf(cpath, sizeof cpath, "%s/.codex/auth.json", home);
+	snprintf(codex, sizeof codex, "{\"OPENAI_API_KEY\":null,\"tokens\":{\"access_token\":\"%s\",\"refresh_token\":\"r\","
+				      "\"account_id\":\"acct-9\"},\"last_refresh\":\"2026-10-08T00:00:00Z\"}",
+		 at);
+	write_file(cpath, codex, 0600);
 	char *r429 = http_resp("429 Too Many Requests", "retry-after: 30\r\n", "application/json",
 			       "{\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\",\"message\":\"slow\"}}");
-	char *ok = http_resp("200 OK", "request-id: req_1\r\n", "application/json",
+	char *ok = http_resp("200 OK", "request-id: req_1\r\nx-secret-upstream: no\r\n", "application/json",
 			     "{\"type\":\"message\",\"content\":[{\"type\":\"text\",\"text\":\"pong\"}],"
 			     "\"usage\":{\"input_tokens\":10,\"output_tokens\":3,\"cache_read_input_tokens\":2}}");
-	fake_server up = {.nresp = 3};
+	/* Codex stream for a non-streaming client request: items arrive out of
+	 * output_index order; no Content-Type, as the real backend */
+	const char *csse =
+		"event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\"}}\n\n"
+		"event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":1,"
+		"\"item\":{\"type\":\"message\",\"id\":\"msg_1\",\"content\":[{\"type\":\"output_text\",\"text\":\"pong\"}]}}\n\n"
+		"event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":0,"
+		"\"item\": {\"type\": \"reasoning\", \"id\": \"rs_1\", \"summary\": []}}\n\n"
+		"event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\","
+		"\"object\":\"response\",\"output\":[],\"usage\":{\"input_tokens\":30,\"input_tokens_details\":"
+		"{\"cached_tokens\":10},\"output_tokens\":4},\"status\":\"completed\"}}\n\n";
+	st_buf cr = {0};
+	st_buf_printf(&cr, "HTTP/1.1 200 OK\r\nx-codex-plan-type: pro\r\nContent-Length: %zu\r\n\r\n%s", strlen(csse), csse);
+	const char *fsse = "event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"id\":\"r2\",\"status\":"
+			   "\"failed\",\"error\":{\"code\":\"server_error\",\"message\":\"boom\"}}}\n\n";
+	st_buf fr = {0};
+	st_buf_printf(&fr, "HTTP/1.1 200 OK\r\nContent-Length: %zu\r\n\r\n%s", strlen(fsse), fsse);
+	fake_server up = {.nresp = 5};
 	up.resp[0] = FS(r429, 0, 0, false);
 	up.resp[1] = FS(ok, 0, 0, false);
 	up.resp[2] = FS(ok, 0, 0, false);
+	up.resp[3] = FS(cr.p, 50, 1000, false);
+	up.resp[4] = FS(fr.p, 0, 0, false);
 	CHECK(fs_listen(&up) == 0);
 	set_base("STING_ANTHROPIC_BASE_URL", &up);
+	set_base("STING_CODEX_BASE_URL", &up);
 	int port = free_port();
 	char listen_arg[64];
 	snprintf(listen_arg, sizeof listen_arg, "127.0.0.1:%d", port);
@@ -894,32 +932,95 @@ static void test_proxy(void)
 		_exit(cmd_proxy(7, argv));
 	}
 	CHECK(fs_run(&up) == 0);
+	int64_t t0 = st_now_ns();
 	const char *body = "{\"model\":\"m\",\"max_tokens\":8,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
-	char req[1024];
-	snprintf(req, sizeof req,
-		 "POST /v1/messages HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nx-api-key: client-secret\r\n"
-		 "%sContent-Length: %zu\r\n\r\n%s",
-		 "", strlen(body), body);
-	const char *resp = proxy_req(port, req); /* no proxy token */
-	CHECK(!strncmp(resp, "HTTP/1.1 401", 12));
-	snprintf(req, sizeof req,
-		 "POST /v1/messages HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nx-api-key: client-secret\r\n"
-		 "Authorization: Bearer sekret\r\nContent-Length: %zu\r\n\r\n%s",
-		 strlen(body), body);
+	char *req = post("/v1/messages", "", body);
+	const char *resp = proxy_req(port, req); /* no proxy token: 401, not logged */
+	CHECK(!strncmp(resp, "HTTP/1.1 401", 12) &&
+	      strstr(resp, "{\"type\":\"error\",\"error\":{\"type\":\"authentication_error\""));
+	free(req);
+	req = post("/v1/messages", "Authorization: Bearer sekret\r\n", body);
 	resp = proxy_req(port, req); /* 429 on k1 -> retried on k2 */
-	CHECK(!strncmp(resp, "HTTP/1.1 200", 12) && strstr(resp, "request-id: req_1\r\n") && strstr(resp, "\"pong\""));
-	resp = proxy_req(port, req); /* k1 rests: k2 again */
+	CHECK(!strncmp(resp, "HTTP/1.1 200", 12) && strstr(resp, "request-id: req_1\r\n") &&
+	      strstr(resp, "X-Sting-Account: sting#0\r\n") && !strstr(resp, "x-secret-upstream") && strstr(resp, "\"pong\""));
+	free(req);
+	/* the proxy token may also come as x-api-key (proxy/proxy.go authorized) */
+	char tokreq[1024];
+	snprintf(tokreq, sizeof tokreq, "POST /v1/messages HTTP/1.1\r\nHost: x\r\nx-api-key: sekret\r\nContent-Length: %zu\r\n\r\n%s",
+		 strlen(body), body);
+	resp = proxy_req(port, tokreq); /* k1 rests: k2 again */
 	CHECK(!strncmp(resp, "HTTP/1.1 200", 12));
+	req = post("/v1/responses", "Authorization: Bearer sekret\r\n", "{\"model\":\"gpt-x\",\"input\":\"hi\",\"max_output_tokens\":5}");
+	resp = proxy_req(port, req); /* non-streaming request to a Codex account: assembled */
+	CHECK(!strncmp(resp, "HTTP/1.1 200", 12) && strstr(resp, "Content-Type: application/json\r\n") &&
+	      strstr(resp, "x-codex-plan-type: pro\r\n") && strstr(resp, "X-Sting-Account: codex\r\n"));
+	const char *jb = strstr(resp, "\r\n\r\n");
+	CHECK(jb && !strcmp(jb + 4, "{\"id\":\"resp_1\",\"object\":\"response\",\"output\":[{\"type\":\"reasoning\",\"id\":"
+				   "\"rs_1\",\"summary\":[]},{\"type\":\"message\",\"id\":\"msg_1\",\"content\":[{\"type\":"
+				   "\"output_text\",\"text\":\"pong\"}]}],\"usage\":{\"input_tokens\":30,\"input_tokens_details\":"
+				   "{\"cached_tokens\":10},\"output_tokens\":4},\"status\":\"completed\"}"));
+	free(req);
+	req = post("/v1/responses", "Authorization: Bearer sekret\r\n", "{\"model\":\"gpt-x\",\"input\":[],\"stream\":false}");
+	resp = proxy_req(port, req);
+	jb = strstr(resp, "\r\n\r\n");
+	CHECK(!strncmp(resp, "HTTP/1.1 502", 12) && jb &&
+	      !strcmp(jb + 4, "{\"type\":\"error\",\"error\":{\"code\":\"server_error\",\"message\":\"boom\"}}"));
+	free(req);
+	resp = proxy_req(port, "GET /nope HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer sekret\r\n\r\n");
+	jb = strstr(resp, "\r\n\r\n");
+	CHECK(!strncmp(resp, "HTTP/1.1 404", 12) && jb &&
+	      !strcmp(jb + 4, "{\"type\":\"error\",\"error\":{\"type\":\"not_found_error\",\"message\":\"unknown endpoint GET "
+			      "/nope\"}}"));
+	req = post("/v1/messages", "Authorization: Bearer sekret\r\n", "[1]");
+	resp = proxy_req(port, req); /* logged with its 400 */
+	CHECK(!strncmp(resp, "HTTP/1.1 400", 12));
+	free(req);
 	resp = proxy_req(port, "GET /v1/usage HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer sekret\r\n\r\n");
-	CHECK(strstr(resp, "\"totals\":{\"anthropic\":{\"requests\":3,\"input_tokens\":20,\"output_tokens\":6,"
-			   "\"cache_read_tokens\":4,\"cache_write_tokens\":0}") != NULL);
-	CHECK(strstr(resp, "{\"provider\":\"anthropic\",\"source\":\"env:STING_ANTHROPIC_API_KEY\",\"requests\":1,"
-			   "\"errors\":1,\"inflight\":0,\"backoff_ms\":") != NULL);
-	CHECK(strstr(resp, "{\"provider\":\"anthropic\",\"source\":\"sting#0\",\"requests\":2,\"errors\":0,"
-			   "\"inflight\":0,\"backoff_ms\":0,\"input_tokens\":20,\"output_tokens\":6") != NULL);
-	CHECK(strstr(resp, "\"backoff_ms\":0,\"input_tokens\":0,") == NULL); /* env account is resting */
-	resp = proxy_req(port, "GET /elsewhere HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer sekret\r\n\r\n");
-	CHECK(!strncmp(resp, "HTTP/1.1 404", 12));
+	jb = strstr(resp, "\r\n\r\n");
+	CHECK(jb && !strcmp(jb + 4,
+			    "{\"accounts\":[{\"provider\":\"anthropic\",\"account\":\"env:STING_ANTHROPIC_API_KEY\","
+			    "\"account_id\":\"\",\"requests\":1,\"errors\":1,\"input_tokens\":0,\"output_tokens\":0,"
+			    "\"cache_read_tokens\":0,\"cache_write_tokens\":0},{\"provider\":\"anthropic\",\"account\":"
+			    "\"sting#0\",\"account_id\":\"\",\"requests\":2,\"errors\":0,\"input_tokens\":20,\"output_tokens\":6,"
+			    "\"cache_read_tokens\":4,\"cache_write_tokens\":0},{\"provider\":\"openai\",\"account\":\"codex\","
+			    "\"account_id\":\"acct-9\",\"requests\":2,\"errors\":1,\"input_tokens\":20,\"output_tokens\":4,"
+			    "\"cache_read_tokens\":10,\"cache_write_tokens\":0}]}"));
+	if (jb && !strstr(jb, "acct-9"))
+		fprintf(stderr, "usage: %s\n", jb + 4);
+	resp = proxy_req(port, "GET /v1/requests HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer sekret\r\n\r\n");
+	st_arena *a = st_arena_new(0);
+	jb = strstr(resp, "\r\n\r\n");
+	st_json *v = jb ? st_json_parse(a, jb + 4, strlen(jb + 4)) : NULL;
+	st_json *list = st_json_get(v, "requests");
+	CHECK(list && list->n == 5);
+	static const struct { int status; const char *model, *path, *account; int64_t in, out; } want[] = {
+		{200, "m", "/v1/messages", "sting#0", 10, 3}, {200, "m", "/v1/messages", "sting#0", 10, 3},
+		{200, "gpt-x", "/v1/responses", "codex", 20, 4}, {502, "gpt-x", "/v1/responses", "codex", 0, 0},
+		{400, "", "/v1/messages", "", 0, 0}};
+	int i = 0;
+	for (st_json *e = list ? list->child : NULL; e && i < 5; e = e->next, i++) {
+		int64_t seq = 0, st = 0, start = 0, end = 0, fb = 0, in = 0, out = 0;
+		st_json_get_int(e, "seq", &seq);
+		st_json_get_int(e, "status", &st);
+		st_json_get_int(e, "start_ns", &start);
+		st_json_get_int(e, "end_ns", &end);
+		st_json_get_int(e, "first_byte_ns", &fb);
+		st_json_get_int(e, "input_tokens", &in);
+		st_json_get_int(e, "output_tokens", &out);
+		CHECK(seq == i + 1 && st == want[i].status && start >= t0 && end >= start && fb >= start && fb <= end);
+		CHECK(!strcmp(st_json_get_str(e, "model"), want[i].model) && !strcmp(st_json_get_str(e, "path"), want[i].path) &&
+		      !strcmp(st_json_get_str(e, "account"), want[i].account) && in == want[i].in && out == want[i].out);
+		CHECK(st_json_get(e, "stream")->type == ST_JSON_FALSE);
+	}
+	CHECK(list && list->child && !strncmp(list->child->raw, "{\"seq\":1,\"start_ns\":", 20) &&
+	      strstr(list->child->raw, "\"first_byte_ns\":") < strstr(list->child->raw, "\"provider\":\"anthropic\",\"account\":"
+										 "\"sting#0\",\"model\":\"m\",\"path\":"
+										 "\"/v1/messages\",\"stream\":false,\"status\":200,"
+										 "\"input_tokens\":10,\"output_tokens\":3,"
+										 "\"cache_read_tokens\":2,\"cache_write_tokens\":0}"));
+	st_arena_free(a);
+	resp = proxy_req(port, "GET /v1/requests?since=3 HTTP/1.1\r\nHost: x\r\nx-api-key: sekret\r\n\r\n");
+	CHECK(strstr(resp, "{\"requests\":[{\"seq\":4,") && strstr(resp, ",{\"seq\":5,") && !strstr(resp, "\"seq\":3"));
 	kill(pid, SIGTERM);
 	waitpid(pid, NULL, 0);
 	shutdown(up.lfd, SHUT_RDWR);
@@ -927,12 +1028,22 @@ static void test_proxy(void)
 	CHECK(up.req[0] && strstr(up.req[0], "x-api-key: k1\r\n") && !strstr(up.req[0], "client-secret") &&
 	      !strstr(up.req[0], "sekret"));
 	CHECK(up.req[1] && strstr(up.req[1], "x-api-key: k2\r\n") && strstr(up.req[1], body));
-	CHECK(up.req[2] && strstr(up.req[2], "x-api-key: k2\r\n"));
+	CHECK(up.req[2] && strstr(up.req[2], "x-api-key: k2\r\n") && !strstr(up.req[2], "sekret"));
+	char auth_hdr[1200];
+	snprintf(auth_hdr, sizeof auth_hdr, "Authorization: Bearer %s\r\n", at);
+	CHECK(up.req[3] && !strncmp(up.req[3], "POST /responses HTTP/1.1", 24) && strstr(up.req[3], auth_hdr) &&
+	      strstr(up.req[3], "ChatGPT-Account-ID: acct-9\r\n"));
+	CHECK(up.req[3] && strstr(up.req[3], "{\"instructions\":\"You are a helpful assistant.\",\"model\":\"gpt-x\","
+					     "\"input\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stream\":true,"
+					     "\"store\":false}"));
 	close(up.lfd);
-	for (int i = 0; i < FS_MAX; i++)
-		free(up.req[i]);
+	for (int k = 0; k < FS_MAX; k++)
+		free(up.req[k]);
 	free(r429);
 	free(ok);
+	free(at);
+	st_buf_free(&cr);
+	st_buf_free(&fr);
 }
 
 int cmd_login(int argc, char **argv);
