@@ -5,8 +5,9 @@ Both implementations (`go` branch = primary, `c` branch = parity and footprint) 
 | File | Fixes |
 | --- | --- |
 | [classify.md](classify.md) | `valid_bash`: Bash AST + command resolution → shell, model or continuation |
-| [shell.md](shell.md), [sting.bash](sting.bash) | persistent bash on a PTY, command/barrier/state records |
+| [shell.md](shell.md), [sting.bash](sting.bash) | persistent bash on a PTY, command/barrier/state records, startup files, running as the user's login shell |
 | [protocol.md](protocol.md) | wire encoding, actors, sessions/multiplayer, UI, hooks, models, token routing, agents, RAM sandboxes, judge, measurement |
+| [config.md](config.md), [default-config.toml](default-config.toml) | TOML configuration: layers, keys, diagnostics, `sting config`, `sting toml` |
 | `vectors/classify.tsv` | classifier conformance |
 | `vectors/envelopes.jsonl` | byte-exact wire conformance (generated from `types/types.go`) |
 | `vectors/bash/` | Bash AST corpus and Go-generated JSON ASTs the C parser must reproduce |
@@ -24,6 +25,8 @@ Both implementations (`go` branch = primary, `c` branch = parity and footprint) 
 9. **Completion is judged, not claimed.** An agent's `done` triggers mechanical placeholder checks plus a separate rubric model call with a strict JSON Schema (rubrify-style typed constraints); unknown counts as fail.
 10. **Go style.** No `if x := f(); cond {` init statements; `go vet` plus `tools/noinlineerr` enforce it.
 11. **Footprint honesty.** Measured Go floor on this host: 3.0 MB RSS for an idle hello-world, 11 MB after one TLS request (go1.26.0, `-ldflags=-s -w`). The sub-2 MB target applies to the C build; Go reports its measured numbers.
+12. **Sting is a shell, bash is the engine.** Interactive sessions get the inverted terminal; every other invocation (`-c`, scripts, pipes, `ssh host cmd`) is `execve` of bash with the same arguments, and login sessions read bash's own startup files through the posix/`ENV` injection kitty and Ghostty use, so Sting can be the login shell without changing what any program sees.
+13. **One TOML file, XDG locations.** Configuration is TOML 1.1 in `$XDG_CONFIG_HOME/sting/config.toml` over `$XDG_CONFIG_DIRS`, parsed by each build's own decoder proven by the official `toml-test` suite; problems are reported and skipped, never fatal, because the shell must always start.
 
 ## References
 

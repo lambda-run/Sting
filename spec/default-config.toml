@@ -1,0 +1,85 @@
+# Sting configuration (TOML 1.1). Every key is optional; the values below
+# are the defaults. Sting reads, lowest precedence first: these defaults,
+# $XDG_CONFIG_DIRS/sting/config.toml (default /etc/xdg), then
+# $XDG_CONFIG_HOME/sting/config.toml (default ~/.config/sting/config.toml).
+# Environment variables, --set KEY=VALUE and command-line flags override
+# files. `sting config show` prints the effective values and where each one
+# came from; `sting config check` validates; spec/config.md is the contract.
+
+# Model for new agent tasks: anthropic/<model id> or openai/<model id>.
+# Also $STING_MODEL and --model.
+model = "anthropic/claude-haiku-4-5"
+
+[agent]
+# Output tokens per model call.
+max_tokens = 16384
+# Default timeout of the agent's bash tool in seconds; a single call may
+# ask for up to 1800.
+bash_timeout = 120
+
+[judge]
+# false: done is checked mechanically only (no model call); `sting ask
+# --no-judge` sets this for one task.
+enabled = true
+# Model for the verifier and rubric calls; "" uses the agent's model.
+model = ""
+# Verifier-written specification checks, run on the code before and after
+# the change, before the rubric call.
+spec_checks = true
+# Failed verdicts after which an agent's task ends as failed.
+max_failures = 5
+
+[sandbox]
+# false: agents write straight to the project instead of a RAM sandbox
+# (--no-sandbox).
+enabled = true
+# false: agent shells have no network (--no-net).
+network = true
+# RAM cap of each sandbox: a percentage of MemAvailable ("50%") or a size
+# in bytes with an optional k, M, G or T suffix ("512M"); --size.
+size = "50%"
+
+[providers.anthropic]
+# Also $STING_ANTHROPIC_BASE_URL.
+base_url = "https://api.anthropic.com"
+
+[providers.openai]
+# Also $STING_OPENAI_BASE_URL.
+base_url = "https://api.openai.com"
+
+[providers.codex]
+# ChatGPT/Codex subscription backend. Also $STING_CODEX_BASE_URL.
+base_url = "https://chatgpt.com/backend-api/codex"
+
+[proxy]
+# Address `sting proxy` listens on (--listen).
+listen = "127.0.0.1:8787"
+# Concurrent upstream requests per account (--per-account).
+per_account = 4
+
+[history]
+# Lines the line editor keeps in $XDG_STATE_HOME/sting/history; 0 keeps
+# no history.
+size = 1000
+
+# Hotkey slots: fN is F<N> and Alt-<N> (Alt-0 is f10). A value is one
+# action or an array forming the slot's stack, last element on top (the one
+# a keypress fires); [] empties a slot. Actions:
+#   builtin:help|diff|apply|judge|agents|stop|spawn|last-output
+#   shell:<command>   run the command as if typed with a "$ " prefix
+#   llm:<prompt>      ask the default agent; {last} = the last command and
+#                     its output (8 KiB at most)
+[hooks]
+f1 = "builtin:help"
+f2 = "builtin:diff"
+f3 = "builtin:apply"
+f4 = "builtin:judge"
+f5 = "builtin:agents"
+f6 = "llm:Explain what happened in the last command and its output, and how to fix any problem:\n{last}"
+f10 = "builtin:stop"
+
+# Event hooks run in addition to the slots, with the same action syntax:
+# shell.fail (a command exited non-zero), shell.done, llm.done,
+# agent.done, agent.failed. For example:
+#   shell.fail = "llm:Why did this fail?\n{last}"
+[hooks.on]
