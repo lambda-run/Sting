@@ -36,8 +36,64 @@ enabled = true
 # false: agent shells have no network (--no-net).
 network = true
 # RAM cap of each sandbox: a percentage of MemAvailable ("50%") or a size
-# in bytes with an optional k, M, G or T suffix ("512M"); --size.
+# in bytes with an optional k, M, G or T suffix ("512M"); --size. Capped at
+# ram_budget.
 size = "50%"
+# Root of every sandbox: "env" (an Alpine environment kept in RAM, see
+# [env] and spec/env.md) or "host" (the host's own root, read-only).
+root = "env"
+# Sandboxes kept parked, shell already running, so an agent starts at once;
+# 0 parks none.
+pool = 2
+# Memory limit of all sandboxes of a session together (a systemd scope with
+# no swap): a percentage of MemTotal or a size in bytes.
+ram_budget = "50%"
+
+# Environments: content-addressed root filesystems built from Alpine
+# packages (plus nix: packages from a Nix binary cache) and kept in RAM.
+# `sting env build` rebuilds, `sting env ls|show|diff|gc` inspect.
+[env]
+# Alpine release ("N.N" or "edge") and where its packages come from.
+alpine = "3.24"
+mirror = "https://dl-cdn.alpinelinux.org/alpine"
+# Repository names under mirror/v<alpine>/, or lines in apk's repositories
+# syntax, e.g. "@edge https://dl-cdn.alpinelinux.org/alpine/edge/testing"
+# (a tagged repository serves only names asked for as name@edge and what
+# they pull in).
+repositories = ["main", "community"]
+# The environment's packages: Alpine names with an optional repository tag
+# and version constraint ("python3>=3.14", "foo@edge"), "nix:<attribute>"
+# (latest nixpkgs build) or "nix:/nix/store/<hash>-<name>". bash is always
+# added.
+packages = [
+  "alpine-base", "bash", "coreutils", "findutils", "grep", "sed", "gawk",
+  "diffutils", "patch", "git", "curl", "ca-certificates", "python3",
+  "python3-pyc", "make",
+]
+# Nix binary cache for nix: packages and the keys its signatures must match.
+nix_cache = "https://cache.nixos.org"
+nix_keys = ["cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY="]
+# "ram": keep environments in RAM ($XDG_RUNTIME_DIR) with a copy on disk
+# ($XDG_CACHE_HOME/sting/store); "disk": disk only.
+store = "ram"
+# Most RAM the store may use: a percentage of MemTotal or a size in bytes;
+# an environment that does not fit is used from the disk copy.
+ram_store_max = "25%"
+# false: install without running package scripts, like Alpine's
+# minirootfs.
+scripts = true
+# Host directories bound read-only at the same path in every sandbox,
+# e.g. ["/opt/toolchain"].
+host_paths = []
+# Files copied from $HOME into the sandbox's home directory.
+home_files = [".gitconfig"]
+# "root": agents are root inside the environment; "self": your own uid.
+user = "root"
+# Generations of each environment `sting env gc` keeps for rollback.
+keep = 5
+# Seconds a downloaded package index is used before asking the mirror
+# again; 0 always asks.
+index_ttl = 3600
 
 [providers.anthropic]
 # Also $STING_ANTHROPIC_BASE_URL.
