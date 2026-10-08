@@ -531,6 +531,29 @@ func inNamespace(userNS, mntNS uint64) []int {
 	return out
 }
 
+// procStart returns field 22 (starttime) of /proc/pid/stat, or "" when the
+// process is gone; with the pid it identifies one process.
+func procStart(pid int) string {
+	b, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat")
+	if err != nil {
+		return ""
+	}
+	i := bytes.LastIndexByte(b, ')')
+	if i < 0 {
+		return ""
+	}
+	f := strings.Fields(string(b[i+1:]))
+	if len(f) < 20 {
+		return ""
+	}
+	return f[19]
+}
+
+func procCmdline(pid int) string {
+	b, _ := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/cmdline")
+	return string(bytes.ReplaceAll(b, []byte{0}, []byte{' '}))
+}
+
 func TestCloseLeavesNothing(t *testing.T) {
 	requireSandbox(t)
 	lower := t.TempDir()
@@ -554,9 +577,17 @@ func TestCloseLeavesNothing(t *testing.T) {
 	for len(inNamespace(userNS, mntNS)) < 6 && time.Now().Before(deadline) {
 		time.Sleep(10 * time.Millisecond)
 	}
-	n := len(inNamespace(userNS, mntNS))
-	if n < 6 {
-		t.Fatalf("expected init + 5 sandbox processes, found %d", n)
+	// While the namespaces live, their inode numbers are unique; snapshot
+	// the processes in them by identity (pid + start time). After Close
+	// the kernel reuses those inode numbers at once for the next namespace
+	// anyone creates (other test binaries running in parallel), so the
+	// leak check must not compare namespace inodes.
+	before := map[int]string{}
+	for _, pid := range inNamespace(userNS, mntNS) {
+		before[pid] = procStart(pid)
+	}
+	if len(before) < 6 {
+		t.Fatalf("expected init + 5 sandbox processes, found %d", len(before))
 	}
 	upper := s.upper
 	err = s.Close()
@@ -567,9 +598,10 @@ func TestCloseLeavesNothing(t *testing.T) {
 	if err != nil || st != 128+int(syscall.SIGKILL) {
 		t.Fatalf("spawned shell: %d %v", st, err)
 	}
-	left := inNamespace(userNS, mntNS)
-	if len(left) != 0 {
-		t.Fatalf("processes left after Close: %v", left)
+	for pid, start := range before {
+		if start != "" && procStart(pid) == start {
+			t.Fatalf("process %d (%s) left after Close", pid, procCmdline(pid))
+		}
 	}
 	err = syscall.Fstat(upper, &syscall.Stat_t{})
 	if err != syscall.EBADF {
