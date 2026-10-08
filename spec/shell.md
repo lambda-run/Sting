@@ -6,13 +6,14 @@ Sting runs the user's commands in one long-lived bash so `cd`, variables, aliase
 
 | | Interactive shell (user) | Agent shell |
 | --- | --- | --- |
-| argv | `bash --rcfile <rc> -i` | `bash --rcfile <rc> -i` |
+| argv | `bash --rcfile /proc/self/fd/5 -i` | `bash --rcfile /proc/self/fd/5 -i` |
 | stdin/stdout/stderr | PTY slave (controlling tty, `setsid`) | `/dev/null` / one pipe for stdout+stderr |
 | env added | `STING=1`, `STING_NONCE=<16 hex>` | same plus `STING_NO_USER_RC=1`, `TERM=dumb` |
 | fd 3 | read end of the command pipe | same |
 | fd 4 | write end of the state pipe | same |
+| fd 5 | the rcfile (read-only), closed by the rc | same |
 
-`<rc>` is the embedded `sting.bash`, passed without touching the filesystem where possible (`memfd_create` + `/proc/self/fd/N`), otherwise a 0600 temp file removed after bash has opened it. The PTY slave starts with the user's terminal modes (`tcgetattr` on Sting's stdin when it is a tty, else cooked defaults) and the current window size. `SIGWINCH` on Sting updates the PTY size with `TIOCSWINSZ`.
+The rcfile is the embedded `sting.bash` in a memfd (or a 0600 unlinked temp file where `memfd_create` is unavailable), passed as fd 5 and named `/proc/self/fd/5`; bash reads the whole file before the rc's first lines close fds 3, 4 and 5, so nothing leaks into user commands. This works unchanged inside RAM sandboxes, where `/proc/<sting pid>` and the host `/tmp` are unreachable. The PTY slave starts with the user's terminal modes (`tcgetattr` on Sting's stdin when it is a tty, else cooked defaults) and the current window size. `SIGWINCH` on Sting updates the PTY size with `TIOCSWINSZ`.
 
 ## Records
 
