@@ -283,6 +283,10 @@ int main(int argc, char **argv)
 		static const struct command init = {"__sandbox-init", "", st_sandbox_init_main, false};
 		return run(&init, NULL, argc - 1, argv + 1);
 	}
+	if (argc > 1 && !strcmp(argv[1], "__decode")) {
+		static const struct command decode = {"__decode", "", cmd_decode, false};
+		return run(&decode, NULL, argc - 1, argv + 1);
+	}
 	/* A login shell is started with a leading '-' in argv[0] (login,
 	 * sshd, tmux, exec -l). */
 	bool login = argv[0] && argv[0][0] == '-';

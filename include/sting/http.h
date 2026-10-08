@@ -33,8 +33,14 @@ ssize_t st_tls_read(st_tls *t, void *p, size_t n);        /* >0, 0 = EOF, ST_IO_
 ssize_t st_tls_write(st_tls *t, const void *p, size_t n); /* >0, ST_IO_AGAIN, -1 */
 uint32_t st_tls_want(const st_tls *t);          /* ST_EV_READ or ST_EV_WRITE after ST_IO_AGAIN */
 void st_tls_free(st_tls *t);                    /* does not close fd */
-/* SHA-256 through the same dlopen'ed libcrypto; -1 with st_err. */
+/* SHA-256 through the dlopen'ed libcrypto alone (no libssl, no CA
+ * directory); -1 / NULL with st_err. Incremental form for streams. */
 int st_sha256(const void *p, size_t n, uint8_t out[32]);
+typedef struct st_sha256_ctx st_sha256_ctx;
+st_sha256_ctx *st_sha256_new(void);
+void st_sha256_update(st_sha256_ctx *h, const void *p, size_t n);
+int st_sha256_final(st_sha256_ctx *h, uint8_t out[32]); /* then free it */
+void st_sha256_free(st_sha256_ctx *h);
 
 /* ---- URLs ---- */
 typedef struct {

@@ -10,6 +10,7 @@
 
 #include <dlfcn.h>
 #include <errno.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -44,6 +45,11 @@ FN(ERR_clear_error);
 FN(X509_verify_cert_error_string);
 FN(EVP_Digest);
 FN(EVP_sha256);
+FN(EVP_MD_CTX_new);
+FN(EVP_MD_CTX_free);
+FN(EVP_DigestInit_ex);
+FN(EVP_DigestUpdate);
+FN(EVP_DigestFinal_ex);
 #undef FN
 
 static SSL_CTX *ctx;
@@ -71,6 +77,46 @@ static void catch_sigpipe(void)
 		sigemptyset(&sa.sa_mask);
 		sigaction(SIGPIPE, &sa, NULL);
 	}
+}
+
+/* libcrypto alone, for digests: no libssl, no CA directory, so hashing
+ * works wherever libcrypto.so.3 does. Once per process, thread-safe. */
+static pthread_once_t crypto_once = PTHREAD_ONCE_INIT;
+static char crypto_err[256];
+
+static void load_crypto(void)
+{
+	void *crypto = dlopen("libcrypto.so.3", RTLD_NOW | RTLD_LOCAL);
+	if (!crypto) {
+		snprintf(crypto_err, sizeof crypto_err, "cannot load OpenSSL 3 (libcrypto.so.3): %s", dlerror());
+		return;
+	}
+#define SYM(name)                                                                                  \
+	do {                                                                                       \
+		*(void **)&p_##name = dlsym(crypto, #name);                                        \
+		if (!p_##name) {                                                                   \
+			snprintf(crypto_err, sizeof crypto_err, "OpenSSL lacks %s", #name);        \
+			return;                                                                    \
+		}                                                                                  \
+	} while (0)
+	SYM(EVP_Digest);
+	SYM(EVP_sha256);
+	SYM(EVP_MD_CTX_new);
+	SYM(EVP_MD_CTX_free);
+	SYM(EVP_DigestInit_ex);
+	SYM(EVP_DigestUpdate);
+	SYM(EVP_DigestFinal_ex);
+#undef SYM
+}
+
+static int crypto_init(void)
+{
+	pthread_once(&crypto_once, load_crypto);
+	if (crypto_err[0]) {
+		st_seterr("sha256: %s", crypto_err);
+		return -1;
+	}
+	return 0;
 }
 
 static int load(void)
@@ -111,8 +157,10 @@ static int load(void)
 	SYM(crypto, ERR_error_string_n);
 	SYM(crypto, ERR_clear_error);
 	SYM(crypto, X509_verify_cert_error_string);
-	SYM(crypto, EVP_Digest);
-	SYM(crypto, EVP_sha256);
+	if (crypto_init() < 0) {
+		snprintf(init_err, sizeof init_err, "tls: %s", st_errmsg());
+		return -1;
+	}
 #undef SYM
 	/* No config file, no error strings preloaded: smallest init. */
 	if (!p_OPENSSL_init_ssl(OPENSSL_INIT_NO_LOAD_CONFIG, NULL)) {
@@ -255,7 +303,7 @@ void st_tls_free(st_tls *t)
 
 int st_sha256(const void *p, size_t n, uint8_t out[32])
 {
-	if (st_tls_init() < 0)
+	if (crypto_init() < 0)
 		return -1;
 	unsigned int len = 0;
 	if (!p_EVP_Digest(p, n, out, &len, p_EVP_sha256(), NULL) || len != 32) {
@@ -263,4 +311,47 @@ int st_sha256(const void *p, size_t n, uint8_t out[32])
 		return -1;
 	}
 	return 0;
+}
+
+struct st_sha256_ctx {
+	EVP_MD_CTX *md;
+};
+
+st_sha256_ctx *st_sha256_new(void)
+{
+	if (crypto_init() < 0)
+		return NULL;
+	EVP_MD_CTX *md = p_EVP_MD_CTX_new();
+	if (!md || !p_EVP_DigestInit_ex(md, p_EVP_sha256(), NULL)) {
+		p_EVP_MD_CTX_free(md);
+		st_seterr("sha256: EVP_DigestInit_ex failed");
+		return NULL;
+	}
+	st_sha256_ctx *h = st_xmalloc(sizeof *h);
+	h->md = md;
+	return h;
+}
+
+/* EVP_DigestUpdate on an initialised SHA-256 context cannot fail. */
+void st_sha256_update(st_sha256_ctx *h, const void *p, size_t n)
+{
+	p_EVP_DigestUpdate(h->md, p, n);
+}
+
+int st_sha256_final(st_sha256_ctx *h, uint8_t out[32])
+{
+	unsigned int len = 0;
+	if (!p_EVP_DigestFinal_ex(h->md, out, &len) || len != 32) {
+		st_seterr("sha256: EVP_DigestFinal_ex failed");
+		return -1;
+	}
+	return 0;
+}
+
+void st_sha256_free(st_sha256_ctx *h)
+{
+	if (!h)
+		return;
+	p_EVP_MD_CTX_free(h->md);
+	free(h);
 }

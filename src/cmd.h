@@ -42,5 +42,8 @@ ST_WEAK int cmd_toml(int argc, char **argv);     /* src/toml.c: TOML on stdin as
 /* Hidden: the sandbox's init process re-executes the binary as
  * `sting __sandbox-init ...` (src/sandbox.c). */
 ST_WEAK int st_sandbox_init_main(int argc, char **argv);
+/* Hidden: `sting __decode gzip|zstd|xz|bzip2`, stdin -> stdout
+ * (src/codec_common.c; env design "Decoder contract"). */
+ST_WEAK int cmd_decode(int argc, char **argv);
 
 #endif
