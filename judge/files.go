@@ -26,7 +26,6 @@ type Files struct {
 	Diff     string      // unified diffs of changed text files, bounded by DiffCap
 	Contents string      // post-change content of changed text files, bounded
 	Pre      string      // pre-change content of modified text files, line-numbered, bounded by FilesCap
-	Spec     string      // the same pre-change content raw (for matching quotes), bounded by FilesCap
 	Surface  string      // post-change declarations of changed text files (no bodies), bounded by SurfaceCap
 	New      []string    // text files the change added
 }
@@ -38,7 +37,7 @@ type Files struct {
 // are named, not shown.
 func Collect(changes []types.Change, readOld, readNew func(path string) ([]byte, error)) (Files, error) {
 	var f Files
-	var diff, contents, pre, spec, surf strings.Builder
+	var diff, contents, pre, surf strings.Builder
 	for _, c := range changes {
 		if c.Op != types.ChangeAdd && c.Op != types.ChangeModify {
 			continue
@@ -66,10 +65,6 @@ func Collect(changes []types.Change, readOld, readNew func(path string) ([]byte,
 		}
 		if old != nil && !binary(old) {
 			appendBounded(&pre, numbered(c.Path, old), FilesCap, c.Path, "pre-change content")
-			if spec.Len()+len(old) <= FilesCap {
-				spec.Write(old)
-				spec.WriteByte('\n')
-			}
 		}
 		d := diffLines(old, data)
 		f.Added = append(f.Added, d.added(c.Path)...)
@@ -77,7 +72,7 @@ func Collect(changes []types.Change, readOld, readNew func(path string) ([]byte,
 		appendBounded(&contents, numbered(c.Path, data), FilesCap, c.Path, "content")
 		appendBounded(&surf, surface(c.Path, d.b), SurfaceCap, c.Path, "surface")
 	}
-	f.Diff, f.Contents, f.Pre, f.Spec, f.Surface = diff.String(), contents.String(), pre.String(), spec.String(), surf.String()
+	f.Diff, f.Contents, f.Pre, f.Surface = diff.String(), contents.String(), pre.String(), surf.String()
 	return f, nil
 }
 

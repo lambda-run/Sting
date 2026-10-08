@@ -660,10 +660,7 @@ func (a *agent) verdict(ctx context.Context, cache *checkCache, r *run, ws *work
 		req.Evidence = evidence(r, args, changes, files, section)
 	}
 	v, err := a.judge.Evaluate(ctx, req, files.Added)
-	if err != nil {
-		return v, results, err
-	}
-	return judge.EnforceChecks(v, req.Rubric, results, req.Task+"\n"+files.Spec), results, nil
+	return v, results, err
 }
 
 // Evidence bounds (bytes). With the judge.Files caps (diff 32 KiB, file

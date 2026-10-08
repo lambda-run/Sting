@@ -325,6 +325,11 @@ func TestEvaluateForcedToolCall(t *testing.T) {
 	if !strings.Contains(req.System, "enumerate them yourself") || !strings.Contains(req.System, "including each edge case it names") {
 		t.Error("judge system prompt lacks the requirement-enumeration rule")
 	}
+	for _, want := range []string{"regressed (passed before the change, fails after)", "still-failing (fails before and after)", "Never fail the agent solely because of a defective check", "Address every dispute by check id"} {
+		if !strings.Contains(req.System, want) {
+			t.Errorf("judge system prompt lacks %q", want)
+		}
+	}
 	f.err = errors.New("boom")
 	_, err = j.Evaluate(context.Background(), types.JudgeRequest{Task: "x"}, nil)
 	if err == nil {
@@ -443,7 +448,7 @@ func TestBoundChecks(t *testing.T) {
 	if ok[0].ID != "c1" || ok[1].ID != "c5" || bad[0].ID != "c2" || bad[3].ID != "c25" {
 		t.Fatalf("ids: ok %s %s, bad %s %s", ok[0].ID, ok[1].ID, bad[0].ID, bad[3].ID)
 	}
-	if !strings.Contains(bad[1].Note, "command longer than") || !strings.Contains(bad[3].Note, "beyond the limit of 24") {
+	if !strings.Contains(bad[1].Post.Note, "command longer than") || !strings.Contains(bad[3].Pre.Note, "beyond the limit of 24") || bad[0].Class != ClassInvalid {
 		t.Fatalf("notes %+v", bad)
 	}
 	if len(ok[1].Requirement) > maxCheckRequirement+32 || !utf8.ValidString(ok[1].Requirement) {
@@ -478,82 +483,69 @@ func TestCompare(t *testing.T) {
 	}
 }
 
-func TestEnforceChecks(t *testing.T) {
-	r := DefaultRubric()
-	spec := "Return text cut to at most n characters at a space; a cut exactly at the end of a word keeps that word."
-	results := []CheckResult{
-		{Check: Check{ID: "c1"}, Status: CheckPass},
-		{Check: Check{ID: "c2"}, Status: CheckFail},
-		{Check: Check{ID: "c3"}, Status: CheckInvalid},
-	}
-	passing := func(ev string) types.Verdict {
-		v := Decide(r, answerJSON(results0("pass")), "m")
-		for i := range v.Criteria {
-			if v.Criteria[i].ID == CritRequirementsCovered {
-				v.Criteria[i].Evidence = ev
-			}
-		}
-		return v
-	}
+func TestClassify(t *testing.T) {
+	pass, fail := Run{Status: CheckPass}, Run{Status: CheckFail}
+	inv, nr := Run{Status: CheckInvalid}, Run{Status: CheckNotRun}
 	cases := []struct {
-		name, ev string
-		pass     bool
+		pre, post Run
+		want      CheckClass
 	}{
-		{"lazy judge", "all requirements covered", false},
-		{"mentions without quote", "c2 is wrong", false},
-		{"quote not in spec", "c2 contradicts \"the result must be uppercase always\"", false},
-		{"excused with a spec quote", "c2 expects a cut inside the word, but the docstring says \"a cut exactly at the END of a word  keeps that word\"", true},
-		{"c12 is not c2", "c12 contradicts `cut to at most n characters at a space`", false},
+		{fail, pass, ClassFixed},
+		{pass, pass, ClassStable},
+		{pass, fail, ClassRegressed},
+		{fail, fail, ClassStillFailing},
+		{inv, pass, ClassInvalid},
+		{pass, inv, ClassInvalid},
+		{nr, pass, ClassNotRun},
+		{fail, nr, ClassNotRun},
+		{nr, inv, ClassInvalid},
 	}
 	for _, c := range cases {
-		v := EnforceChecks(passing(c.ev), r, results, spec)
-		if v.Pass != c.pass {
-			t.Errorf("%s: pass=%v %+v", c.name, v.Pass, v.Criteria[1])
+		got := Classify(c.pre, c.post)
+		if got != c.want {
+			t.Errorf("%s -> %s: %s, want %s", c.pre.Status, c.post.Status, got, c.want)
 		}
 	}
-	v := EnforceChecks(passing("x"), r, results[:1], spec)
-	if !v.Pass {
-		t.Fatal("no failing check must leave the verdict unchanged")
-	}
-	custom := types.Rubric{Name: "c", Criteria: []types.Criterion{{ID: "only", Mandatory: true}}}
-	v = EnforceChecks(Decide(custom, answerJSON(map[string]string{"only": "pass"}), "m"), custom, results, spec)
-	if v.Pass || v.Criteria[len(v.Criteria)-1].ID != CritRequirementsCovered {
-		t.Fatalf("custom rubric: %+v", v)
-	}
-}
-
-// results0 answers every default criterion with v.
-func results0(v string) map[string]string {
-	m := results(v)
-	delete(m, "style")
-	return m
 }
 
 func TestRenderChecks(t *testing.T) {
+	pass := Run{Status: CheckPass, Exit: 0, Stdout: "'a'\n"}
 	results := []CheckResult{
-		{Check: Check{ID: "c1", Requirement: "short text", Command: "echo a"}, Status: CheckPass},
-		{Check: Check{ID: "c2", Requirement: "boundary", Command: "python3 -c 'print(1)'", ExpectStdout: strp("2")}, Status: CheckFail, Exit: 0, Stdout: "1\n", Stderr: "warn\n", Note: "stdout differs"},
-		{Check: Check{ID: "c3", Command: "touch x"}, Status: CheckInvalid, Exit: -1, Note: "the check changed project files (x)"},
+		{Check: Check{ID: "c1", Requirement: "short text", Command: "echo a"}, Pre: pass, Post: pass, Class: ClassStable},
+		{Check: Check{ID: "c2", Requirement: "boundary", Command: "python3 -c 'print(1)'", Derivation: "11 chars, so 2", ExpectStdout: strp("2")},
+			Pre:  Run{Status: CheckFail, Exit: 0, Stdout: "0\n", Note: "stdout differs"},
+			Post: Run{Status: CheckFail, Exit: 0, Stdout: "1\n", Stderr: "warn\n", Note: "stdout differs"}, Class: ClassStillFailing},
+		{Check: Check{ID: "c3", Command: "touch x"}, Pre: pass, Post: Run{Status: CheckInvalid, Exit: -1, Note: "the check changed project files (x)"}, Class: ClassInvalid},
+		{Check: Check{ID: "c4", Requirement: "lower", Command: "echo b", ExpectStdout: strp("b")}, Pre: Run{Status: CheckPass, Stdout: "b\n"}, Post: Run{Status: CheckFail, Exit: 1, Stdout: "", Note: "exit 1, expected 0; stdout differs"}, Class: ClassRegressed},
+		{Check: Check{ID: "c5", Requirement: "new", Command: "echo c"}, Pre: Run{Status: CheckFail, Exit: 1}, Post: pass, Class: ClassFixed},
 	}
 	ev := RenderChecks(results, "")
-	fail := strings.Index(ev, "### c2 FAIL — boundary\n$ python3 -c 'print(1)'\nexpected: exit 0, stdout \"2\"\nactual:   exit 0, stdout \"1\\n\"\nstderr:   \"warn\\n\"\nnote:     stdout differs\n")
-	pass := strings.Index(ev, "c1 PASS — short text — $ echo a\n")
-	if fail < 0 || pass < fail || !strings.Contains(ev, "3 checks: 1 pass, 1 fail, 1 invalid, 0 not run.") || !strings.Contains(ev, "### c3 INVALID") {
-		t.Fatalf("evidence:\n%s", ev)
+	still := strings.Index(ev, "### c2 STILL-FAILING — boundary\n$ python3 -c 'print(1)'\nderivation: 11 chars, so 2\nexpected: exit 0, stdout \"2\"\npre :     fail, exit 0, stdout \"0\\n\" (stdout differs)\npost:     fail, exit 0, stdout \"1\\n\", stderr \"warn\\n\" (stdout differs)\n")
+	regressed := strings.Index(ev, "### c4 REGRESSED — lower")
+	invalid := strings.Index(ev, "### c3 INVALID")
+	fixed := strings.Index(ev, "c5 FIXED — new — $ echo c\n")
+	stable := strings.Index(ev, "c1 STABLE — short text — $ echo a\n")
+	if regressed < 0 || still < regressed || invalid < still || fixed < invalid || stable < fixed {
+		t.Fatalf("order or format wrong (%d %d %d %d %d):\n%s", regressed, still, invalid, fixed, stable, ev)
+	}
+	if !strings.Contains(ev, "5 checks: 1 regressed, 1 still-failing, 1 invalid, 0 not-run, 1 fixed, 1 stable.") {
+		t.Fatalf("summary:\n%s", ev)
 	}
 	agent := CheckFailures(results)
-	if !strings.Contains(agent, "### c2 FAIL") || strings.Contains(agent, "c1") || strings.Contains(agent, "c3") {
+	if !strings.Contains(agent, "### c4 REGRESSED") || !strings.Contains(agent, "### c2 STILL-FAILING") || strings.Index(agent, "c4") > strings.Index(agent, "c2") ||
+		strings.Contains(agent, "c1 ") || strings.Contains(agent, "c3") || strings.Contains(agent, "c5") || !strings.Contains(agent, "check <id> is defective because") {
 		t.Fatalf("agent text:\n%s", agent)
 	}
-	if CheckFailures(results[:1]) != "" {
-		t.Fatal("no failures must render nothing")
+	if CheckFailures(results[:1]) != "" || CheckFailures([]CheckResult{results[4]}) != "" {
+		t.Fatal("stable and fixed checks must render nothing for the agent")
 	}
 	if !strings.Contains(RenderChecks(nil, "no sandbox"), "Not run: no sandbox") {
 		t.Fatal("unavailable reason missing")
 	}
 	var many []CheckResult
+	big := Run{Status: CheckFail, Stdout: strings.Repeat("z", 4000), Stderr: strings.Repeat("e", 4000)}
 	for i := range 24 {
-		many = append(many, CheckResult{Check: Check{ID: fmt.Sprint("c", i), Command: strings.Repeat("x", 4000), ExpectStdout: strp(strings.Repeat("y", 4000))}, Status: CheckFail, Stdout: strings.Repeat("z", 4000)})
+		many = append(many, CheckResult{Check: Check{ID: fmt.Sprint("c", i), Command: strings.Repeat("x", 4000), Derivation: strings.Repeat("d", 4000), ExpectStdout: strp(strings.Repeat("y", 4000))}, Pre: big, Post: big, Class: ClassStillFailing})
 	}
 	if len(RenderChecks(many, "")) > checksEvidenceCap+2048 || len(CheckFailures(many)) > checksAgentCap+2048 {
 		t.Fatal("check sections not bounded")
@@ -621,6 +613,11 @@ func TestSpecChecksRequest(t *testing.T) {
 	req := f.reqs[0]
 	if req.ForceTool != VerifierTool || !req.Strict || !req.NoCache || req.System != VerifierSystem {
 		t.Fatalf("request %+v", req)
+	}
+	for _, want := range []string{"runs every check twice", "Never run the project's test suite or any test runner", "print(repr(m.f(...)))", "just below it and just above it"} {
+		if !strings.Contains(req.System, want) {
+			t.Errorf("verifier system prompt lacks %q", want)
+		}
 	}
 	p := req.Messages[0].Parts[0].Text
 	for _, want := range []string{"do it", "/proj (every command runs here)", "\"\"\"spec\"\"\"", "b.py", "def f(x):"} {

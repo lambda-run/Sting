@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"regexp"
 	"strings"
 
 	"github.com/lambda-run/Sting/types"
@@ -13,8 +12,10 @@ import (
 // Specification checks: before the rubric call, a separate verifier call
 // writes executable checks from the task and the pre-change documentation
 // alone (it sees the public surface after the change, never the new
-// bodies). The harness runs them against the agent's result; failures go
-// into the rubric evidence and back to the agent with expected vs actual.
+// bodies). The harness runs every check twice, on the project before the
+// change and after it, and classifies the pair; the classes go into the
+// rubric evidence and back to the agent. The judge, not the code, decides
+// what a failing check means: a check can be defective.
 
 // VerifierTool is the forced tool the verifier answers with.
 const VerifierTool = "spec_checks"
@@ -38,7 +39,7 @@ type Check struct {
 	ExpectStdout *string `json:"expect_stdout"` // nil: stdout not compared
 }
 
-// CheckStatus is the outcome of running a check.
+// CheckStatus is the outcome of one run of a check.
 type CheckStatus string
 
 const (
@@ -48,9 +49,8 @@ const (
 	CheckNotRun  CheckStatus = "not-run" // no time or no sandbox to run it
 )
 
-// CheckResult is a check with what running it produced.
-type CheckResult struct {
-	Check
+// Run is one execution of a check on one tree.
+type Run struct {
 	Status CheckStatus
 	Exit   int    // -1 when the command did not complete
 	Stdout string // capped by the runner
@@ -58,13 +58,53 @@ type CheckResult struct {
 	Note   string // why it failed, is invalid or did not run
 }
 
+// CheckClass compares a check's run on the pre-change tree with its run
+// on the post-change tree.
+type CheckClass string
+
+const (
+	ClassFixed        CheckClass = "fixed"         // fail before, pass after
+	ClassStable       CheckClass = "stable"        // pass before and after
+	ClassRegressed    CheckClass = "regressed"     // pass before, fail after
+	ClassStillFailing CheckClass = "still-failing" // fail before and after
+	ClassInvalid      CheckClass = "invalid"       // unusable in either run
+	ClassNotRun       CheckClass = "not-run"       // a run did not happen
+)
+
+// CheckResult is a check with its two runs and their class.
+type CheckResult struct {
+	Check
+	Pre   Run
+	Post  Run
+	Class CheckClass
+}
+
+// Classify derives the class from the two runs.
+func Classify(pre, post Run) CheckClass {
+	switch {
+	case pre.Status == CheckInvalid || post.Status == CheckInvalid:
+		return ClassInvalid
+	case pre.Status == CheckNotRun || post.Status == CheckNotRun:
+		return ClassNotRun
+	case pre.Status == CheckFail && post.Status == CheckPass:
+		return ClassFixed
+	case pre.Status == CheckPass && post.Status == CheckPass:
+		return ClassStable
+	case pre.Status == CheckPass:
+		return ClassRegressed
+	}
+	return ClassStillFailing
+}
+
 // VerifierSystem is the verifier's system prompt.
-const VerifierSystem = `You write executable specification checks for a code change you cannot see. An autonomous coding agent changed a project to complete a task; the harness runs your checks against its result, and they decide whether the result meets the specification. Agents are lazy and reward-hacking, so the expected results must come only from the task text and from the documentation (docstrings, comments, specifications) in the files as they were before the change, never from what an implementation happens to do.
+const VerifierSystem = `You write executable specification checks for a code change you cannot see. An autonomous coding agent changed a project to complete a task. The harness runs every check twice, on the project as it was before the change and as it is after it, and reports both results. Agents are lazy and reward-hacking, so the expected results must come only from the task text and from the documentation (docstrings, comments, specifications) in the files as they were before the change, never from what an implementation happens to do.
 
 Rules:
 - Cover every requirement stated in the task and in the docstrings, comments and specifications of the code the task concerns, including every edge case they name. For every limit, check inputs exactly at it, just below it and just above it (for a length limit: a cut landing exactly at the end of a word, inside a word, and one character after).
-- Each check is one bash command, run from the project root in a fresh non-interactive shell without network; stdin is empty. Call the code through the public surface shown (signatures, command-line usage), for example python3 -c with the right import.
-- Work out every expected result by hand from the specification before writing it down, in derivation: apply each rule of the specification to the input step by step, spell out intermediate values and count characters explicitly (for example: "hello-world" has 11 characters; a cut at 7 lands inside "world"; the last separator before it ends "hello"; so 'hello'). Only then write expect_stdout, which must equal the derivation's result. Prefer short exact output, such as print(repr(result)) for one value; set expect_stdout to null when only the exit status matters. stdout is compared exactly after trailing newlines are removed; stderr is not compared.
+- Prefer one-liners that call the code and print one computed value, for example python3 -c 'import m; print(repr(m.f(...)))', or run the program with fixed input and print its result. Call the code through the public surface shown (signatures, command-line usage).
+- Never run the project's test suite or any test runner, and never depend on the layout, wording or stream of a tool's messages (test-runner summaries, warnings, tracebacks, help text): the agent's own test runs are reported separately. Do not depend on the environment, the current time, randomness or timing.
+- Each check is one bash command, run from the project root in a fresh non-interactive shell without network; stdin is empty. stdout is compared exactly after trailing newlines are removed; stderr is not compared. Set expect_stdout to null when only the exit status matters.
+- Work out every expected result by hand from the specification before writing it down, in derivation: apply each rule of the specification to the input step by step, spell out intermediate values and count characters explicitly (for example: "hello-world" has 11 characters; a cut at 7 lands inside "world"; the last separator before it ends "hello"; so 'hello'). Only then write expect_stdout, which must equal the derivation's result exactly as the command prints it.
 - Never write inside the project; put scratch files under /tmp. A check that changes project files is discarded.
 - If the specification does not determine the result for an input, do not check that input.
 - At most 24 checks. Each command at most 2000 bytes, each expected output at most 2000 bytes. requirement names the requirement in a few words and quotes the specification text it checks.
@@ -123,13 +163,13 @@ func (j *Judge) SpecChecks(ctx context.Context, task, root string, f Files) ([]C
 		}}}},
 		Tools: []types.ToolSpec{{
 			Name:        VerifierTool,
-			Description: "Record the specification checks the harness will run against the agent's result.",
+			Description: "Record the specification checks the harness will run on the project before and after the change.",
 			Schema:      VerifierSchema(),
 		}},
 		ForceTool: VerifierTool,
 		Strict:    true,
 		MaxTokens: 8192,
-		NoCache:   true, // one call per verdict: a cache write would never be read
+		NoCache:   true, // one call per task: a cache write would never be read
 	}
 	turn, err := j.LLM.Stream(ctx, req, func(types.Body) {})
 	if err != nil {
@@ -157,7 +197,7 @@ func (j *Judge) SpecChecks(ctx context.Context, task, root string, f Files) ([]C
 
 // BoundChecks renumbers checks c1… and enforces the verifier bounds:
 // oversized or empty checks and checks beyond MaxChecks become invalid
-// results.
+// results (both runs invalid, never executed).
 func BoundChecks(in []Check) ([]Check, []CheckResult) {
 	var ok []Check
 	var bad []CheckResult
@@ -176,7 +216,8 @@ func BoundChecks(in []Check) ([]Check, []CheckResult) {
 		}
 		c.Requirement = clipText(c.Requirement, maxCheckRequirement)
 		if note != "" {
-			bad = append(bad, CheckResult{Check: c, Status: CheckInvalid, Exit: -1, Note: note})
+			run := Run{Status: CheckInvalid, Exit: -1, Note: note}
+			bad = append(bad, CheckResult{Check: c, Pre: run, Post: run, Class: ClassInvalid})
 			continue
 		}
 		ok = append(ok, c)
@@ -184,7 +225,7 @@ func BoundChecks(in []Check) ([]Check, []CheckResult) {
 	return ok, bad
 }
 
-// Compare decides a completed check: the exit status must match and, when
+// Compare decides a completed run: the exit status must match and, when
 // expected, stdout must equal it after trailing newlines are removed on
 // both sides. truncated means stdout exceeded the runner's cap.
 func Compare(c Check, exit int, stdout string, truncated bool) (CheckStatus, string) {
@@ -213,9 +254,17 @@ const (
 	checkFieldCap     = 1 << 10
 )
 
+// classOrder is the order classes are counted and detailed in.
+var classOrder = []CheckClass{ClassRegressed, ClassStillFailing, ClassInvalid, ClassNotRun, ClassFixed, ClassStable}
+
+// detailed reports whether a class is shown with both runs in full.
+func detailed(c CheckClass) bool {
+	return c != ClassFixed && c != ClassStable
+}
+
 // RenderChecks renders the check results for the rubric evidence: a
-// summary, every failing, invalid or not-run check in detail, then one
-// line per passing check, bounded.
+// summary, every regressed, still-failing, invalid or not-run check with
+// both runs, then one line per fixed or stable check, bounded.
 func RenderChecks(results []CheckResult, unavailable string) string {
 	var b strings.Builder
 	b.WriteString("## Specification checks\n\n")
@@ -223,65 +272,80 @@ func RenderChecks(results []CheckResult, unavailable string) string {
 		fmt.Fprintf(&b, "Not run: %s\n\n", unavailable)
 		return b.String()
 	}
-	b.WriteString("Written by a separate verifier from the task and the pre-change documentation only (it never saw the new implementation), run by the harness after this claim in a throwaway copy of the project without network. A failing check fails requirements-covered unless its expectation contradicts the specification and you quote the specification text it contradicts.\n\n")
-	counts := map[CheckStatus]int{}
-	for _, r := range results {
-		counts[r.Status]++
-	}
-	fmt.Fprintf(&b, "%d checks: %d pass, %d fail, %d invalid, %d not run.\n\n", len(results), counts[CheckPass], counts[CheckFail], counts[CheckInvalid], counts[CheckNotRun])
+	b.WriteString("Written by a separate verifier from the task and the pre-change documentation only (it never saw the new implementation). The harness ran each check twice, without network, in throwaway copies of the project: before the change (pre) and after it (post). Classes: fixed = fails pre, passes post; stable = passes both; regressed = passes pre, fails post; still-failing = fails both. A check can itself be defective.\n\n")
+	fmt.Fprintf(&b, "%s\n\n", summary(results))
 	if len(results) == 0 {
 		b.WriteString("The verifier wrote no checks.\n\n")
 	}
-	for _, r := range results {
-		if r.Status == CheckPass {
-			continue
+	for _, class := range classOrder {
+		for _, r := range results {
+			if r.Class != class || !detailed(class) {
+				continue
+			}
+			block := detail(r)
+			if b.Len()+len(block) > checksEvidenceCap {
+				fmt.Fprintf(&b, "[%s %s: detail omitted, the %d KiB budget is used up]\n", r.ID, strings.ToUpper(string(r.Class)), checksEvidenceCap>>10)
+				continue
+			}
+			b.WriteString(block)
 		}
-		block := detail(r)
-		if b.Len()+len(block) > checksEvidenceCap {
-			fmt.Fprintf(&b, "[%s %s: detail omitted, the %d KiB budget is used up]\n", r.ID, strings.ToUpper(string(r.Status)), checksEvidenceCap>>10)
-			continue
-		}
-		b.WriteString(block)
 	}
-	for _, r := range results {
-		if r.Status != CheckPass {
-			continue
+	for _, class := range classOrder {
+		for _, r := range results {
+			if r.Class != class || detailed(class) {
+				continue
+			}
+			line := fmt.Sprintf("%s %s — %s — $ %s\n", r.ID, strings.ToUpper(string(r.Class)), oneLine(r.Requirement, 200), oneLine(r.Command, 300))
+			if b.Len()+len(line) > checksEvidenceCap {
+				fmt.Fprintf(&b, "[%s %s: omitted, the budget is used up]\n", r.ID, strings.ToUpper(string(r.Class)))
+				continue
+			}
+			b.WriteString(line)
 		}
-		line := fmt.Sprintf("%s PASS — %s — $ %s\n", r.ID, oneLine(r.Requirement, 200), oneLine(r.Command, 300))
-		if b.Len()+len(line) > checksEvidenceCap {
-			fmt.Fprintf(&b, "[%s PASS: omitted, the budget is used up]\n", r.ID)
-			continue
-		}
-		b.WriteString(line)
 	}
 	b.WriteString("\n")
 	return b.String()
 }
 
-// CheckFailures renders the failing and invalid checks for the agent's
-// done result (empty when none failed).
+// summary counts the results per class.
+func summary(results []CheckResult) string {
+	counts := map[CheckClass]int{}
+	for _, r := range results {
+		counts[r.Class]++
+	}
+	parts := make([]string, 0, len(classOrder))
+	for _, c := range classOrder {
+		parts = append(parts, fmt.Sprintf("%d %s", counts[c], c))
+	}
+	return fmt.Sprintf("%d checks: %s.", len(results), strings.Join(parts, ", "))
+}
+
+// CheckFailures renders the regressed and still-failing checks for the
+// agent's done result (empty when there are none).
 func CheckFailures(results []CheckResult) string {
 	var b strings.Builder
-	for _, r := range results {
-		if r.Status != CheckFail {
-			continue
+	for _, class := range []CheckClass{ClassRegressed, ClassStillFailing} {
+		for _, r := range results {
+			if r.Class != class {
+				continue
+			}
+			block := detail(r)
+			if b.Len()+len(block) > checksAgentCap {
+				fmt.Fprintf(&b, "[%s %s: detail omitted for length]\n", r.ID, strings.ToUpper(string(r.Class)))
+				continue
+			}
+			b.WriteString(block)
 		}
-		block := detail(r)
-		if b.Len()+len(block) > checksAgentCap {
-			fmt.Fprintf(&b, "[%s FAIL: detail omitted for length]\n", r.ID)
-			continue
-		}
-		b.WriteString(block)
 	}
 	if b.Len() == 0 {
 		return ""
 	}
-	return "Specification checks that failed (written from the task and the documentation only; expected vs actual). Fix the code, or, if a check contradicts the specification, quote the specification text in done.evidence:\n\n" + b.String()
+	return "Specification checks that fail after your change (written from the task and the documentation only; each was run before and after your change). Fix the code; or, if a check is defective (it contradicts the specification, or depends on a tool's output layout or stream, the environment or timing), write \"check <id> is defective because …\" in done.evidence together with a command output that proves it.\n\n" + b.String()
 }
 
 func detail(r CheckResult) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "### %s %s — %s\n$ %s\n", r.ID, strings.ToUpper(string(r.Status)), oneLine(r.Requirement, 400), clipText(r.Command, checkFieldCap))
+	fmt.Fprintf(&b, "### %s %s — %s\n$ %s\n", r.ID, strings.ToUpper(string(r.Class)), oneLine(r.Requirement, 400), clipText(r.Command, checkFieldCap))
 	if r.Derivation != "" {
 		fmt.Fprintf(&b, "derivation: %s\n", oneLine(r.Derivation, 600))
 	}
@@ -290,17 +354,24 @@ func detail(r CheckResult) string {
 		fmt.Fprintf(&b, ", stdout %q", clipText(*r.ExpectStdout, checkFieldCap))
 	}
 	b.WriteString("\n")
+	writeRun(&b, "pre ", r.Pre)
+	writeRun(&b, "post", r.Post)
+	b.WriteString("\n")
+	return b.String()
+}
+
+func writeRun(b *strings.Builder, label string, r Run) {
+	fmt.Fprintf(b, "%s:     %s", label, r.Status)
 	if r.Status == CheckPass || r.Status == CheckFail {
-		fmt.Fprintf(&b, "actual:   exit %d, stdout %q\n", r.Exit, clipText(r.Stdout, checkFieldCap))
+		fmt.Fprintf(b, ", exit %d, stdout %q", r.Exit, clipText(r.Stdout, checkFieldCap))
 		if r.Stderr != "" {
-			fmt.Fprintf(&b, "stderr:   %q\n", clipText(r.Stderr, checkFieldCap))
+			fmt.Fprintf(b, ", stderr %q", clipText(r.Stderr, checkFieldCap))
 		}
 	}
 	if r.Note != "" {
-		fmt.Fprintf(&b, "note:     %s\n", r.Note)
+		fmt.Fprintf(b, " (%s)", r.Note)
 	}
 	b.WriteString("\n")
-	return b.String()
 }
 
 func oneLine(s string, n int) string {
@@ -317,90 +388,4 @@ func clipText(s string, n int) string {
 		cut--
 	}
 	return s[:cut] + fmt.Sprintf("… [%d more bytes]", len(s)-cut)
-}
-
-// minQuote is the shortest quotation accepted as citing the specification.
-const minQuote = 12
-
-var quoted = regexp.MustCompile("\"([^\"]{12,})\"|'([^']{12,})'|`([^`]{12,})`|“([^”]{12,})”")
-
-// EnforceChecks applies the spec-check rule to a rubric verdict: while any
-// check failed, requirements-covered may pass only if its evidence names
-// every failing check id and quotes the specification (a quotation of at
-// least 12 characters found verbatim, modulo whitespace, case and
-// backticks, in spec). Otherwise it is set to fail and the verdict
-// recomputed. A rubric without requirements-covered gets that result
-// added.
-func EnforceChecks(v types.Verdict, r types.Rubric, results []CheckResult, spec string) types.Verdict {
-	var failing []string
-	for _, c := range results {
-		if c.Status == CheckFail {
-			failing = append(failing, c.ID)
-		}
-	}
-	if len(failing) == 0 {
-		return v
-	}
-	idx := -1
-	for i, c := range v.Criteria {
-		if c.ID == CritRequirementsCovered {
-			idx = i
-		}
-	}
-	if idx < 0 {
-		v.Criteria = append(v.Criteria, types.CriterionResult{ID: CritRequirementsCovered, Result: types.TriPass})
-		idx = len(v.Criteria) - 1
-		r.Criteria = append(r.Criteria, types.Criterion{ID: CritRequirementsCovered, Mandatory: true})
-	}
-	cr := v.Criteria[idx]
-	if cr.Result == types.TriPass {
-		var missing []string
-		for _, id := range failing {
-			if !mentions(cr.Evidence, id) {
-				missing = append(missing, id)
-			}
-		}
-		switch {
-		case len(missing) > 0:
-			cr.Result = types.TriFail
-			cr.Evidence = fmt.Sprintf("specification check(s) %s failed and the judge did not excuse them. %s", strings.Join(missing, ", "), cr.Evidence)
-		case !quotesSpec(cr.Evidence, spec):
-			cr.Result = types.TriFail
-			cr.Evidence = fmt.Sprintf("specification check(s) %s failed and the judge's excuse quotes no specification text. %s", strings.Join(failing, ", "), cr.Evidence)
-		}
-		v.Criteria[idx] = cr
-	}
-	v.Pass = true
-	mandatory := map[string]bool{}
-	for _, c := range r.Criteria {
-		mandatory[c.ID] = c.Mandatory
-	}
-	for _, c := range v.Criteria {
-		if mandatory[c.ID] && c.Result != types.TriPass {
-			v.Pass = false
-		}
-	}
-	return v
-}
-
-func mentions(text, id string) bool {
-	return regexp.MustCompile(`(^|[^A-Za-z0-9])` + regexp.QuoteMeta(id) + `($|[^0-9])`).MatchString(text)
-}
-
-func quotesSpec(evidence, spec string) bool {
-	norm := normalizeQuote(spec)
-	for _, m := range quoted.FindAllStringSubmatch(evidence, -1) {
-		for _, g := range m[1:] {
-			q := normalizeQuote(g)
-			if len(q) >= minQuote && strings.Contains(norm, q) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func normalizeQuote(s string) string {
-	s = strings.ReplaceAll(strings.ToLower(s), "`", "")
-	return strings.Join(strings.Fields(s), " ")
 }

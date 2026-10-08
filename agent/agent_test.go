@@ -919,13 +919,16 @@ func TestClipKeepsUTF8(t *testing.T) {
 	}
 }
 
-// TestSpecChecksCatchWrongOutput: a lazy judge passes everything, but the
-// verifier's check (written from the docstring) fails against the
-// agent's off-by-one code; the verdict fails with expected vs actual, the
-// agent fixes the code, the same checks (cached, no second verifier call)
-// pass. A check that writes into the project is discarded and never
-// reaches the agent's sandbox.
-func TestSpecChecksCatchWrongOutput(t *testing.T) {
+// TestSpecChecksDifferential: the verifier's checks (written from the
+// docstring) run before and after the change. The first, buggy change
+// leaves one requirement unmet (still-failing) and breaks one that the
+// original code met (regressed); the agent gets both with pre/post
+// outputs, fixes the code and disputes a defective check, which stays
+// still-failing and does not block a passing verdict: the judge, not the
+// code, decides. The same checks are reused (one verifier call), and
+// checks that write into the project are discarded without reaching the
+// agent's sandbox.
+func TestSpecChecksDifferential(t *testing.T) {
 	err := sandbox.Supported()
 	if err != nil {
 		t.Skipf("sandbox unsupported here: %v", err)
@@ -937,7 +940,7 @@ func TestSpecChecksCatchWrongOutput(t *testing.T) {
 	stub := "def cut(text, n):\n" +
 		"    \"\"\"Return text cut to at most n characters at a space; a cut exactly at the end of a word keeps that word.\"\"\"\n" +
 		"    return text\n"
-	buggy := "    if len(text) <= n:\n        return text\n    head = text[:n]\n    i = head.rfind(' ')\n    return head[:i] if i > 0 else head\n"
+	buggy := "    head = text[:n]\n    i = head.rfind(' ')\n    return head[:i] if i > 0 else head\n"
 	fixed := "    if len(text) <= n:\n        return text\n    if text[n] == ' ':\n        return text[:n]\n    i = text[:n].rfind(' ')\n    return text[:i] if i > 0 else text[:n]\n"
 	editArgs := func(old, new string) string {
 		b, _ := json.Marshal(map[string]string{"path": "wrap.py", "old": old, "new": new})
@@ -947,16 +950,20 @@ func TestSpecChecksCatchWrongOutput(t *testing.T) {
 		tools("", call{"edit", editArgs("    return text\n", buggy)}),
 		tools("", call{"done", `{"summary":"cut implemented","evidence":"looks right"}`}),
 		tools("", call{"edit", editArgs(buggy, fixed)}),
-		tools("", call{"done", `{"summary":"cut fixed","evidence":"c1 now passes"}`}),
+		tools("", call{"done", `{"summary":"cut fixed","evidence":"c1 and c2 pass; check c5 is defective because print(1) can never print 2"}`}),
 	}}
 	expect := func(s string) *string { return &s }
 	j := &script{
-		steps: []func(context.Context, types.ModelRequest, func(types.Body)) (llm.Turn, error){judgeAnswer(nil), judgeAnswer(nil)},
+		steps: []func(context.Context, types.ModelRequest, func(types.Body)) (llm.Turn, error){
+			judgeAnswer(map[string]string{judge.CritRequirementsCovered: "c1 still fails and c2 regressed"}),
+			judgeAnswer(nil),
+		},
 		checks: []judge.Check{
-			{ID: "x", Requirement: "a cut exactly at the end of a word keeps that word", Command: `python3 -c 'from wrap import cut; print(repr(cut("hello world test", 11)))'`, ExpectStdout: expect("'hello world'")},
+			{ID: "x", Requirement: "a cut exactly at the end of a word keeps that word", Command: `python3 -c 'from wrap import cut; print(repr(cut("hello world test", 11)))'`, Derivation: "11 chars end at 'world'", ExpectStdout: expect("'hello world'")},
 			{ID: "y", Requirement: "short text unchanged", Command: `python3 -c 'from wrap import cut; print(repr(cut("hello world", 20)))'`, ExpectStdout: expect("'hello world'")},
 			{ID: "z", Requirement: "writes", Command: "touch inproject.txt; echo ok", ExpectStdout: expect("ok")},
 			{ID: "w", Requirement: "too long", Command: "echo " + strings.Repeat("a", judge.MaxCheckCommand)},
+			{ID: "d", Requirement: "defective", Command: `python3 -c 'print(1)'`, ExpectStdout: expect("2")},
 		},
 	}
 	h := startWith(t, model, j, Config{})
@@ -989,23 +996,32 @@ func TestSpecChecksCatchWrongOutput(t *testing.T) {
 		}
 	}
 	for _, want := range []string{
-		"specification check(s) c1 failed and the judge did not excuse them",
-		"### c1 FAIL — a cut exactly at the end of a word keeps that word",
-		"expected: exit 0, stdout \"'hello world'\"",
-		"actual:   exit 0, stdout \"'hello'\\n\"",
+		"### c2 REGRESSED — short text unchanged",
+		"pre :     pass, exit 0, stdout \"'hello world'\\n\"",
+		"post:     fail, exit 0, stdout \"'hello'\\n\" (stdout differs)",
+		"### c1 STILL-FAILING — a cut exactly at the end of a word keeps that word",
+		"derivation: 11 chars end at 'world'",
+		"pre :     fail, exit 0, stdout \"'hello world test'\\n\" (stdout differs)",
+		"check <id> is defective because",
 	} {
 		if !strings.Contains(first.Output, want) {
 			t.Errorf("first done result lacks %q:\n%s", want, first.Output)
 		}
 	}
+	if strings.Index(first.Output, "### c2 REGRESSED") > strings.Index(first.Output, "### c1 STILL-FAILING") {
+		t.Error("regressed checks must come first")
+	}
 	ev := j.req(0).Messages[0].Parts[0].Text
-	for _, want := range []string{"## Specification checks", "4 checks: 1 pass, 1 fail, 2 invalid, 0 not run.", "### c3 INVALID", "changed project files (inproject.txt)", "### c4 INVALID", "c2 PASS"} {
+	for _, want := range []string{"## Specification checks", "5 checks: 1 regressed, 2 still-failing, 2 invalid, 0 not-run, 0 fixed, 0 stable.", "### c3 INVALID", "changed project files (inproject.txt)", "### c4 INVALID"} {
 		if !strings.Contains(ev, want) {
-			t.Errorf("judge evidence lacks %q", want)
+			t.Errorf("first judge evidence lacks %q", want)
 		}
 	}
-	if !strings.Contains(j.req(1).Messages[0].Parts[0].Text, "4 checks: 2 pass, 0 fail, 2 invalid, 0 not run.") {
-		t.Error("second evaluation did not rerun the cached checks against the fix")
+	ev2 := j.req(1).Messages[0].Parts[0].Text
+	for _, want := range []string{"5 checks: 0 regressed, 1 still-failing, 2 invalid, 0 not-run, 1 fixed, 1 stable.", "### c5 STILL-FAILING", "c1 FIXED", "c2 STABLE", "check c5 is defective because"} {
+		if !strings.Contains(ev2, want) {
+			t.Errorf("second judge evidence lacks %q", want)
+		}
 	}
 	ch := of[types.Changes](evs)
 	for _, c := range ch[len(ch)-1].Entries {
@@ -1036,11 +1052,11 @@ func TestRunChecksTimeoutsAndBudget(t *testing.T) {
 	}
 	// Per-check timeout: the sleeper fails, the others still run.
 	checkTimeout, checksBudget = 300*time.Millisecond, time.Minute
-	res := ws.runChecks(context.Background(), checks)
+	res := ws.runChecks(context.Background(), checks, false)
 	want := []judge.CheckStatus{judge.CheckPass, judge.CheckPass, judge.CheckFail, judge.CheckFail}
 	for i, r := range res {
 		if r.Status != want[i] {
-			t.Errorf("%s: %+v, want %s", r.ID, r, want[i])
+			t.Errorf("c%d: %+v, want %s", i+1, r, want[i])
 		}
 	}
 	if res[0].Stderr != "err\n" || !strings.Contains(res[2].Note, "timed out") || res[3].Note != "stdout differs" {
@@ -1049,10 +1065,44 @@ func TestRunChecksTimeoutsAndBudget(t *testing.T) {
 	// Total budget: the sleeper is stopped by the budget and nothing
 	// after it runs.
 	checkTimeout, checksBudget = time.Minute, time.Second
-	res = ws.runChecks(context.Background(), checks)
+	res = ws.runChecks(context.Background(), checks, false)
 	for i, r := range res[2:] {
 		if r.Status != judge.CheckNotRun || !strings.Contains(r.Note, "budget") {
 			t.Errorf("c%d: %+v", i+3, r)
+		}
+	}
+}
+
+// TestPreTreeShowsOriginal: the pre-change tree shows the project before
+// the agent's change, the post-change tree after it, with and without
+// the agent's own sandbox.
+func TestPreTreeShowsOriginal(t *testing.T) {
+	err := sandbox.Supported()
+	if err != nil {
+		t.Skipf("sandbox unsupported here: %v", err)
+	}
+	for _, noSandbox := range []bool{false, true} {
+		dir := t.TempDir()
+		err = os.WriteFile(filepath.Join(dir, "f.txt"), []byte("old\n"), 0o644)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ws, err := newWorkspace(dir, noSandbox, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ws.write(writeArgs{Path: "f.txt", Content: "new\n"})
+		ws.write(writeArgs{Path: "g.txt", Content: "added\n"})
+		check := []judge.Check{{ID: "c1", Command: "cat f.txt; ls g.txt 2>/dev/null || echo no-g"}}
+		pre := ws.runChecks(context.Background(), check, true)
+		post := ws.runChecks(context.Background(), check, false)
+		if pre[0].Stdout != "old\nno-g\n" || post[0].Stdout != "new\ng.txt\n" {
+			t.Errorf("noSandbox=%v: pre %q post %q", noSandbox, pre[0].Stdout, post[0].Stdout)
+		}
+		ws.close()
+		data, _ := os.ReadFile(filepath.Join(dir, "f.txt"))
+		if noSandbox && string(data) != "new\n" {
+			t.Errorf("restoring the pre-change tree touched the real file: %q", data)
 		}
 	}
 }

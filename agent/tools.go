@@ -78,7 +78,7 @@ var toolSpecs = []types.ToolSpec{
 			"of the task and of the docstrings/comments of the code you touched, and checks each requirement and claim against the evidence. A failed verdict comes back as this tool's result; fix every listed problem and call done again.",
 		Schema: json.RawMessage(`{"type":"object","properties":{` +
 			`"summary":{"type":"string","minLength":1,"description":"what was done, as checkable claims"},` +
-			`"evidence":{"type":"string","minLength":1,"description":"one line per requirement (from the task and from the docstrings/comments of the touched code): requirement -> check command -> result (exit status/output); then the build/tests run after your last edit with their exit statuses"}` +
+			`"evidence":{"type":"string","minLength":1,"description":"one line per requirement (from the task and from the docstrings/comments of the touched code): requirement -> check command -> result (exit status/output); then the build/tests run after your last edit with their exit statuses; then, for any defective verifier check, \"check <id> is defective because …\" with the command output that proves it"}` +
 			`},"required":["summary","evidence"],"additionalProperties":false}`),
 	},
 }
