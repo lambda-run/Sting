@@ -25,6 +25,7 @@ static const struct command commands[] = {
 	{"attach", "join a session", cmd_attach},
 	{"sandbox", "run a command in a RAM overlay sandbox", cmd_sandbox},
 	{"bench", "measure footprint and throughput", cmd_bench},
+	{"llm", "stream one model turn to stdout", cmd_llm},
 };
 
 static void usage(void)
