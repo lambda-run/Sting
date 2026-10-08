@@ -24,6 +24,7 @@ An actor has a name, an incarnation counter, a bounded mailbox and a control lan
 - **Incarnation fencing**: when an actor restarts its incarnation increments. Envelopes addressed to an older incarnation are rejected (`error{code:"stale"}` back to the sender) and never delivered; replies to a superseded operation are logged, never applied.
 - **Supervision**: a crashing actor (panic / handler error) restarts at most 3 times in 10 s, then stays failed and emits `agent.state{failed}` or `error`.
 - **Ordering**: per sender-recipient pair FIFO. No global order is promised.
+- **Unsupported kinds**: an envelope whose kind the receiving actor does not handle is answered to its sender with `error{code:"unsupported"}` (`cause` = the envelope's id); it is never dropped silently. `error` envelopes are never answered with errors.
 - **Operations**: an operation (`Envelope.Op`) moves through `received → accepted → running → completed | rejected | cancelled | unknown` (`op.state`). A timeout yields `unknown`, never `rejected` or `completed`.
 
 Straight-pipe rendering: model deltas and PTY output reach the terminal through exactly one writer (the UI) with no intermediate re-layout. The UI flushes its output buffer with one `write(2)` per flush, at most every 8 ms or when 16 KiB are buffered, and immediately when the producer goes idle.
@@ -75,7 +76,7 @@ Credential sources, first match wins per provider:
 2. Sting's own store `~/.config/sting/auth.json` (0600), written by `sting login claude|codex`.
 3. Existing subscription logins created by Claude Code and the Codex CLI on this machine.
 
-Subscription (OAuth) requests must reproduce exactly what the reference clients send: endpoints, client ids, scopes, PKCE flow, refresh flow, required headers and any required system-prompt preamble. Take them from the cloned sources (`reference/todo/repos/` on `main`, i.e. `/home/secemp9/Sting/reference/todo/repos/` locally: oh-my-pi, openai/codex, anthropics/claude-code), cite file and line in code comments, never from memory. Tokens are refreshed before expiry and on 401, and the refreshed token is written back to the store it came from.
+Subscription (OAuth) requests must reproduce exactly what the reference clients send: endpoints, client ids, scopes, PKCE flow, refresh flow, required headers and any required system-prompt preamble. Take them from the cloned sources (`reference/todo/repos/` on `main`, rebuilt with `reference/todo/fetch.sh`: oh-my-pi, openai/codex, anthropics/claude-code), cite file and line in code comments, never from memory. Tokens are refreshed before expiry and on 401, and the refreshed token is written back to the store it came from.
 
 `sting proxy [--listen 127.0.0.1:8787]` exposes the same routing to other programs: `POST /v1/messages` (Anthropic-compatible) and `POST /v1/responses` (OpenAI-compatible) forward with injected credentials, streaming bodies through unbuffered; `GET /v1/usage` returns running token totals per account; it binds loopback only unless `--listen` says otherwise and then requires `Authorization: Bearer <proxy token>`. Multiple accounts per provider are used round-robin with per-account concurrency limits and 429 backoff.
 
