@@ -1,0 +1,312 @@
+# feature	core	corpus
+error:incomplete:@ expansion operator requires a literal	1	1
+error:incomplete:`X` cannot form a statement alone	2	2
+error:incomplete:`X` must be followed by `X`	2	19
+error:incomplete:`X` must be followed by `X`, `X`, `X`, or a newline	2	2
+error:incomplete:`X` must be followed by a literal	2	3
+error:incomplete:`X` must be followed by a name	1	1
+error:incomplete:`X` must be followed by a statement	3	15
+error:incomplete:`X` must be followed by a statement list	2	7
+error:incomplete:`X` must be followed by a word	2	18
+error:incomplete:`X` must be followed by an expression	2	6
+error:incomplete:`X` statement must end with `X`	2	11
+error:incomplete:array element values must be words	1	1
+error:incomplete:cannot negate a command multiple times	1	1
+error:incomplete:coproc clause requires a command	1	1
+error:incomplete:inline variables cannot be arrays	2	2
+error:incomplete:reached EOF without closing quote "`X`	2	3
+error:incomplete:reached EOF without closing quote `X`	2	30
+error:incomplete:reached EOF without matching `X` with `X`	4	57
+error:incomplete:unclosed here-document `X`	2	26
+error:lang:${name:#arg}	1	1
+error:lang:${name:*arg}	1	1
+error:lang:${name:|arg}	1	1
+error:lang:`X`	2	9
+error:lang:`X` process substitutions	1	1
+error:lang:`X` redirects	2	3
+error:lang:anonymous functions	2	2
+error:lang:floating point arithmetic	1	1
+error:lang:multi-name functions	1	1
+error:lang:nested parameter expansions	2	9
+error:lang:parameter expansion flags	2	4
+error:lang:redirects before compound commands	2	4
+error:lang:subscript flags	2	2
+error:lang:this expansion operator	2	2
+error:lang:unsigned expressions	2	4
+error:parse:@ expansion operator requires a literal	2	3
+error:parse:`X` can only be used in a case clause	2	4
+error:parse:`X` can only be used in a loop	2	4
+error:parse:`X` can only be used in an `X`	2	3
+error:parse:`X` can only be used in full statements	2	2
+error:parse:`X` can only be used to close a block	2	5
+error:parse:`X` can only be used to close a subshell	2	14
+error:parse:`X` can only be used to close a test	1	1
+error:parse:`X` can only be used to end a `X`	1	1
+error:parse:`X` can only be used to end a loop	2	2
+error:parse:`X` can only be used to end an `X`	1	1
+error:parse:`X` can only be used to open an arithmetic cmd	1	1
+error:parse:`X` can only immediately follow a statement	2	14
+error:parse:`X` cannot be followed by a word	2	8
+error:parse:`X` cannot form a statement alone	2	3
+error:parse:`X` is not a valid start for a statement	1	1
+error:parse:`X` must be followed by `X`	2	11
+error:parse:`X` must be followed by `X`, `X`, `X`, or a newline	2	3
+error:parse:`X` must be followed by a literal	2	8
+error:parse:`X` must be followed by a name	2	3
+error:parse:`X` must be followed by a statement	2	2
+error:parse:`X` must be followed by a statement list	2	8
+error:parse:`X` must be followed by a word	2	15
+error:parse:`X` must be followed by an expression	2	39
+error:parse:`X` must be followed by names or assignments	2	4
+error:parse:`X` must follow a name	3	16
+error:parse:`X` must follow a name like a[i]	2	2
+error:parse:`X` must follow an expression	2	2
+error:parse:`X` statement must end with `X`	1	1
+error:parse:a command can only contain words and redirects; encountered `X`	2	21
+error:parse:array element values must be words	2	3
+error:parse:arrays cannot be nested	2	3
+error:parse:cannot combine multiple parameter expansion operators	2	2
+error:parse:cannot index a special parameter name	2	8
+error:parse:cannot negate a command multiple times	1	1
+error:parse:case patterns must be separated with `X`	1	1
+error:parse:case patterns must consist of words	1	1
+error:parse:coproc clause requires a command	1	1
+error:parse:expansions not allowed in heredoc words	2	7
+error:parse:expected `X`, `X` or `X` after complex expr	1	1
+error:parse:inline variables cannot be arrays	1	1
+error:parse:invalid @ expansion operator `X`	1	1
+error:parse:invalid UTF-N encoding	2	16
+error:parse:invalid func name	2	4
+error:parse:invalid nested parameter expansion	1	1
+error:parse:invalid parameter name	2	12
+error:parse:invalid var name	2	2
+error:parse:not a valid arithmetic operator: `X`	2	12
+error:parse:not a valid parameter expansion operator: `X`	3	10
+error:parse:not a valid test operator: `X`	2	3
+error:parse:reached "`X`"`X`	2	2
+error:parse:reached "`X`{`X`}`X`	1	1
+error:parse:reached `X` without matching `X` with `X`	2	8
+error:parse:reached illegalTok without matching `X` with `X`	1	1
+error:parse:statements must be separated by &, ; or a newline	2	6
+error:parse:ternary operator missing `X` after `X`	1	1
+error:parse:ternary operator missing `X` before `X`	2	4
+error:parse:test operator words must consist of a single literal	1	1
+error:parse:unclosed here-document `X`	2	18
+error:parse:word list can only contain words	1	1
+field:ArithmCmd.X	11	76
+field:ArithmExp.X	37	126
+field:ArrayElem.Index	2	34
+field:Assign.Index	5	70
+field:BinaryArithm.X	40	154
+field:BinaryArithm.Y	40	154
+field:BinaryTest.X	35	106
+field:BinaryTest.Y	35	106
+field:CStyleLoop.Cond	3	16
+field:CStyleLoop.Init	3	18
+field:CStyleLoop.Post	3	17
+field:ForClause.Loop	12	121
+field:ParamExp.Exp	28	232
+field:ParamExp.Index	9	138
+field:ParamExp.Repl	5	56
+field:ParamExp.Slice	5	47
+field:ParenArithm.X	6	26
+field:ParenTest.X	3	12
+field:Slice.Length	3	27
+field:Slice.Offset	5	46
+field:TestClause.X	39	129
+field:UnaryArithm.X	15	80
+field:UnaryTest.X	24	44
+flag:ArithmExp.Bracket	2	6
+flag:Assign.Append	2	26
+flag:Assign.Naked	6	191
+flag:CmdSubst.Backquotes	9	90
+flag:CmdSubst.ReplyVar	2	9
+flag:CmdSubst.TempFile	2	18
+flag:DblQuoted.Dollar	2	13
+flag:ForClause.Braces	2	4
+flag:ForClause.Select	2	16
+flag:FuncDecl.Parens	9	200
+flag:FuncDecl.RsrvWord	2	21
+flag:ParamExp.Excl	3	28
+flag:ParamExp.Length	2	31
+flag:ParamExp.Short	28	565
+flag:Replace.All	2	21
+flag:SglQuoted.Dollar	5	98
+flag:Stmt.Background	5	55
+flag:Stmt.Negated	2	16
+flag:TimeClause.PosixFormat	2	2
+flag:UnaryArithm.Post	8	48
+flag:WhileClause.Until	3	12
+node:ArithmCmd	11	76
+node:ArithmExp	37	126
+node:ArrayElem	4	117
+node:ArrayExpr	5	123
+node:Assign	42	554
+node:BinaryArithm	40	154
+node:BinaryCmd	18	405
+node:BinaryTest	35	106
+node:Block	14	324
+node:CStyleLoop	3	22
+node:CallExpr	147	2135
+node:CaseClause	8	132
+node:CaseItem	7	128
+node:CmdSubst	20	289
+node:Comment	28	691
+node:CoprocClause	3	16
+node:DblQuoted	33	490
+node:DeclClause	8	229
+node:ExtGlob	2	19
+node:File	303	2700
+node:ForClause	12	121
+node:FuncDecl	10	211
+node:IfClause	6	167
+node:LetClause	4	26
+node:Lit	185	2262
+node:ParamExp	53	809
+node:ParenArithm	6	26
+node:ParenTest	3	12
+node:ProcSubst	5	32
+node:Redirect	23	540
+node:SglQuoted	23	449
+node:Stmt	196	2330
+node:Subshell	9	141
+node:TestClause	39	129
+node:TimeClause	3	13
+node:UnaryArithm	15	80
+node:UnaryTest	24	44
+node:WhileClause	6	78
+node:Word	189	2309
+node:WordIter	10	105
+op:BinaryArithm.Op:!=	2	4
+op:BinaryArithm.Op:%	4	8
+op:BinaryArithm.Op:%=	2	3
+op:BinaryArithm.Op:&	2	3
+op:BinaryArithm.Op:&&	4	11
+op:BinaryArithm.Op:&=	2	2
+op:BinaryArithm.Op:*	3	6
+op:BinaryArithm.Op:**	2	4
+op:BinaryArithm.Op:*=	2	4
+op:BinaryArithm.Op:+	6	38
+op:BinaryArithm.Op:+=	4	12
+op:BinaryArithm.Op:,	2	10
+op:BinaryArithm.Op:-	5	27
+op:BinaryArithm.Op:-=	3	3
+op:BinaryArithm.Op:/	3	5
+op:BinaryArithm.Op:/=	3	4
+op:BinaryArithm.Op::	3	5
+op:BinaryArithm.Op:<	6	24
+op:BinaryArithm.Op:<<	3	4
+op:BinaryArithm.Op:<<=	2	2
+op:BinaryArithm.Op:<=	3	6
+op:BinaryArithm.Op:=	6	40
+op:BinaryArithm.Op:==	4	11
+op:BinaryArithm.Op:>	5	16
+op:BinaryArithm.Op:>=	3	4
+op:BinaryArithm.Op:>>	2	2
+op:BinaryArithm.Op:>>=	2	2
+op:BinaryArithm.Op:?	3	5
+op:BinaryArithm.Op:^	1	1
+op:BinaryArithm.Op:^=	1	1
+op:BinaryArithm.Op:^^	1	1
+op:BinaryArithm.Op:|	3	4
+op:BinaryArithm.Op:|=	2	2
+op:BinaryArithm.Op:||	3	9
+op:BinaryCmd.Op:&&	5	207
+op:BinaryCmd.Op:|	8	174
+op:BinaryCmd.Op:|&	2	7
+op:BinaryCmd.Op:||	7	91
+op:BinaryTest.Op:!=	4	7
+op:BinaryTest.Op:&&	20	34
+op:BinaryTest.Op:-ef	3	5
+op:BinaryTest.Op:-eq	4	10
+op:BinaryTest.Op:-ge	2	2
+op:BinaryTest.Op:-gt	3	8
+op:BinaryTest.Op:-le	2	2
+op:BinaryTest.Op:-lt	2	2
+op:BinaryTest.Op:-ne	1	1
+op:BinaryTest.Op:-nt	1	1
+op:BinaryTest.Op:-ot	1	1
+op:BinaryTest.Op:<	2	2
+op:BinaryTest.Op:=	2	8
+op:BinaryTest.Op:==	4	22
+op:BinaryTest.Op:=~	2	19
+op:BinaryTest.Op:>	3	6
+op:BinaryTest.Op:||	4	16
+op:CaseItem.Op:;&	2	2
+op:CaseItem.Op:;;	7	128
+op:CaseItem.Op:;;&	2	2
+op:Expansion.Op:#	5	30
+op:Expansion.Op:##	5	17
+op:Expansion.Op:%	4	18
+op:Expansion.Op:%%	3	10
+op:Expansion.Op:*	1	1
+op:Expansion.Op:+	4	22
+op:Expansion.Op:,	2	4
+op:Expansion.Op:,,	2	8
+op:Expansion.Op:-	5	50
+op:Expansion.Op::+	3	12
+op:Expansion.Op::-	4	35
+op:Expansion.Op::=	6	92
+op:Expansion.Op::?	2	3
+op:Expansion.Op:=	3	22
+op:Expansion.Op:?	3	4
+op:Expansion.Op:@	3	29
+op:Expansion.Op:^	2	5
+op:Expansion.Op:^^	2	7
+op:ExtGlob.Op:!(	2	9
+op:ExtGlob.Op:*(	2	10
+op:ExtGlob.Op:+(	2	6
+op:ExtGlob.Op:?(	2	9
+op:ExtGlob.Op:@(	2	13
+op:ParamExp.Names:*	3	4
+op:ParamExp.Names:@	2	2
+op:ProcSubst.Op:<(	4	24
+op:ProcSubst.Op:>(	2	10
+op:Redirect.Op:&>	2	4
+op:Redirect.Op:&>>	2	3
+op:Redirect.Op:<	6	83
+op:Redirect.Op:<&	4	22
+op:Redirect.Op:<<	4	172
+op:Redirect.Op:<<-	2	42
+op:Redirect.Op:<<<	2	30
+op:Redirect.Op:<>	2	5
+op:Redirect.Op:>	7	249
+op:Redirect.Op:>&	6	164
+op:Redirect.Op:>>	2	18
+op:Redirect.Op:>|	2	3
+op:UnaryArithm.Op:!	3	10
+op:UnaryArithm.Op:+	3	7
+op:UnaryArithm.Op:++	7	51
+op:UnaryArithm.Op:-	4	17
+op:UnaryArithm.Op:--	2	5
+op:UnaryArithm.Op:~	3	3
+op:UnaryTest.Op:!	4	9
+op:UnaryTest.Op:-G	1	1
+op:UnaryTest.Op:-L	2	2
+op:UnaryTest.Op:-N	1	1
+op:UnaryTest.Op:-O	1	1
+op:UnaryTest.Op:-R	2	2
+op:UnaryTest.Op:-S	2	2
+op:UnaryTest.Op:-b	1	1
+op:UnaryTest.Op:-c	1	1
+op:UnaryTest.Op:-d	2	2
+op:UnaryTest.Op:-e	2	6
+op:UnaryTest.Op:-f	2	3
+op:UnaryTest.Op:-g	1	1
+op:UnaryTest.Op:-k	1	1
+op:UnaryTest.Op:-n	4	11
+op:UnaryTest.Op:-o	1	1
+op:UnaryTest.Op:-p	1	1
+op:UnaryTest.Op:-r	2	2
+op:UnaryTest.Op:-s	1	1
+op:UnaryTest.Op:-t	3	3
+op:UnaryTest.Op:-u	1	1
+op:UnaryTest.Op:-v	2	5
+op:UnaryTest.Op:-w	2	2
+op:UnaryTest.Op:-x	1	1
+op:UnaryTest.Op:-z	4	9
+result:ok	140	2114
+result:recovered	28	146
+node:BraceExp	0	0
+node:TestDecl	0	0
+node:FlagsArithm	0	0
