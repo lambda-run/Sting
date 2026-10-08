@@ -3,7 +3,6 @@ package ui
 import (
 	"context"
 	"errors"
-	"net"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -11,20 +10,15 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/lambda-run/Sting/actor"
-	"github.com/lambda-run/Sting/auth"
 	"github.com/lambda-run/Sting/classify"
 	"github.com/lambda-run/Sting/config"
-	"github.com/lambda-run/Sting/hooks"
-	"github.com/lambda-run/Sting/llm"
-	"github.com/lambda-run/Sting/session"
-	"github.com/lambda-run/Sting/shell"
+	"github.com/lambda-run/Sting/host"
 	"github.com/lambda-run/Sting/term"
 	"github.com/lambda-run/Sting/types"
 )
 
 // DefaultAgent is the actor name of the session's default agent.
-const DefaultAgent = "main"
+const DefaultAgent = host.DefaultAgent
 
 // Options configures a session.
 type Options struct {
@@ -43,25 +37,12 @@ type Options struct {
 }
 
 // job is a shell command waiting for or holding the PTY shell.
-type job struct {
-	cmd       string
-	principal string
-	hook      bool // started by a hook: its shell.done fires no event hooks
-}
-
 type app struct {
-	opts    Options
-	ctx     context.Context
-	cancel  context.CancelFunc
-	sys     *actor.System
-	sh      *shell.Shell
-	env     *classify.HostEnv
-	hooks   *hooks.Set
-	llm     *llm.Client
-	model   string
-	self    types.Address
-	track   *tracker
-	session string
+	opts   Options
+	ctx    context.Context
+	cancel context.CancelFunc
+	h      *host.Host
+	track  *tracker
 
 	// terminal side (nil when headless)
 	raw  *term.Raw
@@ -73,31 +54,13 @@ type app struct {
 	in   chan []byte
 	esc  *time.Timer
 
-	inbox chan types.Envelope
-	bus   <-chan types.Envelope
-
-	queue   []job
-	running *job
-	lastCmd string
-	lastOut []byte
-	typedPT bool // keys went to the PTY during this command
-
-	fg       map[types.ID]bool // default-agent operations still running
-	typed    []string          // lines typed during a stream, run after it
-	agentSeq int
-	agents   []string
-
-	state     types.SessionState // last session.state published
-	stateSent bool
-
-	exit int
-	done bool
+	typedPT bool     // keys went to the PTY during this command
+	held    []byte   // keys typed after the command stopped reading
+	typed   []string // lines typed during a stream, run after it
 }
 
-// Run hosts a session until /quit, Ctrl-D, the shell exiting or ctx
-// ending, and returns the exit status (bash's when the shell exited).
 func Run(ctx context.Context, opts Options) (int, error) {
-	a := &app{opts: opts, fg: map[types.ID]bool{}, self: types.Address{Actor: "ui"}}
+	a := &app{opts: opts}
 	a.ctx, a.cancel = context.WithCancel(ctx)
 	defer a.cancel()
 	err := a.setup()
@@ -107,36 +70,21 @@ func Run(ctx context.Context, opts Options) (int, error) {
 	}
 	a.loop()
 	a.teardown()
-	return a.exit, nil
+	return a.h.Exit(), nil
 }
 
 func (a *app) setup() error {
 	o := &a.opts
-	if o.Dir == "" {
-		wd, err := os.Getwd()
-		if err != nil {
-			return err
-		}
-		o.Dir = wd
-	}
 	if o.Principal == "" {
 		o.Principal = "human:" + userName()
 	}
 	cfg := o.Config
-	a.model = cfg.Model
-	a.hooks = cfg.HookSet()
-	a.session = o.Session
-	if a.session == "" {
-		a.session = "default"
-		if live(session.SocketPath(a.session)) {
-			a.session = itoa(os.Getpid())
-		}
+	ho := host.Options{
+		Session: o.Session, Principal: o.Principal, Dir: o.Dir, Config: cfg, Rows: 24, Cols: 80,
+		Login: o.Login, NoProfile: o.NoProfile, NoRC: o.NoRC, RCFile: o.RCFile,
 	}
-	a.track = newTracker(a.session, a.model, o.Dir)
-
-	rows, cols := uint16(24), uint16(80)
-	var termios *syscall.Termios
 	var hist *term.History
+	var t host.Terminal
 	if o.Terminal {
 		if !term.IsTerminal(0) || !term.IsTerminal(1) {
 			return errors.New("ui: stdin and stdout must be a terminal (use `sting serve` for a headless session)")
@@ -148,89 +96,53 @@ func (a *app) setup() error {
 		}
 		r, c, err := term.GetSize(1)
 		if err == nil && r > 0 && c > 0 {
-			rows, cols = r, c
+			ho.Rows, ho.Cols = r, c
 		}
 		a.raw, err = term.MakeRaw(0)
 		if err != nil {
 			return err
 		}
 		orig := a.raw.Original()
-		termios = &orig
+		ho.Termios = &orig
+		t = a
 	}
-	a.sys = actor.NewSystem()
-	a.inbox = make(chan types.Envelope, 256)
-	a.bus, _ = a.sys.Subscribe(4096, nil)
-	_, err := a.sys.Spawn("ui", func() actor.Handler {
-		return actor.HandlerFunc(func(c *actor.Context, env types.Envelope) {
-			select {
-			case a.inbox <- env:
-			case <-c.Life.Done():
-			}
-		})
-	}, actor.Options{})
+	var err error
+	a.h, err = host.New(a.ctx, ho, t)
 	if err != nil {
 		return err
 	}
-	a.llm = llm.NewClient(auth.NewResolver(), llm.Bases(cfg.Bases()))
-	err = a.spawnAgent(DefaultAgent)
-	if err != nil {
-		return err
+	a.track = newTracker(a.h.Session(), a.h.Model(), a.h.Shell().State().Cwd)
+	if !o.Terminal {
+		return nil
 	}
-	sock := session.SocketPath(a.session)
-	local := ""
-	if o.Terminal {
-		local = o.Principal
-	}
-	go func() {
-		err := session.Serve(a.ctx, a.sys, sock, a.session, o.Dir, local)
-		if err != nil && a.ctx.Err() == nil {
-			a.publish(types.Error{Code: "session", Message: err.Error()})
-		}
-	}()
-	// The session is reachable before the shell starts (a heavy ~/.bashrc
-	// can take seconds): members who attach meanwhile wait in the inbox
-	// and get session.state once the shell is up.
-	a.sh, err = shell.Start(shell.Options{
-		PTY: true, Dir: o.Dir, Rows: rows, Cols: cols, Termios: termios,
-		Login: o.Login, NoProfile: o.NoProfile, NoRC: o.NoRC, RCFile: o.RCFile,
+	rows, cols := ho.Rows, ho.Cols
+	a.ed = term.NewEditor(hist)
+	a.w = term.NewWriter(os.Stdout)
+	a.scr = newScreen(a.w, int(rows), int(cols), a.ed, a.prompt)
+	a.view = &view{scr: a.scr, track: a.track, self: o.Principal, fgAgent: DefaultAgent, diffOps: map[types.ID]bool{}}
+	a.raw.OnRestore(func() {
+		os.Stdout.WriteString(string(term.ResetScrollRegion(nil, a.scr.rows)) + pasteOff + sgrReset + "\r\n")
 	})
-	if err != nil {
-		return err
+	a.esc = time.NewTimer(time.Hour)
+	a.esc.Stop()
+	a.in = make(chan []byte, 8)
+	go a.readInput()
+	banner := a.h.Shell().StartupOutput()
+	if len(banner) > 0 {
+		a.scr.raw(banner)
 	}
-	st := a.sh.State()
-	a.env = classify.NewHostEnv(classify.State{Cwd: st.Cwd, Path: st.Path, Functions: st.Functions, Aliases: st.Aliases})
-	a.track.cwd = st.Cwd
-	a.publishState(true)
-
-	if o.Terminal {
-		a.ed = term.NewEditor(hist)
-		a.w = term.NewWriter(os.Stdout)
-		a.scr = newScreen(a.w, int(rows), int(cols), a.ed, a.prompt)
-		a.view = &view{scr: a.scr, track: a.track, self: o.Principal, fgAgent: DefaultAgent, diffOps: map[types.ID]bool{}}
-		a.raw.OnRestore(func() {
-			os.Stdout.WriteString(string(term.ResetScrollRegion(nil, a.scr.rows)) + pasteOff + sgrReset + "\r\n")
-		})
-		a.esc = time.NewTimer(time.Hour)
-		a.esc.Stop()
-		a.in = make(chan []byte, 8)
-		go a.readInput()
-		banner := a.sh.StartupOutput()
-		if len(banner) > 0 {
-			a.scr.raw(banner)
+	for _, d := range o.Diags {
+		style := sgrYellow
+		if d.Severity == config.Error {
+			style = sgrRed
 		}
-		for _, d := range o.Diags {
-			style := sgrYellow
-			if d.Severity == config.Error {
-				style = sgrRed
-			}
-			a.scr.text(d.String()+"\n", style)
-		}
-		a.scr.status = a.track.segments()
-		a.scr.begin()
-		a.scr.redraw()
-		a.scr.settle()
-		a.w.Flush()
+		a.scr.text(d.String()+"\n", style)
 	}
+	a.scr.status = a.track.segments()
+	a.scr.begin()
+	a.scr.redraw()
+	a.scr.settle()
+	a.w.Flush()
 	return nil
 }
 
@@ -242,11 +154,8 @@ func (a *app) teardown() {
 	if a.raw != nil {
 		a.raw.Restore()
 	}
-	if a.sys != nil {
-		a.sys.Close()
-	}
-	if a.sh != nil {
-		a.sh.Close()
+	if a.h != nil {
+		a.h.Close()
 	}
 }
 
@@ -269,23 +178,9 @@ func (a *app) readInput() {
 	}
 }
 
-// live reports whether a session socket answers.
-func live(path string) bool {
-	c, err := net.DialTimeout("unix", path, 200*time.Millisecond)
-	if err != nil {
-		return false
-	}
-	c.Close()
-	return true
-}
+func live(path string) bool { return host.Live(path) }
 
-func userName() string {
-	u := os.Getenv("USER")
-	if u == "" {
-		u = "uid" + itoa(os.Getuid())
-	}
-	return u
-}
+func userName() string { return host.UserName() }
 
 func firstNonEmpty(a, b string) string {
 	if a != "" {
@@ -313,12 +208,13 @@ func (a *app) loop() {
 		due = a.w.Due()
 		escC = a.esc.C
 	}
-	out, doneC, exited := a.sh.Output(), a.sh.Done(), a.sh.Exited()
-	for !a.done {
+	sh := a.h.Shell()
+	out, doneC, exited := sh.Output(), sh.Done(), sh.Exited()
+	for !a.h.Done() {
 		select {
 		case b, ok := <-a.in:
 			if !ok {
-				a.quit(0)
+				a.h.Quit(0)
 				break
 			}
 			a.input(b)
@@ -329,30 +225,33 @@ func (a *app) loop() {
 				out = nil
 				break
 			}
-			a.ptyOut(b)
+			a.h.PTYOut(b)
 		case st, ok := <-doneC:
 			if !ok {
 				doneC = nil
 				break
 			}
-			a.shellDone(st)
+			a.h.ShellDone(st)
+			a.feedHeld()
 		case code := <-exited:
-			a.quit(code)
-		case env, ok := <-a.bus:
+			a.h.Quit(code)
+		case env, ok := <-a.h.Bus():
 			if !ok {
-				a.bus, _ = a.sys.Subscribe(4096, nil)
+				a.h.Resubscribe()
 				break
 			}
-			a.event(env)
-		case env := <-a.inbox:
-			a.remote(env)
+			if a.h.Event(env) {
+				a.afterEvent()
+			}
+		case env := <-a.h.Inbox():
+			a.h.Remote(env)
 		case <-winch:
 			a.resize()
 		case <-due:
 			a.scr.settle()
 			a.w.Flush()
 		case <-a.ctx.Done():
-			a.quit(0)
+			a.h.Quit(0)
 		}
 		if a.w != nil && a.idle(out) {
 			a.scr.settle()
@@ -363,12 +262,7 @@ func (a *app) loop() {
 
 // idle: nothing else is immediately ready, so the frame goes out now.
 func (a *app) idle(out <-chan []byte) bool {
-	return len(a.in) == 0 && len(out) == 0 && len(a.bus) == 0 && len(a.inbox) == 0
-}
-
-func (a *app) quit(code int) {
-	a.exit = code
-	a.done = true
+	return len(a.in) == 0 && len(out) == 0 && len(a.h.Bus()) == 0 && len(a.h.Inbox()) == 0
 }
 
 func (a *app) resize() {
@@ -376,9 +270,9 @@ func (a *app) resize() {
 	if err != nil || r == 0 || c == 0 {
 		return
 	}
-	a.sh.Resize(r, c)
+	a.h.Shell().Resize(r, c)
 	a.scr.resize(int(r), int(c))
-	if a.running == nil {
+	if !a.h.Running() {
 		a.scr.redraw()
 	}
 }
@@ -386,13 +280,13 @@ func (a *app) resize() {
 // ---- terminal input ----
 
 func (a *app) input(b []byte) {
-	if a.running != nil {
+	if a.h.Running() {
 		// Passthrough: every byte goes to the PTY unchanged.
 		held := a.dec.Take()
 		if len(held) > 0 {
-			a.sh.Write(held)
+			a.h.Shell().Write(held)
 		}
-		a.sh.Write(b)
+		a.h.Shell().Write(b)
 		a.typedPT = true
 		return
 	}
@@ -402,7 +296,7 @@ func (a *app) input(b []byte) {
 	}
 }
 
-func (a *app) streaming() bool { return len(a.fg) > 0 }
+func (a *app) streaming() bool { return a.h.Streaming() }
 
 func hotkeySlot(k term.Key) (int, string) {
 	if k.Code >= term.KeyF1 && k.Code <= term.KeyF10 && k.Mod == 0 {
@@ -420,19 +314,19 @@ func hotkeySlot(k term.Key) (int, string) {
 }
 
 func (a *app) key(k term.Key) {
-	if a.running != nil {
+	if a.h.Running() {
 		// A command started while keys were being decoded: forward them.
-		a.sh.Write(keyBytes(k))
+		a.h.Shell().Write(keyBytes(k))
 		a.typedPT = true
 		return
 	}
 	slot, trig := hotkeySlot(k)
 	if slot > 0 {
-		a.fireSlot(slot, trig)
+		a.h.FireSlot(slot, trig)
 		return
 	}
 	if k.Code == term.KeyRune && k.Mod == term.ModCtrl && k.Rune == 'c' && a.streaming() {
-		a.cancelAgent(DefaultAgent)
+		a.h.CancelAgent(DefaultAgent)
 		return
 	}
 	ev := a.ed.Key(k)
@@ -446,7 +340,7 @@ func (a *app) key(k term.Key) {
 	case term.EvEOF:
 		if !a.streaming() {
 			a.scr.submitted()
-			a.quit(0)
+			a.h.Quit(0)
 		}
 	case term.EvClear:
 		a.scr.hideEditor()
@@ -486,7 +380,7 @@ func keyBytes(k term.Key) []byte {
 }
 
 func (a *app) prompt() (string, string) {
-	base := filepath.Base(a.sh.State().Cwd)
+	base := filepath.Base(a.h.Shell().State().Cwd)
 	ind, color := a.indicator(a.ed.Text())
 	return color, base + " " + ind + " "
 }
@@ -501,7 +395,7 @@ func (a *app) indicator(text string) (string, string) {
 	if ok {
 		return "/", sgrBold
 	}
-	r := classify.Classify(types.Input{Text: text}, a.env)
+	r := classify.Classify(types.Input{Text: text}, a.h.Env())
 	switch r.Route {
 	case types.RouteLLM:
 		return "?", "\x1b[35m"
@@ -529,11 +423,11 @@ func (a *app) submitLocal(text string, force types.Route) {
 	if ok {
 		a.scr.submitted()
 		a.ed.Accept(text)
-		a.metaLine(text, name, args, a.opts.Principal, types.NewID())
+		a.h.MetaLine(text, name, args, a.opts.Principal, types.NewID())
 		a.afterSubmit()
 		return
 	}
-	r := classify.Classify(types.Input{Text: text, Force: force}, a.env)
+	r := classify.Classify(types.Input{Text: text, Force: force}, a.h.Env())
 	switch r.Route {
 	case types.RouteMore:
 		a.ed.Newline()
@@ -547,77 +441,86 @@ func (a *app) submitLocal(text string, force types.Route) {
 	}
 	a.scr.submitted()
 	a.ed.Accept(text)
-	a.publishAs(a.opts.Principal, "", r)
-	a.dispatch(r, a.opts.Principal, false)
+	a.h.PublishAs(a.opts.Principal, "", r)
+	a.h.Dispatch(r, a.opts.Principal, false)
 	a.afterSubmit()
 }
 
 // afterSubmit shows a fresh prompt unless a command took the screen.
 func (a *app) afterSubmit() {
-	if a.scr != nil && a.running == nil && !a.done {
+	if a.scr != nil && !a.h.Running() && !a.h.Done() {
 		a.scr.redraw()
 	}
 }
 
-// event handles everything published on the bus.
-func (a *app) event(env types.Envelope) {
-	if env.From.Actor == "ui" {
-		switch env.Body.(type) {
-		case types.PTYOutput, types.ShellStart, types.ShellDone:
-			return
-		}
-	}
-	if a.track.observe(env) && a.scr != nil {
-		a.scr.setStatus(a.track.segments())
-	}
-	if a.view != nil {
-		a.view.render(env)
-	}
-	switch b := env.Body.(type) {
-	case types.OpUpdate:
-		if a.fg[env.Op] && (b.State == types.OpCompleted || b.State == types.OpCancelled || b.State == types.OpRejected || b.State == types.OpUnknown) {
-			delete(a.fg, env.Op)
-			if !a.streaming() {
-				if a.scr != nil {
-					a.scr.lineStart()
-				}
-				a.drainTyped()
-				a.afterSubmit()
-			}
-		}
-	case types.Done:
-		if env.From.Actor == DefaultAgent {
-			a.fireEvent(hooks.EventLLMDone)
-		}
-	case types.AgentState:
-		switch b.State {
-		case types.AgentDone:
-			a.fireEvent(hooks.EventAgentDone)
-		case types.AgentFailed:
-			a.fireEvent(hooks.EventAgentFailed)
-		}
-	case types.Control:
-		if b.Action == types.ControlQuit {
-			a.quit(0)
-		}
-	case types.MemberEvent:
-		if b.Joined {
-			a.publishState(true)
-		}
-	}
-	if a.scr != nil && a.running == nil && !a.done {
-		// During a stream the editor only shows once something is typed,
-		// so the model's output flows uninterrupted.
+// afterEvent: during a stream the editor only shows once something is
+// typed, so the model's output flows uninterrupted.
+func (a *app) afterEvent() {
+	if a.scr != nil && !a.h.Running() && !a.h.Done() {
 		a.scr.wantEd = !a.streaming() || a.ed.Text() != ""
 	}
 }
 
+// feedHeld gives the line editor the keys typed after the last command
+// stopped reading, as with bash's own typeahead.
+func (a *app) feedHeld() {
+	held := a.held
+	a.held = nil
+	if len(held) > 0 && a.ed != nil {
+		a.dec.Feed(held, a.key)
+	}
+}
+
+// ---- host.Terminal ----
+
+func (a *app) Passthrough(on bool) {
+	a.scr.passthrough(on)
+	if !on && a.typedPT {
+		a.typedPT = false
+		a.held, _ = a.h.Shell().TakeTypeahead()
+	}
+}
+
+func (a *app) PTY(b []byte) { a.scr.raw(b) }
+
+func (a *app) Render(env types.Envelope) {
+	if a.track.observe(env) {
+		a.scr.setStatus(a.track.segments())
+	}
+	a.view.render(env)
+}
+
+func (a *app) ShellIdle() {
+	a.drainTyped()
+	a.afterSubmit()
+}
+
+func (a *app) StreamEnded() {
+	a.scr.lineStart()
+	a.drainTyped()
+	a.afterSubmit()
+}
+
+func (a *app) Redraw() { a.afterSubmit() }
+
+func (a *app) Help() { a.scr.block(helpText, "") }
+
+func (a *app) TakeEditorText() string {
+	task := strings.TrimSpace(a.ed.Text())
+	if task != "" {
+		a.ed.Accept(task)
+	}
+	return task
+}
+
+func (a *app) DiffRequested(op types.ID) { a.view.diffOps[op] = true }
+
 // drainTyped submits lines queued during a stream, until one of them
 // makes the session busy again.
 func (a *app) drainTyped() {
-	for len(a.typed) > 0 && !a.streaming() && a.running == nil && !a.done {
+	for len(a.typed) > 0 && !a.streaming() && !a.h.Running() && !a.h.Done() {
 		t := a.typed[0]
 		a.typed = a.typed[1:]
-		a.submitText(t, a.opts.Principal)
+		a.h.SubmitText(t, a.opts.Principal)
 	}
 }

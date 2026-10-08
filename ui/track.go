@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/lambda-run/Sting/host"
 	"github.com/lambda-run/Sting/term"
 	"github.com/lambda-run/Sting/types"
 )
@@ -38,7 +39,7 @@ func (t *tracker) observe(env types.Envelope) bool {
 	case types.TokenRate:
 		t.rate = b
 	case types.Changes:
-		t.changes[b.Agent] = applicable(b.Entries)
+		t.changes[b.Agent] = host.Applicable(b.Entries)
 	case types.Applied:
 		t.changes[b.Agent] = 0
 	case types.ShellDone:
@@ -54,17 +55,6 @@ func (t *tracker) observe(env types.Envelope) bool {
 		return false
 	}
 	return true
-}
-
-// applicable counts the changes /apply writes: the ones not ignored.
-func applicable(entries []types.Change) int {
-	n := 0
-	for _, c := range entries {
-		if !c.Ignored {
-			n++
-		}
-	}
-	return n
 }
 
 func (t *tracker) agents() []string {

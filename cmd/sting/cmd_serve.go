@@ -8,8 +8,8 @@ import (
 	"os/signal"
 	"syscall"
 
+	"github.com/lambda-run/Sting/host"
 	"github.com/lambda-run/Sting/session"
-	"github.com/lambda-run/Sting/ui"
 )
 
 func init() {
@@ -58,7 +58,7 @@ func runServe(args []string) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	fmt.Fprintln(os.Stderr, "sting: serving session", sess, "on", session.SocketPath(sess))
-	code, err := ui.Run(ctx, ui.Options{Session: sess, Config: cfg})
+	code, err := host.Run(ctx, host.Options{Session: sess, Config: cfg})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "sting serve:", err)
 	}
