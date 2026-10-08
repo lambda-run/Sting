@@ -1,7 +1,7 @@
 # Conformance vectors for spec/classify.md. Tab-separated: input, route, reason, detail.
 # Input escapes: \n newline, \t tab, \\ backslash. detail "*" = any, "" = must be empty.
 # The fixed test environment (keywords and builtins are the lists in classify.md):
-#!commands	ls cat make git grep find sort touch write install look watch which who top man go npm docker ssh sudo vim python3 tar sed awk xargs wc head tail du df ps env curl
+#!commands	ls cat make git grep find sort touch write install look watch which who top man go npm docker ssh sudo vim python3 tar sed awk xargs wc head tail du df ps env curl yes
 #!aliases	ll
 #!functions	gco
 #!files	README.md Makefile main.go notes.txt my src/ tests/ run.sh*
