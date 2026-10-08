@@ -2,7 +2,7 @@
 // spec/ stays the single source of truth for both implementations.
 package spec
 
-import _ "embed"
+import "embed"
 
 // StingBash is spec/sting.bash, the persistent shell bootstrap.
 //
@@ -14,3 +14,10 @@ var StingBash string
 //
 //go:embed default-config.toml
 var DefaultConfig string
+
+// AlpineKeys holds spec/keys/alpine/<arch>/*.rsa.pub, the Alpine signing
+// keys an environment build trusts (spec/env.md section 3.1). Paths inside
+// the FS keep the "keys/alpine/<arch>/" prefix.
+//
+//go:embed keys/alpine
+var AlpineKeys embed.FS
