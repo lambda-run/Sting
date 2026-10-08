@@ -291,6 +291,63 @@ type TokenRate struct {
 	ActiveCalls int   `json:"active_calls"`
 }
 
+// ---- model conversation (provider-neutral; not envelope bodies) ----
+
+// Role is who authored a conversation message.
+type Role string
+
+const (
+	RoleUser      Role = "user"
+	RoleAssistant Role = "assistant"
+)
+
+// PartType discriminates Part.
+type PartType string
+
+const (
+	PartText       PartType = "text"
+	PartThinking   PartType = "thinking"    // model reasoning; Signature carries the provider's opaque proof
+	PartToolCall   PartType = "tool_call"   // assistant asked for a tool (CallID, Name, Args)
+	PartToolResult PartType = "tool_result" // user-side answer to a tool call (CallID, Name, Status, Text)
+)
+
+// Part is one piece of a conversation message.
+type Part struct {
+	Type      PartType        `json:"type"`
+	Text      string          `json:"text,omitempty"`
+	CallID    string          `json:"call_id,omitempty"`
+	Name      string          `json:"name,omitempty"`
+	Args      json.RawMessage `json:"args,omitempty"`
+	Status    ToolStatus      `json:"status,omitempty"`
+	Signature string          `json:"signature,omitempty"`
+}
+
+type Message struct {
+	Role  Role   `json:"role"`
+	Parts []Part `json:"parts"`
+}
+
+// ToolSpec offers one tool to the model; Schema is a JSON Schema object.
+type ToolSpec struct {
+	Name        string          `json:"name"`
+	Description string          `json:"description"`
+	Schema      json.RawMessage `json:"schema"`
+}
+
+// ModelRequest is one model call. ForceTool makes the model answer only by
+// calling that tool (the judge's typed-constraint output); Strict asks the
+// provider to enforce the tool schema exactly.
+type ModelRequest struct {
+	Model     string     `json:"model"` // "anthropic/<id>" or "openai/<id>"
+	System    string     `json:"system"`
+	Messages  []Message  `json:"messages"`
+	Tools     []ToolSpec `json:"tools,omitempty"`
+	ForceTool string     `json:"force_tool,omitempty"`
+	Strict    bool       `json:"strict,omitempty"`
+	MaxTokens int        `json:"max_tokens"`
+	Thinking  bool       `json:"thinking,omitempty"`
+}
+
 // ---- judge (typed constrained prompts) ----
 
 // Criterion is one typed constraint a completion claim must satisfy.
