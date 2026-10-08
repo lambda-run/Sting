@@ -675,9 +675,11 @@ class AccountGate:
 
 
 def cmd_run(a):
-    global PROXY, STING_GO
+    global PROXY, STING_GO, STING_C
     if a.sting_go:
         STING_GO = Path(a.sting_go).resolve()
+    if a.sting_c:
+        STING_C = Path(a.sting_c).resolve()
     PROXY = Path(a.proxy).resolve() if a.proxy else STING_GO
     for path in (PROXY, STING_GO, STING_C, HERMES, RLM_PY, NAC, Path(PY_TESTS)):
         if not path.exists():
@@ -918,15 +920,21 @@ def cmd_report(a):
 
 
 def cmd_compare(a):
-    """Tables comparing one harness across result files: `compare --harness sting-go v1=A.jsonl v2=B.jsonl`.
+    """Tables comparing result sets: `compare --harness sting-go v1=A.jsonl v2=B.jsonl`; a set may
+    name its own harness as LABEL@HARNESS=FILES (e.g. `c-v3@sting-c=C.jsonl`).
     Judge/verifier tokens = proxy totals minus the agent's own llm.done usage (Sting's judge and
     verifier calls emit no llm.done, so the agent line is agent turns only)."""
     sets = []
     for spec in a.sets:
-        label, _, files = spec.partition("=")
+        head, _, files = spec.partition("=")
+        label, _, harness = head.partition("@")
+        harness = harness or a.harness
+        if harness not in HARNESSES:
+            sys.exit(f"unknown harness in {spec}")
         rows, _ = effective(load(files.split(",")))
-        sets.append((label, [r for r in rows if r["harness"] == a.harness]))
-    out = [f"### {a.harness}: overall\n",
+        sets.append((label, [r for r in rows if r["harness"] == harness]))
+    names = sorted({spec.partition("=")[0].partition("@")[2] or a.harness for spec in a.sets})
+    out = [f"### {', '.join(names)}: overall\n",
            "| version | cells | passed | success | judge PASS | judge PASS but hidden tests fail "
            "| ended at judge FAIL cap | ended on model error | timeouts "
            "| median requests / run | median wall s | wall s / passed task | peak tree PSS MiB (median / max) |",
@@ -1046,13 +1054,14 @@ def main():
     r.add_argument("--max-attempts", type=int, default=4, help="tries per cell while the account is rate limited")
     r.add_argument("--proxy", help="sting binary serving `sting proxy` (default: the Sting Go build in use)")
     r.add_argument("--sting-go", help="Sting Go binary for the sting-go rows (default: .bench/sting-go/bin/sting)")
+    r.add_argument("--sting-c", help="Sting C binary for the sting-c rows (default: .bench/sting-c/bin/sting)")
     rp = sub.add_parser("report")
     rp.add_argument("files", nargs="+")
     bf = sub.add_parser("backfill")
     bf.add_argument("files", nargs="+")
     cp = sub.add_parser("compare")
     cp.add_argument("--harness", default="sting-go", choices=HARNESSES)
-    cp.add_argument("sets", nargs="+", metavar="LABEL=FILE[,FILE...]")
+    cp.add_argument("sets", nargs="+", metavar="LABEL[@HARNESS]=FILE[,FILE...]")
     sub.add_parser("footprint")
     a = ap.parse_args()
     {"run": cmd_run, "report": cmd_report, "compare": cmd_compare, "backfill": cmd_backfill,
