@@ -1,0 +1,8 @@
+modle = "openai/x"
+
+[judge]
+enable = false
+model = "openai/judge"
+
+[agent]
+frobnicate = 1

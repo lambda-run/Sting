@@ -1,0 +1,5 @@
+[sandbox]
+size = "7"
+
+[proxy]
+listen = "[fe80::1%eth0]:00080"

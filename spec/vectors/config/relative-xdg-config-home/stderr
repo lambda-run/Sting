@@ -1,0 +1,1 @@
+@CASE@/home/.config/sting/config.toml:2:1: warning: unknown key "modle" (did you mean "model"?)

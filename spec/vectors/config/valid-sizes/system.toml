@@ -1,0 +1,5 @@
+[sandbox]
+size = "100%"
+
+[proxy]
+listen = "localhost:1"

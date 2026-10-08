@@ -1,0 +1,2 @@
+--set
+hooks.f2=["builtin:diff", "builtin:nope"]

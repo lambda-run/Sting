@@ -1,0 +1,8 @@
+[sandbox]
+size = "0"
+
+[proxy]
+listen = "[::1]"
+
+[providers.codex]
+base_url = "chatgpt.com/backend-api/codex"

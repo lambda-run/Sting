@@ -1,0 +1,5 @@
+[hooks]
+f1 = "builtin:judge"
+
+[hooks.on.agent]
+failed = "llm:what went wrong?"

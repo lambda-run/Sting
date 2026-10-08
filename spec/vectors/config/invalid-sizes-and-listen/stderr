@@ -1,0 +1,8 @@
+@CASE@/more2/sting/config.toml:2:1: error: sandbox.size: "8589934592G" is not a size (N%, or bytes with an optional k, M, G or T suffix)
+@CASE@/more2/sting/config.toml:5:1: error: proxy.listen: ":80" is not host:port
+@SYSTEM@:2:1: error: sandbox.size: "0%" is not a size (N%, or bytes with an optional k, M, G or T suffix)
+@SYSTEM@:5:1: error: proxy.listen: "a:b:80" is not host:port
+@CASE@/more/sting/config.toml:2:1: error: sandbox.size: "99999999999999999999" is not a size (N%, or bytes with an optional k, M, G or T suffix)
+@CASE@/more/sting/config.toml:5:1: error: proxy.listen: "host:65536" is not host:port
+@USER@:2:1: error: sandbox.size: " 5" is not a size (N%, or bytes with an optional k, M, G or T suffix)
+@USER@:5:1: error: proxy.listen: "[]:80" is not host:port

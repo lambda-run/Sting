@@ -1,0 +1,3 @@
+STING_MODEL=gpt-5.5
+STING_ANTHROPIC_BASE_URL=api.anthropic.com
+STING_CODEX_BASE_URL=ftp://x
