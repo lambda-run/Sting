@@ -157,6 +157,8 @@ func (a *agent) Receive(c *actor.Context, env types.Envelope) {
 		a.apply(op, b)
 	case types.JudgeRequest:
 		a.judgeOnDemand(op, b)
+	default:
+		c.Unsupported(env)
 	}
 }
 

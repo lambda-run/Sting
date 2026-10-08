@@ -9,6 +9,7 @@ import (
 	"syscall"
 
 	"github.com/lambda-run/Sting/auth"
+	"github.com/lambda-run/Sting/llm"
 	"github.com/lambda-run/Sting/proxy"
 )
 
@@ -31,7 +32,7 @@ func runProxy(args []string) int {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	s := proxy.New(auth.NewResolver(), proxy.Options{Token: *token, PerAccount: *per, Bases: conf.Bases()})
+	s := proxy.New(auth.NewResolver(), proxy.Options{Token: *token, PerAccount: *per, Bases: llm.Bases(conf.Bases())})
 	fmt.Fprintf(os.Stderr, "sting proxy listening on http://%s (POST /v1/messages, POST /v1/responses, GET /v1/usage, GET /v1/requests)\n", *listen)
 	err = proxy.Serve(ctx, *listen, s)
 	if err != nil {

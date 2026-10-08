@@ -84,7 +84,7 @@ func runLLM(args []string) int {
 		}
 		out.Flush()
 	}
-	turn, err := llm.NewClient(auth.NewResolver(), conf.Bases()).Stream(ctx, req, emit)
+	turn, err := llm.NewClient(auth.NewResolver(), llm.Bases(conf.Bases())).Stream(ctx, req, emit)
 	if inThinking {
 		out.WriteString("\x1b[0m")
 	}

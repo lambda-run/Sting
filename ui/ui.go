@@ -173,7 +173,7 @@ func (a *app) setup() error {
 	if err != nil {
 		return err
 	}
-	a.llm = llm.NewClient(auth.NewResolver(), cfg.Bases())
+	a.llm = llm.NewClient(auth.NewResolver(), llm.Bases(cfg.Bases()))
 	err = a.spawnAgent(DefaultAgent)
 	if err != nil {
 		return err
