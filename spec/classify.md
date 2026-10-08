@@ -43,13 +43,13 @@ First matching rule wins.
 2. **Blank.** Only spaces, tabs and newlines: `none`/`empty`.
 3. **Comment.** Parses with zero statements and at least one comment: `llm`/`comment`.
 4. **Incomplete.**
-   1. Unclosed quote whose opening quote (the error position) is directly preceded and directly followed by ASCII letters (`it's`, `don't`, `they're`): `llm`/`contraction`, detail = the whitespace-delimited token containing that quote.
+   1. The error text starts with `reached EOF without closing quote`, the byte at the error position is `'` or `"`, and that quote is directly preceded and directly followed by ASCII letters (`it's`, `don't`, `they're`): `llm`/`contraction`, detail = the whitespace-delimited token containing that quote.
    2. Reparse with `RecoverErrors(16)` and collect command words from the returned file, which is used even when the reparse still reports an error. When the parse error is `unclosed here-document`, the reparse reads the input only up to the end of the line containing the error position (the line with the heredoc operator); bash reads the rest as the body. The first command word that does not resolve: `llm`/`unresolved`, detail = its value.
    3. The recovered file has at least one statement: `more`/`incomplete`.
-   4. Otherwise `llm`/`syntax_error`.
-5. **Syntax error** (any other parse failure): `llm`/`syntax_error`, detail = parser message.
+   4. Otherwise `llm`/`syntax_error`, detail = the full error string (`line:col: text`, as mvdan's `ParseError.Error()` prints it).
+5. **Syntax error** (any other parse failure): `llm`/`syntax_error`, detail = the full error string as in 4.4.
 6. **Unresolved.** The first command word that does not resolve: `llm`/`unresolved`, detail = its value.
-7. **Question.** The last word of the input (source order, any statement) is literal, ends in `?`, the input has at least two words, and `glob_matches(word)` is false: `llm`/`question`, detail = the word.
+7. **Question.** Words are every non-recovered `Word` node the AST walk visits, at any nesting (arguments, assignment values, redirect targets, heredoc bodies, substitutions, function bodies). The last word is the one with the greatest end offset; on a tie the outermost word wins. If the input has at least two words and the last word is literal, ends in `?`, and `glob_matches(word)` is false: `llm`/`question`, detail = the word. (In `ls $(ls why?)` the last word is the dynamic `$(ls why?)`, so no question.)
 8. **Prose.** Some `CallExpr` or `DeclClause` (checked in source order) satisfies all of:
    - its command word is literal, resolves, and is not `echo` or `printf`;
    - it has at least one argument (for `DeclClause`: each `Assign` that is naked, i.e. has a name and no value or index; any other assign disqualifies);
