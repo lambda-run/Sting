@@ -1,0 +1,38 @@
+/* sandbox.h - rootless RAM overlay sandboxes (spec/protocol.md section 9).
+ * Implemented in src/sandbox.c. The sandbox init process is this binary
+ * re-executed as `sting __sandbox-init`.
+ */
+#ifndef STING_SANDBOX_H
+#define STING_SANDBOX_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <sys/types.h>
+
+#include "sting/types.h"
+
+typedef struct st_sandbox st_sandbox;
+
+/* NULL with st_err when the host cannot create sandboxes (exact reason). */
+st_sandbox *st_sandbox_new(const char *lower, int64_t size_bytes /* 0 = 50% MemAvailable */);
+const char *st_sandbox_lower(const st_sandbox *sb);
+pid_t st_sandbox_init_pid(const st_sandbox *sb);
+
+/* Same signature as st_spawn_fn (shell.h): starts a process inside the
+ * sandbox's namespaces. ud is the st_sandbox. */
+pid_t st_sandbox_spawn(void *ud, char *const argv[], char *const envp[], const char *dir,
+		       const int *fds, int n_fds, bool setsid, bool setctty);
+
+/* Changes in the upper layer, sorted by path. Free with st_changes_free. */
+int st_sandbox_diff(st_sandbox *sb, st_change **out, size_t *n_out);
+void st_changes_free(st_change *c, size_t n);
+/* Apply (dump to disk). paths NULL = all; dest NULL = lower. Returns count
+ * applied or -1 with st_err. */
+long st_sandbox_apply(st_sandbox *sb, const char *const *paths, size_t n_paths, const char *dest);
+void st_sandbox_free(st_sandbox *sb);
+
+/* Entry point for `sting __sandbox-init` (called from main.c). */
+int st_sandbox_init_main(int argc, char **argv);
+
+#endif

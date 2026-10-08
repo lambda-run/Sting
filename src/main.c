@@ -56,6 +56,10 @@ int main(int argc, char **argv)
 			puts("sting " STING_VERSION);
 			return 0;
 		}
+		if (!strcmp(a, "__sandbox-init")) {
+			static const struct command init = {"__sandbox-init", "", st_sandbox_init_main};
+			return run(&init, argc - 1, argv + 1);
+		}
 		for (size_t i = 0; i < sizeof commands / sizeof commands[0]; i++)
 			if (!strcmp(a, commands[i].name))
 				return run(&commands[i], argc - 1, argv + 1);

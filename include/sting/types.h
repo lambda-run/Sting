@@ -329,6 +329,15 @@ int st_kind_parse(const char *s, size_t n, st_kind *out);
 int st_envelope_encode(const st_envelope *env, st_buf *out);
 /* Parse one line (trailing "\n" allowed). Rejects unknown fields and kinds. */
 int st_envelope_decode(const char *line, size_t n, st_envelope *out);
+/* Frees what env->arena owns and resets *env (does not free env itself). */
 void st_envelope_free(st_envelope *env);
+
+/* Heap envelope with a fresh id and the current time; the body (a pointer
+ * to the payload struct matching kind) and op are deep-copied into the new
+ * envelope's own arena. op may be NULL. Release with st_envelope_destroy. */
+st_envelope *st_envelope_new(st_address from, st_address to, const char *op, st_kind kind,
+			     const void *body);
+st_envelope *st_envelope_clone(const st_envelope *env);
+void st_envelope_destroy(st_envelope *env); /* st_envelope_free + free(env) */
 
 #endif
