@@ -8,3 +8,7 @@
 !/reference/*/README.md
 !/reference/*/manifest.tsv
 !/reference/*/fetch.sh
+
+# Build outputs (go and c branches)
+/bin/
+/build/
