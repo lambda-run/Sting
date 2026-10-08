@@ -20,6 +20,7 @@
 
 /* Criterion ids of the default rubric and the forced tool's name. */
 #define ST_CRIT_TASK_DONE "task-done"
+#define ST_CRIT_REQUIREMENTS_COVERED "requirements-covered"
 #define ST_CRIT_NO_PLACEHOLDERS "no-placeholders"
 #define ST_CRIT_TESTS_RUN "tests-run"
 #define ST_CRIT_CLAIMS_SUPPORTED "claims-supported"
@@ -51,12 +52,34 @@ void st_added_lines_free(st_added_lines *a);
 void st_judge_added(st_added_lines *out, const char *path, const char *old, size_t old_n,
 		    const char *nw, size_t nw_n);
 
-/* Added lines of every add/modify entry of a change list: old content is
- * read from old_root/<path>, new content from new_root/<path>; entries that
- * are not regular files in new_root are skipped. -1 with st_err on I/O
- * failure. */
-int st_judge_added_from(st_added_lines *out, const st_change *ch, size_t n, const char *old_root,
-			const char *new_root);
+/* old -> new as a unified diff with three lines of context; old NULL is a
+ * new file ("--- /dev/null"). */
+void st_judge_unified(st_buf *out, const char *path, const char *old, size_t old_n, const char *nw,
+		      size_t nw_n);
+
+/* ---- what the judge sees of a change list (Go judge.Collect) ---- */
+
+#define ST_JUDGE_FILE_CAP (32 << 10)   /* one file's numbered content */
+#define ST_JUDGE_FILES_CAP (128 << 10) /* all contents */
+#define ST_JUDGE_DIFF_CAP (32 << 10)   /* all unified diffs */
+#define ST_JUDGE_MAX_FILE (16u << 20)  /* bytes of one file a reader returns */
+
+typedef struct {
+	st_added_lines added; /* every line added in a text file (mechanical scan) */
+	st_buf diff;          /* unified diffs of changed text files, bounded */
+	st_buf contents;      /* post-change content of changed text files, bounded */
+} st_judge_files;
+
+/* Reads path before (old) or after the agent into out: 1 read, 0 not a
+ * regular file or absent (skipped), -1 error with errno. */
+typedef int (*st_judge_read_fn)(void *ud, const char *path, bool old, st_buf *out);
+
+/* Every add/modify entry, in change-list order, read once: added lines,
+ * diff and line-numbered contents; binary files are named, not shown.
+ * -1 with st_err on a read error. Free with st_judge_files_free. */
+int st_judge_collect(st_judge_files *f, const st_change *ch, size_t n, st_judge_read_fn rd,
+		     void *ud);
+void st_judge_files_free(st_judge_files *f);
 
 /* ---- mechanical checks ---- */
 

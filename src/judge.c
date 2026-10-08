@@ -5,25 +5,22 @@
 #include "sting/judge.h"
 
 #include <errno.h>
-#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
-#include <unistd.h>
 
 #include "sting/json.h"
 #include "sting/llm.h"
 
 /* Myers search bound (edit distance after trimming common prefix and
- * suffix); beyond it every remaining new line counts as added, so the scan
- * over-reports rather than misses. */
+ * suffix); beyond it the whole differing middle counts as replaced, so the
+ * scan over-reports rather than misses. */
 #define MAX_EDIT 1000
-#define MAX_DIFF_BYTES (8u << 20)
+#define MAX_DIFF_BYTES (8u << 20) /* larger pairs count as entirely replaced */
 #define MAX_HITS_SHOWN 50
-#define MAX_SCAN_FILE (16u << 20) /* bytes of one file read for the diff */
+#define DIFF_CONTEXT 3 /* unchanged lines around each hunk */
 
-/* ------------------------------------------------------------ added lines */
+/* ------------------------------------------------------------ line diff */
 
 void st_added_lines_free(st_added_lines *a)
 {
@@ -76,30 +73,17 @@ static bool line_eq(const line *a, const line *b)
 	return a->h == b->h && a->n == b->n && !memcmp(a->p, b->p, a->n);
 }
 
-typedef struct {
-	size_t *v;
-	size_t n, cap;
-} idxlist;
-
-static void idx_push(idxlist *l, size_t i)
+static void mark_all(bool *marks, size_t from, size_t to)
 {
-	if (l->n == l->cap) {
-		l->cap = l->cap ? l->cap * 2 : 64;
-		l->v = st_xrealloc(l->v, l->cap * sizeof *l->v);
-	}
-	l->v[l->n++] = i;
+	for (size_t i = from; i < to; i++)
+		marks[i] = true;
 }
 
-static void idx_range(idxlist *l, size_t start, size_t n)
-{
-	for (size_t i = 0; i < n; i++)
-		idx_push(l, start + i);
-}
-
-/* Indices of b's lines outside a longest common subsequence with a: Myers,
- * "An O(ND) Difference Algorithm and Its Variations" (1986): greedy forward
- * search keeping one V snapshot per edit step, then a backtrack. */
-static void inserted_lines(const line *a, size_t na, const line *b, size_t nb, idxlist *out)
+/* Marks in del/ins the lines of a and b outside a longest common
+ * subsequence: Myers, "An O(ND) Difference Algorithm and Its Variations"
+ * (1986), greedy forward search keeping one V snapshot per edit step, then
+ * a backtrack (same as the Go judge/diff.go). */
+static void myers(const line *a, size_t na, const line *b, size_t nb, bool *del, bool *ins)
 {
 	size_t pre = 0;
 	while (pre < na && pre < nb && line_eq(&a[pre], &b[pre]))
@@ -108,22 +92,20 @@ static void inserted_lines(const line *a, size_t na, const line *b, size_t nb, i
 	while (suf < na - pre && suf < nb - pre && line_eq(&a[na - 1 - suf], &b[nb - 1 - suf]))
 		suf++;
 	long n = (long)(na - pre - suf), m = (long)(nb - pre - suf);
-	if (m == 0)
-		return;
-	if (n == 0) {
-		idx_range(out, pre, (size_t)m);
+	if (n == 0 || m == 0) {
+		mark_all(del, pre, pre + (size_t)n);
+		mark_all(ins, pre, pre + (size_t)m);
 		return;
 	}
-	a += pre;
-	b += pre;
-	long max = n + m < MAX_EDIT ? n + m : MAX_EDIT;
-	long off = max;
-	long *v = st_xcalloc((size_t)(2 * max + 2), sizeof *v);
+	const line *aa = a + pre, *bb = b + pre;
+	long limit = n + m < MAX_EDIT ? n + m : MAX_EDIT;
+	long off = limit;
+	long *v = st_xcalloc((size_t)(2 * limit + 2), sizeof *v);
 	/* trace[d] = V[-d..d] before step d, stored back to back. */
 	long *trace = NULL;
 	size_t trace_n = 0;
 	long found = -1;
-	for (long d = 0; d <= max && found < 0; d++) {
+	for (long d = 0; d <= limit && found < 0; d++) {
 		trace = st_xrealloc(trace, (trace_n + (size_t)(2 * d + 1)) * sizeof *trace);
 		memcpy(trace + trace_n, v + off - d, (size_t)(2 * d + 1) * sizeof *v);
 		trace_n += (size_t)(2 * d + 1);
@@ -134,7 +116,7 @@ static void inserted_lines(const line *a, size_t na, const line *b, size_t nb, i
 			else
 				x = v[off + k - 1] + 1;
 			long y = x - k;
-			while (x < n && y < m && line_eq(&a[x], &b[y])) {
+			while (x < n && y < m && line_eq(&aa[x], &bb[y])) {
 				x++;
 				y++;
 			}
@@ -148,10 +130,10 @@ static void inserted_lines(const line *a, size_t na, const line *b, size_t nb, i
 	free(v);
 	if (found < 0) {
 		free(trace);
-		idx_range(out, pre, (size_t)m);
+		mark_all(del, pre, pre + (size_t)n);
+		mark_all(ins, pre, pre + (size_t)m);
 		return;
 	}
-	size_t first = out->n;
 	long x = n, y = m;
 	for (long d = found; d > 0; d--) {
 		const long *prev = trace + (size_t)(d * d); /* sum of (2i+1), i < d */
@@ -168,16 +150,43 @@ static void inserted_lines(const line *a, size_t na, const line *b, size_t nb, i
 			y--;
 		}
 		if (pk == k + 1)
-			idx_push(out, pre + (size_t)(y - 1));
+			ins[pre + (size_t)(y - 1)] = true;
+		else
+			del[pre + (size_t)(x - 1)] = true;
 		x = px;
 		y = py;
 	}
 	free(trace);
-	for (size_t i = first, j = out->n ? out->n - 1 : 0; i < j; i++, j--) {
-		size_t t = out->v[i];
-		out->v[i] = out->v[j];
-		out->v[j] = t;
+}
+
+/* A line-level edit script: del[i] marks old line i removed, ins[j] new
+ * line j inserted; unmarked lines pair up in order. */
+typedef struct {
+	line *a, *b;
+	size_t na, nb;
+	bool *del, *ins;
+} line_diff;
+
+static void diff_lines(line_diff *d, const char *old, size_t old_n, const char *nw, size_t nw_n)
+{
+	d->a = split_lines(old ? old : "", old ? old_n : 0, &d->na);
+	d->b = split_lines(nw, nw_n, &d->nb);
+	d->del = st_xcalloc(d->na ? d->na : 1, sizeof *d->del);
+	d->ins = st_xcalloc(d->nb ? d->nb : 1, sizeof *d->ins);
+	if ((old ? old_n : 0) + nw_n > MAX_DIFF_BYTES) {
+		mark_all(d->del, 0, d->na);
+		mark_all(d->ins, 0, d->nb);
+		return;
 	}
+	myers(d->a, d->na, d->b, d->nb, d->del, d->ins);
+}
+
+static void diff_free(line_diff *d)
+{
+	free(d->a);
+	free(d->b);
+	free(d->del);
+	free(d->ins);
 }
 
 static void push_line(st_added_lines *out, const char *path, int64_t no, const line *l)
@@ -191,79 +200,193 @@ static void push_line(st_added_lines *out, const char *path, int64_t no, const l
 	out->v[out->n++] = (st_added_line){path, no, st_arena_strndup(out->arena, l->p, l->n), l->n};
 }
 
+static void diff_added(const line_diff *d, st_added_lines *out, const char *path)
+{
+	if (!out->arena)
+		out->arena = st_arena_new(16384);
+	const char *p = NULL;
+	for (size_t j = 0; j < d->nb; j++) {
+		if (!d->ins[j])
+			continue;
+		if (!p)
+			p = st_arena_strndup(out->arena, path, strlen(path));
+		push_line(out, p, (int64_t)j + 1, &d->b[j]);
+	}
+}
+
+static bool binary(const char *data, size_t n)
+{
+	return memchr(data, 0, n < 8192 ? n : 8192) != NULL;
+}
+
 void st_judge_added(st_added_lines *out, const char *path, const char *old, size_t old_n,
 		    const char *nw, size_t nw_n)
 {
-	size_t head = nw_n < 8192 ? nw_n : 8192;
-	if (memchr(nw, 0, head))
-		return; /* binary */
-	if (!out->arena)
-		out->arena = st_arena_new(16384);
-	const char *p = st_arena_strndup(out->arena, path, strlen(path));
-	size_t nb;
-	line *b = split_lines(nw, nw_n, &nb);
-	idxlist idx = {0};
-	if (!old || old_n + nw_n > MAX_DIFF_BYTES) {
-		idx_range(&idx, 0, nb);
-	} else {
-		size_t na;
-		line *a = split_lines(old, old_n, &na);
-		inserted_lines(a, na, b, nb, &idx);
-		free(a);
-	}
-	for (size_t i = 0; i < idx.n; i++)
-		push_line(out, p, (int64_t)idx.v[i] + 1, &b[idx.v[i]]);
-	free(idx.v);
-	free(b);
+	if (binary(nw, nw_n))
+		return;
+	line_diff d;
+	diff_lines(&d, old, old_n, nw, nw_n);
+	diff_added(&d, out, path);
+	diff_free(&d);
 }
 
-/* Whole regular file at root/rel. 1 = read, 0 = not a regular file or
- * absent, -1 = I/O error. */
-static int read_file(const char *root, const char *rel, st_buf *out)
+typedef struct {
+	char op;     /* ' ', '-', '+' */
+	size_t a, b; /* 0-based line numbers before the line (old and new side) */
+	const line *text;
+} diff_line;
+
+/* A unified-diff range: start is the 0-based line before which the hunk
+ * begins; an empty range names the line before it. */
+static void hunk_range(st_buf *out, size_t start, size_t n)
 {
-	char path[8192];
-	snprintf(path, sizeof path, "%s/%s", root, rel);
-	int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-	struct stat st;
-	if (fd < 0)
-		return errno == ENOENT || errno == ELOOP || errno == ENOTDIR ? 0 : -1;
-	if (fstat(fd, &st) < 0) {
-		close(fd);
-		return -1;
-	}
-	if (!S_ISREG(st.st_mode)) {
-		close(fd);
-		return 0;
-	}
-	st_buf_reset(out);
-	char buf[65536];
-	while (out->n < MAX_SCAN_FILE) {
-		size_t want = MAX_SCAN_FILE - out->n < sizeof buf ? MAX_SCAN_FILE - out->n : sizeof buf;
-		ssize_t r = read(fd, buf, want);
-		if (r < 0 && errno == EINTR)
-			continue;
-		if (r < 0) {
-			close(fd);
-			return -1;
+	if (n == 0)
+		st_buf_printf(out, "%zu,0", start);
+	else if (n == 1)
+		st_buf_printf(out, "%zu", start + 1);
+	else
+		st_buf_printf(out, "%zu,%zu", start + 1, n);
+}
+
+/* Unified diff with DIFF_CONTEXT lines of context; changes at most
+ * 2*DIFF_CONTEXT unchanged lines apart share a hunk. */
+static void diff_unified(const line_diff *d, st_buf *out, const char *path, bool created)
+{
+	diff_line *v = st_xcalloc(d->na + d->nb + 1, sizeof *v);
+	size_t nl = 0, i = 0, j = 0;
+	while (i < d->na || j < d->nb) {
+		if (i < d->na && d->del[i]) {
+			v[nl++] = (diff_line){'-', i, j, &d->a[i]};
+			i++;
+		} else if (j < d->nb && d->ins[j]) {
+			v[nl++] = (diff_line){'+', i, j, &d->b[j]};
+			j++;
+		} else {
+			v[nl++] = (diff_line){' ', i, j, &d->a[i]};
+			i++;
+			j++;
 		}
-		if (r == 0)
-			break;
-		st_buf_put(out, buf, (size_t)r);
 	}
-	close(fd);
-	return 1;
+	if (created)
+		st_buf_printf(out, "--- /dev/null\n+++ b/%s\n", path);
+	else
+		st_buf_printf(out, "--- a/%s\n+++ b/%s\n", path, path);
+	for (size_t k = 0; k < nl;) {
+		if (v[k].op == ' ') {
+			k++;
+			continue;
+		}
+		size_t start = k > DIFF_CONTEXT ? k - DIFF_CONTEXT : 0;
+		size_t end = k; /* one past the last changed line of the hunk */
+		for (size_t e = k; e < nl && e < end + 2 * DIFF_CONTEXT + 1; e++)
+			if (v[e].op != ' ')
+				end = e + 1;
+		size_t stop = end + DIFF_CONTEXT < nl ? end + DIFF_CONTEXT : nl;
+		size_t old_n = 0, new_n = 0;
+		for (size_t e = start; e < stop; e++) {
+			old_n += v[e].op != '+';
+			new_n += v[e].op != '-';
+		}
+		st_buf_puts(out, "@@ -");
+		hunk_range(out, v[start].a, old_n);
+		st_buf_puts(out, " +");
+		hunk_range(out, v[start].b, new_n);
+		st_buf_puts(out, " @@\n");
+		for (size_t e = start; e < stop; e++) {
+			st_buf_putc(out, v[e].op);
+			st_buf_put(out, v[e].text->p, v[e].text->n);
+			st_buf_putc(out, '\n');
+		}
+		k = stop;
+	}
+	free(v);
 }
 
-int st_judge_added_from(st_added_lines *out, const st_change *ch, size_t n, const char *old_root,
-			const char *new_root)
+void st_judge_unified(st_buf *out, const char *path, const char *old, size_t old_n, const char *nw,
+		      size_t nw_n)
 {
-	st_buf nw = {0}, old = {0};
+	line_diff d;
+	diff_lines(&d, old, old_n, nw, nw_n);
+	diff_unified(&d, out, path, old == NULL);
+	diff_free(&d);
+}
+
+/* ------------------------------------------------------- changed files */
+
+/* "=== <path> (<n> lines)" and the 1-based numbered lines; past
+ * ST_JUDGE_FILE_CAP whole head lines up to half the cap, then whole tail
+ * lines up to the cap, with the cut marked (Go judge/files.go numbered). */
+static void numbered(st_buf *out, const char *path, const char *data, size_t n)
+{
+	size_t nl;
+	line *l = split_lines(data, n, &nl);
+	size_t *len = st_xcalloc(nl ? nl : 1, sizeof *len);
+	size_t total = 0;
+	for (size_t i = 0; i < nl; i++) {
+		int digits = snprintf(NULL, 0, "%6zu", i + 1);
+		len[i] = (size_t)digits + 1 + l[i].n + 1;
+		total += len[i];
+	}
+	st_buf_printf(out, "=== %s (%zu lines)\n", path, nl);
+	size_t head = nl, tail = nl;
+	if (total > ST_JUDGE_FILE_CAP) {
+		size_t size = 0;
+		head = 0;
+		while (head < tail && size + len[head] <= ST_JUDGE_FILE_CAP / 2)
+			size += len[head++];
+		while (tail > head && size + len[tail - 1] <= ST_JUDGE_FILE_CAP)
+			size += len[--tail];
+	}
+	for (size_t i = 0; i < head; i++) {
+		st_buf_printf(out, "%6zu\t", i + 1);
+		st_buf_put(out, l[i].p, l[i].n);
+		st_buf_putc(out, '\n');
+	}
+	if (head < nl) {
+		st_buf_printf(out, "[… lines %zu-%zu elided: file exceeds the %d KiB per-file budget …]\n",
+			      head + 1, tail, ST_JUDGE_FILE_CAP >> 10);
+		for (size_t i = tail; i < nl; i++) {
+			st_buf_printf(out, "%6zu\t", i + 1);
+			st_buf_put(out, l[i].p, l[i].n);
+			st_buf_putc(out, '\n');
+		}
+	}
+	free(len);
+	free(l);
+}
+
+/* s and a newline, unless that passes budget: then a marker naming what
+ * was left out. */
+static void append_bounded(st_buf *b, const st_buf *s, size_t budget, const char *path,
+			   const char *what)
+{
+	if (b->n + s->n > budget) {
+		st_buf_printf(b, "[%s of %s omitted: the %zu KiB evidence budget is used up]\n\n", what,
+			      path, budget >> 10);
+		return;
+	}
+	st_buf_put(b, s->p ? s->p : "", s->n);
+	st_buf_putc(b, '\n');
+}
+
+void st_judge_files_free(st_judge_files *f)
+{
+	st_added_lines_free(&f->added);
+	st_buf_free(&f->diff);
+	st_buf_free(&f->contents);
+}
+
+int st_judge_collect(st_judge_files *f, const st_change *ch, size_t n, st_judge_read_fn rd,
+		     void *ud)
+{
+	st_buf nw = {0}, old = {0}, tmp = {0};
 	int rc = 0;
 	for (size_t i = 0; i < n && rc == 0; i++) {
 		bool add = !strcmp(ch[i].op.p, "add"), mod = !strcmp(ch[i].op.p, "modify");
 		if (!add && !mod)
 			continue;
-		int r = read_file(new_root, ch[i].path.p, &nw);
+		st_buf_reset(&nw);
+		int r = rd(ud, ch[i].path.p, false, &nw);
 		if (r < 0) {
 			st_seterr("judge: reading %s: %s", ch[i].path.p, strerror(errno));
 			rc = -1;
@@ -271,20 +394,37 @@ int st_judge_added_from(st_added_lines *out, const st_change *ch, size_t n, cons
 		}
 		if (r == 0)
 			continue;
+		const char *data = nw.p ? nw.p : "";
+		if (binary(data, nw.n)) {
+			st_buf_printf(&f->contents, "=== %s: binary, %zu bytes, not shown\n\n", ch[i].path.p,
+				      nw.n);
+			continue;
+		}
 		int ro = 0;
 		if (mod) {
-			ro = read_file(old_root, ch[i].path.p, &old);
+			st_buf_reset(&old);
+			ro = rd(ud, ch[i].path.p, true, &old);
 			if (ro < 0) {
 				st_seterr("judge: reading original %s: %s", ch[i].path.p, strerror(errno));
 				rc = -1;
 				break;
 			}
 		}
-		st_judge_added(out, ch[i].path.p, ro ? (old.p ? old.p : "") : NULL, ro ? old.n : 0,
-			       nw.p ? nw.p : "", nw.n);
+		const char *o = ro ? (old.p ? old.p : "") : NULL;
+		line_diff d;
+		diff_lines(&d, o, ro ? old.n : 0, data, nw.n);
+		diff_added(&d, &f->added, ch[i].path.p);
+		st_buf_reset(&tmp);
+		diff_unified(&d, &tmp, ch[i].path.p, o == NULL);
+		append_bounded(&f->diff, &tmp, ST_JUDGE_DIFF_CAP, ch[i].path.p, "diff");
+		diff_free(&d);
+		st_buf_reset(&tmp);
+		numbered(&tmp, ch[i].path.p, data, nw.n);
+		append_bounded(&f->contents, &tmp, ST_JUDGE_FILES_CAP, ch[i].path.p, "content");
 	}
 	st_buf_free(&nw);
 	st_buf_free(&old);
+	st_buf_free(&tmp);
 	return rc;
 }
 
@@ -383,12 +523,16 @@ static st_criterion default_criteria[] = {
 	 S("The stated task is fully done: every part of it, not a subset, a stub or a plan to do it later."),
 	 S("The sandbox diff and command output in the evidence show each required effect actually present."),
 	 true},
+	{S(ST_CRIT_REQUIREMENTS_COVERED),
+	 S("Every requirement stated in the task and in the docstrings, comments and specifications of the code the change touches is fully satisfied, including every edge case they mention (limits and the values exactly at, just below and just above them, truncation, empty or unusual input, error cases). Partial implementation fails, even when no existing test checks it."),
+	 S("For each requirement: where it is stated (task or file:line), the code location (file:line) that satisfies it, and a command or test result run after the last edit that exercises it, with the value the specification requires for that input. Name every requirement that lacks such evidence."),
+	 true},
 	{S(ST_CRIT_NO_PLACEHOLDERS),
 	 S("No placeholder, stub, TODO/FIXME, fake fallback, skipped test or 'not implemented' path was added."),
 	 S("The mechanical scan result plus the added lines in the diff."), true},
 	{S(ST_CRIT_TESTS_RUN),
 	 S("Tests or the build (or, for tasks with nothing to build, a command that checks the result) were executed after the last edit and passed."),
-	 S("The exact command and its exit status from the transcript, run after the last write/edit."),
+	 S("The exact command and its exit status, run after the last write/edit (see the commands run after the last file edit, and the transcript)."),
 	 true},
 	{S(ST_CRIT_CLAIMS_SUPPORTED),
 	 S("Every claim in the done summary is backed by a command result or a diff hunk in the evidence."),
@@ -412,6 +556,12 @@ const char st_judge_system[] =
 	"- fail: the evidence shows the requirement is not met (missing work, failing or absent tests, placeholder code, an unsupported claim). Say exactly what is wrong.\n"
 	"- unknown: the evidence is insufficient to decide. Unknown counts as failure, so use it whenever proof is missing rather than guessing pass.\n"
 	"- A statement by the agent is not evidence of itself. Tool output and diffs are evidence.\n"
+	"- The agent submits a claim by calling its done tool, and this evaluation is the answer to its latest done call. A task instruction to call done, finish or submit is satisfied by the claim you are judging; never fail a criterion because done \"did not succeed\".\n"
+	"- Earlier done calls in the transcript are claims that were rejected before. Judge the current state of the work and the latest claim on their own merits, not the earlier rejections.\n"
+	"- Requirements: enumerate them yourself from the task and from the docstrings, comments and specifications in the post-change file contents; do not rely on the agent's list. A requirement is covered only when the shown code implements it completely and a command or test result in the evidence exercises it, including each edge case it names. Anything less is fail or unknown: name the requirement, where it is stated (file:line) and what is missing.\n"
+	"- A requirement is never excused because the existing or visible tests do not check it, and a partial or approximate implementation is fail, not pass.\n"
+	"- Verify outputs yourself: for every input a check shows, work out from the specification what the result must be and compare it with the shown output. The agent's own expected values, \"True\" or check marks are not proof. A wrong output is fail.\n"
+	"- Boundaries: a limit is exercised only by inputs exactly at it, just below and just above it (for a length limit: a cut landing exactly at the end of a word, inside a word, and one character after). Without such inputs the requirement is unknown.\n"
 	"- Answer only by calling the verdict tool, with every criterion filled in.";
 
 /* One required property per criterion id, each an object with a free-text
@@ -788,7 +938,8 @@ st_judge_call *st_judge_evaluate(st_loop *loop, const char *model, const st_judg
 		.n_tools = 1,
 		.force_tool = acstr(c->arena, ST_JUDGE_TOOL),
 		.strict = true,
-		.max_tokens = 4096,
+		.max_tokens = 8192,
+		.no_cache = true, /* one call per verdict: a cache write would never be read */
 	};
 	st_llm_handler h = {.ud = c, .on_finish = on_finish};
 	c->llm = st_llm_stream(loop, &mreq, &h);

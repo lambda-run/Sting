@@ -47,10 +47,14 @@ extern char **environ;
 #define DEFAULT_TIMEOUT 120   /* bash timeout_s */
 #define DEFAULT_LINES 2000    /* read limit */
 #define METER_PERIOD_NS 1000000000LL
-#define EVIDENCE_TRANSCRIPT (40 << 10)
-#define EVIDENCE_ENTRY (4 << 10)
-#define EVIDENCE_ADDED (16 << 10)
-#define EVIDENCE_CHANGES 200
+/* Evidence bounds (bytes); with the judge's diff (32 KiB) and content
+ * (128 KiB) caps a bundle stays under about 230 KiB. */
+#define EVIDENCE_CLAIM (8 << 10)       /* each of done.summary and done.evidence */
+#define EVIDENCE_POST_EDIT (16 << 10)  /* commands after the last edit */
+#define EVIDENCE_COMMAND (2 << 10)     /* one command's output */
+#define EVIDENCE_TRANSCRIPT (24 << 10) /* the whole transcript */
+#define EVIDENCE_ENTRY (2 << 10)       /* one transcript entry's output */
+#define EVIDENCE_CHANGES 200           /* change-list entries */
 #define HALF_CAP (ST_AGENT_OUTPUT_CAP / 2)
 #define MAX_FILE (256u << 20) /* read/edit refuse larger files */
 
@@ -107,11 +111,11 @@ static const st_tool_spec tool_specs[] = {
 	   "\"new\":{\"type\":\"string\"}"
 	   "},\"required\":[\"path\",\"old\",\"new\"],\"additionalProperties\":false}")},
 	{T("done"),
-	 T("Claim the task is complete. This does not end the task: an independent judge checks your diff for placeholders and "
-	   "checks every claim against the transcript. A failed verdict comes back as this tool's result; fix every listed problem and call done again."),
+	 T("Claim the task is complete. This does not end the task: an independent judge checks your diff for placeholders, enumerates the requirements "
+	   "of the task and of the docstrings/comments of the code you touched, and checks each requirement and claim against the evidence. A failed verdict comes back as this tool's result; fix every listed problem and call done again."),
 	 T("{\"type\":\"object\",\"properties\":{"
 	   "\"summary\":{\"type\":\"string\",\"minLength\":1,\"description\":\"what was done, as checkable claims\"},"
-	   "\"evidence\":{\"type\":\"string\",\"minLength\":1,\"description\":\"the commands you ran after your last edit and their exit statuses/outputs that prove each claim\"}"
+	   "\"evidence\":{\"type\":\"string\",\"minLength\":1,\"description\":\"one line per requirement (from the task and from the docstrings/comments of the touched code): requirement -> check command -> result (exit status/output); then the build/tests run after your last edit with their exit statuses\"}"
 	   "},\"required\":[\"summary\",\"evidence\"],\"additionalProperties\":false}")},
 };
 
@@ -493,33 +497,54 @@ static int ws_diff(struct ws *w, st_change **out, size_t *n)
 	return 0;
 }
 
-/* The change list and the lines it added. */
-static int ws_changes(struct ws *w, st_change **ch, size_t *n, st_added_lines *added)
+struct ws_read {
+	struct ws *w;
+	int lower; /* sandbox: the project below the overlay */
+};
+
+/* st_judge_read_fn: the content before the agent (the lower layer, or the
+ * remembered original without a sandbox) or now. */
+static int ws_read(void *ud, const char *path, bool old, st_buf *out)
+{
+	struct ws_read *r = ud;
+	if (!old)
+		return read_rel(r->w->root, path, out, ST_JUDGE_MAX_FILE);
+	if (r->w->sb)
+		return read_rel(r->lower, path, out, ST_JUDGE_MAX_FILE);
+	for (size_t i = 0; i < r->w->nt; i++) {
+		const struct touched *t = &r->w->t[i];
+		if (strcmp(t->rel, path) != 0)
+			continue;
+		if (!t->data)
+			return 0;
+		st_buf_reset(out);
+		st_buf_put(out, t->data, t->n);
+		return 1;
+	}
+	return 0;
+}
+
+/* The change list and what the judge sees of it (added lines, diff,
+ * post-change contents). */
+static int ws_changes(struct ws *w, st_change **ch, size_t *n, st_judge_files *files)
 {
 	if (ws_diff(w, ch, n) < 0)
 		return -1;
+	struct ws_read r = {w, -1};
 	if (w->sb) {
-		if (st_judge_added_from(added, *ch, *n, w->dir, w->view) == 0)
-			return 0;
+		r.lower = open(w->dir, O_PATH | O_DIRECTORY | O_CLOEXEC);
+		if (r.lower < 0) {
+			st_seterr("%s: %s", w->dir, strerror(errno));
+			st_changes_free(*ch, *n);
+			return -1;
+		}
+	}
+	int rc = st_judge_collect(files, *ch, *n, ws_read, &r);
+	if (r.lower >= 0)
+		close(r.lower);
+	if (rc < 0)
 		st_changes_free(*ch, *n);
-		return -1;
-	}
-	st_buf now = {0};
-	for (size_t i = 0; i < *n; i++) {
-		const st_change *c = &(*ch)[i];
-		if (!str_is(c->op, "add") && !str_is(c->op, "modify"))
-			continue;
-		if (read_rel(w->root, c->path.p, &now, MAX_FILE) != 1)
-			continue;
-		const struct touched *t = NULL;
-		for (size_t j = 0; j < w->nt && !t; j++)
-			if (!strcmp(w->t[j].rel, c->path.p))
-				t = &w->t[j];
-		st_judge_added(added, c->path.p, t && t->data ? t->data : NULL, t ? t->n : 0, now.p,
-			       now.n);
-	}
-	st_buf_free(&now);
-	return 0;
+	return rc;
 }
 
 static bool is_secret(const char *kv)
@@ -599,6 +624,9 @@ static pid_t ws_spawn(void *ud, char *const argv[], char *const envp[], const ch
 struct logent {
 	int seq;
 	char *name, *args, *status, *output;
+	size_t output_n;
+	char *cmd; /* bash only ("" otherwise) */
+	int exit;  /* bash exit status; -1 when it did not complete or not bash */
 };
 
 struct pend {
@@ -794,10 +822,11 @@ static void system_prompt(st_buf *b, const char *dir, bool sandboxed, bool no_ne
 		    "1. Do the whole task. Partial work, stubs, placeholders, TODO/FIXME markers, \"not implemented\" paths, fake or hard-coded results, mocked production code and skipped or weakened tests are failures, and the judge detects them mechanically.\n"
 		    "2. Read before you change: look at the relevant code and follow its existing conventions.\n"
 		    "3. After your last edit, run the build and the tests (or, when the project has none, a command that directly checks the result, such as running the program or cat-ing the file) and read their output. A change you did not run is a change you cannot claim.\n"
-		    "4. Never claim something you did not observe. Your done summary must consist of checkable claims; your done evidence must quote the commands you ran after your last edit and their exit statuses and relevant output.\n"
-		    "5. done does not end the task. An independent judge sees only your diff and transcript and fails any claim the evidence does not prove; unknown counts as failure. A failed verdict comes back as the result of done: fix every listed problem, re-run the checks, and call done again. Five failed verdicts end the task as failed.\n"
-		    "6. If the task is impossible as stated, do everything that is possible, then call done stating precisely what could not be done and why, with the evidence.\n"
-		    "7. Be direct and terse in prose; spend your effort on the work.\n");
+		    "4. Before calling done, enumerate the requirements: every requirement stated in the task AND in the docstrings, comments and specifications of the code you touch or the task names, including every edge case they mention (limits, truncation, boundaries, empty or unusual input, error cases). Existing tests rarely cover all of them. Check each requirement with a command after your last edit: existing tests, new tests, or scratch checks (python3 -c, small scripts kept outside the project, e.g. in /tmp). Derive each expected result from the specification before running the check, never from your code's output, and assert it. For every limit, check inputs exactly at it, just below and just above it. Never weaken, skip or delete existing tests.\n"
+		    "5. Never claim something you did not observe. Your done summary must consist of checkable claims. Your done evidence must list one line per requirement, \"requirement -> check (the command) -> result (exit status and the relevant output)\", followed by the build/test commands you ran after your last edit and their exit statuses.\n"
+		    "6. done does not end the task. An independent judge sees the task, your diff, the full content of the files you changed and your transcript; it enumerates the requirements itself and fails every requirement and claim the evidence does not prove; unknown counts as failure. A failed verdict comes back as the result of done: fix every listed problem, re-run the checks, and call done again. Five failed verdicts end the task as failed.\n"
+		    "7. If the task is impossible as stated, do everything that is possible, then call done stating precisely what could not be done and why, with the evidence.\n"
+		    "8. Be direct and terse in prose; spend your effort on the work.\n");
 }
 
 static const char nudge[] =
@@ -911,6 +940,7 @@ static void run_free(struct run *r)
 		free(r->log[i].args);
 		free(r->log[i].status);
 		free(r->log[i].output);
+		free(r->log[i].cmd);
 	}
 	free(r->log);
 	free(r->claim_summary);
@@ -1027,8 +1057,10 @@ static void finish_run(struct agent *a, const char *state, const char *detail)
 
 /* ---- tool results ---- */
 
-static void complete_tool(struct agent *a, const char *status, const char *output, size_t n,
-			  bool truncated)
+/* Publish and record the current call's result. cmd/exit: the bash
+ * command and its exit status (NULL, -1 for everything else). */
+static void complete_tool_ex(struct agent *a, const char *status, const char *output, size_t n,
+			     bool truncated, const char *cmd, int exit_status)
 {
 	struct run *r = a->cur;
 	const st_part *call = &r->calls[r->next];
@@ -1038,7 +1070,8 @@ static void complete_tool(struct agent *a, const char *status, const char *outpu
 	r->log[r->n_log] = (struct logent){(int)r->n_log + 1,
 					   st_xstrndup(call->name.p, call->name.n),
 					   st_xstrndup(call->args.p, call->args.n), xdup(status),
-					   st_xstrndup(output, n)};
+					   st_xstrndup(output, n), n, xdup(cmd ? cmd : ""),
+					   exit_status};
 	r->n_log++;
 	r->results[r->n_results++] = (st_part){.type = S("tool_result"),
 					       .text = {st_arena_strndup(r->turn, output, n), n},
@@ -1046,6 +1079,12 @@ static void complete_tool(struct agent *a, const char *status, const char *outpu
 					       .name = call->name,
 					       .status = S(status)};
 	r->next++;
+}
+
+static void complete_tool(struct agent *a, const char *status, const char *output, size_t n,
+			  bool truncated)
+{
+	complete_tool_ex(a, status, output, n, truncated, NULL, -1);
 }
 
 static void complete_toolf(struct agent *a, const char *status, const char *fmt, ...)
@@ -1369,8 +1408,20 @@ static void bash_output(struct run *r, st_buf *out)
 	st_buf_put(out, r->tail, start);
 }
 
-static void bash_end(struct agent *a, const char *status, const char *fmt, ...) ST_PRINTF(3, 4);
-static void bash_end(struct agent *a, const char *status, const char *fmt, ...)
+/* The bash call's "cmd" (validated: always a string). */
+static char *call_cmd(const st_part *call)
+{
+	st_arena *ar = st_arena_new(4096);
+	const st_json *cj = st_json_get(st_json_parse(ar, call->args.p, call->args.n), "cmd");
+	char *cmd = cj ? st_xstrndup(cj->s, cj->n) : xdup("");
+	st_arena_free(ar);
+	return cmd;
+}
+
+/* exit_status: the command's exit status, -1 when it did not complete. */
+static void bash_end(struct agent *a, const char *status, int exit_status, const char *fmt, ...)
+	ST_PRINTF(4, 5);
+static void bash_end(struct agent *a, const char *status, int exit_status, const char *fmt, ...)
 {
 	struct run *r = a->cur;
 	if (r->bash_timer)
@@ -1385,7 +1436,9 @@ static void bash_end(struct agent *a, const char *status, const char *fmt, ...)
 	vsnprintf(note, sizeof note, fmt, ap);
 	va_end(ap);
 	st_buf_puts(&out, note);
-	complete_tool(a, status, out.p, out.n, r->total > ST_AGENT_OUTPUT_CAP);
+	char *cmd = call_cmd(&r->calls[r->next]);
+	complete_tool_ex(a, status, out.p, out.n, r->total > ST_AGENT_OUTPUT_CAP, cmd, exit_status);
+	free(cmd);
 	st_buf_free(&out);
 	st_buf_free(&r->head);
 	free(r->tail);
@@ -1401,7 +1454,7 @@ static void bash_timeout(st_loop *l, void *ud)
 	struct run *r = a->cur;
 	r->bash_timer = 0;
 	restart_shell(a);
-	bash_end(a, "cancelled", "\n[timed out after %ds; shell restarted in %s]", r->bash_timeout,
+	bash_end(a, "cancelled", -1, "\n[timed out after %ds; shell restarted in %s]", r->bash_timeout,
 		 a->ws->cwd);
 }
 
@@ -1415,7 +1468,7 @@ static void bash_send(struct agent *a)
 	const st_json *cj = st_json_get(args, "cmd");
 	if (memchr(cmd, 0, cj->n)) {
 		st_arena_free(ar);
-		bash_end(a, "error", "\n[shell error: command contains a NUL byte]");
+		bash_end(a, "error", -1, "\n[shell error: command contains a NUL byte]");
 		return;
 	}
 	r->bash_waiting = false;
@@ -1423,7 +1476,7 @@ static void bash_send(struct agent *a)
 		char m[600];
 		snprintf(m, sizeof m, "%s", st_errmsg());
 		st_arena_free(ar);
-		bash_end(a, "error", "\n[shell error: %s]", m);
+		bash_end(a, "error", -1, "\n[shell error: %s]", m);
 		return;
 	}
 	st_arena_free(ar);
@@ -1476,7 +1529,7 @@ static void sh_done(void *ud, const st_shell_state *st)
 	}
 	if (!r || !r->bash)
 		return;
-	bash_end(a, st->status ? "error" : "ok", "\n[exit %d, cwd %s]", st->status, w->cwd);
+	bash_end(a, st->status ? "error" : "ok", st->status, "\n[exit %d, cwd %s]", st->status, w->cwd);
 }
 
 /* bash exited (e.g. the model ran `exit`): a fresh shell replaces it. The
@@ -1496,13 +1549,13 @@ static void sh_exit(void *ud, int status)
 		a->restart = st_loop_timer(a->loop, 0, restart_task, a);
 	a->ws->ready = false;
 	if (r && r->bash)
-		bash_end(a, "error", "\n[shell exited with status %d; restarted]", status);
+		bash_end(a, "error", -1, "\n[shell exited with status %d; restarted]", status);
 }
 
 /* ---- done: the completion gate ---- */
 
 static void evidence(st_buf *b, const struct run *r, const st_change *ch, size_t n,
-		     const st_added_lines *added);
+		     const st_judge_files *files);
 
 static void verdict_result(struct agent *a, const st_verdict *v, const char *err)
 {
@@ -1562,27 +1615,27 @@ static void tool_done(struct agent *a, const st_json *args)
 	r->claim_evidence = xdup(st_json_get_str(args, "evidence"));
 	st_change *ch = NULL;
 	size_t n = 0;
-	st_added_lines added = {0};
-	if (ws_changes(a->ws, &ch, &n, &added) < 0) {
+	st_judge_files files = {0};
+	if (ws_changes(a->ws, &ch, &n, &files) < 0) {
 		char m[600];
 		snprintf(m, sizeof m, "%s", st_errmsg());
 		verdict_result(a, NULL, m);
-		st_added_lines_free(&added);
+		st_judge_files_free(&files);
 		return;
 	}
 	if (a->no_judge) {
 		st_arena *ar = st_arena_new(4096);
 		st_verdict v;
-		st_judge_mechanical(&added, ar, &v);
+		st_judge_mechanical(&files.added, ar, &v);
 		verdict_result(a, &v, NULL);
 		st_arena_free(ar);
 	} else {
 		st_buf ev = {0};
-		evidence(&ev, r, ch, n, &added);
+		evidence(&ev, r, ch, n, &files);
 		st_judge_request req = {*st_judge_default_rubric(), {r->task.p, r->task.n}, {ev.p, ev.n}};
 		meter_begin(a->meter);
 		r->judge = st_judge_evaluate(a->loop, a->judge_model ? a->judge_model : r->model, &req,
-					     &added, judge_cb, a);
+					     &files.added, judge_cb, a);
 		st_buf_free(&ev);
 		if (!r->judge) {
 			meter_end(a->meter, NULL);
@@ -1592,59 +1645,107 @@ static void tool_done(struct agent *a, const st_json *args)
 		}
 	}
 	st_changes_free(ch, n);
-	st_added_lines_free(&added);
+	st_judge_files_free(&files);
 }
 
-/* clip keeps the head and tail of s within n bytes. */
+/* clip keeps the head and tail of s within n bytes, cutting on UTF-8
+ * character boundaries. */
 static void clip(st_buf *b, const char *s, size_t sn, size_t n)
 {
 	if (sn <= n) {
 		st_buf_put(b, s, sn);
 		return;
 	}
-	size_t half = n / 2;
-	st_buf_put(b, s, half);
-	st_buf_printf(b, "\n[… %zu bytes elided …]\n", sn - 2 * half);
-	st_buf_put(b, s + sn - half, half);
+	size_t head = n / 2, tail = sn - n / 2;
+	while (head > 0 && ((unsigned char)s[head] & 0xc0) == 0x80)
+		head--;
+	while (tail < sn && ((unsigned char)s[tail] & 0xc0) == 0x80)
+		tail++;
+	st_buf_put(b, s, head);
+	st_buf_printf(b, "\n[… %zu bytes elided …]\n", tail - head);
+	st_buf_put(b, s + tail, sn - tail);
 }
 
-/* What the judge may see: the claim, the tool-call transcript (newest kept
- * within budget), the change list and the added lines (Go agent.evidence). */
-static void evidence(st_buf *b, const struct run *r, const st_change *ch, size_t n,
-		     const st_added_lines *added)
+/* Rendered entries back to back; off[i] is where entry i starts. */
+typedef struct {
+	st_buf text;
+	size_t *off;
+	size_t n;
+} entries;
+
+static void entry_begin(entries *e)
 {
-	st_buf_printf(b, "## Completion claim (done)\n\nsummary:\n%s\n\nevidence:\n%s\n\n",
-		      r->claim_summary ? r->claim_summary : "", r->claim_evidence ? r->claim_evidence : "");
-	st_buf_puts(b, "## Transcript of tool calls, in order (#n numbering; later entries happened later)\n\n");
-	size_t keep = r->n_log, size = 0;
-	st_buf e = {0};
-	bool omitted = false;
-	while (keep > 0) {
-		const struct logent *l = &r->log[keep - 1];
-		st_buf_reset(&e);
-		st_buf_printf(&e, "#%d %s ", l->seq, l->name);
-		clip(&e, l->args, strlen(l->args), 1024);
-		st_buf_printf(&e, " -> %s\n", l->status);
-		clip(&e, l->output, strlen(l->output), EVIDENCE_ENTRY);
-		st_buf_puts(&e, "\n\n");
-		if (size + e.n > EVIDENCE_TRANSCRIPT) {
-			omitted = true;
+	e->off = st_xrealloc(e->off, (e->n + 1) * sizeof *e->off);
+	e->off[e->n++] = e->text.n;
+}
+
+/* The newest entries that fit budget, in order, preceded by a marker
+ * counting the omitted older ones. */
+static void write_newest(st_buf *b, entries *e, size_t budget, const char *what)
+{
+	size_t first = e->n, size = 0;
+	while (first > 0) {
+		size_t end = first < e->n ? e->off[first] : e->text.n;
+		size_t len = end - e->off[first - 1];
+		if (size + len > budget)
 			break;
-		}
-		size += e.n;
-		keep--;
+		size += len;
+		first--;
 	}
-	if (omitted)
-		st_buf_printf(b, "[entries #1-#%zu omitted for length]\n\n", keep);
-	for (size_t i = keep; i < r->n_log; i++) {
+	if (first > 0)
+		st_buf_printf(b, "[%zu older %s omitted for length]\n\n", first, what);
+	if (first < e->n)
+		st_buf_put(b, e->text.p + e->off[first], e->text.n - e->off[first]);
+	st_buf_free(&e->text);
+	free(e->off);
+	*e = (entries){0};
+}
+
+/* What the judge may see, most decisive first: the claim, the commands run
+ * after the last file edit with their exit statuses, the change list, the
+ * diff, the post-change content of the changed text files, and the
+ * transcript (Go agent.evidence: same sections, texts and bounds). */
+static void evidence(st_buf *b, const struct run *r, const st_change *ch, size_t n,
+		     const st_judge_files *files)
+{
+	const char *sum = r->claim_summary ? r->claim_summary : "";
+	const char *evd = r->claim_evidence ? r->claim_evidence : "";
+	st_buf_puts(b, "## Completion claim (done)\n\nsummary:\n");
+	clip(b, sum, strlen(sum), EVIDENCE_CLAIM);
+	st_buf_puts(b, "\n\nevidence:\n");
+	clip(b, evd, strlen(evd), EVIDENCE_CLAIM);
+	st_buf_puts(b, "\n\n");
+
+	int last_edit = 0;
+	for (size_t i = 0; i < r->n_log; i++)
+		if ((!strcmp(r->log[i].name, "write") || !strcmp(r->log[i].name, "edit")) &&
+		    !strcmp(r->log[i].status, "ok"))
+			last_edit = r->log[i].seq;
+	if (!last_edit)
+		st_buf_puts(b, "## Commands run after the last file edit, with exit status (no write/edit tool call succeeded: every command)\n\n");
+	else
+		st_buf_printf(b, "## Commands run after the last file edit (#%d), with exit status\n\n",
+			      last_edit);
+	st_buf_puts(b, "Files changed through bash are not tracked separately; the transcript has the full order.\n\n");
+	entries e = {0};
+	for (size_t i = 0; i < r->n_log; i++) {
 		const struct logent *l = &r->log[i];
-		st_buf_printf(b, "#%d %s ", l->seq, l->name);
-		clip(b, l->args, strlen(l->args), 1024);
-		st_buf_printf(b, " -> %s\n", l->status);
-		clip(b, l->output, strlen(l->output), EVIDENCE_ENTRY);
-		st_buf_puts(b, "\n\n");
+		if (strcmp(l->name, "bash") || l->seq <= last_edit || !strcmp(l->status, "denied"))
+			continue;
+		entry_begin(&e);
+		st_buf_printf(&e.text, "#%d $ ", l->seq);
+		clip(&e.text, l->cmd, strlen(l->cmd), 1024);
+		if (l->exit < 0)
+			st_buf_printf(&e.text, " -> did not complete (%s)\n", l->status);
+		else
+			st_buf_printf(&e.text, " -> exit %d\n", l->exit);
+		clip(&e.text, l->output, l->output_n, EVIDENCE_COMMAND);
+		st_buf_puts(&e.text, "\n\n");
 	}
-	st_buf_free(&e);
+	if (!e.n)
+		st_buf_puts(b, "(none)\n\n");
+	write_newest(b, &e, EVIDENCE_POST_EDIT, "commands");
+
 	st_buf_printf(b, "## Changes in the project (%zu)\n\n", n);
 	for (size_t i = 0; i < n; i++) {
 		if (i == EVIDENCE_CHANGES) {
@@ -1656,20 +1757,33 @@ static void evidence(st_buf *b, const struct run *r, const st_change *ch, size_t
 			st_buf_printf(b, " (%lld bytes)", (long long)ch[i].size);
 		st_buf_putc(b, '\n');
 	}
-	st_buf_printf(b, "\n## Added lines (%zu)\n\n", added->n);
-	size = 0;
-	for (size_t i = 0; i < added->n; i++) {
-		const st_added_line *l = &added->v[i];
-		size_t len = strlen(l->path) + 24 + l->text_n;
-		if (size + len > EVIDENCE_ADDED) {
-			st_buf_printf(b, "… %zu more added lines omitted\n", added->n - i);
-			break;
-		}
-		size += len;
-		st_buf_printf(b, "%s:%lld: ", l->path, (long long)l->line);
-		st_buf_put(b, l->text, l->text_n);
-		st_buf_putc(b, '\n');
+
+	st_buf_puts(b, "\n## Diff of changed text files (unified, 3 lines of context)\n\n");
+	if (!files->diff.n)
+		st_buf_puts(b, "(no text file changed)\n");
+	st_buf_put(b, files->diff.p ? files->diff.p : "", files->diff.n);
+	st_buf_puts(b, "\n## Post-change content of changed text files (line-numbered)\n\n");
+	if (!files->contents.n)
+		st_buf_puts(b, "(no text file changed)\n");
+	st_buf_put(b, files->contents.p ? files->contents.p : "", files->contents.n);
+
+	st_buf_puts(b, "\n## Transcript of tool calls, in order (#n numbering; later entries happened later)\n\n");
+	for (size_t i = 0; i < r->n_log; i++) {
+		const struct logent *l = &r->log[i];
+		entry_begin(&e);
+		st_buf_printf(&e.text, "#%d %s ", l->seq, l->name);
+		clip(&e.text, l->args, strlen(l->args), 1024);
+		st_buf_printf(&e.text, " -> %s\n", l->status);
+		if (!strcmp(l->name, "done") && strcmp(l->status, "denied") != 0)
+			/* Earlier claims: only the fact of rejection, not the
+			 * previous judge's reasoning, so this evaluation stays
+			 * independent. */
+			st_buf_puts(&e.text, "(earlier claim, rejected)");
+		else
+			clip(&e.text, l->output, l->output_n, EVIDENCE_ENTRY);
+		st_buf_puts(&e.text, "\n\n");
 	}
+	write_newest(b, &e, EVIDENCE_TRANSCRIPT, "entries");
 }
 
 /* ---- the turn loop ---- */
@@ -1948,7 +2062,7 @@ static void cancel(struct agent *a, const st_control *b)
 	}
 	if (r->bash) {
 		restart_shell(a);
-		bash_end(a, "cancelled", "\n[cancelled by the user; shell restarted]");
+		bash_end(a, "cancelled", -1, "\n[cancelled by the user; shell restarted]");
 		return;
 	}
 	if (r->judge) {
@@ -2030,16 +2144,16 @@ static void judge_on_demand(struct agent *a, const char *op, const st_judge_requ
 	}
 	st_change *ch = NULL;
 	size_t n = 0;
-	st_added_lines added = {0};
-	if (ws_changes(a->ws, &ch, &n, &added) < 0) {
+	st_judge_files files = {0};
+	if (ws_changes(a->ws, &ch, &n, &files) < 0) {
 		emit_error(a, op, "sandbox", st_errmsg(), false);
-		st_added_lines_free(&added);
+		st_judge_files_free(&files);
 		return;
 	}
 	if (a->no_judge) {
 		st_arena *ar = st_arena_new(4096);
 		st_verdict v;
-		st_judge_mechanical(&added, ar, &v);
+		st_judge_mechanical(&files.added, ar, &v);
 		emit(a, op, ST_KIND_VERDICT, &v);
 		st_arena_free(ar);
 	} else {
@@ -2052,14 +2166,14 @@ static void judge_on_demand(struct agent *a, const char *op, const st_judge_requ
 			q.task = (st_str){last->task.p, last->task.n};
 		st_buf ev = {0};
 		if (!q.evidence.n) {
-			evidence(&ev, last, ch, n, &added);
+			evidence(&ev, last, ch, n, &files);
 			q.evidence = (st_str){ev.p, ev.n};
 		}
 		struct ondemand *o = st_xcalloc(1, sizeof *o);
 		o->a = a;
 		o->op = xdup(op);
 		meter_begin(a->meter);
-		o->j = st_judge_evaluate(a->loop, a->judge_model ? a->judge_model : a->model, &q, &added,
+		o->j = st_judge_evaluate(a->loop, a->judge_model ? a->judge_model : a->model, &q, &files.added,
 					 ondemand_cb, o);
 		st_buf_free(&ev);
 		if (!o->j) {
@@ -2073,7 +2187,7 @@ static void judge_on_demand(struct agent *a, const char *op, const st_judge_requ
 		}
 	}
 	st_changes_free(ch, n);
-	st_added_lines_free(&added);
+	st_judge_files_free(&files);
 }
 
 /* ---- actor ---- */

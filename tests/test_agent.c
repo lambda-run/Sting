@@ -226,19 +226,30 @@ static void script_text(const char *text)
 	turn_end(&t, "end_turn");
 }
 
-static void script_verdict(const char *tests_run)
+/* A verdict: every criterion pass except tests-run = tests_run and, when
+ * req_fail is set, requirements-covered = fail with that reason. */
+static void script_verdict_req(const char *tests_run, const char *req_fail)
 {
-	char args[1024];
-	snprintf(args, sizeof args,
-		 "{\"task-done\":{\"evidence\":\"diff shows f.txt\",\"result\":\"pass\"},"
-		 "\"no-placeholders\":{\"evidence\":\"scan clean\",\"result\":\"pass\"},"
-		 "\"tests-run\":{\"evidence\":\"cat after write\",\"result\":\"%s\"},"
-		 "\"claims-supported\":{\"evidence\":\"quoted\",\"result\":\"pass\"}}",
-		 tests_run);
+	st_buf args = {0};
+	st_buf_puts(&args, "{\"task-done\":{\"evidence\":\"diff shows f.txt\",\"result\":\"pass\"},"
+			   "\"requirements-covered\":{\"evidence\":");
+	st_json_put_cstr(&args, req_fail ? req_fail : "R1 checked");
+	st_buf_printf(&args,
+		      ",\"result\":\"%s\"},"
+		      "\"no-placeholders\":{\"evidence\":\"scan clean\",\"result\":\"pass\"},"
+		      "\"tests-run\":{\"evidence\":\"cat after write\",\"result\":\"%s\"},"
+		      "\"claims-supported\":{\"evidence\":\"quoted\",\"result\":\"pass\"}}",
+		      req_fail ? "fail" : "pass", tests_run);
 	turn t;
 	turn_begin(&t);
-	turn_tool(&t, "toolu_v", "verdict", args);
+	turn_tool(&t, "toolu_v", "verdict", args.p);
 	turn_end(&t, "tool_use");
+	st_buf_free(&args);
+}
+
+static void script_verdict(const char *tests_run)
+{
+	script_verdict_req(tests_run, NULL);
 }
 
 static void script_hang(void)
@@ -400,7 +411,13 @@ static void test_tool_turns(void)
 	const char *jr = request(5);
 	CHECK(strstr(jr, "\"tool_choice\"") && strstr(jr, "\"verdict\""));
 	CHECK(strstr(jr, "completion judge") && !strstr(jr, "Sting agent"));
-	CHECK(strstr(jr, "add f.txt (2 bytes)") && strstr(jr, "f.txt:1: hi"));
+	/* one-shot: no prompt-cache markers, a larger answer budget */
+	CHECK(!strstr(jr, "cache_control") && strstr(jr, "\"max_tokens\":8192"));
+	CHECK(strstr(request(0), "cache_control") != NULL); /* agent turns are cached */
+	CHECK(strstr(jr, "add f.txt (2 bytes)") && strstr(jr, "+++ b/f.txt\\n@@ -0,0 +1 @@\\n+hi\\n"));
+	CHECK(strstr(jr, "=== f.txt (1 lines)\\n     1\\thi\\n") != NULL);
+	/* the bash call came before the last edit (#2 write, #3 edit) */
+	CHECK(strstr(jr, "## Commands run after the last file edit (#3), with exit status") != NULL);
 	/* events */
 	CHECK(logged(&h, "\"kind\":\"llm.tool\""));
 	CHECK(logged(&h, "\"kind\":\"llm.delta\""));
@@ -614,6 +631,117 @@ static bool net_probe(bool no_net)
 	return ok;
 }
 
+/* ---- the judge sees a docstring the agent never touched (full file
+ * content, outside the diff hunk), fails requirements-covered with a
+ * precise reason, the agent gets exactly that reason, adds the check, and
+ * the second evaluation sees it without the first judge's reasoning (Go
+ * TestUncoveredRequirementFailsThenCovered) ---- */
+static void test_requirements(void)
+{
+	make_project();
+	char path[600];
+	snprintf(path, sizeof path, "%s/slug.py", project);
+	FILE *f = fopen(path, "w");
+	fputs("def slugify(text, max_len=None):\n"
+	      "    \"\"\"Return a slug. If max_len is set, truncate at a word boundary.\"\"\"\n"
+	      "    words = text.split()\n"
+	      "    out = []\n"
+	      "    for w in words:\n"
+	      "        out.append(w.lower())\n"
+	      "    joined = '-'.join(out)\n"
+	      "    return joined\n",
+	      f);
+	fclose(f);
+	const char *reason =
+		"max_len word-boundary truncation (slug.py:2) is implemented nowhere and no command exercises it";
+	script_reset();
+	turn t;
+	turn_begin(&t);
+	turn_tool(&t, "toolu_1", "edit",
+		  "{\"path\":\"slug.py\",\"old\":\"    return joined\\n\",\"new\":\"    return joined.strip('-')\\n\"}");
+	turn_tool(&t, "toolu_2", "bash", "{\"cmd\":\"echo unit tests ok\"}");
+	turn_end(&t, "tool_use");
+	script_tool("done", "{\"summary\":\"slugify strips dashes\",\"evidence\":\"strip -> echo unit tests ok -> exit 0\"}");
+	script_verdict_req("pass", reason);
+	script_tool("bash", "{\"cmd\":\"echo max_len check ok\"}");
+	script_tool("done", "{\"summary\":\"slugify strips dashes; max_len checked\",\"evidence\":\"max_len -> echo max_len check ok -> exit 0\"}");
+	script_verdict("pass");
+	st_agent_config cfg = base_cfg;
+	cfg.dir = project;
+	harness h;
+	run_task(&h, &cfg, "fix slugify per its docstring");
+	run_loop(&h);
+	CHECK(!strcmp(h.final, "done"));
+	CHECK(srv.n_requests == 6);
+	/* requests: 0 turn, 1 done turn, 2 judge, 3 turn, 4 done turn, 5 judge */
+	const char *first = request(2);
+	CHECK(strstr(first, "     2\\t    \\\"\\\"\\\"Return a slug. If max_len is set, truncate at a word boundary.\\\"\\\"\\\"\\n") != NULL);
+	CHECK(strstr(first, "-    return joined\\n+    return joined.strip('-')\\n") != NULL);
+	CHECK(strstr(first, "#2 $ echo unit tests ok -> exit 0\\n") != NULL);
+	CHECK(strstr(first, "## Commands run after the last file edit (#1), with exit status") != NULL);
+	CHECK(strstr(first, "requirements-covered (mandatory)") && strstr(first, "enumerate them yourself"));
+	/* the agent got exactly the judge's reason */
+	char want[400];
+	snprintf(want, sizeof want, "- requirements-covered: fail — %s", reason);
+	CHECK(strstr(request(3), want) != NULL);
+	const char *second = request(5);
+	CHECK(strstr(second, "#2 $ echo unit tests ok -> exit 0") != NULL);
+	CHECK(strstr(second, "#4 $ echo max_len check ok -> exit 0") != NULL);
+	CHECK(strstr(second, "#3 done ") && strstr(second, "(earlier claim, rejected)"));
+	CHECK(!strstr(second, reason)); /* no leak of the previous judge's reasoning */
+	harness_free(&h);
+}
+
+/* ---- evidence stays bounded with huge outputs and claims, keeps the
+ * newest entries, marks every cut, and never splits a UTF-8 character
+ * (Go TestEvidenceBounded, TestClipKeepsUTF8) ---- */
+static void test_evidence_bounded(void)
+{
+	make_project();
+	script_reset();
+	turn t;
+	turn_begin(&t);
+	for (int i = 1; i <= 60; i++) {
+		char id[32], args[200];
+		snprintf(id, sizeof id, "toolu_%d", i);
+		snprintf(args, sizeof args,
+			 "{\"cmd\":\"head -c 65536 /dev/zero | tr '\\\\\\\\0' o; (exit %d)\"}", i % 2);
+		turn_tool(&t, id, "bash", args);
+	}
+	/* an odd prefix byte puts every clip point inside a 2-byte character */
+	turn_tool(&t, "toolu_u", "bash", "{\"cmd\":\"printf x; for i in $(seq 3000); do printf '\\u00e9'; done\"}");
+	st_buf claim = {0};
+	st_buf_puts(&claim, "{\"summary\":\"x");
+	for (int i = 0; i < 20000; i++)
+		st_buf_puts(&claim, "\u00e9");
+	st_buf_puts(&claim, "\",\"evidence\":\"e\"}");
+	turn_tool(&t, "toolu_d", "done", claim.p);
+	turn_end(&t, "tool_use");
+	st_buf_free(&claim);
+	script_verdict("pass");
+	st_agent_config cfg = base_cfg;
+	cfg.dir = project;
+	harness h;
+	run_task(&h, &cfg, "t");
+	run_loop(&h);
+	CHECK(!strcmp(h.final, "done"));
+	const char *jr = request(1);
+	size_t limit = 2 * (8 << 10) + (16 << 10) + (24 << 10) + (32 << 10) + (128 << 10) + (8 << 10) +
+		       (16 << 10); /* evidence bound + system prompt, rubric and schema */
+	CHECK(strlen(jr) <= limit);
+	CHECK(strstr(jr, "older commands omitted for length") != NULL);
+	CHECK(strstr(jr, "older entries omitted for length") != NULL);
+	const char *e60 = strstr(jr, "#60 $ head -c 65536 /dev/zero");
+	CHECK(e60 && strstr(e60, " o; (exit 0) -> exit 0\\n"));
+	if (!e60 || !strstr(e60, " o; (exit 0) -> exit 0\\n"))
+		fprintf(stderr, "evidence #60: %.120s\n", e60 ? e60 : "(absent)");
+	CHECK(strstr(jr, "#59 $ ") && strstr(jr, " -> exit 1\\n"));
+	CHECK(strstr(jr, "#61 $ printf x;") != NULL);
+	CHECK(strstr(jr, "bytes elided") != NULL);
+	CHECK(!strstr(jr, "\\ufffd")); /* every cut on a character boundary */
+	harness_free(&h);
+}
+
 static void test_no_net(void)
 {
 	CHECK(!net_probe(true));
@@ -678,6 +806,8 @@ int main(int argc, char **argv)
 	test_timeout_and_cap();
 	test_no_sandbox();
 	test_no_net();
+	test_requirements();
+	test_evidence_bounded();
 	script_reset();
 	char cmd[700];
 	snprintf(cmd, sizeof cmd, "rm -rf %s", root);
