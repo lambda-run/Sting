@@ -565,3 +565,83 @@ func TestStingThroughProxy(t *testing.T) {
 		t.Fatalf("log %+v", reqs)
 	}
 }
+
+func TestUpstreamDeadlines(t *testing.T) {
+	isolate(t)
+	t.Setenv("ANTHROPIC_API_KEY", "sk-key")
+	delay := make(chan time.Duration, 1)
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// net/http notices a closed connection only once the body is read.
+		io.ReadAll(r.Body)
+		select {
+		case <-time.After(<-delay):
+		case <-r.Context().Done():
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"id":"m","usage":{"input_tokens":1,"output_tokens":2}}`)
+	}))
+	defer up.Close()
+	t.Setenv("STING_ANTHROPIC_BASE_URL", up.URL)
+	// Scaled down: headers may take far longer than the streaming header
+	// deadline when the request is not streamed (the 30 s bug).
+	s, hs := start(t, Options{StreamHeaderTimeout: 200 * time.Millisecond, NonStreamTimeout: 3 * time.Second})
+	delay <- time.Second
+	resp := post(t, hs.URL+"/v1/messages", `{"model":"m","max_tokens":8192,"messages":[]}`)
+	b, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != 200 || !strings.Contains(string(b), `"output_tokens":2`) {
+		t.Fatalf("slow non-stream: %d %s", resp.StatusCode, b)
+	}
+	// A streamed request whose headers do not arrive in time fails fast.
+	delay <- time.Second
+	start := time.Now()
+	resp = post(t, hs.URL+"/v1/messages", `{"model":"m","max_tokens":5,"stream":true,"messages":[]}`)
+	b, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != 504 || time.Since(start) > 900*time.Millisecond || !strings.Contains(string(b), "200ms") {
+		t.Fatalf("silent stream: %d after %v: %s", resp.StatusCode, time.Since(start), b)
+	}
+	// The non-stream ceiling still applies.
+	delay <- 10 * time.Second
+	resp = post(t, hs.URL+"/v1/messages", `{"model":"m","max_tokens":5,"messages":[]}`)
+	resp.Body.Close()
+	if resp.StatusCode != 504 {
+		t.Fatalf("ceiling: %d", resp.StatusCode)
+	}
+	r := s.Requests(0)
+	if r[0].Status != 200 || r[1].Status != 504 || r[2].Status != 504 || r[0].OutputTokens != 2 {
+		t.Fatalf("log %+v", r)
+	}
+}
+
+func TestClientDisconnectCancelsUpstream(t *testing.T) {
+	isolate(t)
+	t.Setenv("ANTHROPIC_API_KEY", "sk-key")
+	gone := make(chan struct{})
+	arrived := make(chan struct{})
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.ReadAll(r.Body) // lets net/http detect the closed connection
+		close(arrived)
+		<-r.Context().Done() // never answers on its own
+		close(gone)
+	}))
+	defer up.Close()
+	t.Setenv("STING_ANTHROPIC_BASE_URL", up.URL)
+	_, hs := start(t, Options{})
+	ctx, cancel := context.WithCancel(context.Background())
+	req, _ := http.NewRequestWithContext(ctx, "POST", hs.URL+"/v1/messages", strings.NewReader(`{"model":"m","max_tokens":5,"messages":[]}`))
+	errc := make(chan error, 1)
+	go func() {
+		_, err := http.DefaultClient.Do(req)
+		errc <- err
+	}()
+	<-arrived
+	cancel()
+	<-errc
+	select {
+	case <-gone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("upstream request still open after the client disconnected")
+	}
+}

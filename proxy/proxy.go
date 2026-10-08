@@ -29,22 +29,34 @@ import (
 
 // Limits.
 const (
-	MaxRequestBody  = 32 << 20 // client request bodies
-	maxUsageLine    = 8 << 20  // longest SSE line inspected for usage
-	defaultBackoff  = 30 * time.Second
-	waitForSlot     = 2 * time.Minute
-	maxErrorBody    = 1 << 20
-	upstreamTimeout = 30 * time.Second // connect + response headers
+	MaxRequestBody = 32 << 20 // client request bodies
+	maxUsageLine   = 8 << 20  // longest SSE line inspected for usage
+	defaultBackoff = 30 * time.Second
+	waitForSlot    = 2 * time.Minute
+	maxErrorBody   = 1 << 20
+
+	// DefaultConnectTimeout bounds TCP connect plus TLS handshake.
+	DefaultConnectTimeout = 15 * time.Second
+	// DefaultStreamHeaderTimeout bounds the wait for response headers of a
+	// streamed upstream request: providers answer a stream with headers
+	// before generating, so a silent upstream is detected early.
+	DefaultStreamHeaderTimeout = 60 * time.Second
+	// DefaultNonStreamTimeout bounds a non-streamed upstream request, whose
+	// headers arrive only after the whole completion was generated.
+	DefaultNonStreamTimeout = 15 * time.Minute
 )
 
-// Options configure a Server.
+// Options configure a Server. Zero durations take the defaults above.
 type Options struct {
 	// Token, when set, is required as "Authorization: Bearer <token>" or
 	// "x-api-key: <token>" on every request.
 	Token string
 	// PerAccount bounds concurrent upstream requests per account
 	// (default 4).
-	PerAccount int
+	PerAccount          int
+	ConnectTimeout      time.Duration
+	StreamHeaderTimeout time.Duration
+	NonStreamTimeout    time.Duration
 }
 
 // Server is the proxy's http.Handler.
@@ -86,10 +98,20 @@ func New(r *auth.Resolver, opt Options) *Server {
 	if opt.PerAccount <= 0 {
 		opt.PerAccount = 4
 	}
+	if opt.ConnectTimeout <= 0 {
+		opt.ConnectTimeout = DefaultConnectTimeout
+	}
+	if opt.StreamHeaderTimeout <= 0 {
+		opt.StreamHeaderTimeout = DefaultStreamHeaderTimeout
+	}
+	if opt.NonStreamTimeout <= 0 {
+		opt.NonStreamTimeout = DefaultNonStreamTimeout
+	}
 	lc := llm.NewClient(r)
 	s := &Server{auth: r, bases: lc.BaseURL, opt: opt,
 		accounts: map[string]*account{}, order: map[string][]*account{}, next: map[string]int{}, changed: make(chan struct{}),
 		log: ring{max: MaxLogEntries}}
+	s.client.DialTimeout = opt.ConnectTimeout
 	for _, n := range []string{"anthropic", "openai", "codex"} {
 		if strings.HasPrefix(s.bases(n), "http://") {
 			s.client.AllowHTTP = true
@@ -306,13 +328,33 @@ func (s *Server) try(w http.ResponseWriter, r *http.Request, provider string, a 
 		writeErr(w, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return true, retryNone
 	}
-	ctx, cancelHead := context.WithCancel(r.Context())
-	defer cancelHead()
-	headTimer := time.AfterFunc(upstreamTimeout, cancelHead)
+	// Deadlines: connect+TLS is bounded by the client's DialTimeout. A
+	// streamed upstream request (including a Codex request we stream to
+	// assemble) must deliver headers within StreamHeaderTimeout; the body
+	// then runs as long as the client stays connected. A non-streamed one
+	// gets headers only after the whole completion, so the entire request
+	// is bounded by NonStreamTimeout instead. Client disconnect cancels
+	// r.Context() and with it the upstream connection in every case.
+	ctx, cancel := context.WithCancelCause(r.Context())
+	defer cancel(nil)
+	streamed := rec.Stream || assemble
+	limit := s.opt.NonStreamTimeout
+	if streamed {
+		limit = s.opt.StreamHeaderTimeout
+	}
+	timeout := fmt.Errorf("upstream sent no response within %s", limit)
+	timer := time.AfterFunc(limit, func() { cancel(timeout) })
+	defer timer.Stop()
 	resp, err := s.client.Do(ctx, ureq)
-	headTimer.Stop()
+	if streamed {
+		timer.Stop()
+	}
 	if err != nil {
 		s.count(a, func(a *account) { a.Errors++ })
+		if context.Cause(ctx) == timeout {
+			writeErr(w, http.StatusGatewayTimeout, "api_error", timeout.Error())
+			return true, retryNone
+		}
 		writeErr(w, http.StatusBadGateway, "api_error", "upstream: "+err.Error())
 		return true, retryNone
 	}
