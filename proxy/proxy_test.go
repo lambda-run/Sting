@@ -18,6 +18,7 @@ import (
 
 	"github.com/lambda-run/Sting/auth"
 	"github.com/lambda-run/Sting/llm"
+	"github.com/lambda-run/Sting/types"
 )
 
 func isolate(t *testing.T) string {
@@ -144,7 +145,7 @@ func TestRateLimitFailoverAndBackoff(t *testing.T) {
 		t.Fatalf("upstream calls %d", calls.Load())
 	}
 	u := s.Usage()
-	if u[0].RateLimited != 1 || u[0].BackoffMS < 100_000 || u[1].Requests != 3 {
+	if u[0].Errors != 1 || u[0].Requests != 1 || s.backoff(auth.Anthropic, 0) < 100*time.Second || u[1].Requests != 3 || u[1].Errors != 0 {
 		t.Fatalf("usage %+v", u)
 	}
 	// With B also limited, the client gets a 429 with Retry-After.
@@ -287,10 +288,185 @@ func TestProxyTokenAndCodexRewrite(t *testing.T) {
 	if u[0].InputTokens != 5 || u[0].CacheRead != 4 || u[0].OutputTokens != 2 {
 		t.Fatalf("usage %+v", u)
 	}
-	resp = post(t, hs.URL+"/v1/responses", `{"model":"gpt-5.5","input":"hi"}`, "x-api-key", "proxy-secret")
+}
+
+// codexEvents is a Codex backend stream: two output items finishing out of
+// order, then response.completed whose output is empty.
+const codexEvents = "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"status\":\"in_progress\"}}\n\n" +
+	"event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":1,\"item\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Hi\"}]}}\n\n" +
+	"event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"rs_1\",\"type\":\"reasoning\",\"summary\":[]}}\n\n" +
+	"event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"object\":\"response\",\"status\":\"completed\",\"output\":[],\"model\":\"gpt-5.5\",\"usage\":{\"input_tokens\":9,\"output_tokens\":2,\"input_tokens_details\":{\"cached_tokens\":4}}}}\n\n"
+
+func TestCodexNonStreamAssembly(t *testing.T) {
+	home := isolate(t)
+	os.MkdirAll(filepath.Join(home, ".codex"), 0o700)
+	os.WriteFile(filepath.Join(home, ".codex", "auth.json"), []byte(`{"tokens":{"access_token":"not-a-jwt","refresh_token":"r","account_id":"acct"}}`), 0o600)
+	events := codexEvents
+	var upstream map[string]any
+	var accept string
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		json.Unmarshal(b, &upstream)
+		accept = r.Header.Get("Accept")
+		w.Header().Set("Content-Type", "text/event-stream")
+		io.WriteString(w, events)
+	}))
+	defer up.Close()
+	t.Setenv("STING_CODEX_BASE_URL", up.URL)
+	s, hs := start(t, Options{})
+	resp := post(t, hs.URL+"/v1/responses", `{"model":"gpt-5.5","input":[{"role":"user","content":"hi"}]}`, "Accept", "application/json")
+	b, _ := io.ReadAll(resp.Body)
 	resp.Body.Close()
-	if resp.StatusCode != 400 {
-		t.Fatalf("non-stream to codex: %d", resp.StatusCode)
+	want := `{"id":"resp_1","object":"response","status":"completed","output":[{"id":"rs_1","type":"reasoning","summary":[]},{"id":"msg_1","type":"message","role":"assistant","content":[{"type":"output_text","text":"Hi"}]}],"model":"gpt-5.5","usage":{"input_tokens":9,"output_tokens":2,"input_tokens_details":{"cached_tokens":4}}}`
+	if resp.StatusCode != 200 || string(b) != want || resp.Header.Get("Content-Type") != "application/json" {
+		t.Fatalf("status %d type %q body %s", resp.StatusCode, resp.Header.Get("Content-Type"), b)
+	}
+	if upstream["stream"] != true || accept != "text/event-stream" {
+		t.Fatalf("upstream body %v accept %q", upstream, accept)
+	}
+	u := s.Usage()[0]
+	if u.InputTokens != 5 || u.CacheRead != 4 || u.OutputTokens != 2 || u.Errors != 0 {
+		t.Fatalf("usage %+v", u)
+	}
+	reqs := s.Requests(0)
+	if len(reqs) != 1 || reqs[0].Stream || reqs[0].Status != 200 || reqs[0].InputTokens != 5 || reqs[0].Model != "gpt-5.5" {
+		t.Fatalf("log %+v", reqs)
+	}
+
+	for name, ev := range map[string]string{
+		"failed":   "event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"code\":\"server_error\",\"message\":\"boom\"}}}\n\n",
+		"error":    "event: error\ndata: {\"type\":\"error\",\"code\":\"rate_limit_exceeded\",\"message\":\"slow\"}\n\n",
+		"truncate": "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{}}\n\n",
+	} {
+		events = ev
+		resp = post(t, hs.URL+"/v1/responses", `{"model":"gpt-5.5","input":[]}`)
+		b, _ = io.ReadAll(resp.Body)
+		resp.Body.Close()
+		var e struct {
+			Error map[string]string `json:"error"`
+		}
+		json.Unmarshal(b, &e)
+		if resp.StatusCode != 502 || e.Error["message"] == "" {
+			t.Fatalf("%s: status %d body %s", name, resp.StatusCode, b)
+		}
+	}
+}
+
+func TestNonStreamingForwardCountsJSONUsage(t *testing.T) {
+	isolate(t)
+	t.Setenv("ANTHROPIC_API_KEY", "sk-key")
+	const msg = `{"id":"msg_1","type":"message","content":[{"type":"text","text":"hi"}],"usage":{"input_tokens":11,"cache_read_input_tokens":2,"cache_creation_input_tokens":3,"output_tokens":5}}`
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, msg)
+	}))
+	defer up.Close()
+	t.Setenv("STING_ANTHROPIC_BASE_URL", up.URL)
+	s, hs := start(t, Options{})
+	resp := post(t, hs.URL+"/v1/messages", `{"model":"claude-x","max_tokens":5,"messages":[]}`)
+	b, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != 200 || string(b) != msg {
+		t.Fatalf("status %d body %s", resp.StatusCode, b)
+	}
+	u := s.Usage()[0]
+	if u.InputTokens != 11 || u.OutputTokens != 5 || u.CacheRead != 2 || u.CacheWrite != 3 {
+		t.Fatalf("usage %+v", u)
+	}
+}
+
+func TestUsageAndRequestsJSON(t *testing.T) {
+	isolate(t)
+	t.Setenv("ANTHROPIC_API_KEY", "sk-key")
+	status := 200
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if status != 200 {
+			w.WriteHeader(status)
+			io.WriteString(w, `{"type":"error","error":{"type":"invalid_request_error","message":"bad"}}`)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		io.WriteString(w, anthropicSSE)
+	}))
+	defer up.Close()
+	t.Setenv("STING_ANTHROPIC_BASE_URL", up.URL)
+	s, hs := start(t, Options{})
+	before := time.Now().UnixNano()
+	resp := post(t, hs.URL+"/v1/messages?beta=true", `{"model":"claude-x","max_tokens":5,"stream":true,"messages":[]}`)
+	io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	status = 400
+	resp = post(t, hs.URL+"/v1/messages", `{"model":"claude-y","max_tokens":5,"messages":[]}`)
+	resp.Body.Close()
+	resp = post(t, hs.URL+"/v1/messages", `not json`)
+	resp.Body.Close()
+
+	get := func(path string) string {
+		resp, err := http.Get(hs.URL + path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		return string(b)
+	}
+	got := get("/v1/usage")
+	if got != `{"accounts":[{"provider":"anthropic","account":"env:ANTHROPIC_API_KEY","account_id":"","requests":2,"errors":1,"input_tokens":10,"output_tokens":7,"cache_read_tokens":4,"cache_write_tokens":0}]}` {
+		t.Fatalf("usage %s", got)
+	}
+	var all struct {
+		Requests []map[string]json.RawMessage `json:"requests"`
+	}
+	raw := get("/v1/requests")
+	json.Unmarshal([]byte(raw), &all)
+	if len(all.Requests) != 3 || !strings.HasPrefix(raw, `{"requests":[{"seq":1,"start_ns":`) {
+		t.Fatalf("requests %s", raw)
+	}
+	keys := `"seq","start_ns","end_ns","first_byte_ns","provider","account","model","path","stream","status","input_tokens","output_tokens","cache_read_tokens","cache_write_tokens"`
+	for _, k := range strings.Split(keys, ",") {
+		if !strings.Contains(raw, k+":") {
+			t.Fatalf("missing %s in %s", k, raw)
+		}
+	}
+	r := s.Requests(0)
+	first := r[0]
+	if first.StartNS < before || first.FirstByteNS < first.StartNS || first.EndNS < first.FirstByteNS || first.Path != "/v1/messages" ||
+		!first.Stream || first.Status != 200 || first.Model != "claude-x" || first.InputTokens != 10 || first.OutputTokens != 7 || first.Account != "env:ANTHROPIC_API_KEY" {
+		t.Fatalf("first %+v", first)
+	}
+	if r[1].Status != 400 || r[1].Stream || r[1].Model != "claude-y" || r[2].Status != 400 || r[2].Account != "" || r[2].Seq != 3 {
+		t.Fatalf("rest %+v", r[1:])
+	}
+	raw = get("/v1/requests?since=2")
+	if !strings.HasPrefix(raw, `{"requests":[{"seq":3,`) || strings.Count(raw, `"seq"`) != 1 {
+		t.Fatalf("since %s", raw)
+	}
+	if get("/v1/requests?since=3") != `{"requests":[]}` {
+		t.Fatal("since=last should be empty")
+	}
+}
+
+func TestRingKeepsLatest(t *testing.T) {
+	r := ring{max: 3}
+	for range 5 {
+		r.add(RequestLog{})
+	}
+	got := r.since(0)
+	if len(got) != 3 || got[0].Seq != 3 || got[2].Seq != 5 || len(r.since(4)) != 1 || len(r.since(5)) != 0 {
+		t.Fatalf("%+v", got)
+	}
+}
+
+func TestReplaceKeyKeepsOrder(t *testing.T) {
+	for in, want := range map[string]string{
+		`{"a":1, "output" : [1,2] ,"z":{"output":3}}`: `{"a":1, "output" : ["x"] ,"z":{"output":3}}`,
+		`{"a":1}`: `{"a":1,"output":["x"]}`,
+		`{}`:      `{"output":["x"]}`,
+	} {
+		got, err := replaceKey(json.RawMessage(in), "output", []byte(`["x"]`))
+		if err != nil || string(got) != want {
+			t.Errorf("%s -> %s (%v), want %s", in, got, err, want)
+		}
 	}
 }
 
@@ -307,7 +483,7 @@ func TestServeRequiresTokenOffLoopback(t *testing.T) {
 }
 
 func TestUsageMeterSplitLines(t *testing.T) {
-	m := &usageMeter{provider: auth.Anthropic}
+	m := &usageMeter{provider: auth.Anthropic, sse: true}
 	for i := range len(anthropicSSE) {
 		m.Write([]byte{anthropicSSE[i]})
 	}
@@ -320,5 +496,72 @@ func TestUsageMeterSplitLines(t *testing.T) {
 	j.finish()
 	if j.in != 3 || j.out != 2 {
 		t.Fatalf("non-stream %+v", j)
+	}
+}
+
+// Sting routed through its own proxy: the client holds only a placeholder
+// key; the proxy swaps in its subscription credentials (spec section 7).
+func TestStingThroughProxy(t *testing.T) {
+	home := isolate(t)
+	exp := time.Now().Add(time.Hour).UnixMilli()
+	os.MkdirAll(filepath.Join(home, ".claude"), 0o700)
+	os.WriteFile(filepath.Join(home, ".claude", ".credentials.json"), []byte(fmt.Sprintf(`{"claudeAiOauth":{"accessToken":"sk-ant-oat-real","refreshToken":"r","expiresAt":%d}}`, exp)), 0o600)
+	os.MkdirAll(filepath.Join(home, ".codex"), 0o700)
+	os.WriteFile(filepath.Join(home, ".codex", "auth.json"), []byte(`{"tokens":{"access_token":"codex-real","refresh_token":"r","account_id":"acct"}}`), 0o600)
+	type seen struct {
+		path string
+		hdr  http.Header
+		body map[string]any
+	}
+	got := make(chan seen, 2)
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		var m map[string]any
+		json.Unmarshal(b, &m)
+		got <- seen{r.URL.Path, r.Header, m}
+		w.Header().Set("Content-Type", "text/event-stream")
+		if strings.HasSuffix(r.URL.Path, "/messages") {
+			io.WriteString(w, anthropicSSE)
+			return
+		}
+		io.WriteString(w, codexEvents)
+	}))
+	defer up.Close()
+	t.Setenv("STING_ANTHROPIC_BASE_URL", up.URL)
+	t.Setenv("STING_CODEX_BASE_URL", up.URL+"/codex")
+	// The proxy process sees the machine's logins and no API keys.
+	proxyEnv := map[string]string{"HOME": home}
+	s := New(auth.NewResolverEnv(func(k string) string { return proxyEnv[k] }), Options{})
+	hs := httptest.NewServer(s)
+	defer hs.Close()
+
+	// The Sting client sees only the proxy and placeholder keys.
+	t.Setenv("STING_ANTHROPIC_BASE_URL", hs.URL)
+	t.Setenv("STING_OPENAI_BASE_URL", hs.URL)
+	clientEnv := map[string]string{"HOME": t.TempDir(), "STING_ANTHROPIC_API_KEY": "placeholder", "STING_OPENAI_API_KEY": "placeholder"}
+	c := llm.NewClient(auth.NewResolverEnv(func(k string) string { return clientEnv[k] }))
+	msgs := []types.Message{{Role: types.RoleUser, Parts: []types.Part{{Type: types.PartText, Text: "hi"}}}}
+	turn, err := c.Stream(context.Background(), types.ModelRequest{Model: "anthropic/claude-x", System: "agent prompt", MaxTokens: 50, Messages: msgs}, nil)
+	if err != nil || turn.Done.Usage.OutputTokens != 7 || turn.Done.Stop != "end_turn" {
+		t.Fatalf("anthropic: %+v %v", turn.Done, err)
+	}
+	a := <-got
+	sys, _ := a.body["system"].([]any)
+	if a.hdr.Get("Authorization") != "Bearer sk-ant-oat-real" || a.hdr.Get("x-api-key") != "" || len(sys) != 2 ||
+		sys[0].(map[string]any)["text"] != llm.ClaudeCodeIdentity || sys[1].(map[string]any)["text"] != "agent prompt" {
+		t.Fatalf("anthropic upstream %v %v", a.hdr, a.body["system"])
+	}
+	turn, err = c.Stream(context.Background(), types.ModelRequest{Model: "openai/gpt-5.5", System: "agent prompt", MaxTokens: 50, Messages: msgs}, nil)
+	if err != nil || turn.Done.Usage.OutputTokens != 2 || turn.Done.Usage.InputTokens != 5 {
+		t.Fatalf("openai: %+v %v", turn.Done, err)
+	}
+	o := <-got
+	_, hasMax := o.body["max_output_tokens"]
+	if o.path != "/codex/responses" || o.hdr.Get("Authorization") != "Bearer codex-real" || o.hdr.Get("Chatgpt-Account-Id") != "acct" || hasMax || o.body["store"] != false {
+		t.Fatalf("openai upstream %s %v %v", o.path, o.hdr, o.body)
+	}
+	reqs := s.Requests(0)
+	if len(reqs) != 2 || reqs[0].Account != "claude-code" || reqs[1].Account != "codex" || !reqs[0].Stream || reqs[1].OutputTokens != 2 {
+		t.Fatalf("log %+v", reqs)
 	}
 }

@@ -12,21 +12,30 @@ import (
 // message_delta.usage (cumulative, docs/platform.claude.com/streaming.md:
 // 302), OpenAI response.completed / response.incomplete response.usage
 // (docs/developers.openai.com/responses-streaming-events.md:29217-29227),
-// or the top-level usage of a non-streamed JSON body. Input tokens exclude
-// cache reads for both providers, as in llm.
+// or the top-level usage of a JSON body. The mode comes from the upstream
+// Content-Type (text/event-stream or not). Input tokens exclude cache reads
+// for both providers, as in llm.
 type usageMeter struct {
 	provider string
+	sse      bool
 	line     []byte
-	overflow bool // current line exceeded maxUsageLine; skip it
-	sawData  bool
-	whole    []byte // non-SSE body, bounded
+	overflow bool   // current line exceeded maxUsageLine; skip it
+	whole    []byte // JSON body, bounded by maxUsageLine
+	tooBig   bool
 
 	in, out, cacheRead, cacheWrite int64
 }
 
 func (m *usageMeter) Write(p []byte) {
-	if !m.sawData && len(m.whole)+len(p) <= maxUsageLine {
-		m.whole = append(m.whole, p...)
+	if !m.sse {
+		if len(m.whole)+len(p) > maxUsageLine {
+			m.tooBig = true
+			m.whole = nil
+		}
+		if !m.tooBig {
+			m.whole = append(m.whole, p...)
+		}
+		return
 	}
 	for len(p) > 0 {
 		i := bytes.IndexByte(p, '\n')
@@ -55,7 +64,7 @@ func (m *usageMeter) Write(p []byte) {
 }
 
 func (m *usageMeter) finish() {
-	if !m.sawData && len(m.whole) > 0 {
+	if !m.sse && len(m.whole) > 0 {
 		m.onJSON(m.whole, true)
 	}
 	m.whole = nil
@@ -63,14 +72,7 @@ func (m *usageMeter) finish() {
 
 func (m *usageMeter) onLine(line []byte) {
 	data, ok := bytes.CutPrefix(line, []byte("data:"))
-	if !ok {
-		return
-	}
-	if !m.sawData {
-		m.sawData = true
-		m.whole = nil
-	}
-	if !bytes.Contains(data, []byte(`"usage"`)) {
+	if !ok || !bytes.Contains(data, []byte(`"usage"`)) {
 		return
 	}
 	m.onJSON(bytes.TrimSpace(data), false)

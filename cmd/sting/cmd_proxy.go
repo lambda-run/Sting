@@ -13,7 +13,7 @@ import (
 )
 
 func init() {
-	register("proxy", "serve /v1/messages and /v1/responses with Sting's credentials", runProxy)
+	register("proxy", "serve /v1/messages and /v1/responses with Sting's credentials; GET /v1/usage, /v1/requests", runProxy)
 }
 
 func runProxy(args []string) int {
@@ -28,7 +28,7 @@ func runProxy(args []string) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	s := proxy.New(auth.NewResolver(), proxy.Options{Token: *token, PerAccount: *per})
-	fmt.Fprintf(os.Stderr, "sting proxy listening on http://%s (POST /v1/messages, POST /v1/responses, GET /v1/usage)\n", *listen)
+	fmt.Fprintf(os.Stderr, "sting proxy listening on http://%s (POST /v1/messages, POST /v1/responses, GET /v1/usage, GET /v1/requests)\n", *listen)
 	err = proxy.Serve(ctx, *listen, s)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "sting proxy:", err)

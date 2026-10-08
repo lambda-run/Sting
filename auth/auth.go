@@ -87,10 +87,20 @@ type Resolver struct {
 // STING_OPENAI_TOKEN_URL override the OAuth token endpoints (tests,
 // gateways; http:// allowed only there).
 func NewResolver() *Resolver {
-	home, _ := os.UserHomeDir()
+	return NewResolverEnv(os.Getenv)
+}
+
+// NewResolverEnv is NewResolver with every variable, including HOME, read
+// through getenv: a process that hosts both a proxy and its clients (tests)
+// can give each its own credential environment.
+func NewResolverEnv(getenv func(string) string) *Resolver {
+	home := getenv("HOME")
+	if home == "" {
+		home, _ = os.UserHomeDir()
+	}
 	r := &Resolver{
 		home:    home,
-		getenv:  os.Getenv,
+		getenv:  getenv,
 		now:     time.Now,
 		http:    &h1.Client{},
 		urls:    map[string]string{Anthropic: anthropicTokenURL, OpenAI: openaiTokenURL},
@@ -99,7 +109,7 @@ func NewResolver() *Resolver {
 		invalid: map[string]map[string]bool{},
 	}
 	for p, env := range map[string]string{Anthropic: "STING_ANTHROPIC_TOKEN_URL", OpenAI: "STING_OPENAI_TOKEN_URL"} {
-		v := os.Getenv(env)
+		v := getenv(env)
 		if v != "" {
 			r.urls[p] = v
 		}

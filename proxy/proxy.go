@@ -3,7 +3,8 @@
 // and POST /v1/responses (OpenAI-compatible) are forwarded with injected
 // credentials and streamed back unbuffered; GET /v1/usage reports running
 // token totals per account. Several accounts per provider are used
-// round-robin with a per-account concurrency limit and 429 backoff.
+// round-robin with a per-account concurrency limit and 429 backoff, and
+// GET /v1/requests returns the per-request log.
 package proxy
 
 import (
@@ -58,6 +59,8 @@ type Server struct {
 	order    map[string][]*account
 	next     map[string]int
 	changed  chan struct{} // closed and replaced when a slot frees
+
+	log ring
 }
 
 // account is one credential's routing state and usage totals.
@@ -71,7 +74,6 @@ type account struct {
 
 	Requests     int64
 	Errors       int64
-	RateLimited  int64
 	InputTokens  int64
 	OutputTokens int64
 	CacheRead    int64
@@ -86,7 +88,8 @@ func New(r *auth.Resolver, opt Options) *Server {
 	}
 	lc := llm.NewClient(r)
 	s := &Server{auth: r, bases: lc.BaseURL, opt: opt,
-		accounts: map[string]*account{}, order: map[string][]*account{}, next: map[string]int{}, changed: make(chan struct{})}
+		accounts: map[string]*account{}, order: map[string][]*account{}, next: map[string]int{}, changed: make(chan struct{}),
+		log: ring{max: MaxLogEntries}}
 	for _, n := range []string{"anthropic", "openai", "codex"} {
 		if strings.HasPrefix(s.bases(n), "http://") {
 			s.client.AllowHTTP = true
@@ -95,7 +98,7 @@ func New(r *auth.Resolver, opt Options) *Server {
 	return s
 }
 
-// ServeHTTP routes the three endpoints.
+// ServeHTTP routes the four endpoints.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if s.opt.Token != "" && !s.authorized(r) {
 		writeErr(w, http.StatusUnauthorized, "authentication_error", "missing or wrong proxy token")
@@ -103,14 +106,27 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	switch {
 	case r.URL.Path == "/v1/messages" && r.Method == http.MethodPost:
-		s.forward(w, r, auth.Anthropic)
+		s.logged(w, r, auth.Anthropic)
 	case r.URL.Path == "/v1/responses" && r.Method == http.MethodPost:
-		s.forward(w, r, auth.OpenAI)
+		s.logged(w, r, auth.OpenAI)
 	case r.URL.Path == "/v1/usage" && r.Method == http.MethodGet:
 		s.usage(w)
+	case r.URL.Path == "/v1/requests" && r.Method == http.MethodGet:
+		s.requests(w, r)
 	default:
 		writeErr(w, http.StatusNotFound, "not_found_error", "unknown endpoint "+r.Method+" "+r.URL.Path)
 	}
+}
+
+// logged runs forward and appends the request's log entry.
+func (s *Server) logged(w http.ResponseWriter, r *http.Request, provider string) {
+	rec := &RequestLog{StartNS: time.Now().UnixNano(), Provider: provider, Path: r.URL.Path}
+	lw := &logWriter{ResponseWriter: w}
+	s.forward(lw, r, provider, rec)
+	rec.EndNS = time.Now().UnixNano()
+	rec.Status = lw.status
+	rec.FirstByteNS = lw.first
+	s.log.add(*rec)
 }
 
 func (s *Server) authorized(r *http.Request) bool {
@@ -213,7 +229,7 @@ func (s *Server) release(a *account) {
 	s.mu.Unlock()
 }
 
-func (s *Server) forward(w http.ResponseWriter, r *http.Request, provider string) {
+func (s *Server) forward(w http.ResponseWriter, r *http.Request, provider string, rec *RequestLog) {
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, MaxRequestBody))
 	if err != nil {
 		writeErr(w, http.StatusRequestEntityTooLarge, "invalid_request_error", err.Error())
@@ -225,6 +241,8 @@ func (s *Server) forward(w http.ResponseWriter, r *http.Request, provider string
 		writeErr(w, http.StatusBadRequest, "invalid_request_error", "body is not a JSON object")
 		return
 	}
+	json.Unmarshal(obj["model"], &rec.Model)
+	json.Unmarshal(obj["stream"], &rec.Stream)
 	ctx := r.Context()
 	err = s.refresh(ctx, provider)
 	if err != nil {
@@ -247,7 +265,7 @@ func (s *Server) forward(w http.ResponseWriter, r *http.Request, provider string
 		s.mu.Lock()
 		cred := a.cred
 		s.mu.Unlock()
-		done, retry := s.try(w, r, provider, a, cred, obj)
+		done, retry := s.try(w, r, provider, a, cred, obj, rec)
 		s.release(a)
 		if done {
 			return
@@ -281,8 +299,9 @@ const (
 
 // try sends one upstream request with a's credentials. done reports that a
 // response (success or final error) was written to w.
-func (s *Server) try(w http.ResponseWriter, r *http.Request, provider string, a *account, cred *auth.Credential, obj map[string]json.RawMessage) (bool, retryKind) {
-	ureq, err := s.upstreamRequest(r, provider, cred, obj)
+func (s *Server) try(w http.ResponseWriter, r *http.Request, provider string, a *account, cred *auth.Credential, obj map[string]json.RawMessage, rec *RequestLog) (bool, retryKind) {
+	rec.Account = a.source
+	ureq, assemble, err := s.upstreamRequest(r, provider, cred, obj)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return true, retryNone
@@ -298,6 +317,9 @@ func (s *Server) try(w http.ResponseWriter, r *http.Request, provider string, a 
 		return true, retryNone
 	}
 	defer resp.Body.Close()
+	if resp.Status/100 != 2 {
+		s.count(a, func(a *account) { a.Errors++ })
+	}
 	switch {
 	case resp.Status == 401 && cred.Kind == auth.KindOAuth:
 		io.Copy(io.Discard, io.LimitReader(resp.Body, maxErrorBody))
@@ -307,10 +329,7 @@ func (s *Server) try(w http.ResponseWriter, r *http.Request, provider string, a 
 		if d <= 0 {
 			d = defaultBackoff
 		}
-		s.count(a, func(a *account) {
-			a.RateLimited++
-			a.until = time.Now().Add(d)
-		})
+		s.count(a, func(a *account) { a.until = time.Now().Add(d) })
 		s.mu.Lock()
 		others := 0
 		for _, o := range s.order[provider] {
@@ -324,9 +343,6 @@ func (s *Server) try(w http.ResponseWriter, r *http.Request, provider string, a 
 			return false, retryOther
 		}
 	}
-	if resp.Status/100 != 2 {
-		s.count(a, func(a *account) { a.Errors++ })
-	}
 	h := w.Header()
 	for _, kv := range resp.Header {
 		switch kv[0] {
@@ -339,15 +355,21 @@ func (s *Server) try(w http.ResponseWriter, r *http.Request, provider string, a 
 		}
 	}
 	h.Set("X-Sting-Account", a.source)
-	w.WriteHeader(resp.Status)
-	meter := &usageMeter{provider: provider}
-	s.pipe(w, resp.Body, meter)
+	meter := &usageMeter{provider: provider, sse: strings.Contains(resp.Header.Get("content-type"), "text/event-stream")}
+	if assemble && resp.Status == 200 {
+		h.Set("Content-Type", "application/json")
+		s.assemble(w, resp.Body, meter)
+	} else {
+		w.WriteHeader(resp.Status)
+		s.pipe(w, resp.Body, meter)
+	}
 	s.count(a, func(a *account) {
 		a.InputTokens += meter.in
 		a.OutputTokens += meter.out
 		a.CacheRead += meter.cacheRead
 		a.CacheWrite += meter.cacheWrite
 	})
+	rec.InputTokens, rec.OutputTokens, rec.CacheRead, rec.CacheWrite = meter.in, meter.out, meter.cacheRead, meter.cacheWrite
 	return true, retryNone
 }
 
@@ -384,13 +406,12 @@ func (s *Server) pipe(w http.ResponseWriter, body io.Reader, m *usageMeter) {
 // upstreamRequest rewrites the client's request for the provider and
 // credential: client auth headers are dropped and replaced, Anthropic
 // subscription requests get the Claude Code identity system block, Codex
-// requests get the backend's body constraints.
-func (s *Server) upstreamRequest(r *http.Request, provider string, cred *auth.Credential, obj map[string]json.RawMessage) (*h1.Request, error) {
+// requests get the backend's body constraints. assemble reports a
+// non-streaming client request that is sent upstream as a stream (Codex)
+// and must be answered with the assembled final response object.
+func (s *Server) upstreamRequest(r *http.Request, provider string, cred *auth.Credential, obj map[string]json.RawMessage) (req *h1.Request, assemble bool, err error) {
 	hdr := h1.Header{{"Content-Type", "application/json"}}
 	accept := r.Header.Get("Accept")
-	if accept != "" {
-		hdr = append(hdr, [2]string{"Accept", accept})
-	}
 	body := obj
 	var url string
 	if provider == auth.Anthropic {
@@ -403,7 +424,7 @@ func (s *Server) upstreamRequest(r *http.Request, provider string, cred *auth.Cr
 		if cred.Kind == auth.KindOAuth {
 			sys, err := withIdentity(obj["system"])
 			if err != nil {
-				return nil, err
+				return nil, false, err
 			}
 			body = clone(obj)
 			body["system"] = sys
@@ -415,15 +436,15 @@ func (s *Server) upstreamRequest(r *http.Request, provider string, cred *auth.Cr
 		if cred.Kind == auth.KindOAuth {
 			var stream bool
 			json.Unmarshal(obj["stream"], &stream)
-			if !stream {
-				return nil, errors.New("the ChatGPT subscription backend only streams; send \"stream\": true")
-			}
+			assemble = !stream
+			accept = "text/event-stream"
 			// Body constraints of the Codex backend: store false, no output
 			// cap or sampling parameters, instructions present (OMP
 			// ai/src/providers/openai-codex/request-transformer.ts:416-417,
 			// :546-547; openai-codex-responses.ts:1560-1567; PIM
 			// api/openai-codex-responses.ts:553-564, :1519).
 			body = clone(obj)
+			body["stream"] = json.RawMessage("true")
 			body["store"] = json.RawMessage("false")
 			delete(body, "max_output_tokens")
 			delete(body, "temperature")
@@ -443,11 +464,14 @@ func (s *Server) upstreamRequest(r *http.Request, provider string, cred *auth.Cr
 			url = s.bases("codex") + "/responses"
 		}
 	}
+	if accept != "" {
+		hdr = append(hdr, [2]string{"Accept", accept})
+	}
 	data, err := json.Marshal(body)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	return &h1.Request{Method: "POST", URL: url, Header: hdr, Body: data}, nil
+	return &h1.Request{Method: "POST", URL: url, Header: hdr, Body: data}, assemble, nil
 }
 
 func clone(m map[string]json.RawMessage) map[string]json.RawMessage {
@@ -514,16 +538,14 @@ func retryAfter(h h1.Header) time.Duration {
 	return 0
 }
 
-// AccountUsage is one row of GET /v1/usage.
+// AccountUsage is one row of GET /v1/usage; fields and order are fixed by
+// spec/protocol.md section 7.
 type AccountUsage struct {
 	Provider     string `json:"provider"`
 	Account      string `json:"account"`
-	AccountID    string `json:"account_id,omitempty"`
-	Active       int    `json:"active"`
+	AccountID    string `json:"account_id"`
 	Requests     int64  `json:"requests"`
 	Errors       int64  `json:"errors"`
-	RateLimited  int64  `json:"rate_limited"`
-	BackoffMS    int64  `json:"backoff_ms,omitempty"`
 	InputTokens  int64  `json:"input_tokens"`
 	OutputTokens int64  `json:"output_tokens"`
 	CacheRead    int64  `json:"cache_read_tokens"`
@@ -534,20 +556,24 @@ type AccountUsage struct {
 func (s *Server) Usage() []AccountUsage {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	now := time.Now()
-	var out []AccountUsage
+	out := []AccountUsage{}
 	for _, p := range []string{auth.Anthropic, auth.OpenAI} {
 		for _, a := range s.order[p] {
-			u := AccountUsage{Provider: a.provider, Account: a.source, AccountID: a.id, Active: a.active,
-				Requests: a.Requests, Errors: a.Errors, RateLimited: a.RateLimited,
-				InputTokens: a.InputTokens, OutputTokens: a.OutputTokens, CacheRead: a.CacheRead, CacheWrite: a.CacheWrite}
-			if now.Before(a.until) {
-				u.BackoffMS = a.until.Sub(now).Milliseconds()
-			}
-			out = append(out, u)
+			out = append(out, AccountUsage{Provider: a.provider, Account: a.source, AccountID: a.id,
+				Requests: a.Requests, Errors: a.Errors,
+				InputTokens: a.InputTokens, OutputTokens: a.OutputTokens, CacheRead: a.CacheRead, CacheWrite: a.CacheWrite})
 		}
 	}
 	return out
+}
+
+// backoff reports how long the account at index i of provider is still
+// backing off after a 429 (0 when it is usable).
+func (s *Server) backoff(provider string, i int) time.Duration {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	d := time.Until(s.order[provider][i].until)
+	return max(d, 0)
 }
 
 func (s *Server) usage(w http.ResponseWriter) {
