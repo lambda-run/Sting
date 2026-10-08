@@ -1,0 +1,89 @@
+# Conformance vectors for spec/classify.md. Tab-separated: input, route, reason, detail.
+# Input escapes: \n newline, \t tab, \\ backslash. detail "*" = any, "" = must be empty.
+# The fixed test environment (keywords and builtins are the lists in classify.md):
+#!commands	ls cat make git grep find sort touch write install look watch which who top man go npm docker ssh sudo vim python3 tar sed awk xargs wc head tail du df ps env curl
+#!aliases	ll
+#!functions	gco
+#!files	README.md Makefile main.go notes.txt my src/ tests/ run.sh*
+# A trailing "/" marks a directory, "*" an executable file. glob_matches uses only these paths.
+ls -la	shell	resolved	
+ls	shell	resolved	
+git status	shell	resolved	
+cat README.md | grep sting	shell	resolved	
+make test && go test ./...	shell	resolved	
+cd src	shell	resolved	
+export PATH=$PATH:/opt/bin	shell	resolved	
+X=1 make	shell	resolved	
+FOO=bar	shell	resolved	
+for f in *.go; do wc -l "$f"; done	shell	resolved	
+if [ -f Makefile ]; then make; fi	shell	resolved	
+ll	shell	resolved	
+gco main	shell	resolved	
+./run.sh	shell	resolved	
+./missing.sh	llm	unresolved	./missing.sh
+$EDITOR main.go	shell	resolved	
+echo this is a test	shell	resolved	
+time make	shell	resolved	
+f() { foo; }	shell	resolved	
+f() { echo hi; }; f	shell	resolved	
+sudo apt update	shell	resolved	
+ls; cd ..	shell	resolved	
+cat my	shell	resolved	
+kill 1234	shell	resolved	
+help cd	shell	resolved	
+docker ps -a	shell	resolved	
+(cd src && ls)	shell	resolved	
+echo $(git rev-parse HEAD)	shell	resolved	
+[[ -n $HOME ]] && echo set	shell	resolved	
+for f in *.go\ndo\nwc -l $f\ndone	shell	resolved	
+$ make the tests pass	shell	forced	
+$ for i in 1 2; do	more	incomplete	
+	none	empty	
+   	none	empty	
+# explain the build system	llm	comment	
+fix the bug in parser.go	llm	unresolved	fix
+explain this codebase	llm	unresolved	explain
+refactor main.go to use actors	llm	unresolved	refactor
+why is the build slow	llm	unresolved	why
+réparer le bug	llm	unresolved	réparer
+time to refactor	llm	unresolved	to
+ls src && frobnicate	llm	unresolved	frobnicate
+make\nfix the tests	llm	unresolved	fix
+ls?	llm	unresolved	ls?
+make the tests pass	llm	prose	the
+find the bug	llm	prose	the
+touch up the docs	llm	prose	the
+yes do it	llm	prose	it
+kill it	llm	prose	it
+help me	llm	prose	me
+read the docs	llm	prose	the
+test the parser	llm	prose	the
+write a function that parses json	llm	prose	a
+install the deps	llm	prose	the
+export the data	llm	prose	the
+look at this	llm	prose	this
+watch the logs	llm	prose	the
+sort these imports	llm	prose	these
+make it faster, please	llm	prose	it
+who is online	llm	prose	is
+set up the project	llm	prose	the
+which python?	llm	question	python?
+make it faster?	llm	question	faster?
+what's up	llm	contraction	what's
+it's broken	llm	contraction	it's
+don't touch main.go	llm	contraction	don't
+echo it's fine	llm	contraction	it's
+for f in *; do	more	incomplete	
+ls |	more	incomplete	
+echo "hi	more	incomplete	
+cat <<EOF	more	incomplete	
+git commit -m "fix the	more	incomplete	
+while true	more	incomplete	
+case x in	more	incomplete	
+f() {	more	incomplete	
+{ ls	more	incomplete	
+if you can, fix it	llm	unresolved	you
+(foo |	llm	unresolved	foo
+do this	llm	syntax_error	*
+fi	llm	syntax_error	*
+ls )	llm	syntax_error	*
