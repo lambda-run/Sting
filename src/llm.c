@@ -508,8 +508,11 @@ static void anthropic_body(st_llm_call *c, st_buf *body, char *betas, size_t bet
 	 * 3.+4. the last two user messages, each on its last block that is not
 	 * thinking (thinking blocks cannot carry cache_control, :645). Prefixes
 	 * below the model's minimum are silently uncached (:617). */
+	/* no_cache (one-shot calls such as the judge): no markers at all, a
+	 * cache write that is never read costs more than plain input. */
+	bool cache = !r->no_cache;
 	int used = (r->n_tools ? 1 : 0) + ((oauth || has(r->system)) ? 1 : 0);
-	int users = 0;
+	int users = cache ? 0 : 2;
 	for (size_t mi = nmsg; mi-- > 0 && users < 2 && used < 4;) {
 		if (!eq(*roles[mi], "user"))
 			continue;
@@ -528,11 +531,11 @@ static void anthropic_body(st_llm_call *c, st_buf *body, char *betas, size_t bet
 		st_jw_arr(&w);
 		if (oauth) {
 			st_part p = {.type = S("text"), .text = S(CLAUDE_CODE_IDENTITY)};
-			anthropic_block(&w, &p, nsys == 1);
+			anthropic_block(&w, &p, cache && nsys == 1);
 		}
 		if (has(r->system)) {
 			st_part p = {.type = S("text"), .text = r->system};
-			anthropic_block(&w, &p, true);
+			anthropic_block(&w, &p, cache);
 		}
 		st_jw_end_arr(&w);
 	}
@@ -576,7 +579,7 @@ static void anthropic_body(st_llm_call *c, st_buf *body, char *betas, size_t bet
 				st_jw_key(&w, "strict");
 				st_jw_bool(&w, true);
 			}
-			if (i + 1 == r->n_tools)
+			if (cache && i + 1 == r->n_tools)
 				cache_control(&w);
 			st_jw_end_obj(&w);
 		}
@@ -809,7 +812,8 @@ static int openai_body(st_llm_call *c, st_buf *body)
 	st_jw_arr(&w);
 	st_jw_cstr(&w, "reasoning.encrypted_content");
 	st_jw_end_arr(&w);
-	if (prompt_cache_key(r, c->cache_key) < 0)
+	c->cache_key[0] = '\0';
+	if (!r->no_cache && prompt_cache_key(r, c->cache_key) < 0)
 		return -1;
 	if (c->cache_key[0])
 		jw_cstr(&w, "prompt_cache_key", c->cache_key);

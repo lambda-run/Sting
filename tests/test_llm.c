@@ -1311,6 +1311,12 @@ static void test_cache_goldens(void)
 	got = capture(&c->req, "STING_ANTHROPIC_BASE_URL");
 	golden("anthropic_oauth_turn2.json", got);
 	free(got);
+	/* no_cache (one-shot judge calls): no markers anywhere, nothing else changes */
+	c->req.no_cache = true;
+	got = capture(&c->req, "STING_ANTHROPIC_BASE_URL");
+	golden("anthropic_oauth_nocache_turn2.json", got);
+	CHECK(got && !strstr(got, "cache_control"));
+	free(got);
 
 	/* OpenAI API key and Codex: prompt_cache_key; Codex also session-id */
 	setenv("OPENAI_API_KEY", "tok", 1);
@@ -1320,6 +1326,11 @@ static void test_cache_goldens(void)
 	golden("openai_apikey_turn2.json", got);
 	CHECK(got && !strcasestr(got, "\r\nsession-id:"));
 	free(got);
+	c->req.no_cache = true;
+	got = capture(&c->req, "STING_OPENAI_BASE_URL");
+	CHECK(got && !strstr(got, "prompt_cache_key") && strstr(got, "\"max_output_tokens\":4096,\"include\":[\"reasoning.encrypted_content\"],\"store\":false,"));
+	free(got);
+	c->req.no_cache = false;
 	unsetenv("OPENAI_API_KEY");
 	snprintf(cpath, sizeof cpath, "%s/.codex/auth.json", home);
 	write_file(cpath, "{\"tokens\":{\"access_token\":\"tok\",\"refresh_token\":\"r\",\"account_id\":\"acct\"}}", 0600);
@@ -1328,6 +1339,12 @@ static void test_cache_goldens(void)
 	CHECK(got && strstr(got, "\r\nsession-id: ed483e63-4e6e-8a21-ac2c-f4d910d02ffb\r\n") &&
 	      strstr(got, "\r\nChatGPT-Account-ID: acct\r\n"));
 	free(got);
+	c->req.no_cache = true; /* no prompt_cache_key, no session-id */
+	got = capture(&c->req, "STING_CODEX_BASE_URL");
+	CHECK(got && !strstr(got, "prompt_cache_key") && !strcasestr(got, "\r\nsession-id:") &&
+	      strstr(got, "\"include\":[\"reasoning.encrypted_content\"],\"store\":false,\"stream\":true}"));
+	free(got);
+	c->req.no_cache = false;
 	/* the key is stable across turns and differs between tasks */
 	conversation(c, "openai/gpt-5.5", 7);
 	got = capture(&c->req, "STING_CODEX_BASE_URL");
