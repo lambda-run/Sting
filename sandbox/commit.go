@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"unsafe"
 )
 
 // RootEntry is one change of an env sandbox's root (its upper layer), as a
@@ -39,8 +40,7 @@ func (s *Sandbox) RootChanges(fn func(e RootEntry, open func() (*os.File, error)
 		return err
 	}
 	defer s.fdmu.RUnlock()
-	base := "/proc/self/fd/" + strconv.Itoa(s.rupper)
-	w := &rootWalk{base: base, skip: map[string]bool{}, made: map[string]bool{}}
+	w := &rootWalk{root: s.rupper, skip: map[string]bool{}, made: map[string]bool{}}
 	for _, p := range []string{"dev", "proc", "tmp", "var/tmp"} {
 		w.skip[p] = true
 		w.markMade(p)
@@ -61,8 +61,7 @@ func (s *Sandbox) RootChanges(fn func(e RootEntry, open func() (*os.File, error)
 	}
 	slices.SortFunc(w.out, func(a, b RootEntry) int { return strings.Compare(a.Path, b.Path) })
 	for _, e := range w.out {
-		p := base + "/" + e.Path
-		err = fn(e, func() (*os.File, error) { return os.OpenFile(p, os.O_RDONLY|syscall.O_NOFOLLOW, 0) })
+		err = fn(e, func() (*os.File, error) { return openRegular(s.rupper, e.Path) })
 		if err != nil {
 			return err
 		}
@@ -84,7 +83,7 @@ func (t *Template) identityPaths() []string {
 }
 
 type rootWalk struct {
-	base string
+	root int             // the upper layer's directory descriptor
 	skip map[string]bool // excluded paths (with everything below them)
 	made map[string]bool // directories Sting creates as ancestors
 	out  []RootEntry
@@ -101,15 +100,18 @@ func (w *rootWalk) markMade(p string) {
 // dir lists the upper directory rel and reports whether it added any
 // entry below it.
 func (w *rootWalk) dir(rel string) (bool, error) {
-	f, err := os.Open(w.base + "/" + rel)
+	f, err := openBeneath(w.root, rel, syscall.O_RDONLY|syscall.O_DIRECTORY)
 	if err != nil {
 		return false, err
 	}
+	defer f.Close()
 	names, err := f.Readdirnames(-1)
-	f.Close()
 	if err != nil {
 		return false, err
 	}
+	// Names are looked up below the open directory, never through a path
+	// the agent can change while the walk runs.
+	base := "/proc/self/fd/" + strconv.Itoa(int(f.Fd()))
 	any := false
 	for _, name := range names {
 		p := name
@@ -120,7 +122,7 @@ func (w *rootWalk) dir(rel string) (bool, error) {
 			continue
 		}
 		var st syscall.Stat_t
-		err = syscall.Lstat(w.base+"/"+p, &st)
+		err = syscall.Lstat(base+"/"+name, &st)
 		if err != nil {
 			return false, err
 		}
@@ -130,7 +132,7 @@ func (w *rootWalk) dir(rel string) (bool, error) {
 			w.out = append(w.out, RootEntry{Type: 'f', Mode: mode, Size: st.Size, Path: p})
 			any = true
 		case syscall.S_IFLNK:
-			target, err := os.Readlink(w.base + "/" + p)
+			target, err := os.Readlink(base + "/" + name)
 			if err != nil {
 				return false, err
 			}
@@ -142,7 +144,7 @@ func (w *rootWalk) dir(rel string) (bool, error) {
 				any = true
 			}
 		case syscall.S_IFDIR:
-			opaque := isOpaque(w.base + "/" + p)
+			opaque := isOpaque(base + "/" + name)
 			n := len(w.out)
 			sub, err := w.dir(p)
 			if err != nil {
@@ -160,4 +162,57 @@ func (w *rootWalk) dir(rel string) (bool, error) {
 		}
 	}
 	return any, nil
+}
+
+const sysOpenat2 = 437 // same number on every Linux architecture
+
+// openHow is struct open_how (openat2(2)).
+type openHow struct{ flags, mode, resolve uint64 }
+
+const (
+	resolveNoMagiclinks = 0x02
+	resolveNoSymlinks   = 0x04
+	resolveBeneath      = 0x08
+)
+
+// openBeneath opens rel below the directory dirfd without following any
+// symbolic link in any component, so a directory the agent swaps for a
+// link while Sting reads its upper layer fails instead of escaping it.
+func openBeneath(dirfd int, rel string, flags int) (*os.File, error) {
+	if rel == "" {
+		rel = "."
+	}
+	name, err := syscall.BytePtrFromString(rel)
+	if err != nil {
+		return nil, err
+	}
+	how := openHow{flags: uint64(flags | syscall.O_NOFOLLOW | syscall.O_CLOEXEC), resolve: resolveBeneath | resolveNoSymlinks | resolveNoMagiclinks}
+	for {
+		fd, _, errno := syscall.Syscall6(sysOpenat2, uintptr(dirfd), uintptr(unsafe.Pointer(name)), uintptr(unsafe.Pointer(&how)), unsafe.Sizeof(how), 0, 0)
+		if errno == syscall.EINTR {
+			continue
+		}
+		if errno != 0 {
+			return nil, &os.PathError{Op: "openat2", Path: rel, Err: errno}
+		}
+		return os.NewFile(fd, rel), nil
+	}
+}
+
+// openRegular opens the regular file rel below dirfd (openBeneath).
+func openRegular(dirfd int, rel string) (*os.File, error) {
+	f, err := openBeneath(dirfd, rel, syscall.O_RDONLY)
+	if err != nil {
+		return nil, err
+	}
+	var st syscall.Stat_t
+	err = syscall.Fstat(int(f.Fd()), &st)
+	if err == nil && st.Mode&syscall.S_IFMT != syscall.S_IFREG {
+		err = &os.PathError{Op: "open", Path: rel, Err: errors.New("not a regular file")}
+	}
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+	return f, nil
 }

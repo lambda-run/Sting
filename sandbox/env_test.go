@@ -442,6 +442,47 @@ func TestEnvRootChanges(t *testing.T) {
 	}
 }
 
+// A directory of the upper layer swapped for a symbolic link to the host
+// while /commit reads it must not let host files into the commit.
+func TestEnvRootChangesSymlinkSwap(t *testing.T) {
+	lower := t.TempDir()
+	host := t.TempDir()
+	err := os.WriteFile(host+"/f", []byte("HOST SECRET\n"), 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := newEnvSandbox(t, lower, Options{SizeBytes: 8 << 20})
+	out, status := runEnv(t, s, "mkdir /x && echo inside > /x/f")
+	if status != 0 {
+		t.Fatalf("%d %s", status, out)
+	}
+	upper := "/proc/self/fd/" + strconv.Itoa(s.rupper)
+	err = s.RootChanges(func(e RootEntry, open func() (*os.File, error)) error {
+		if e.Path != "x/f" {
+			return nil
+		}
+		err := os.RemoveAll(upper + "/x")
+		if err == nil {
+			err = os.Symlink(host, upper+"/x")
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		f, err := open()
+		if err != nil {
+			return err
+		}
+		var b bytes.Buffer
+		b.ReadFrom(f)
+		f.Close()
+		t.Fatalf("read %q through the swapped link", b.String())
+		return nil
+	})
+	if err == nil {
+		t.Fatal("RootChanges succeeded after the swap")
+	}
+}
+
 // The template and every sandbox cloned from it are gone after Close.
 func TestEnvTemplateClose(t *testing.T) {
 	requireSandbox(t)
