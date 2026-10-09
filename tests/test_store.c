@@ -16,6 +16,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -567,6 +568,277 @@ static void batch_tests(void)
 	CHECK(st_store_close(s) == 0);
 }
 
+static void put_file(const char *path, const char *content)
+{
+	FILE *f = fopen(path, "w");
+	CHECK(f != NULL);
+	if (f) {
+		fputs(content, f);
+		fclose(f);
+	}
+}
+
+static bool exists(const char *path)
+{
+	struct stat st;
+	return lstat(path, &st) == 0;
+}
+
+/* A fake RAM tier <tmp_run>/sting/<name> with objects/, roots/, a lock
+ * and, when disk is not NULL, a `disk` file holding it verbatim. */
+static void fake_tier(const char *name, const char *disk)
+{
+	char p[512];
+	static const char *const sub[] = {"", "/objects", "/objects/ab", "/roots", "/tmp", "/trees"};
+	for (size_t i = 0; i < sizeof sub / sizeof sub[0]; i++) {
+		snprintf(p, sizeof p, "%s/sting/%s%s", tmp_run, name, sub[i]);
+		CHECK(mkdir(p, 0700) == 0);
+	}
+	snprintf(p, sizeof p, "%s/sting/%s/objects/ab/cdef-0644", tmp_run, name);
+	put_file(p, "content");
+	snprintf(p, sizeof p, "%s/sting/%s/lock", tmp_run, name);
+	put_file(p, "");
+	if (disk) {
+		snprintf(p, sizeof p, "%s/sting/%s/disk", tmp_run, name);
+		put_file(p, disk);
+	}
+}
+
+static bool tier_exists(const char *name)
+{
+	char p[512];
+	snprintf(p, sizeof p, "%s/sting/%s", tmp_run, name);
+	return exists(p);
+}
+
+/* spec/env.md 2.1: the RAM tier records its disk tier; opening a store
+ * removes sibling RAM tiers whose disk tier is gone unless a root of
+ * theirs is live or their lock is held. */
+static void sweep_tests(void)
+{
+	char cache_a[256], cache_b[256], want[1100], p[1024];
+	snprintf(cache_a, sizeof cache_a, "%s/cache-a", tmp_home);
+	snprintf(cache_b, sizeof cache_b, "%s/cache-b", tmp_home);
+
+	/* a real store whose disk tier is deleted afterwards */
+	setenv("XDG_CACHE_HOME", cache_b, 1);
+	st_store *s = open_store("ram");
+	CHECK(s != NULL);
+	if (!s)
+		return;
+	char ram_b[512];
+	snprintf(ram_b, sizeof ram_b, "%s", st_store_root(s, ST_TIER_RAM));
+	snprintf(p, sizeof p, "%s/disk", ram_b);
+	size_t n;
+	char *got = slurp(p, &n);
+	snprintf(want, sizeof want, "%s/sting/store\n", cache_b);
+	CHECK(got && !strcmp(got, want));
+	free(got);
+	CHECK(st_store_put_object(s, ST_TIER_RAM, "orphan", 6, 0444, NULL) == 0);
+	CHECK(st_store_close(s) == 0);
+	rm_rf(cache_b);
+
+	/* hand-made siblings */
+	char nowhere[512], self_root[512], stat_line[1024];
+	snprintf(nowhere, sizeof nowhere, "%s/gone/sting/store\n", tmp_home);
+	fake_tier("aaaaaaaaaaaaaaaa", nowhere);              /* disk tier gone: removed */
+	fake_tier("bbbbbbbbbbbbbbbb", NULL);                 /* no disk file: removed */
+	snprintf(p, sizeof p, "%s/sting/bbbbbbbbbbbbbbbb/trees/ro", tmp_run);
+	CHECK(mkdir(p, 0500) == 0);                          /* read-only directory inside */
+	fake_tier("cccccccccccccccc", NULL);                 /* live root: kept */
+	FILE *f = fopen("/proc/self/stat", "r");
+	CHECK(f && fgets(stat_line, sizeof stat_line, f));
+	if (f)
+		fclose(f);
+	char *q = strrchr(stat_line, ')');
+	char start[32] = "";
+	for (int field = 2; q && field < 22; field++)
+		q = strchr(q + 1, ' ');
+	if (q)
+		sscanf(q + 1, "%31s", start);
+	snprintf(self_root, sizeof self_root, "%s/sting/cccccccccccccccc/roots/%d-%s-%064d", tmp_run, (int)getpid(),
+		 start, 1);
+	put_file(self_root, "");
+	fake_tier("dddddddddddddddd", "");                   /* empty disk file, locked: kept */
+	snprintf(p, sizeof p, "%s/sting/dddddddddddddddd/lock", tmp_run);
+	int lockfd = open(p, O_RDWR | O_CLOEXEC);
+	CHECK(lockfd >= 0 && flock(lockfd, LOCK_EX) == 0);
+	snprintf(want, sizeof want, "%s\n", tmp_home);
+	fake_tier("eeeeeeeeeeeeeeee", want);                 /* disk tier exists: kept */
+	fake_tier("ffffffffffffffff", "/no/such/path");      /* no newline: removed */
+	fake_tier("2222222222222222", ".\n");                /* relative path: removed */
+	snprintf(p, sizeof p, "%s/link-to-home", tmp_home);
+	CHECK(symlink(tmp_home, p) == 0);
+	snprintf(want, sizeof want, "%s\n", p);
+	fake_tier("3333333333333333", want);                 /* symlink to an existing path: kept */
+	fake_tier("4444444444444444", NULL);                 /* no roots/ at all: removed */
+	snprintf(p, sizeof p, "%s/sting/4444444444444444/roots", tmp_run);
+	CHECK(rmdir(p) == 0);
+	fake_tier("not-a-ram-tier00", NULL);                 /* other names: kept */
+	fake_tier("AAAAAAAAAAAAAAAA", NULL);
+	snprintf(p, sizeof p, "%s/sting/0123456789abcdef", tmp_run);
+	put_file(p, "a file, not a tier");                   /* not a directory: kept */
+
+	setenv("XDG_CACHE_HOME", cache_a, 1);
+	s = open_store("ram");
+	CHECK(s != NULL);
+	CHECK(!exists(ram_b));
+	CHECK(!tier_exists("aaaaaaaaaaaaaaaa"));
+	CHECK(!tier_exists("bbbbbbbbbbbbbbbb"));
+	CHECK(tier_exists("cccccccccccccccc"));
+	CHECK(tier_exists("dddddddddddddddd"));
+	CHECK(tier_exists("eeeeeeeeeeeeeeee"));
+	CHECK(!tier_exists("ffffffffffffffff"));
+	CHECK(!tier_exists("2222222222222222"));
+	CHECK(tier_exists("3333333333333333"));
+	CHECK(!tier_exists("4444444444444444"));
+	CHECK(tier_exists("not-a-ram-tier00"));
+	CHECK(tier_exists("AAAAAAAAAAAAAAAA"));
+	CHECK(tier_exists("0123456789abcdef"));
+	char ram_a[512];
+	snprintf(ram_a, sizeof ram_a, "%s", st_store_root(s, ST_TIER_RAM));
+	CHECK(st_store_close(s) == 0);
+
+	/* the lock released and the root gone: both are removed next time */
+	close(lockfd);
+	unlink(self_root);
+	/* a tier created before the rule gets its disk file, never a rewrite */
+	snprintf(p, sizeof p, "%s/disk", ram_a);
+	CHECK(unlink(p) == 0);
+	s = open_store("ram");
+	CHECK(s != NULL);
+	CHECK(!tier_exists("cccccccccccccccc"));
+	CHECK(!tier_exists("dddddddddddddddd"));
+	CHECK(tier_exists("eeeeeeeeeeeeeeee"));
+	got = slurp(p, &n);
+	snprintf(want, sizeof want, "%s/sting/store\n", cache_a);
+	CHECK(got && !strcmp(got, want));
+	free(got);
+	CHECK(st_store_close(s) == 0);
+	put_file(p, "/kept/as/is\n");
+	s = open_store("ram");
+	CHECK(s != NULL);
+	got = slurp(p, &n);
+	CHECK(got && !strcmp(got, "/kept/as/is\n"));
+	free(got);
+	CHECK(st_store_close(s) == 0);
+
+	/* a disk-only store writes nothing to and removes nothing from RAM */
+	fake_tier("1111111111111111", NULL);
+	s = open_store("disk");
+	CHECK(s != NULL);
+	CHECK(tier_exists("1111111111111111"));
+	CHECK(st_store_close(s) == 0);
+}
+
+/* Runs gc; returns its status, *out its stdout (free()) and err its
+ * error text. */
+static int run_gc(st_store *s, char **out, char *err, size_t errn)
+{
+	int rc;
+	*out = capture(do_gc, s, NULL, &rc);
+	snprintf(err, errn, "%s", rc < 0 ? st_errmsg() : "");
+	return rc;
+}
+
+/* spec/env.md 2.10: marking is fail-safe. A missing file marks nothing;
+ * any other read failure, or a corrupt ref, env object or manifest,
+ * aborts gc before anything is deleted with "gc: <path>: <message>". */
+static void gc_failsafe_tests(void)
+{
+	char cache[256], root[512], p[1024], q[1100], want[2048], err[2048];
+	snprintf(cache, sizeof cache, "%s/cache-gc", tmp_home);
+	setenv("XDG_CACHE_HOME", cache, 1);
+	st_store *s = open_store("disk");
+	CHECK(s != NULL);
+	if (!s)
+		return;
+	snprintf(root, sizeof root, "%s", st_store_root(s, ST_TIER_DISK));
+	st_object keep, junk;
+	CHECK(st_store_put_object(s, ST_TIER_DISK, "kept", 4, 0644, &keep) == 0);
+	CHECK(st_store_put_object(s, ST_TIER_DISK, "junk", 4, 0644, &junk) == 0);
+	st_manifest *tm = st_manifest_new(ST_KIND_TREE);
+	st_entry e = {.type = ST_ENT_FILE, .mode = 0644, .size = 4, .path = "k"};
+	memcpy(e.sum, keep.sum, 32);
+	st_manifest_add(tm, &e);
+	char tree[65], layer[65], env[65];
+	CHECK(st_store_put_manifest(s, tm, tree) == 0);
+	st_manifest *lm = st_manifest_new(ST_KIND_LAYER);
+	const char *kf[] = {"commit"}, *bf[] = {tree};
+	st_manifest_add_meta(lm, "kind", kf, 1);
+	st_manifest_add_meta(lm, "base", bf, 1);
+	CHECK(st_store_put_manifest(s, lm, layer) == 0);
+	st_env en = {.parent = tree, .layer = layer, .tree = tree}; /* parent: a missing env */
+	CHECK(st_store_put_env(s, &en, env) == 0);
+	CHECK(st_store_update_ref(s, "default", env, "build", NULL, NULL) == 0);
+	st_manifest_free(tm);
+	st_manifest_free(lm);
+	char *out;
+
+	struct {
+		const char *what, *rel, *msg;
+		int kind; /* 0 replace content, 1 chmod 000 */
+		const char *content;
+	} cases[] = {
+		{"corrupt ref", "refs/bad", "corrupt ref", 0, "not an id\n"},
+		{"corrupt env object", "envs/%s", "corrupt env object", 0, "garbage\n"},
+		{"corrupt tree manifest", "trees/%s.manifest", "corrupt manifest", 0, "sting-tree-v1\n"},
+		{"layer of the wrong kind", "pkgs/%s", "corrupt manifest", 0, "sting-tree-v1\n\n"},
+		{"unreadable env", "envs/%s", "permission denied", 1, NULL},
+		{"unreadable log", "refs/default.log", "permission denied", 1, NULL},
+		{"unlistable roots/", "roots", "permission denied", 1, NULL},
+		{"unlistable refs/", "refs", "permission denied", 1, NULL},
+	};
+	bool root_user = geteuid() == 0;
+	for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+		if (cases[i].kind == 1 && root_user)
+			continue; /* root reads anything */
+		const char *id = strstr(cases[i].rel, "envs") ? env : strstr(cases[i].rel, "pkgs") ? layer : tree;
+		char rel[256];
+		snprintf(rel, sizeof rel, cases[i].rel, id);
+		snprintf(p, sizeof p, "%s/%s", root, rel);
+		snprintf(q, sizeof q, "%s.saved", p);
+		struct stat st;
+		bool existed = lstat(p, &st) == 0;
+		if (cases[i].kind == 0) {
+			if (existed)
+				CHECK(rename(p, q) == 0);
+			put_file(p, cases[i].content);
+		} else {
+			CHECK(existed && chmod(p, 0) == 0);
+		}
+		int rc = run_gc(s, &out, err, sizeof err);
+		snprintf(want, sizeof want, "gc: %s: %s", p, cases[i].msg);
+		if (rc != -1 || strcmp(err, want) || (out && *out)) {
+			fprintf(stderr, "gc %s: rc %d err %s want %s out %s\n", cases[i].what, rc, err, want,
+				out ? out : "");
+			failures++;
+		}
+		free(out);
+		CHECK(st_store_has_object(s, junk.sum, 0644, NULL)); /* nothing deleted */
+		if (cases[i].kind == 0) {
+			CHECK(unlink(p) == 0);
+			if (existed)
+				CHECK(rename(q, p) == 0);
+		} else {
+			CHECK(chmod(p, S_ISDIR(st.st_mode) ? 0700 : 0644) == 0);
+		}
+	}
+	/* missing files mark nothing: a ref without its file, a missing
+	 * parent env; gc then succeeds and sweeps */
+	snprintf(p, sizeof p, "%s/refs/gone.log", root);
+	put_file(p, "");
+	int rc = run_gc(s, &out, err, sizeof err);
+	const char *pre = "disk: removed 0 envs, 0 manifests, 0 trees, 1 objects, ";
+	if (!(rc == 0 && out && !strncmp(out, pre, strlen(pre)))) {
+		fprintf(stderr, "final gc: rc %d err %s out %s\n", rc, err, out ? out : "");
+		failures++;
+	}
+	free(out);
+	CHECK(!st_store_has_object(s, junk.sum, 0644, NULL) && st_store_has_object(s, keep.sum, 0644, NULL));
+	CHECK(st_store_close(s) == 0);
+}
+
 static void store_tests(void)
 {
 	snprintf(tmp_home, sizeof tmp_home, "/tmp/sting-store-test-XXXXXX");
@@ -700,15 +972,14 @@ static void store_tests(void)
 	CHECK(u != NULL);
 	if (u) {
 		CHECK(u->tier == ST_TIER_RAM);
-		char *f = malloc(strlen(u->path) + 32);
-		sprintf(f, "%s/bin/hello", u->path);
+		char f[1024];
+		snprintf(f, sizeof f, "%s/bin/hello", u->path);
 		struct stat fs, os;
 		char *op = st_store_object_path(s, ST_TIER_RAM, o1.sum, 0644);
 		CHECK(stat(f, &fs) == 0 && stat(op, &os) == 0 && fs.st_ino == os.st_ino);
-		sprintf(f, "%s/ro", u->path);
+		snprintf(f, sizeof f, "%s/ro", u->path);
 		CHECK(stat(f, &fs) == 0 && (fs.st_mode & 07777) == 0555);
 		free(op);
-		free(f);
 	}
 
 	/* verify: clean, then a tampered object */
@@ -795,6 +1066,8 @@ static void store_tests(void)
 	snprintf(cache, sizeof cache, "%s/cache2", tmp_home);
 	setenv("XDG_CACHE_HOME", cache, 1);
 	batch_tests();
+	sweep_tests();
+	gc_failsafe_tests();
 	rm_rf(tmp_home);
 	rm_rf(tmp_run);
 }

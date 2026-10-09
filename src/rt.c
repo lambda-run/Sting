@@ -18,8 +18,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <linux/openat2.h>
 #include <sys/eventfd.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <sys/xattr.h>
 #include <unistd.h>
@@ -1226,24 +1228,66 @@ static void walk_err(const struct walk *wk, const char *op, const char *rel, int
 	st_seterr("sandbox: commit: %s /proc/self/fd/%d/%s: %s", op, wk->in->fd, rel, sb_errtext(e, t));
 }
 
-static bool is_opaque(int fd, const char *rel)
+void (*st_rt_walk_hook)(const char *path, int upper);
+
+/* Opens rel below the directory dirfd without following a symbolic link
+ * in any component (openat2 RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS), so a
+ * directory the agent swaps for a link while Sting reads its upper layer
+ * fails instead of escaping it. -1 with st_err ("sandbox: commit: openat2
+ * <rel>: <error>"). */
+static int open_beneath(int dirfd, const char *rel, int flags)
 {
-	char p[PATH_MAX + 32], v[4];
-	snprintf(p, sizeof p, "/proc/self/fd/%d/%s", fd, rel);
-	ssize_t n = lgetxattr(p, "user.overlay.opaque", v, sizeof v);
-	return n == 1 && v[0] == 'y';
+	if (!*rel)
+		rel = ".";
+	struct open_how how = {.flags = (uint64_t)(flags | O_NOFOLLOW | O_CLOEXEC),
+			       .resolve = RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS};
+	long fd;
+	do
+		fd = syscall(SYS_openat2, dirfd, rel, &how, sizeof how);
+	while (fd < 0 && errno == EINTR);
+	if (fd < 0) {
+		char t[128];
+		st_seterr("sandbox: commit: openat2 %s: %s", rel, sb_errtext(errno, t));
+		return -1;
+	}
+	return (int)fd;
 }
 
-/* Lists the upper directory rel; *any: whether it added an entry below. */
+/* The regular file rel below dirfd (open_beneath). */
+static int open_regular(int dirfd, const char *rel)
+{
+	int fd = open_beneath(dirfd, rel, O_RDONLY);
+	if (fd < 0)
+		return -1;
+	struct stat st;
+	if (fstat(fd, &st) < 0 || !S_ISREG(st.st_mode)) {
+		char t[128];
+		if (S_ISREG(st.st_mode))
+			st_seterr("sandbox: commit: open %s: %s", rel, sb_errtext(errno, t));
+		else
+			st_seterr("sandbox: commit: open %s: not a regular file", rel);
+		close(fd);
+		return -1;
+	}
+	return fd;
+}
+
+/* Lists the upper directory rel; *any: whether it added an entry below.
+ * Every name is looked up below the open directory, never through a path
+ * the agent can change while the walk runs. */
 static int walk_dir(struct walk *wk, const char *rel, bool *any)
 {
 	*any = false;
-	int dfd = openat(wk->in->fd, *rel ? rel : ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
-	DIR *d = dfd < 0 ? NULL : fdopendir(dfd);
+	int dfd = open_beneath(wk->in->fd, rel, O_RDONLY | O_DIRECTORY);
+	if (dfd < 0)
+		return -1;
+	int lfd = fcntl(dfd, F_DUPFD_CLOEXEC, 3);
+	DIR *d = lfd < 0 ? NULL : fdopendir(lfd);
 	if (!d) {
 		int e = errno;
-		if (dfd >= 0)
-			close(dfd);
+		if (lfd >= 0)
+			close(lfd);
+		close(dfd);
 		walk_err(wk, "open", rel, e);
 		return -1;
 	}
@@ -1263,6 +1307,7 @@ static int walk_dir(struct walk *wk, const char *rel, bool *any)
 		rc = -1;
 	}
 	st_buf p = {0};
+	char t[PATH_MAX + 1], xp[64 + NAME_MAX];
 	for (size_t i = 0; i < nn && rc == 0; i++) {
 		st_buf_reset(&p);
 		if (*rel)
@@ -1271,7 +1316,7 @@ static int walk_dir(struct walk *wk, const char *rel, bool *any)
 		if (strv_has(wk->in->skip, wk->in->n_skip, p.p))
 			continue;
 		struct stat st;
-		if (fstatat(wk->in->fd, p.p, &st, AT_SYMLINK_NOFOLLOW) < 0) {
+		if (fstatat(dfd, names[i], &st, AT_SYMLINK_NOFOLLOW) < 0) {
 			walk_err(wk, "lstat", p.p, errno);
 			rc = -1;
 			break;
@@ -1281,8 +1326,7 @@ static int walk_dir(struct walk *wk, const char *rel, bool *any)
 			walk_add(wk, wk->n, 'f', mode, p.p, NULL);
 			*any = true;
 		} else if (S_ISLNK(st.st_mode)) {
-			char t[PATH_MAX + 1];
-			ssize_t n = readlinkat(wk->in->fd, p.p, t, sizeof t - 1);
+			ssize_t n = readlinkat(dfd, names[i], t, sizeof t - 1);
 			if (n < 0) {
 				walk_err(wk, "readlink", p.p, errno);
 				rc = -1;
@@ -1297,7 +1341,10 @@ static int walk_dir(struct walk *wk, const char *rel, bool *any)
 				*any = true;
 			}
 		} else if (S_ISDIR(st.st_mode)) {
-			bool opaque = is_opaque(wk->in->fd, p.p);
+			char v[4];
+			snprintf(xp, sizeof xp, "/proc/self/fd/%d/%s", dfd, names[i]);
+			ssize_t xn = lgetxattr(xp, "user.overlay.opaque", v, sizeof v);
+			bool opaque = xn == 1 && v[0] == 'y';
 			size_t at = wk->n;
 			bool sub;
 			char *path = xdup(p.p);
@@ -1309,6 +1356,7 @@ static int walk_dir(struct walk *wk, const char *rel, bool *any)
 			free(path);
 		}
 	}
+	close(dfd);
 	st_buf_free(&p);
 	for (size_t i = 0; i < nn; i++)
 		free(names[i]);
@@ -1344,9 +1392,10 @@ static int commit_walk(st_rt *r, const struct walk_in *in, st_manifest **layer, 
 		const struct rentry *e = &wk.v[i];
 		st_entry se = {.type = e->type, .mode = e->mode, .path = e->path, .target = e->target};
 		if (e->type == 'f') {
-			int fd = openat(in->fd, e->path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+			if (st_rt_walk_hook)
+				st_rt_walk_hook(e->path, in->fd);
+			int fd = open_regular(in->fd, e->path);
 			if (fd < 0) {
-				walk_err(&wk, "open", e->path, errno);
 				rc = -1;
 				break;
 			}

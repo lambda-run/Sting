@@ -98,16 +98,22 @@ void st_buf_puts(st_buf *b, const char *s)
 
 void st_buf_printf(st_buf *b, const char *fmt, ...)
 {
+	/* Format straight into the spare room (one vsnprintf in the common
+	 * case); only an output that does not fit is formatted a second time. */
+	st_buf_grow(b, 64);
+	size_t room = b->cap - b->n;
 	va_list ap;
 	va_start(ap, fmt);
-	int n = vsnprintf(NULL, 0, fmt, ap);
+	int n = vsnprintf(b->p + b->n, room, fmt, ap);
 	va_end(ap);
 	if (n < 0)
 		st_die("st_buf_printf: bad format");
-	st_buf_grow(b, (size_t)n);
-	va_start(ap, fmt);
-	vsnprintf(b->p + b->n, (size_t)n + 1, fmt, ap);
-	va_end(ap);
+	if ((size_t)n >= room) {
+		st_buf_grow(b, (size_t)n);
+		va_start(ap, fmt);
+		vsnprintf(b->p + b->n, (size_t)n + 1, fmt, ap);
+		va_end(ap);
+	}
 	b->n += (size_t)n;
 }
 

@@ -1390,12 +1390,11 @@ static char *xasprintf(const char *fmt, ...)
 {
 	va_list ap;
 	va_start(ap, fmt);
-	int n = vsnprintf(NULL, 0, fmt, ap);
+	char *s = NULL;
+	int n = vasprintf(&s, fmt, ap);
 	va_end(ap);
-	char *s = st_xmalloc((size_t)n + 1);
-	va_start(ap, fmt);
-	vsnprintf(s, (size_t)n + 1, fmt, ap);
-	va_end(ap);
+	if (n < 0 || !s)
+		st_die("out of memory");
 	return s;
 }
 
@@ -1966,6 +1965,144 @@ static int open_tier(st_store *s, st_tier t)
 	return 0;
 }
 
+static int force_remove(const char *path, int64_t *freed);
+
+/* Records the disk tier in the RAM tier's `disk` file (spec/env.md 2.1)
+ * unless it exists; written through tmp/ and renamed. */
+static int write_disk_file(st_store *s)
+{
+	const char *r = s->root[ST_TIER_RAM];
+	char *dst = xasprintf("%s/disk", r);
+	char b[128];
+	struct stat st;
+	int le = lstat(dst, &st) == 0 ? 0 : errno;
+	if (le != ENOENT) {
+		int rc = le ? path_err("lstat", dst, le) : 0;
+		free(dst);
+		return rc;
+	}
+	char *tmp = st_store_temp_path(s, ST_TIER_RAM, NULL);
+	int rc = -1;
+	int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+	if (fd < 0) {
+		st_seterr("write %s: open %s: %s", dst, tmp, errtext(errno, b, sizeof b));
+		goto out;
+	}
+	char *line = xasprintf("%s\n", s->root[ST_TIER_DISK]);
+	int w = write_all(fd, line, strlen(line));
+	int e = errno;
+	free(line);
+	if (close(fd) < 0 && w == 0) {
+		w = -1;
+		e = errno;
+	}
+	if (w < 0) {
+		st_seterr("write %s: write %s: %s", dst, tmp, errtext(e, b, sizeof b));
+		unlink(tmp);
+		goto out;
+	}
+	if (renameat2(AT_FDCWD, tmp, AT_FDCWD, dst, RENAME_NOREPLACE) < 0) {
+		int re = errno;
+		unlink(tmp);
+		if (re != EEXIST) { /* EEXIST: a concurrent opener wrote it */
+			st_seterr("write %s: %s", dst, errtext(re, b, sizeof b));
+			goto out;
+		}
+	}
+	rc = 0;
+out:
+	free(tmp);
+	free(dst);
+	return rc;
+}
+
+static bool is_ram_name(const char *n)
+{
+	size_t i = 0;
+	for (; n[i]; i++)
+		if (i >= 16 || !((n[i] >= '0' && n[i] <= '9') || (n[i] >= 'a' && n[i] <= 'f')))
+			return false;
+	return i == 16;
+}
+
+/* Whether a sibling RAM tier still has its disk tier: its `disk` file
+ * ends in "\n" and the bytes before it, a non-empty absolute path, name
+ * something that exists (symlinks followed). */
+static bool sibling_has_disk(const char *dir)
+{
+	char *p = xasprintf("%s/disk", dir);
+	st_buf b = {0};
+	bool ok = read_file(p, &b) == 0 && b.n >= 2 && b.p[b.n - 1] == '\n' && b.p[0] == '/' &&
+		  !memchr(b.p, 0, b.n);
+	free(p);
+	if (ok) {
+		b.p[b.n - 1] = 0;
+		struct stat st;
+		ok = stat(b.p, &st) == 0;
+	}
+	st_buf_free(&b);
+	return ok;
+}
+
+/* Whether a sibling RAM tier must be kept for its roots: one of its
+ * roots/ entries is live (2.9), or roots/ exists but cannot be read. */
+static bool sibling_has_live_root(const char *dir)
+{
+	char *p = xasprintf("%s/roots", dir);
+	DIR *d = opendir(p);
+	free(p);
+	if (!d)
+		return errno != ENOENT;
+	bool keep = false;
+	struct dirent *de;
+	errno = 0;
+	while (!keep && (de = readdir(d)))
+		keep = strcmp(de->d_name, ".") && strcmp(de->d_name, "..") && alive(de->d_name);
+	if (!keep && errno)
+		keep = true;
+	closedir(d);
+	return keep;
+}
+
+/* Removes every sibling RAM tier whose disk tier is gone, unless one of
+ * its roots is live or its lock is held (spec/env.md 2.1). Best effort:
+ * a sibling that cannot be checked or removed is left alone. */
+static void sweep_ram_siblings(st_store *s)
+{
+	const char *r = s->root[ST_TIER_RAM];
+	char *parent = st_xstrndup(r, strlen(r));
+	char *slash = strrchr(parent, '/');
+	if (!slash || slash == parent) {
+		free(parent);
+		return;
+	}
+	*slash = 0;
+	const char *own = slash + 1;
+	size_t n;
+	char **names = list_names(parent, &n);
+	for (size_t i = 0; i < n; i++) {
+		if (!is_ram_name(names[i]) || !strcmp(names[i], own))
+			continue;
+		char *dir = xasprintf("%s/%s", parent, names[i]);
+		struct stat st;
+		if (lstat(dir, &st) < 0 || !S_ISDIR(st.st_mode) || sibling_has_disk(dir) || sibling_has_live_root(dir)) {
+			free(dir);
+			continue;
+		}
+		char *lp = xasprintf("%s/lock", dir);
+		int fd = open(lp, O_RDWR | O_CLOEXEC | O_NOFOLLOW);
+		free(lp);
+		bool takable = fd < 0 ? errno == ENOENT : flock(fd, LOCK_EX | LOCK_NB) == 0;
+		if (takable)
+			force_remove(dir, NULL);
+		if (fd >= 0)
+			close(fd);
+		free(dir);
+	}
+	st_store_strv_free(names, n);
+	free(parent);
+}
+
 static char *arena_dup(st_arena *a, const char *s)
 {
 	return s ? st_arena_strndup(a, s, strlen(s)) : NULL;
@@ -2051,6 +2188,13 @@ st_store *st_store_open(const st_store_opts *o, FILE *warn)
 			store_free(s);
 			return NULL;
 		}
+	if (s->root[ST_TIER_RAM]) {
+		if (write_disk_file(s) < 0) {
+			store_free(s);
+			return NULL;
+		}
+		sweep_ram_siblings(s);
+	}
 	return s;
 }
 
@@ -4358,6 +4502,26 @@ void st_store_ram_usage(st_store *s, int64_t *used, int64_t *cap)
 	*cap = capacity(s, u);
 }
 
+/* A temp root name "<pid>-<starttime>-<id>": 'e' with an env id, 't'
+ * with "tree-<tree id>", 0 for anything else; *id points into name. */
+static char root_kind(const char *name, const char **id)
+{
+	const char *a = strchr(name, '-');
+	const char *b = a ? strchr(a + 1, '-') : NULL;
+	if (!a || a == name || !b)
+		return 0;
+	const char *rest = b + 1;
+	if (!strncmp(rest, "tree-", 5) && st_valid_id(rest + 5)) {
+		*id = rest + 5;
+		return 't';
+	}
+	if (st_valid_id(rest)) {
+		*id = rest;
+		return 'e';
+	}
+	return 0;
+}
+
 /* The live temp roots under a tier root: "e<env id>" for an env's root,
  * "t<tree id>" for a tree root ("<pid>-<starttime>-tree-<tree id>"). */
 static char **live_roots(const char *tier_root, size_t *count)
@@ -4368,15 +4532,12 @@ static char **live_roots(const char *tier_root, size_t *count)
 	free(dir);
 	size_t k = 0;
 	for (size_t i = 0; i < n; i++) {
-		char *dash = strrchr(names[i], '-');
-		if (!dash || !st_valid_id(dash + 1) || !alive(names[i])) {
-			free(names[i]);
-			continue;
-		}
-		bool tree = dash - names[i] >= 5 && !memcmp(dash - 5, "-tree", 5);
-		char *id = xasprintf("%c%s", tree ? 't' : 'e', dash + 1);
+		const char *rid;
+		char kind = root_kind(names[i], &rid);
+		char *id = kind && alive(names[i]) ? xasprintf("%c%s", kind, rid) : NULL;
 		free(names[i]);
-		names[k++] = id;
+		if (id)
+			names[k++] = id;
 	}
 	*count = k;
 	return names;
@@ -4996,13 +5157,85 @@ struct marks {
 	strset envs, manifests, objects;
 };
 
-static void mark_manifest(st_store *s, struct marks *mk, const char *id, bool tree)
+/* A mark-phase failure: "gc: <path>: <message>" (gc then deletes
+ * nothing). Returns -1. */
+static int gc_err(const char *path, const char *msg)
+{
+	st_seterr("gc: %s: %s", path, msg);
+	return -1;
+}
+
+static int gc_errno(const char *path, int e)
+{
+	char b[128];
+	return gc_err(path, errtext(e, b, sizeof b));
+}
+
+/* Reads a file gc marks from: 1 read, 0 absent (ENOENT), -1 gc error. */
+static int read_mark(const char *path, st_buf *out)
+{
+	st_buf_reset(out);
+	if (read_file(path, out) == 0)
+		return 1;
+	return errno == ENOENT ? 0 : gc_errno(path, errno);
+}
+
+/* Lists a directory gc marks from, sorted: absent gives none; any other
+ * failure is a gc error. */
+static int list_mark(const char *dir, char ***names, size_t *n)
+{
+	*names = NULL;
+	*n = 0;
+	DIR *d = opendir(dir);
+	if (!d)
+		return errno == ENOENT ? 0 : gc_errno(dir, errno);
+	size_t cap = 0;
+	char **v = NULL;
+	struct dirent *de;
+	errno = 0;
+	while ((de = readdir(d))) {
+		if (strcmp(de->d_name, ".") && strcmp(de->d_name, "..")) {
+			if (*n == cap)
+				v = st_xrealloc(v, (cap = cap ? cap * 2 : 16) * sizeof *v);
+			v[(*n)++] = st_xstrndup(de->d_name, strlen(de->d_name));
+		}
+		errno = 0;
+	}
+	int e = errno;
+	closedir(d);
+	if (e) {
+		st_store_strv_free(v, *n);
+		*n = 0;
+		return gc_errno(dir, e);
+	}
+	if (*n)
+		qsort(v, *n, sizeof *v, cmp_str);
+	*names = v;
+	return 0;
+}
+
+static int mark_manifest(st_store *s, struct marks *mk, const char *id, bool tree)
 {
 	if (!strset_add(&mk->manifests, id))
-		return;
-	st_manifest *m = tree ? st_store_tree_manifest(s, id) : st_store_manifest(s, id);
-	if (!m)
-		return;
+		return 0;
+	char *p = tree ? xasprintf("%s/trees/%s.manifest", s->root[ST_TIER_DISK], id)
+		       : xasprintf("%s/pkgs/%s", s->root[ST_TIER_DISK], id);
+	st_buf b = {0};
+	int r = read_mark(p, &b);
+	if (r <= 0) {
+		free(p);
+		st_buf_free(&b);
+		return r;
+	}
+	st_manifest *m = st_manifest_parse(b.p ? b.p : "", b.n);
+	st_buf_free(&b);
+	if (!m || (m->kind == ST_KIND_TREE) != tree) {
+		st_manifest_free(m);
+		gc_err(p, "corrupt manifest");
+		free(p);
+		return -1;
+	}
+	free(p);
 	size_t n;
 	st_entry *objs = st_manifest_objects(m, &n);
 	char rel[OBJREL_MAX];
@@ -5012,23 +5245,43 @@ static void mark_manifest(st_store *s, struct marks *mk, const char *id, bool tr
 	}
 	free(objs);
 	st_manifest_free(m);
+	return 0;
 }
 
-static void mark_env(st_store *s, struct marks *mk, const char *id0)
+static int mark_env(st_store *s, struct marks *mk, const char *id0)
 {
 	char id[65];
 	snprintf(id, sizeof id, "%s", id0);
 	while (*id && strset_add(&mk->envs, id)) {
-		st_env *e = st_store_env(s, id);
-		if (!e)
-			return;
-		for (size_t i = 0; i < e->n_pkgs; i++)
-			mark_manifest(s, mk, e->pkgs[i].id, false);
-		mark_manifest(s, mk, e->layer, false);
-		mark_manifest(s, mk, e->tree, true);
+		char *p = xasprintf("%s/envs/%s", s->root[ST_TIER_DISK], id);
+		st_buf b = {0};
+		int r = read_mark(p, &b);
+		if (r <= 0) {
+			free(p);
+			st_buf_free(&b);
+			return r;
+		}
+		st_env *e = st_env_parse(b.p ? b.p : "", b.n);
+		st_buf_free(&b);
+		if (!e) {
+			gc_err(p, "corrupt env object");
+			free(p);
+			return -1;
+		}
+		free(p);
+		int rc = 0;
+		for (size_t i = 0; rc == 0 && i < e->n_pkgs; i++)
+			rc = mark_manifest(s, mk, e->pkgs[i].id, false);
+		if (rc == 0)
+			rc = mark_manifest(s, mk, e->layer, false);
+		if (rc == 0)
+			rc = mark_manifest(s, mk, e->tree, true);
 		snprintf(id, sizeof id, "%s", e->parent ? e->parent : "");
 		st_env_free(e);
+		if (rc < 0)
+			return -1;
 	}
+	return 0;
 }
 
 static int cmp_int_desc(const void *a, const void *b)
@@ -5037,19 +5290,85 @@ static int cmp_int_desc(const void *a, const void *b)
 	return x > y ? -1 : x < y;
 }
 
-static void mark(st_store *s, struct marks *mk)
+/* The roots/ directories gc honours besides the disk tier's: the RAM
+ * tier's, or with env.store = "disk" those of this disk tier's RAM tier
+ * locations that exist as directories (nothing created). */
+static size_t ram_root_dirs(st_store *s, char *out[2])
 {
-	char **refs = NULL;
-	size_t nrefs = 0;
-	if (st_store_refs(s, &refs, &nrefs) < 0)
-		nrefs = 0;
+	if (s->root[ST_TIER_RAM]) {
+		out[0] = xasprintf("%s/roots", s->root[ST_TIER_RAM]);
+		return 1;
+	}
+	char name[17];
+	st_ram_name(s->root[ST_TIER_DISK], name);
+	char *cands[2];
+	size_t nc = 0, n = 0;
+	const char *r = getenv("XDG_RUNTIME_DIR");
+	if (r && r[0] == '/') {
+		char *j = xasprintf("%s/sting/%s/roots", r, name);
+		cands[nc++] = path_clean(j);
+		free(j);
+	}
+	cands[nc++] = xasprintf("/dev/shm/sting-%ld/%s/roots", (long)geteuid(), name);
+	for (size_t i = 0; i < nc; i++) {
+		struct stat st;
+		if (stat(cands[i], &st) == 0 && S_ISDIR(st.st_mode))
+			out[n++] = cands[i];
+		else
+			free(cands[i]);
+	}
+	return n;
+}
+
+static void add_root(char ***v, size_t *n, size_t *cap, const char *id)
+{
+	if (*n == *cap)
+		*v = st_xrealloc(*v, (*cap = *cap ? *cap * 2 : 16) * sizeof **v);
+	(*v)[(*n)++] = st_xstrndup(id, 64);
+}
+
+/* The mark phase of 2.10; -1 with st_err "gc: <path>: <message>". */
+static int mark(st_store *s, struct marks *mk)
+{
+	char **roots = NULL; /* env ids to mark, in order */
+	size_t nroots = 0, caproots = 0;
+	int rc = -1;
+	char *refs_dir = xasprintf("%s/refs", s->root[ST_TIER_DISK]);
+	char **refs = NULL, *dirs[3] = {0};
+	size_t nrefs = 0, ndirs = 0;
+	st_buf b = {0};
+	if (list_mark(refs_dir, &refs, &nrefs) < 0)
+		goto out;
 	for (size_t r = 0; r < nrefs; r++) {
-		char id[65];
-		if (st_store_ref(s, refs[r], id) > 0)
-			mark_env(s, mk, id);
-		st_generation *gs = NULL;
+		if (st_valid_ref_name(refs[r]) < 0)
+			continue;
+		char *p = xasprintf("%s/%s", refs_dir, refs[r]);
+		int got = read_mark(p, &b);
+		if (got < 0) {
+			free(p);
+			goto out;
+		}
+		if (got > 0) {
+			bool ok = b.n == 65 && b.p[64] == '\n';
+			if (ok) {
+				b.p[64] = 0;
+				ok = st_valid_id(b.p);
+			}
+			if (!ok) {
+				gc_err(p, "corrupt ref");
+				free(p);
+				goto out;
+			}
+			add_root(&roots, &nroots, &caproots, b.p);
+		}
+		char *lp = xasprintf("%s.log", p);
+		free(p);
+		got = read_mark(lp, &b);
+		free(lp);
+		if (got < 0)
+			goto out;
 		size_t n = 0;
-		st_store_generations(s, refs[r], &gs, &n);
+		st_generation *gs = parse_log(got > 0 && b.p ? b.p : "", got > 0 ? b.n : 0, &n);
 		int *ns = st_xmalloc((n + 1) * sizeof *ns);
 		for (size_t i = 0; i < n; i++)
 			ns[i] = gs[i].n;
@@ -5064,36 +5383,46 @@ static void mark(st_store *s, struct marks *mk)
 			}
 		for (size_t i = 0; i < n; i++)
 			if (distinct && gs[i].n >= lowest)
-				mark_env(s, mk, gs[i].env_id);
+				add_root(&roots, &nroots, &caproots, gs[i].env_id);
 		free(ns);
 		free(gs);
 	}
-	st_store_strv_free(refs, nrefs);
-	/* every tier's live roots, the RAM tier's also when it is not used */
-	char *ram = NULL;
-	if (!s->root[ST_TIER_RAM]) {
-		st_buf r = {0};
-		const char *w1, *w2;
-		if (ram_dir(s->root[ST_TIER_DISK], &r, &w1, &w2, false) == 0)
-			ram = r.p;
-		else
-			st_buf_free(&r);
-	}
-	const char *tiers[2] = {s->root[ST_TIER_DISK], s->root[ST_TIER_RAM] ? s->root[ST_TIER_RAM] : ram};
-	for (int t = 0; t < 2; t++) {
-		if (!tiers[t])
-			continue;
+	/* live roots: the disk tier's, then the RAM tier's; tree roots mark
+	 * their tree at once, env roots follow the ref envs */
+	dirs[ndirs++] = xasprintf("%s/roots", s->root[ST_TIER_DISK]);
+	ndirs += ram_root_dirs(s, dirs + 1);
+	for (size_t k = 0; k < ndirs; k++) {
+		char **names;
 		size_t n;
-		char **ids = live_roots(tiers[t], &n);
-		for (size_t i = 0; i < n; i++) {
-			if (ids[i][0] == 't')
-				mark_manifest(s, mk, ids[i] + 1, true);
+		if (list_mark(dirs[k], &names, &n) < 0)
+			goto out;
+		int err = 0;
+		for (size_t i = 0; i < n && !err; i++) {
+			const char *id;
+			char kind = root_kind(names[i], &id);
+			if (!kind || !alive(names[i]))
+				continue;
+			if (kind == 't')
+				err = mark_manifest(s, mk, id, true);
 			else
-				mark_env(s, mk, ids[i] + 1);
+				add_root(&roots, &nroots, &caproots, id);
 		}
-		st_store_strv_free(ids, n);
+		st_store_strv_free(names, n);
+		if (err)
+			goto out;
 	}
-	free(ram);
+	for (size_t i = 0; i < nroots; i++)
+		if (mark_env(s, mk, roots[i]) < 0)
+			goto out;
+	rc = 0;
+out:
+	st_buf_free(&b);
+	st_store_strv_free(refs, nrefs);
+	st_store_strv_free(roots, nroots);
+	for (size_t k = 0; k < ndirs; k++)
+		free(dirs[k]);
+	free(refs_dir);
+	return rc;
 }
 
 struct gc_count {
@@ -5148,7 +5477,19 @@ int st_store_gc(st_store *s, FILE *w)
 	strset_init(&mk.envs);
 	strset_init(&mk.manifests);
 	strset_init(&mk.objects);
-	mark(s, &mk);
+	if (mark(s, &mk) < 0) {
+		char err[1024];
+		snprintf(err, sizeof err, "%s", st_errmsg());
+		strset_free(&mk.envs);
+		strset_free(&mk.manifests);
+		strset_free(&mk.objects);
+		for (int t = 0; t < 2; t++)
+			if (s->lockfd[t] >= 0)
+				flock(s->lockfd[t], LOCK_UN);
+		pthread_mutex_unlock(&s->lock_mu);
+		st_seterr("%s", err);
+		return -1;
+	}
 	struct gc_count counts[2] = {{0}};
 	const char *d = s->root[ST_TIER_DISK];
 	struct gc_count *c = &counts[ST_TIER_DISK];
@@ -5539,14 +5880,15 @@ static bool entry_matches(st_store *s, st_tier t, const char *root, const st_ent
 	case ST_ENT_SYMLINK: {
 		if (!S_ISLNK(st->st_mode))
 			return false;
-		char *p = xasprintf("%s/%s", root, e->path);
+		/* a symlink target is at most PATH_MAX - 1 bytes on Linux */
 		size_t tl = strlen(e->target);
-		char *buf = st_xmalloc(tl + 2);
-		ssize_t n = readlink(p, buf, tl + 2);
-		bool ok = n >= 0 && (size_t)n == tl && !memcmp(buf, e->target, tl);
-		free(buf);
+		if (tl >= PATH_MAX)
+			return false;
+		char *p = xasprintf("%s/%s", root, e->path);
+		char buf[PATH_MAX + 1];
+		ssize_t n = readlink(p, buf, sizeof buf);
 		free(p);
-		return ok;
+		return n >= 0 && (size_t)n == tl && !memcmp(buf, e->target, tl);
 	}
 	case ST_ENT_FILE: {
 		if (!S_ISREG(st->st_mode) || (uint32_t)(st->st_mode & 07777) != e->mode || st->st_size != e->size)

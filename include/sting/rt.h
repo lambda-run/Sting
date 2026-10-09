@@ -119,6 +119,11 @@ int st_rt_budget(const st_config *conf, int64_t *out);
 
 void st_rt_strv_free(char **v);
 
+/* Seam, for tests: called by the commit walk (/commit and the judge's
+ * result tree) just before it opens the regular file path (relative to
+ * the root upper) below upper, the walk's descriptor of the upper. */
+extern void (*st_rt_walk_hook)(const char *path, int upper);
+
 /* ---- commands (Go cmd_sandbox.go, cmd_env_sandbox.go) ---- */
 
 int st_env_run(const st_config *conf, const char *env, int argc, char **argv);

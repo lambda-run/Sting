@@ -48,24 +48,14 @@ struct st_nix_source {
 static char *xasprintf(const char *fmt, ...) ST_PRINTF(1, 2);
 static char *xasprintf(const char *fmt, ...)
 {
-	st_buf b = {0};
 	va_list ap;
 	va_start(ap, fmt);
-	char tmp[512];
-	int n = vsnprintf(tmp, sizeof tmp, fmt, ap);
+	char *out = NULL;
+	int n = vasprintf(&out, fmt, ap);
 	va_end(ap);
-	if (n >= 0 && (size_t)n < sizeof tmp) {
-		st_buf_put(&b, tmp, (size_t)n);
-	} else {
-		va_start(ap, fmt);
-		st_buf_grow(&b, (size_t)n + 1);
-		vsnprintf(b.p, (size_t)n + 1, fmt, ap);
-		b.n = (size_t)n;
-		va_end(ap);
-	}
-	if (!b.p)
-		st_buf_put(&b, "", 0);
-	return b.p;
+	if (n < 0)
+		st_die("out of memory");
+	return out;
 }
 
 static char *dup_err(void)

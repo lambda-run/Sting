@@ -9,6 +9,7 @@
 #include "sting/agent.h"
 #include "sting/base.h"
 #include "sting/config.h"
+#include "sting/http.h"
 #include "sting/loop.h"
 #include "sting/rt.h"
 #include "sting/sandbox.h"
@@ -639,6 +640,74 @@ static void test_judge(void)
 	st_config_free(conf);
 }
 
+/* A directory of the root upper swapped for a symbolic link to the host
+ * while the commit walk reads it must not let host files into the commit
+ * or the judge's result tree (Go TestEnvRootChangesSymlinkSwap). */
+static char swap_host[700];
+static int swaps;
+
+static void swap_hook(const char *path, int upper)
+{
+	if (strcmp(path, "x/f"))
+		return;
+	swaps++;
+	sh("rm -rf /proc/%d/fd/%d/x && ln -s %s /proc/%d/fd/%d/x", (int)getpid(), upper, swap_host, (int)getpid(),
+	   upper);
+}
+
+static void test_commit_swap(void)
+{
+	char old[65];
+	st_config *conf = new_conf(old);
+	conf->sandbox.pool = 0;
+	char *dir = project();
+	snprintf(swap_host, sizeof swap_host, "%s/host%d", tmp, ++seq);
+	sh("mkdir -p %s && printf 'HOST SECRET\\n' > %s/f", swap_host, swap_host);
+	st_rt *r = start(conf, dir);
+	st_sandbox_opts o = {.size_bytes = 8 << 20, .no_net = !conf->sandbox.network};
+	/* One agent per case: the upper is changed behind its overlay's back. */
+	for (int judge = 0; judge < 2; judge++) {
+		st_shell *s;
+		st_sandbox *sb = agent(r, dir, &o, &s, NULL, NULL);
+		free(run(s, "mkdir /x && echo inside > /x/f"));
+		st_rt_walk_hook = swap_hook;
+		swaps = 0;
+		if (judge) {
+			int kind;
+			st_sandbox *tb = st_rt_judge(r, dir, sb, true, &kind);
+			CHECK(tb == NULL);
+			st_sandbox_free(tb);
+		} else {
+			char *notice = NULL;
+			CHECK(st_rt_commit_sync(r, sb, "a1", NULL, &notice) < 0);
+			free(notice);
+		}
+		st_rt_walk_hook = NULL;
+		CHECK(swaps == 1);
+		CHECK(!strcmp(st_errmsg(), "sandbox: commit: openat2 x/f: too many levels of symbolic links"));
+		if (strcmp(st_errmsg(), "sandbox: commit: openat2 x/f: too many levels of symbolic links"))
+			fprintf(stderr, "swap (%s): %s\n", judge ? "judge" : "commit", st_errmsg());
+		close_agent(sb, s);
+	}
+	/* Nothing from the host was stored, and the ref did not move. */
+	st_store *st = store();
+	uint8_t sum[32];
+	CHECK(st_sha256("HOST SECRET\n", 12, sum) == 0);
+	st_tier where;
+	CHECK(!st_store_has_object(st, sum, 0644, &where));
+	/* in any object, tree or mode */
+	char grep[900];
+	snprintf(grep, sizeof grep, "grep -rqs 'HOST SECRET' '%s/sting/store' '%s/sting/ram' 2>/dev/null",
+		 getenv("XDG_CACHE_HOME"), getenv("XDG_RUNTIME_DIR"));
+	CHECK(system(grep) != 0);
+	char ref[65] = "";
+	CHECK(st_store_ref(st, "default", ref) == 1 && !strcmp(ref, old));
+	st_store_close(st);
+	st_rt_free(r);
+	free(dir);
+	st_config_free(conf);
+}
+
 /* The session follows its ref (8.4): another process moving it is seen by
  * /env, new agents and the pool. */
 static void test_follows_ref(void)
@@ -717,6 +786,7 @@ int main(void)
 	if (env_mode) {
 		test_judge();
 		test_follows_ref();
+		test_commit_swap();
 	}
 	/* Freed shells are reaped by the loop (SIGHUP, SIGKILL after 2 s). */
 	st_loop_timer(L, 2500000000LL, stop_loop, NULL);
