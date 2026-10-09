@@ -43,11 +43,11 @@ llm(cmd)
 
 # Branch ownership and three-way parity
 
-- [ ] Keep `main` as the shared design, specifications, vectors, research, diagrams and backlog; preserve the newer onboarding and architecture format.
-- [ ] Keep the Go implementation, Go build files and Go-only test fixtures on `go` only.
-- [ ] Keep the C implementation, C build files and C-only test fixtures on `c` only.
-- [ ] Synchronize shared files by path, never by merging an implementation branch into `main` or merging source-removal commits into either implementation branch. `spec/embed.go` belongs only to `go`.
-- [ ] Check both executables against `main`'s contract and shared vectors, then compare their observable outputs. Three-way parity is contract ↔ Go ↔ C, not a third implementation.
+- [x] Keep `main` as the shared design, specifications, vectors, research, diagrams and backlog; preserve the newer onboarding and architecture format.
+- [x] Keep the Go implementation, Go build files and Go-only test fixtures on `go` only.
+- [x] Keep the C implementation, C build files and C-only test fixtures on `c` only.
+- [x] Synchronize shared files by path, never by merging an implementation branch into `main` or merging source-removal commits into either implementation branch. `spec/embed.go` belongs only to `go`.
+- [x] Check both executables against `main`'s contract and shared vectors, then compare their observable outputs. Three-way parity is contract ↔ Go ↔ C, not a third implementation.
 
 # Aggressive optimization backlog
 
@@ -55,11 +55,12 @@ Target the owner's current machine: AMD EPYC 7551P, 32 cores / 64 threads, four 
 
 ## Sandbox startup
 
-- [ ] Restore bounded concurrent C host-home overlay mounting; the current loop is serial while Go already mounts disjoint overlays concurrently. Join all workers before running commands and isolate worker errors.
-- [ ] Remove avoidable Go mountinfo parsing allocations, redundant stat/open work and worker startup for empty or single-directory plans.
+- [x] Restore bounded concurrent C host-home overlay mounting: four workers including the caller, joined before running commands, with isolated worker errors and a zero/one-directory fast path.
+- [x] Remove avoidable Go mountinfo parsing allocations, redundant stat/open work and worker startup for empty or single-directory plans.
 - [ ] Reduce host-mode mount count: prototype a detached lower view and preserved read-only submounts rather than hundreds of per-directory overlays; prove nested mounts, HOME/project overlap and host-write isolation before changing the contract.
 - [ ] Profile Go template/init re-exec and command teardown separately; remove redundant startup work without raw-forking a live Go runtime or bypassing PID 1.
 - [ ] Measure overlay concurrency on this CPU, including namespace-lock contention; select the worker count from measurements rather than assuming 64 workers are faster.
+- [ ] Inject pthread-creation failure and parallel overlay failures; prove fallback stripes, error handoff and joined workers on every failure path.
 - [ ] Measure warm-pool misses, refill and ref changes under concurrent agent creation; keep parked shells ready and never reuse a sandbox for the wrong environment, project, network or size.
 - [ ] Reduce repeated per-agent mount-plan work where template-owned state is immutable; preserve detection of changing project mounts and disappearing HOME entries.
 
@@ -78,11 +79,13 @@ Target the owner's current machine: AMD EPYC 7551P, 32 cores / 64 threads, four 
 - [ ] Measure C native CPU tuning, optimization and link-time optimization with gcc and clang; require zero warnings and unchanged behavior.
 - [ ] Profile classifier keystroke allocations and repeated command-resolution work; retain full Bash AST semantics and live shell-state invalidation.
 - [ ] Profile terminal redraws and transcript copies; reduce bytes/allocations without changing synchronized output, UTF-8 boundaries or multiplayer rendering.
+- [x] Fix owner-side routed-input/PTY ordering in Go and C, including cwd after `cd`; render once before dispatch and preserve the attached terminals' FIFO stream.
 - [ ] Profile actor queues and agent hot-path allocations under parallel load; preserve bounded memory, control-lane cancellation and incarnation fencing.
 - [ ] Profile SSE/proxy buffering and request-log completion latency; remove unnecessary copies and wakeups without changing streaming, usage or completion-order semantics.
 
 ## Evidence
 
+- [x] Record interleaved before/after one-shot startup distributions and their load limits in README and the RAM-environment reference; do not turn overlapping ranges into a general speedup claim.
 - [ ] Record before/after distributions for cold one-shot and in-session starts, warm-pool handoff, builds, materialization and RSS on the same machine.
 - [ ] Exercise zero/one/many HOME overlays, nested submounts, HOME/project overlap, env/host modes, errors and concurrent teardown through the real binaries.
-- [ ] Run shared conformance vectors, Go checks, gcc/clang C checks and a real tmux interaction after each integrated optimization pass.
+- [x] Run shared conformance vectors, Go checks, gcc/clang C checks and a real tmux interaction for the integrated sandbox optimization pass.
