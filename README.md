@@ -27,9 +27,9 @@ Sting is a terminal that also has an AI coding assistant built in. You don't swi
 
 ### Use one session from several terminals
 
-![You start a session with sting serve; your other terminals, including ssh logins as the same user, join with sting attach and share one shell and its agents.](docs/img/share-session.svg)
+![You start Sting with a session name; your other terminals, including ssh logins as the same user, join with sting attach and share one shell and its agents.](docs/img/share-session.svg)
 
-Start a shared session with `sting serve --session demo`, then join it from any other terminal with `sting attach demo`: a second window, a tmux pane, or an ssh login to the same machine. Only your own user account can join; Sting refuses other users. Every terminal sees the same screen and can type, and each line shows which terminal typed it.
+Start Sting with a session name, `sting --session demo`, then join it from any other terminal with `sting attach demo`: a second window, a tmux pane, or an ssh login to the same machine. Only your own user account can join; Sting refuses other users. Every terminal sees the same screen and can type, and each line shows which terminal typed it. (`sting serve --session demo` runs a session with no screen of its own, for example on a server you only attach to.)
 
 ### Try it
 
@@ -38,8 +38,15 @@ Sting runs on Linux.
 ```sh
 git clone https://github.com/lambda-run/Sting && cd Sting
 make build                         # builds ./bin/sting (the Go build; the C build is on branch c)
-./bin/sting login claude           # or: ./bin/sting login codex, or set ANTHROPIC_API_KEY / OPENAI_API_KEY
+./bin/sting login claude           # or set ANTHROPIC_API_KEY
 ./bin/sting                        # start typing
+```
+
+Using ChatGPT/Codex or an OpenAI key instead? Sting uses a Claude model by default, so pick an OpenAI one when you start:
+
+```sh
+./bin/sting login codex            # or set OPENAI_API_KEY
+./bin/sting --model openai/gpt-5.5
 ```
 
 ### Handy commands
