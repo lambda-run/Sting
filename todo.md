@@ -40,3 +40,49 @@ llm(cmd)
 - Benchmark against other harnesses (Hermes, RLM, NAC) on speed and token efficiency
 
 - Harness is built around understanding that agents and models are inherently lazy and reward hacking, the goal is to maximize agents and token usage and constrain and self debug and self reinfenforce everything so it can be self injected and self controlled into full completeness, no lazyness or placeholders
+
+# Branch ownership and three-way parity
+
+- [ ] Keep `main` as the shared design, specifications, vectors, research, diagrams and backlog; preserve the newer onboarding and architecture format.
+- [ ] Keep the Go implementation, Go build files and Go-only test fixtures on `go` only.
+- [ ] Keep the C implementation, C build files and C-only test fixtures on `c` only.
+- [ ] Synchronize shared files by path, never by merging an implementation branch into `main` or merging source-removal commits into either implementation branch. `spec/embed.go` belongs only to `go`.
+- [ ] Check both executables against `main`'s contract and shared vectors, then compare their observable outputs. Three-way parity is contract ↔ Go ↔ C, not a third implementation.
+
+# Aggressive optimization backlog
+
+Target the owner's current machine: AMD EPYC 7551P, 32 cores / 64 threads, four NUMA nodes, AVX2 and SHA instructions, Linux 6.8. Optimize measured costs, not hypothetical portability. Keep namespace containment, capability dropping, PID-1 reaping, cgroup RAM/swap limits, credential isolation, durable publication and byte-exact parity.
+
+## Sandbox startup
+
+- [ ] Restore bounded concurrent C host-home overlay mounting; the current loop is serial while Go already mounts disjoint overlays concurrently. Join all workers before running commands and isolate worker errors.
+- [ ] Remove avoidable Go mountinfo parsing allocations, redundant stat/open work and worker startup for empty or single-directory plans.
+- [ ] Reduce host-mode mount count: prototype a detached lower view and preserved read-only submounts rather than hundreds of per-directory overlays; prove nested mounts, HOME/project overlap and host-write isolation before changing the contract.
+- [ ] Profile Go template/init re-exec and command teardown separately; remove redundant startup work without raw-forking a live Go runtime or bypassing PID 1.
+- [ ] Measure overlay concurrency on this CPU, including namespace-lock contention; select the worker count from measurements rather than assuming 64 workers are faster.
+- [ ] Measure warm-pool misses, refill and ref changes under concurrent agent creation; keep parked shells ready and never reuse a sandbox for the wrong environment, project, network or size.
+- [ ] Reduce repeated per-agent mount-plan work where template-owned state is immutable; preserve detection of changing project mounts and disappearing HOME entries.
+
+## Environment store and packages
+
+- [ ] Profile RAM fit and `/env` inode walks; design incremental accounting only with cross-process changes, hardlinks, eviction and GC accounted for exactly.
+- [ ] Tune materialization and object-copy workers for this machine's NUMA/cache layout; measure directory partitioning, allocations and descriptor reuse.
+- [ ] Profile the warm resolve/build path; avoid repeated index and manifest parsing without weakening signature checks, TTL or input-based cache invalidation.
+- [ ] Tune extraction, hashing and decompression using hardware SHA/AVX2 where supported; reduce copies and buffer churn before adding instructions.
+- [ ] Tune disk group-commit and RAM write-behind batch sizing/concurrency; retain file durability before rename and failure cleanup.
+- [ ] Reduce cold `nix:` resolution overhead through existing Hydra/path caches and concurrent independent work; respect the upstream rate limit and signed narinfo/NAR verification.
+
+## Build and runtime hot paths
+
+- [ ] Measure Go `GOAMD64=v3` and representative profile-guided builds; keep only measured wins and verify the complete contract.
+- [ ] Measure C native CPU tuning, optimization and link-time optimization with gcc and clang; require zero warnings and unchanged behavior.
+- [ ] Profile classifier keystroke allocations and repeated command-resolution work; retain full Bash AST semantics and live shell-state invalidation.
+- [ ] Profile terminal redraws and transcript copies; reduce bytes/allocations without changing synchronized output, UTF-8 boundaries or multiplayer rendering.
+- [ ] Profile actor queues and agent hot-path allocations under parallel load; preserve bounded memory, control-lane cancellation and incarnation fencing.
+- [ ] Profile SSE/proxy buffering and request-log completion latency; remove unnecessary copies and wakeups without changing streaming, usage or completion-order semantics.
+
+## Evidence
+
+- [ ] Record before/after distributions for cold one-shot and in-session starts, warm-pool handoff, builds, materialization and RSS on the same machine.
+- [ ] Exercise zero/one/many HOME overlays, nested submounts, HOME/project overlap, env/host modes, errors and concurrent teardown through the real binaries.
+- [ ] Run shared conformance vectors, Go checks, gcc/clang C checks and a real tmux interaction after each integrated optimization pass.

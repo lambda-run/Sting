@@ -1,6 +1,6 @@
 # Sting shared contract
 
-Both implementations (`go` branch = primary, `c` branch = parity and footprint) build exactly this. Changes land on `main` first and are merged into both branches.
+Three-way parity is this contract on `main` ↔ the primary implementation on `go` ↔ the parity/footprint implementation on `c`. Changes to observable behavior land here first. `main` contains design, shared specifications, vectors and research, not either implementation; Go and C sources and their build files stay on their respective branches. Synchronize shared files by path rather than merging implementation branches into `main` or source-removal commits into either implementation branch. The Go embedding adapter `spec/embed.go` belongs only to `go` and is excluded from shared-file synchronization.
 
 | File | Fixes |
 | --- | --- |

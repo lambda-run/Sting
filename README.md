@@ -37,7 +37,7 @@ Sting runs on Linux.
 
 ```sh
 git clone https://github.com/lambda-run/Sting && cd Sting
-make build                         # builds ./bin/sting (the Go build; the C build is on branch c)
+git checkout go && make build      # builds ./bin/sting; the C build is on branch c
 ./bin/sting login claude           # or set ANTHROPIC_API_KEY
 ./bin/sting                        # start typing
 ```
@@ -71,9 +71,11 @@ The rest of this README is for people working on Sting itself.
 
 | Branch | Contents |
 | --- | --- |
-| `main` | The Go implementation (Go 1.26, standard library + `mvdan.cc/sh/v3`) with the vision ([todo.md](todo.md)), the shared contract ([spec/](spec/README.md)), the prior designs ([c-agent-harness-design/](c-agent-harness-design/README.md), [go-agent-harness-plan/](go-agent-harness-plan/README.md)) and reference manifests |
-| `go` | Same tree as `main` (Go development branch) |
-| `c` | Parity implementation (C17, libc; OpenSSL loaded with `dlopen` for TLS, hashes and signatures); takes `spec/` from `main` |
+| `main` | Shared design and contract ([spec/](spec/README.md)), [optimization backlog](todo.md#aggressive-optimization-backlog), prior designs, research, diagrams and documentation; no Go or C implementation |
+| `go` | Primary implementation (Go 1.26, standard library + `mvdan.cc/sh/v3`); Go sources, build files and implementation tests stay here |
+| `c` | Parity implementation (C17, libc; OpenSSL loaded with `dlopen` for TLS, hashes and signatures); C sources, build files and implementation tests stay here |
+
+Three-way parity is `main`'s contract ↔ Go ↔ C. Keep the newer design and onboarding on `main`; synchronize shared files into both implementation branches by path. Never merge an implementation into `main`, or merge `main`'s source-removal commits into an implementation branch. The Go embedding adapter `spec/embed.go` stays only on `go`.
 
 Both implementations follow [spec/](spec/README.md) and are checked against the same conformance vectors: [classify.tsv](spec/vectors/classify.tsv) (82 routing cases), [envelopes.jsonl](spec/vectors/envelopes.jsonl) (byte-exact wire format) and [bash/core.jsonl](spec/vectors/bash/core.jsonl) (Bash ASTs; the C parser port reproduces mvdan's AST JSON byte for byte on all 303 core and 2700 corpus inputs).
 
@@ -93,7 +95,7 @@ Both implementations follow [spec/](spec/README.md) and are checked against the 
 ## Run
 
 ```sh
-make build && ./bin/sting                         # Go (main)
+git checkout go && make build && ./bin/sting      # Go
 git checkout c  && make && ./bin/sting            # C
 ```
 
