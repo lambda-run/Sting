@@ -226,8 +226,9 @@ static const char *home_dir(void)
  * them and the returned array. */
 static char **build_env(const st_shell_opts *o, char *nonce_var, char **own)
 {
+	char *const *base = o->env ? o->env : environ;
 	size_t n = 0;
-	for (char **e = environ; *e; e++)
+	for (char *const *e = base; *e; e++)
 		n++;
 	char **env = st_xcalloc(n + 11, sizeof *env);
 	size_t k = 0, nown = 0;
@@ -235,7 +236,7 @@ static char **build_env(const st_shell_opts *o, char *nonce_var, char **own)
 	bool inject = o->pty && o->startup != ST_STARTUP_RC;
 	const char *orig_env = NULL;
 	bool histfile = false;
-	for (char **e = environ; *e; e++) {
+	for (char *const *e = base; *e; e++) {
 		if (has_key(*e, "STING") || has_key(*e, "STING_NONCE") || has_key(*e, "STING_NO_USER_RC") ||
 		    has_key(*e, "STING_INJECT") || has_key(*e, "STING_RCFILE") || has_key(*e, "STING_ORIG_ENV") ||
 		    has_key(*e, "STING_UNEXPORT_HISTFILE"))
@@ -672,8 +673,9 @@ st_shell *st_shell_start(st_loop *loop, const st_shell_opts *opts)
 	 * (build_env points it at fd 5); sting.bash leaves posix mode again. */
 	char *own[4] = {0};
 	char **env = build_env(&sh->o, nonce_var, own);
-	char *rc_argv[] = {"bash", "--rcfile", "/proc/self/fd/5", "-i", NULL};
-	char *posix_argv[] = {"bash", "--posix", "-i", NULL};
+	char *bash = (char *)(sh->o.bash ? sh->o.bash : "bash");
+	char *rc_argv[] = {bash, "--rcfile", "/proc/self/fd/5", "-i", NULL};
+	char *posix_argv[] = {bash, "--posix", "-i", NULL};
 	char *login_argv[] = {"-bash", "--posix", "-i", NULL};
 	char **argv = sh->o.startup == ST_STARTUP_RC     ? rc_argv
 		      : sh->o.startup == ST_STARTUP_NORC ? posix_argv
@@ -682,6 +684,7 @@ st_shell *st_shell_start(st_loop *loop, const st_shell_opts *opts)
 	st_spawn_fn spawn = sh->o.spawn ? sh->o.spawn : host_spawn;
 	pid_t pid = spawn(sh->o.spawn_ud, argv, env, sh->o.dir, fds, 6, true, sh->o.pty);
 	free(env);
+	sh->o.env = NULL; /* used only here */
 	for (int i = 0; i < 4; i++)
 		free(own[i]);
 	close_fd(&child_out);
@@ -703,7 +706,7 @@ st_shell *st_shell_start(st_loop *loop, const st_shell_opts *opts)
 	sh->proc->pid = pid;
 	if (st_loop_watch_child(loop, pid, on_child, sh->proc) < 0) {
 		kill_group(pid, SIGKILL);
-		waitpid(pid, NULL, 0);
+		st_wait_child(pid, NULL, 0);
 		free(sh->proc);
 		free(sh->rbuf);
 		goto fail;
@@ -868,6 +871,15 @@ const st_shell_state *st_shell_last_state(const st_shell *sh)
 pid_t st_shell_pid(const st_shell *sh)
 {
 	return sh->proc ? sh->proc->pid : -1;
+}
+
+void st_shell_set_callbacks(st_shell *sh, void *ud, void (*on_output)(void *, const char *, size_t),
+			    void (*on_done)(void *, const st_shell_state *), void (*on_exit)(void *, int))
+{
+	sh->o.ud = ud;
+	sh->o.on_output = on_output;
+	sh->o.on_done = on_done;
+	sh->o.on_exit = on_exit;
 }
 
 static void finalize(st_shell *sh)

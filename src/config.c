@@ -2,6 +2,8 @@
  * messages and output as worktrees/go/config. */
 #include "sting/config.h"
 #include "cmd.h"
+#include "sting/alpine.h"
+#include "sting/nix.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -10,6 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/utsname.h>
 #include <unistd.h>
 
 #include "default_config.h" /* build/gen: st_config_default_toml[] */
@@ -18,8 +21,27 @@ const size_t st_config_default_toml_len = sizeof st_config_default_toml;
 
 /* ---- schema ---- */
 
-enum { T_STRING, T_INT, T_BOOL, T_HOOK };
-enum { V_NONE, V_MODEL, V_JUDGE_MODEL, V_RANGE, V_SIZE, V_URL, V_LISTEN };
+/* T_STRINGS is an array of strings (T_HOOK is a string or array of them). */
+enum { T_STRING, T_INT, T_BOOL, T_HOOK, T_STRINGS };
+enum {
+	V_NONE,
+	V_MODEL,
+	V_JUDGE_MODEL,
+	V_RANGE,
+	V_SIZE,
+	V_URL,
+	V_LISTEN,
+	V_ROOT,   /* env or host */
+	V_STORE,  /* ram or disk */
+	V_USER,   /* root or self */
+	V_ALPINE, /* N.N or edge */
+	/* arrays of strings: the whole list, then each element */
+	V_REPOS,
+	V_PACKAGE,
+	V_NIX_KEY,
+	V_HOST_PATH,
+	V_HOME_FILE,
+};
 
 static const struct keydef {
 	const char *path;
@@ -36,6 +58,23 @@ static const struct keydef {
 	[ST_CK_SANDBOX_ENABLED] = {"sandbox.enabled", T_BOOL, V_NONE, 0, 0},
 	[ST_CK_SANDBOX_NETWORK] = {"sandbox.network", T_BOOL, V_NONE, 0, 0},
 	[ST_CK_SANDBOX_SIZE] = {"sandbox.size", T_STRING, V_SIZE, 0, 0},
+	[ST_CK_SANDBOX_ROOT] = {"sandbox.root", T_STRING, V_ROOT, 0, 0},
+	[ST_CK_SANDBOX_POOL] = {"sandbox.pool", T_INT, V_RANGE, 0, 16},
+	[ST_CK_SANDBOX_RAM_BUDGET] = {"sandbox.ram_budget", T_STRING, V_SIZE, 0, 0},
+	[ST_CK_ENV_ALPINE] = {"env.alpine", T_STRING, V_ALPINE, 0, 0},
+	[ST_CK_ENV_MIRROR] = {"env.mirror", T_STRING, V_URL, 0, 0},
+	[ST_CK_ENV_REPOSITORIES] = {"env.repositories", T_STRINGS, V_REPOS, 0, 0},
+	[ST_CK_ENV_PACKAGES] = {"env.packages", T_STRINGS, V_PACKAGE, 0, 0},
+	[ST_CK_ENV_NIX_CACHE] = {"env.nix_cache", T_STRING, V_URL, 0, 0},
+	[ST_CK_ENV_NIX_KEYS] = {"env.nix_keys", T_STRINGS, V_NIX_KEY, 0, 0},
+	[ST_CK_ENV_STORE] = {"env.store", T_STRING, V_STORE, 0, 0},
+	[ST_CK_ENV_RAM_STORE_MAX] = {"env.ram_store_max", T_STRING, V_SIZE, 0, 0},
+	[ST_CK_ENV_SCRIPTS] = {"env.scripts", T_BOOL, V_NONE, 0, 0},
+	[ST_CK_ENV_HOST_PATHS] = {"env.host_paths", T_STRINGS, V_HOST_PATH, 0, 0},
+	[ST_CK_ENV_HOME_FILES] = {"env.home_files", T_STRINGS, V_HOME_FILE, 0, 0},
+	[ST_CK_ENV_USER] = {"env.user", T_STRING, V_USER, 0, 0},
+	[ST_CK_ENV_KEEP] = {"env.keep", T_INT, V_RANGE, 1, 1000},
+	[ST_CK_ENV_INDEX_TTL] = {"env.index_ttl", T_INT, V_RANGE, 0, 604800},
 	[ST_CK_ANTHROPIC_BASE_URL] = {"providers.anthropic.base_url", T_STRING, V_URL, 0, 0},
 	[ST_CK_OPENAI_BASE_URL] = {"providers.openai.base_url", T_STRING, V_URL, 0, 0},
 	[ST_CK_CODEX_BASE_URL] = {"providers.codex.base_url", T_STRING, V_URL, 0, 0},
@@ -80,6 +119,24 @@ static const struct known {
 	{"sandbox.enabled", ST_CK_SANDBOX_ENABLED},
 	{"sandbox.network", ST_CK_SANDBOX_NETWORK},
 	{"sandbox.size", ST_CK_SANDBOX_SIZE},
+	{"sandbox.root", ST_CK_SANDBOX_ROOT},
+	{"sandbox.pool", ST_CK_SANDBOX_POOL},
+	{"sandbox.ram_budget", ST_CK_SANDBOX_RAM_BUDGET},
+	{"env", TABLE},
+	{"env.alpine", ST_CK_ENV_ALPINE},
+	{"env.mirror", ST_CK_ENV_MIRROR},
+	{"env.repositories", ST_CK_ENV_REPOSITORIES},
+	{"env.packages", ST_CK_ENV_PACKAGES},
+	{"env.nix_cache", ST_CK_ENV_NIX_CACHE},
+	{"env.nix_keys", ST_CK_ENV_NIX_KEYS},
+	{"env.store", ST_CK_ENV_STORE},
+	{"env.ram_store_max", ST_CK_ENV_RAM_STORE_MAX},
+	{"env.scripts", ST_CK_ENV_SCRIPTS},
+	{"env.host_paths", ST_CK_ENV_HOST_PATHS},
+	{"env.home_files", ST_CK_ENV_HOME_FILES},
+	{"env.user", ST_CK_ENV_USER},
+	{"env.keep", ST_CK_ENV_KEEP},
+	{"env.index_ttl", ST_CK_ENV_INDEX_TTL},
 	{"providers", TABLE},
 	{"providers.anthropic", TABLE},
 	{"providers.anthropic.base_url", ST_CK_ANTHROPIC_BASE_URL},
@@ -310,6 +367,83 @@ static bool valid_listen(const char *s, size_t n)
 	return pn <= 5 && digits(port, pn, 99999, &v) == 0 && v >= 1 && v <= 65535;
 }
 
+/* Only [0-9], at least one; digits() also caps the value, which the
+ * parts of "N.N" are not. */
+static bool all_digits(const char *s, size_t n)
+{
+	if (!n)
+		return false;
+	for (size_t i = 0; i < n; i++)
+		if (s[i] < '0' || s[i] > '9')
+			return false;
+	return true;
+}
+
+/* "N.N" (digits on both sides of the first '.') or "edge". */
+static bool valid_alpine(const char *s, size_t n)
+{
+	if (n == 4 && !memcmp(s, "edge", 4))
+		return true;
+	const char *dot = memchr(s, '.', n);
+	return dot && all_digits(s, (size_t)(dot - s)) && all_digits(dot + 1, (size_t)(s + n - dot - 1));
+}
+
+/* No empty, "." or ".." component and no trailing '/' (p without its
+ * leading '/'). */
+static bool clean_components(const char *p, size_t n)
+{
+	for (size_t i = 0;;) {
+		const char *slash = memchr(p + i, '/', n - i);
+		size_t l = slash ? (size_t)(slash - (p + i)) : n - i;
+		if (l == 0 || (l == 1 && p[i] == '.') || (l == 2 && p[i] == '.' && p[i + 1] == '.'))
+			return false;
+		if (!slash)
+			return true;
+		i += l + 1;
+	}
+}
+
+/* An absolute path other than "/" with clean components. */
+static bool valid_host_path(const char *s, size_t n)
+{
+	return n && s[0] == '/' && clean_components(s + 1, n - 1);
+}
+
+/* A non-empty relative path with clean components. */
+static bool valid_home_file(const char *s, size_t n)
+{
+	return !(n && s[0] == '/') && clean_components(s, n);
+}
+
+/* "<name>:<standard base64 of 32 bytes>", the name non-empty without ':'.
+ * The name's bytes are otherwise free, so NULs in it (which a C string
+ * cannot carry to st_nix_key_valid) stand in as 'x'. */
+static bool valid_nix_key(const char *s, size_t n)
+{
+	const char *colon = memchr(s, ':', n);
+	if (!colon || memchr(colon, '\0', (size_t)(s + n - colon)))
+		return false;
+	char *t = st_xstrndup(s, n);
+	for (char *q = t; q < t + (colon - s); q++)
+		if (!*q)
+			*q = 'x';
+	bool ok = st_nix_key_valid(t);
+	free(t);
+	return ok;
+}
+
+/* An apk world dependency, nix:<attribute> or nix:/nix/store/<hash>-<name>. */
+static bool valid_package(const char *s, size_t n)
+{
+	bool nix = n >= 4 && !memcmp(s, "nix:", 4);
+	if (nix && memchr(s, '\0', n))
+		return false; /* no NUL in an attribute or a store path */
+	char *t = st_xstrndup(s, n);
+	bool ok = nix ? st_nix_spec_parse(t, NULL) : st_alpine_world_dep_ok(t);
+	free(t);
+	return ok;
+}
+
 /* ---- loading ---- */
 
 static const char *type_name(st_toml_type t)
@@ -414,6 +548,110 @@ static void unknown_key(layer *L, const char *path, size_t n, st_toml_pos pos)
 	add_diag(L, pos, true, &m);
 }
 
+/* The reason one element of an array-of-strings key is bad, or NULL. */
+static const char *elem_reason(int check, const char *s, size_t n)
+{
+	switch (check) {
+	case V_PACKAGE:
+		return valid_package(s, n) ? NULL
+					   : " is not a package (name[@tag][op version], nix:<attribute> or "
+					     "nix:/nix/store/<hash>-<name>)";
+	case V_NIX_KEY:
+		return valid_nix_key(s, n) ? NULL : " is not a Nix public key (name:base64 of 32 bytes)";
+	case V_HOST_PATH:
+		return valid_host_path(s, n) ? NULL : " is not an absolute path";
+	case V_HOME_FILE:
+		return valid_home_file(s, n) ? NULL : " is not a path relative to $HOME";
+	}
+	return NULL;
+}
+
+/* uname -m ("" when it fails): APK_ARCH when repositories are expanded. */
+static void machine(struct utsname *u)
+{
+	if (uname(u) < 0)
+		u->machine[0] = '\0';
+}
+
+/* env.repositories expanded as spec/env.md section 3.1 does, against the
+ * env.mirror and env.alpine in effect: element problems, then whole-key
+ * ones. */
+static bool check_repos(layer *L, const char *path, const st_toml_array *a, st_toml_pos pos)
+{
+	const st_toml_value *mv = &L->c->keys[ST_CK_ENV_MIRROR].value;
+	const st_toml_value *rv = &L->c->keys[ST_CK_ENV_ALPINE].value;
+	char *mirror = st_xstrndup(mv->u.str.p, mv->u.str.n);
+	char *release = st_xstrndup(rv->u.str.p, rv->u.str.n);
+	char **elems = st_xmalloc((a->n ? a->n : 1) * sizeof *elems);
+	for (size_t i = 0; i < a->n; i++)
+		elems[i] = st_xstrndup(a->items[i].u.str.p, a->items[i].u.str.n);
+	struct utsname u;
+	machine(&u);
+	st_alpine_repo *repos;
+	st_alpine_repo_error *errs;
+	size_t nrepos, nerrs;
+	char *key_err;
+	st_alpine_expand_repos((const char *const *)elems, a->n, mirror, release, u.machine, &repos, &nrepos, &errs,
+			       &nerrs, &key_err);
+	st_buf m = {0};
+	for (size_t i = 0; i < nerrs; i++) {
+		st_buf_printf(&m, "%s[%zu]: %s", path, errs[i].index, errs[i].msg);
+		add_diag(L, pos, false, &m);
+	}
+	if (key_err) {
+		st_buf_printf(&m, "%s: %s", path, key_err);
+		add_diag(L, pos, false, &m);
+	}
+	bool ok = !nerrs && !key_err;
+	st_alpine_repos_free(repos, nrepos);
+	st_alpine_repo_errors_free(errs, nerrs);
+	free(key_err);
+	for (size_t i = 0; i < a->n; i++)
+		free(elems[i]);
+	free(elems);
+	free(release);
+	free(mirror);
+	return ok;
+}
+
+/* An array-of-strings key: the type of the value and of every element,
+ * then (all strings) the list's own check. */
+static bool check_list(layer *L, const struct keydef *k, const st_toml_value *v, st_toml_pos pos)
+{
+	st_buf m = {0};
+	if (v->type != ST_TOML_ARRAY) {
+		st_buf_printf(&m, "%s: expected array, got %s", k->path, type_name(v->type));
+		add_diag(L, pos, false, &m);
+		return false;
+	}
+	const st_toml_array *a = v->u.arr;
+	bool ok = true;
+	for (size_t i = 0; i < a->n; i++) {
+		if (a->items[i].type != ST_TOML_STRING) {
+			st_buf_printf(&m, "%s[%zu]: expected string, got %s", k->path, i, type_name(a->items[i].type));
+			add_diag(L, pos, false, &m);
+			ok = false;
+		}
+	}
+	if (!ok)
+		return false;
+	if (k->check == V_REPOS)
+		return check_repos(L, k->path, a, pos);
+	for (size_t i = 0; i < a->n; i++) {
+		const char *s = a->items[i].u.str.p;
+		size_t n = a->items[i].u.str.n;
+		const char *reason = elem_reason(k->check, s, n);
+		if (!reason)
+			continue;
+		st_buf_printf(&m, "%s[%zu]: ", k->path, i);
+		st_config_quote(&m, s, n);
+		st_buf_puts(&m, reason);
+		add_diag(L, pos, false, &m);
+		ok = false;
+	}
+	return ok;
+}
+
 /* Problems of one leaf value, each appended as an error; true when valid. */
 static bool check_value(layer *L, int key, const st_toml_value *v, st_toml_pos pos)
 {
@@ -457,6 +695,8 @@ static bool check_value(layer *L, int key, const st_toml_value *v, st_toml_pos p
 		}
 		return ok;
 	}
+	if (k->type == T_STRINGS)
+		return check_list(L, k, v, pos);
 	if (v->type != want[k->type]) {
 		st_buf_printf(&m, "%s: expected %s, got %s", k->path, type_name(want[k->type]), type_name(v->type));
 		add_diag(L, pos, false, &m);
@@ -487,6 +727,22 @@ static bool check_value(layer *L, int key, const st_toml_value *v, st_toml_pos p
 	case V_LISTEN:
 		if (!valid_listen(s, n))
 			reason = " is not host:port";
+		break;
+	case V_ROOT:
+		if (!(n == 3 && !memcmp(s, "env", 3)) && !(n == 4 && !memcmp(s, "host", 4)))
+			reason = " is not env or host";
+		break;
+	case V_STORE:
+		if (!(n == 3 && !memcmp(s, "ram", 3)) && !(n == 4 && !memcmp(s, "disk", 4)))
+			reason = " is not ram or disk";
+		break;
+	case V_USER:
+		if (!(n == 4 && !memcmp(s, "root", 4)) && !(n == 4 && !memcmp(s, "self", 4)))
+			reason = " is not root or self";
+		break;
+	case V_ALPINE:
+		if (!valid_alpine(s, n))
+			reason = " is not an Alpine release (N.N or edge)";
 		break;
 	case V_RANGE:
 		if (v->u.i < k->min || v->u.i > k->max) {
@@ -975,6 +1231,24 @@ static const char *str_of(st_config *c, int key)
 	return st_arena_strndup(c->arena, v->u.str.p, v->u.str.n);
 }
 
+/* A size key (validated on the way in) and its parsed bytes or percent. */
+static const char *size_of(st_config *c, int key, int64_t *bytes, int *percent)
+{
+	const char *s = str_of(c, key);
+	if (st_config_parse_size(s, bytes, percent) < 0)
+		st_die("config: %s %s", keydefs[key].path, s);
+	return s;
+}
+
+static void list_of(st_config *c, int key, st_config_list *l)
+{
+	const st_toml_array *a = c->keys[key].value.u.arr;
+	const char **v = st_arena_alloc(c->arena, (a->n ? a->n : 1) * sizeof *v);
+	for (size_t i = 0; i < a->n; i++)
+		v[i] = st_arena_strndup(c->arena, a->items[i].u.str.p, a->items[i].u.str.n);
+	*l = (st_config_list){v, a->n};
+}
+
 static void hook_of(st_config *c, int key, st_config_hook *h)
 {
 	const st_toml_value *v = &c->keys[key].value;
@@ -1007,9 +1281,26 @@ static void finish(st_config *c)
 	c->judge.max_failures = c->keys[ST_CK_JUDGE_MAX_FAILURES].value.u.i;
 	c->sandbox.enabled = c->keys[ST_CK_SANDBOX_ENABLED].value.u.b;
 	c->sandbox.network = c->keys[ST_CK_SANDBOX_NETWORK].value.u.b;
-	c->sandbox.size = str_of(c, ST_CK_SANDBOX_SIZE);
-	if (st_config_parse_size(c->sandbox.size, &c->sandbox.size_bytes, &c->sandbox.size_percent) < 0)
-		st_die("config: sandbox.size %s", c->sandbox.size); /* validated on the way in */
+	c->sandbox.size = size_of(c, ST_CK_SANDBOX_SIZE, &c->sandbox.size_bytes, &c->sandbox.size_percent);
+	c->sandbox.root = str_of(c, ST_CK_SANDBOX_ROOT);
+	c->sandbox.pool = c->keys[ST_CK_SANDBOX_POOL].value.u.i;
+	c->sandbox.ram_budget =
+	    size_of(c, ST_CK_SANDBOX_RAM_BUDGET, &c->sandbox.ram_budget_bytes, &c->sandbox.ram_budget_percent);
+	c->env.alpine = str_of(c, ST_CK_ENV_ALPINE);
+	c->env.mirror = str_of(c, ST_CK_ENV_MIRROR);
+	list_of(c, ST_CK_ENV_REPOSITORIES, &c->env.repositories);
+	list_of(c, ST_CK_ENV_PACKAGES, &c->env.packages);
+	c->env.nix_cache = str_of(c, ST_CK_ENV_NIX_CACHE);
+	list_of(c, ST_CK_ENV_NIX_KEYS, &c->env.nix_keys);
+	c->env.store = str_of(c, ST_CK_ENV_STORE);
+	c->env.ram_store_max =
+	    size_of(c, ST_CK_ENV_RAM_STORE_MAX, &c->env.ram_store_max_bytes, &c->env.ram_store_max_percent);
+	c->env.scripts = c->keys[ST_CK_ENV_SCRIPTS].value.u.b;
+	list_of(c, ST_CK_ENV_HOST_PATHS, &c->env.host_paths);
+	list_of(c, ST_CK_ENV_HOME_FILES, &c->env.home_files);
+	c->env.user = str_of(c, ST_CK_ENV_USER);
+	c->env.keep = c->keys[ST_CK_ENV_KEEP].value.u.i;
+	c->env.index_ttl = c->keys[ST_CK_ENV_INDEX_TTL].value.u.i;
 	c->providers.anthropic = str_of(c, ST_CK_ANTHROPIC_BASE_URL);
 	c->providers.openai = str_of(c, ST_CK_OPENAI_BASE_URL);
 	c->providers.codex = str_of(c, ST_CK_CODEX_BASE_URL);
@@ -1175,7 +1466,8 @@ static void show_toml(const st_config *c, st_buf *b)
 		{NULL, ST_CK_MODEL, ST_CK_MODEL},
 		{"agent", ST_CK_AGENT_MAX_TOKENS, ST_CK_AGENT_BASH_TIMEOUT},
 		{"judge", ST_CK_JUDGE_ENABLED, ST_CK_JUDGE_MAX_FAILURES},
-		{"sandbox", ST_CK_SANDBOX_ENABLED, ST_CK_SANDBOX_SIZE},
+		{"sandbox", ST_CK_SANDBOX_ENABLED, ST_CK_SANDBOX_RAM_BUDGET},
+		{"env", ST_CK_ENV_ALPINE, ST_CK_ENV_INDEX_TTL},
 		{"providers.anthropic", ST_CK_ANTHROPIC_BASE_URL, ST_CK_ANTHROPIC_BASE_URL},
 		{"providers.openai", ST_CK_OPENAI_BASE_URL, ST_CK_OPENAI_BASE_URL},
 		{"providers.codex", ST_CK_CODEX_BASE_URL, ST_CK_CODEX_BASE_URL},
@@ -1237,6 +1529,7 @@ static void show_json(const st_config *c, st_buf *b)
 	static const char *const tables[] = {"agent.x",
 					     "judge.x",
 					     "sandbox.x",
+					     "env.x",
 					     "providers.anthropic.x",
 					     "providers.openai.x",
 					     "providers.codex.x",

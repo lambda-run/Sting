@@ -35,6 +35,7 @@ static const struct command commands[] = {
 	{"classify", "route input as shell or llm (spec/classify.md)", cmd_classify, false},
 	{"config", "show, check or create the configuration: sting config path|show [--json]|check [FILE]|init",
 	 cmd_config, false},
+	{"env", "build, inspect and use agent environments (Alpine roots kept in RAM)", cmd_env, false},
 	{"help", "print this help", NULL, false},
 	{"llm", "stream one model turn: sting llm [--model provider/id] [--json] \"prompt\"", cmd_llm, true},
 	{"login", "log in with a Claude or ChatGPT subscription: sting login claude|codex", cmd_login, false},
@@ -279,13 +280,17 @@ static int default_cmd(const st_config_opts *g, bool login, int n, char **args)
 
 int main(int argc, char **argv)
 {
-	if (argc > 1 && !strcmp(argv[1], "__sandbox-init")) {
-		static const struct command init = {"__sandbox-init", "", st_sandbox_init_main, false};
-		return run(&init, NULL, argc - 1, argv + 1);
-	}
 	if (argc > 1 && !strcmp(argv[1], "__decode")) {
 		static const struct command decode = {"__decode", "", cmd_decode, false};
 		return run(&decode, NULL, argc - 1, argv + 1);
+	}
+	if (argc > 1 && !strcmp(argv[1], "__apk-test")) {
+		static const struct command apk_test = {"__apk-test", "", cmd_apk_test, false};
+		return run(&apk_test, NULL, argc - 1, argv + 1);
+	}
+	if (argc > 1 && !strcmp(argv[1], "__apk-version")) {
+		static const struct command apk_version = {"__apk-version", "", cmd_apk_version, false};
+		return run(&apk_version, NULL, argc - 1, argv + 1);
 	}
 	/* A login shell is started with a leading '-' in argv[0] (login,
 	 * sshd, tmux, exec -l). */

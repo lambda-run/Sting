@@ -41,6 +41,25 @@ st_sha256_ctx *st_sha256_new(void);
 void st_sha256_update(st_sha256_ctx *h, const void *p, size_t n);
 int st_sha256_final(st_sha256_ctx *h, uint8_t out[32]); /* then free it */
 void st_sha256_free(st_sha256_ctx *h);
+/* SHA-1, SHA-256 and SHA-512 the same way (-1 / NULL with st_err); out
+ * holds st_digest_size(alg) bytes. st_digest_reset restarts a context. */
+typedef enum { ST_SHA1, ST_SHA256, ST_SHA512 } st_digest_alg;
+size_t st_digest_size(st_digest_alg alg);
+int st_digest(st_digest_alg alg, const void *p, size_t n, uint8_t *out);
+typedef struct st_digest_ctx st_digest_ctx;
+st_digest_ctx *st_digest_new(st_digest_alg alg);
+void st_digest_update(st_digest_ctx *h, const void *p, size_t n);
+int st_digest_final(st_digest_ctx *h, uint8_t *out);
+int st_digest_reset(st_digest_ctx *h);
+void st_digest_free(st_digest_ctx *h);
+/* RSA PKCS#1 v1.5 signature over a digest of alg, with a PEM
+ * SubjectPublicKeyInfo key: 1 verifies, 0 does not, -1 with st_err. */
+int st_rsa_verify(const char *pem, size_t pem_n, st_digest_alg alg, const uint8_t *digest, const uint8_t *sig,
+		  size_t sig_n);
+/* Ed25519 (RFC 8032) signature sig over msg[0..n) with a raw 32-byte
+ * public key: 1 verifies, 0 does not (also for a key that is not a curve
+ * point), -1 with st_err when libcrypto is unusable. */
+int st_ed25519_verify(const uint8_t pub[32], const void *msg, size_t n, const uint8_t sig[64]);
 
 /* ---- URLs ---- */
 typedef struct {

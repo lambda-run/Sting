@@ -49,6 +49,12 @@ typedef struct {
 	const char *rcfile;     /* ST_STARTUP_RC: --rcfile/--init-file FILE, NULL = ~/.bashrc */
 	st_spawn_fn spawn;      /* NULL = fork/exec on the host */
 	void *spawn_ud;
+	/* The environment bash starts with, before the shell's own variables
+	 * (NULL = environ); read only by st_shell_start. */
+	char *const *env;
+	/* The bash executed (NULL = "bash" looked up in PATH): an absolute
+	 * path such as the env's /bin/bash (spec/env.md 8.2). */
+	const char *bash;
 	void *ud;
 	/* Output bytes with barriers stripped. */
 	void (*on_output)(void *ud, const char *data, size_t n);
@@ -77,6 +83,10 @@ void st_shell_close_input(st_shell *sh);
 int st_shell_take_typeahead(st_shell *sh, st_buf *out);
 const st_shell_state *st_shell_last_state(const st_shell *sh);
 pid_t st_shell_pid(const st_shell *sh);
+/* Hands the shell to a new owner (a parked agent shell taken from the
+ * pool): later output, barriers and the exit go to these. */
+void st_shell_set_callbacks(st_shell *sh, void *ud, void (*on_output)(void *ud, const char *data, size_t n),
+			    void (*on_done)(void *ud, const st_shell_state *st), void (*on_exit)(void *ud, int status));
 void st_shell_free(st_shell *sh);                             /* SIGHUP, SIGKILL after 2 s */
 
 #endif

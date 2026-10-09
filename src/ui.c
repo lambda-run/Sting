@@ -66,6 +66,8 @@ static const char help_text[] =
 	"/judge [agent]              judge the agent's last task now\n"
 	"/model provider/model       set the model for new tasks\n"
 	"/login claude|codex         log in with a subscription account\n"
+	"/env                        environment, pool, store residency and memory\n"
+	"/commit AGENT [NAME]        the agent's root changes become a new environment\n"
 	"/hook push SLOT action      push builtin:\xe2\x80\xa6 shell:\xe2\x80\xa6 or llm:\xe2\x80\xa6 onto F1-F10 / alt-N / an event\n"
 	"/hook pop SLOT | /hook list\n"
 	"Hotkeys: F1-F10 and Alt-1..Alt-0 fire the top action of their slot.";
@@ -1834,7 +1836,7 @@ static void at_signal(st_loop *l, int fd, uint32_t ev, void *ud)
 }
 
 /* "default" if live, else the only live session. */
-static char *find_session(const char *name)
+char *ui_find_session(const char *name)
 {
 	if (name && *name)
 		return st_session_socket_path(name);
@@ -1898,7 +1900,7 @@ int cmd_attach(int argc, char **argv)
 		puts(attach_usage);
 		return argc == 2 ? 0 : 2;
 	}
-	char *path = find_session(argc == 2 ? argv[1] : NULL);
+	char *path = ui_find_session(argc == 2 ? argv[1] : NULL);
 	if (!path) {
 		fprintf(stderr, "sting: %s\n", st_errmsg());
 		return 1;

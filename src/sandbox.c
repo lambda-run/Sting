@@ -1,66 +1,33 @@
-/* sandbox.c - rootless RAM overlay sandboxes (spec/protocol.md section 9).
+/* sandbox.c - rootless RAM overlay sandboxes (spec/protocol.md section 9,
+ * spec/env.md section 8): the side in Sting's process (Go:
+ * sandbox/template.go, sandbox.go, diff.go, ignore.go). The template
+ * process, the inits and the started processes are in sandbox_tmpl.c;
+ * sandbox.h describes the design.
  *
- * One sandbox = one init process: PID 1 of new user, mount and PID (and,
- * with no_net, network) namespaces, cloned by a short-lived helper of
- * sting and re-executed as `sting __sandbox-init <lower> <size>` with the
- * control socket on fd 3. sting writes its uid/gid maps (caller's ids
- * mapped to themselves, setgroups denied first) before init may exec. init
- * then, inside its namespaces (init_mounts):
- *   - makes every inherited mount read-only (except /proc, /sys, /dev),
- *   - mounts one size-capped tmpfs holding every writable layer: the
- *     project upper/work, discarded $HOME layers, fresh /tmp, /var/tmp,
- *     /dev/shm and an empty $XDG_RUNTIME_DIR (bind mounts of subdirs),
- *   - mounts overlay(lowerdir=<project>, upper, work, userxattr) over the
- *     project and over $HOME, so both keep their real paths while every
- *     write lands in RAM,
- *   - mounts a fresh /proc for its PID namespace,
- *   - drops every capability, sets no_new_privs, sends "ok" plus an fd of
- *     the tmpfs root to sting (SCM_RIGHTS) and waits for the control socket
- *     to close.
- * Layer paths are given as /proc/self/fd/N, so no path is ever escaped
- * inside mount options; lower fds are opened inside the new mount
- * namespace (overlay clones the lower mount and refuses one owned by
- * another namespace).
- *
- * Spawning does not go through init: sting forks a helper that joins
- * init's namespaces with setns(pidfd, ...) ("atomically moves the calling
- * thread into one or more of the same namespaces as the thread referred to
- * by fd", man-pages setns.2) and clones the target with CLONE_PARENT ("the
- * parent of the new child will be the same as that of the calling
- * process", clone.2). The target is born in the sandbox PID namespace yet
- * is an ordinary child of sting (waitable, pidfd-watchable, exact exit
- * status, inherited fds). Before exec it drops every capability and sets
- * PR_SET_NO_NEW_PRIVS.
- *
- * Destroy: SIGKILL to init (and the control socket closes). Killing PID 1
- * of a PID namespace kills every process in it (pid_namespaces(7)); the
- * tmpfs and overlays vanish with the mount namespace once sting has closed
- * its tmpfs root fd. If sting dies, the socket closes the same way.
- *
- * Diff walks upper/ through the tmpfs root fd sting holds (no access to the
- * sandbox's mount namespace needed). Whiteouts are character devices 0/0;
- * opaque directories carry the xattr "overlay.opaque" = "y", which with the
- * userxattr mount option lives in the "user." namespace
+ * Sting holds, per sandbox, the init's pidfd and its end of the init's
+ * socket (closing it shuts the sandbox down) and O_PATH descriptors of the
+ * upper layers the init handed over: Diff and Apply walk the project's
+ * upper layer through it, with no access to the sandbox's mount namespace
+ * needed. Whiteouts are character devices 0/0; opaque directories carry
+ * the xattr "overlay.opaque" = "y", which with the userxattr mount option
+ * lives in the "user." namespace
  * (reference/todo/docs/git.kernel.org/Documentation__filesystems__overlayfs.rst:147-156,
  * :882-884).
  */
 #include "sting/sandbox.h"
-#include "sting/config.h"
+#include "sandbox_internal.h"
 
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
-#include <sched.h>
+#include <poll.h>
+#include <pthread.h>
 #include <signal.h>
-#include <stdio.h>
 #include <spawn.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <linux/capability.h>
-#include <sys/ioctl.h>
-#include <sys/mount.h>
-#include <sys/prctl.h>
 #include <sys/random.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -68,93 +35,71 @@
 #include <sys/sysmacros.h>
 #include <sys/wait.h>
 #include <sys/xattr.h>
-#include <time.h>
 #include <unistd.h>
-
-#include <poll.h>
-
-#include "cmd.h"
 
 extern char **environ;
 
-#ifndef CLOSE_RANGE_CLOEXEC
-#define CLOSE_RANGE_CLOEXEC (1U << 2)
+#ifndef SYS_pidfd_send_signal
+#define SYS_pidfd_send_signal 424
 #endif
 
-/* mount_setattr(2) bits (values from <linux/mount.h>, which clashes with
- * glibc's <sys/mount.h>): struct mount_attr, MOUNT_ATTR_RDONLY 0x1. */
-struct st_mount_attr {
-	uint64_t attr_set, attr_clr, propagation, userns_fd;
-};
-#define ST_MOUNT_ATTR_RDONLY 0x1
-
-#define CTL_FD 3               /* control socket in the init process */
-#define READY_TIMEOUT_MS 10000 /* init must finish its mounts within this */
 #define MAX_SPAWN_FDS 64
+
+/* PATH inside every env sandbox (spec/env.md 4.3). */
+#define ENV_PATH "/nix/profile/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+struct st_template {
+	pthread_mutex_t mu; /* one request at a time; guards everything below */
+	int refs;           /* 1 until closed, plus one per sandbox */
+	bool closed;
+	pid_t pid;
+	int ctl;
+	struct sb_tmpl_conf c; /* owned strings */
+	char *home, *user;     /* $HOME and $USER inside sandboxes */
+	int64_t budget;
+	st_cgroup_tree *cg;
+	char *cg_reason;
+	int leaf_n;
+	st_sandbox **sbs; /* sandboxes not freed yet */
+	size_t nsbs;
+};
+
+struct at_close {
+	void (*fn)(void *ud);
+	void *ud;
+};
 
 struct st_sandbox {
 	char *lower; /* absolute, resolved */
-	pid_t init;  /* in sting's PID namespace */
-	int pidfd;   /* init's pidfd: setns target and kill handle */
-	int ctl;     /* control socket; closing it shuts init down */
-	int root;    /* tmpfs root holding every writable layer */
-	bool no_net; /* spawned processes also join init's network namespace */
+	st_template *t;
+	bool own; /* t was started for this sandbox alone (st_sandbox_new) */
+	bool env;
+	pid_t init;  /* in Sting's PID namespace */
+	int pidfd;   /* init's pidfd */
+	int ctl;     /* init's socket; closing it shuts init down */
+	pthread_mutex_t mu; /* one request on ctl at a time */
+	int upper;   /* O_PATH: the project's upper layer */
+	int rupper;  /* O_PATH: env mode: the root's upper layer, else -1 */
+	int64_t size;
+	char *env_id, *tree;
+	st_cgroup_leaf *leaf;
+	struct at_close *atc;
+	size_t natc;
 };
 
 /* ---------------------------------------------------------------- utils */
 
-static int write_file(const char *path, const char *s)
+static char *xstrdup(const char *s)
 {
-	int fd = open(path, O_WRONLY | O_CLOEXEC);
-	if (fd < 0)
-		return -1;
-	size_t n = strlen(s);
-	ssize_t w = write(fd, s, n);
-	int e = errno;
-	close(fd);
-	if (w != (ssize_t)n) {
-		errno = w < 0 ? e : EIO;
-		return -1;
-	}
-	return 0;
+	return st_xstrndup(s ? s : "", s ? strlen(s) : 0);
 }
 
-/* pct percent of MemAvailable, the tmpfs cap when no byte size is given
- * (spec section 9, sandbox.size in spec/config.md). */
-static int64_t mem_share(int pct)
+static char **strv_dup(const char *const *v, size_t n)
 {
-	FILE *f = fopen("/proc/meminfo", "re");
-	if (!f) {
-		st_seterr("sandbox: /proc/meminfo: %s", strerror(errno));
-		return -1;
-	}
-	char line[256];
-	long long kb = -1;
-	while (fgets(line, sizeof line, f))
-		if (sscanf(line, "MemAvailable: %lld kB", &kb) == 1)
-			break;
-	fclose(f);
-	if (kb <= 0) {
-		st_seterr("sandbox: MemAvailable missing from /proc/meminfo");
-		return -1;
-	}
-	return (int64_t)kb * 1024 / 100 * pct; /* Go: kb*1024/100*N */
-}
-
-static ssize_t read_full(int fd, void *p, size_t n)
-{
-	size_t got = 0;
-	while (got < n) {
-		ssize_t r = read(fd, (char *)p + got, n - got);
-		if (r < 0 && errno == EINTR)
-			continue;
-		if (r < 0)
-			return -1;
-		if (r == 0)
-			break;
-		got += (size_t)r;
-	}
-	return (ssize_t)got;
+	char **o = st_xcalloc(n + 1, sizeof *o);
+	for (size_t i = 0; i < n; i++)
+		o[i] = xstrdup(v[i]);
+	return o;
 }
 
 static void reap(pid_t pid)
@@ -163,231 +108,693 @@ static void reap(pid_t pid)
 	}
 }
 
-/* ------------------------------------------------------------- creation */
-
-/* Keep the namespace's capabilities across the init execve. A process gets
- * every capability in the user namespace it creates, but execve as a
- * non-root uid recomputes the sets and drops them; ambient capabilities
- * survive (capabilities(7), "Ambient capability set"). Mounting overlay
- * needs more than CAP_SYS_ADMIN (it creates and works in a mode-0 work
- * directory with the mounter's credentials). Async-signal-safe. */
-static int keep_caps(void)
+/* Go path.Clean / filepath.Clean (slash-separated). */
+static void clean_path(const char *in, st_buf *out)
 {
-	struct __user_cap_header_struct h = {_LINUX_CAPABILITY_VERSION_3, 0};
-	struct __user_cap_data_struct d[2];
-	if (syscall(SYS_capget, &h, d) < 0)
-		return -1;
-	d[0].inheritable = d[0].permitted;
-	d[1].inheritable = d[1].permitted;
-	if (syscall(SYS_capset, &h, d) < 0)
-		return -1;
-	for (int cap = 0; cap < 64; cap++)
-		if (d[cap / 32].permitted & (1u << (cap % 32)))
-			prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_RAISE, cap, 0, 0);
-	return prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_IS_SET, CAP_SYS_ADMIN, 0, 0) == 1 ? 0 : -1;
+	bool abs = in[0] == '/';
+	st_buf_reset(out);
+	if (abs)
+		st_buf_putc(out, '/');
+	size_t root = out->n;
+	for (const char *s = in; *s;) {
+		while (*s == '/')
+			s++;
+		const char *e = strchr(s, '/');
+		size_t n = e ? (size_t)(e - s) : strlen(s);
+		if (n == 0)
+			break;
+		if (n == 1 && s[0] == '.') {
+			/* skip */
+		} else if (n == 2 && s[0] == '.' && s[1] == '.') {
+			size_t k = out->n;
+			bool dotdot = k >= root + 2 && out->p[k - 1] == '.' && out->p[k - 2] == '.' &&
+				      (k == root + 2 || out->p[k - 3] == '/');
+			if (k > root && !dotdot) {
+				while (k > root && out->p[k - 1] != '/')
+					k--;
+				if (k > root)
+					k--;
+				out->n = k;
+				out->p[k] = '\0';
+			} else if (!abs) {
+				if (out->n > root)
+					st_buf_putc(out, '/');
+				st_buf_puts(out, "..");
+			}
+		} else {
+			if (out->n > root)
+				st_buf_putc(out, '/');
+			st_buf_put(out, s, n);
+		}
+		s += n;
+	}
+	if (out->n == 0)
+		st_buf_putc(out, '.');
 }
 
-/* init after mounting: overlay keeps the mounter's credentials, so init
- * itself needs no capability any more. */
-static void drop_caps(void)
+/* lower made absolute and resolved (Go filepath.Abs + EvalSymlinks):
+ * malloc'd, or NULL with st_err. */
+static char *resolve_dir(const char *lower)
 {
-	prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
-	prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0);
-	struct __user_cap_header_struct h = {_LINUX_CAPABILITY_VERSION_3, 0};
-	struct __user_cap_data_struct d[2];
-	memset(d, 0, sizeof d);
-	syscall(SYS_capset, &h, d);
+	st_buf in = {0}, abs = {0};
+	if (lower[0] != '/') {
+		char cwd[PATH_MAX];
+		if (!getcwd(cwd, sizeof cwd)) {
+			char t[128];
+			st_seterr("sandbox: getwd: %s", sb_errtext(errno, t));
+			return NULL;
+		}
+		st_buf_printf(&in, "%s/%s", cwd, lower);
+	} else {
+		st_buf_puts(&in, lower);
+	}
+	clean_path(in.p, &abs);
+	st_buf_free(&in);
+	char *r = realpath(abs.p, NULL);
+	if (!r) {
+		int e = errno;
+		/* The component EvalSymlinks stops at. */
+		char *p = abs.p;
+		for (size_t i = 1; i <= abs.n; i++) {
+			if (p[i] != '/' && p[i] != '\0')
+				continue;
+			char c = p[i];
+			p[i] = '\0';
+			struct stat st;
+			if (lstat(p, &st) < 0) {
+				e = errno;
+				break;
+			}
+			p[i] = c;
+		}
+		char t[128];
+		st_seterr("sandbox: lstat %s: %s", p, sb_errtext(e, t));
+	}
+	st_buf_free(&abs);
+	return r;
 }
 
-/* Message from init: "ok" with the tmpfs root fd, or "error: ...". */
-static int recv_ready(int sock, int *fd_out)
+/* Go hostNames: the caller's user and group names from the host's
+ * passwd and group files, else $USER, else "user" (spec/env.md 8.3). */
+static char *db_name(const char *file, unsigned id)
 {
-	struct pollfd p = {sock, POLLIN, 0};
-	int r;
-	do
-		r = poll(&p, 1, READY_TIMEOUT_MS);
-	while (r < 0 && errno == EINTR);
-	if (r == 0) {
-		st_seterr("sandbox: init did not report within %d ms", READY_TIMEOUT_MS);
-		return -1;
+	FILE *f = fopen(file, "re");
+	if (!f)
+		return NULL;
+	char want[16], *line = NULL, *out = NULL;
+	size_t cap = 0;
+	snprintf(want, sizeof want, "%u", id);
+	while (!out && getline(&line, &cap, f) > 0) {
+		line[strcspn(line, "\n")] = '\0';
+		char *f1 = strchr(line, ':');
+		char *f2 = f1 ? strchr(f1 + 1, ':') : NULL;
+		if (!f2 || f1 == line)
+			continue;
+		char *end = strchr(f2 + 1, ':');
+		size_t n = end ? (size_t)(end - f2 - 1) : strlen(f2 + 1);
+		if (n == strlen(want) && !strncmp(f2 + 1, want, n))
+			out = st_xstrndup(line, (size_t)(f1 - line));
 	}
-	char msg[512];
-	union {
-		struct cmsghdr h;
-		char b[CMSG_SPACE(sizeof(int))];
-	} cbuf;
-	struct iovec iov = {msg, sizeof msg - 1};
-	struct msghdr mh = {.msg_iov = &iov, .msg_iovlen = 1, .msg_control = cbuf.b,
-			    .msg_controllen = sizeof cbuf.b};
-	ssize_t n;
-	do
-		n = recvmsg(sock, &mh, MSG_CMSG_CLOEXEC);
-	while (n < 0 && errno == EINTR);
-	if (n <= 0) {
-		st_seterr("sandbox: init exited before reporting");
-		return -1;
-	}
-	msg[n] = '\0';
-	int fd = -1;
-	struct cmsghdr *c = CMSG_FIRSTHDR(&mh);
-	if (c && c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS)
-		memcpy(&fd, CMSG_DATA(c), sizeof fd);
-	if (strcmp(msg, "ok") != 0 || fd < 0) {
-		if (fd >= 0)
-			close(fd);
-		st_seterr("sandbox: %s", msg);
-		return -1;
-	}
-	*fd_out = fd;
-	return 0;
+	free(line);
+	fclose(f);
+	return out;
 }
 
-/* Unprivileged maps: one line mapping our own euid/egid, setgroups denied
- * before gid_map (user_namespaces(7), "Defining user and group ID
- * mappings"). */
-static int write_maps(pid_t pid)
+/* Go homeDir: $HOME (absolute, symlinks resolved) when it is a directory
+ * other than "/", else "". */
+static char *home_dir(void)
 {
-	char path[64], map[64];
-	snprintf(path, sizeof path, "/proc/%d/setgroups", (int)pid);
-	if (write_file(path, "deny") < 0) {
-		st_seterr("sandbox: writing setgroups: %s", strerror(errno));
-		return -1;
+	const char *h = getenv("HOME");
+	char *r = h && h[0] ? resolve_dir(h) : NULL;
+	struct stat st;
+	if (!r || !strcmp(r, "/") || stat(r, &st) < 0 || !S_ISDIR(st.st_mode)) {
+		free(r);
+		return xstrdup("");
 	}
-	snprintf(path, sizeof path, "/proc/%d/uid_map", (int)pid);
-	snprintf(map, sizeof map, "%u %u 1", (unsigned)geteuid(), (unsigned)geteuid());
-	if (write_file(path, map) < 0) {
-		st_seterr("sandbox: writing uid_map: %s", strerror(errno));
-		return -1;
-	}
-	snprintf(path, sizeof path, "/proc/%d/gid_map", (int)pid);
-	snprintf(map, sizeof map, "%u %u 1", (unsigned)getegid(), (unsigned)getegid());
-	if (write_file(path, map) < 0) {
-		st_seterr("sandbox: writing gid_map: %s", strerror(errno));
-		return -1;
-	}
-	return 0;
+	return r;
 }
+
+/* Go runtimeDir: $XDG_RUNTIME_DIR, else /run/user/<uid>, when it is a
+ * directory other than "/", else "". */
+static char *runtime_dir(void)
+{
+	const char *d = getenv("XDG_RUNTIME_DIR");
+	char buf[64];
+	if (!d || !d[0]) {
+		snprintf(buf, sizeof buf, "/run/user/%u", (unsigned)getuid());
+		d = buf;
+	}
+	char *r = resolve_dir(d);
+	struct stat st;
+	if (!r || !strcmp(r, "/") || stat(r, &st) < 0 || !S_ISDIR(st.st_mode)) {
+		free(r);
+		return xstrdup("");
+	}
+	return r;
+}
+
+/* pct percent of MemAvailable, ⌊X × N / 100⌋ (spec/env.md 8.5). */
+static int64_t mem_share(int pct)
+{
+	FILE *f = fopen("/proc/meminfo", "re");
+	if (!f) {
+		char t[128];
+		st_seterr("sandbox: open /proc/meminfo: %s", sb_errtext(errno, t));
+		return -1;
+	}
+	char line[256];
+	long long kb = -1;
+	while (fgets(line, sizeof line, f))
+		if (sscanf(line, "MemAvailable: %lld kB", &kb) == 1)
+			break;
+	fclose(f);
+	if (kb < 0) {
+		st_seterr("sandbox: MemAvailable missing from /proc/meminfo");
+		return -1;
+	}
+	return (int64_t)kb * 1024 * pct / 100;
+}
+
+static void free_conf(struct sb_tmpl_conf *c)
+{
+	free(c->name);
+	free(c->group);
+	free(c->home);
+	free(c->inside_home);
+	sb_strv_free(c->home_files, c->n_home_files);
+	sb_strv_free(c->host_paths, c->n_host_paths);
+	free(c->ram_tier);
+	free(c->disk_tier);
+	free(c->root_dir);
+	free(c->runtime_dir);
+}
+
+/* ------------------------------------------------------------ template */
+
+static void tmpl_unref(st_template *t)
+{
+	pthread_mutex_lock(&t->mu);
+	bool last = --t->refs == 0;
+	pthread_mutex_unlock(&t->mu);
+	if (!last)
+		return;
+	st_cgroup_close(t->cg);
+	free(t->cg_reason);
+	free(t->home);
+	free(t->user);
+	free(t->sbs);
+	free_conf(&t->c);
+	pthread_mutex_destroy(&t->mu);
+	free(t);
+}
+
+static void remove_root(st_template *t)
+{
+	if (t->c.env && t->c.root_dir[0])
+		rmdir(t->c.root_dir);
+}
+
+/* Sends req and receives the template's reply; mu held. 1 with the reply,
+ * 0 when the template is gone. */
+static int tmpl_call(st_template *t, const st_buf *req, const int *fds, int nfds, st_buf *rep, int *rfds,
+		     int *nr)
+{
+	*nr = 0;
+	if (t->closed || sb_send(t->ctl, req->p, req->n, fds, nfds) < 0)
+		return 0;
+	return sb_recv(t->ctl, rep, rfds, nr, 2) == 1 && rep->n > 0 ? 1 : 0;
+}
+
+st_template *st_template_start(const st_template_conf *cf)
+{
+	st_template *t = st_xcalloc(1, sizeof *t);
+	pthread_mutex_init(&t->mu, NULL);
+	t->refs = 1;
+	t->ctl = -1;
+	struct sb_tmpl_conf *c = &t->c;
+	c->env = cf->env;
+	c->self = cf->self;
+	c->uid = getuid();
+	c->gid = getgid();
+	c->home_files = strv_dup(cf->home_files, cf->n_home_files);
+	c->n_home_files = cf->n_home_files;
+	c->host_paths = strv_dup(cf->host_paths, cf->n_host_paths);
+	c->n_host_paths = cf->n_host_paths;
+	c->ram_tier = xstrdup(cf->ram_tier);
+	c->disk_tier = xstrdup(cf->disk_tier);
+	c->root_dir = xstrdup(cf->root_dir);
+	c->runtime_dir = cf->env ? xstrdup("") : runtime_dir();
+	t->budget = cf->budget;
+	const char *fallback = getenv("USER");
+	if (!fallback || !fallback[0])
+		fallback = "user";
+	c->name = db_name("/etc/passwd", (unsigned)c->uid);
+	c->group = db_name("/etc/group", (unsigned)c->gid);
+	if (!c->name)
+		c->name = xstrdup(fallback);
+	if (!c->group)
+		c->group = xstrdup(fallback);
+	c->home = home_dir();
+	t->home = xstrdup(c->home);
+	t->user = xstrdup(c->name);
+	int sv[2] = {-1, -1};
+	if (c->env) {
+		free(t->home);
+		free(t->user);
+		t->home = xstrdup("/root");
+		t->user = xstrdup("root");
+		if (c->self) {
+			const char *h = getenv("HOME");
+			if (!h || h[0] != '/') {
+				st_seterr("sandbox: $HOME is not set");
+				goto fail;
+			}
+			st_buf b = {0};
+			clean_path(h, &b);
+			free(t->home);
+			t->home = xstrdup(b.p);
+			st_buf_free(&b);
+			free(t->user);
+			t->user = xstrdup(c->name);
+		}
+		for (size_t i = 0; i < c->n_host_paths; i++) {
+			const char *p = c->host_paths[i];
+			struct stat st;
+			if (sb_reserved(p)) {
+				st_seterr("sandbox: %s: reserved inside the sandbox", p);
+				goto fail;
+			}
+			if (stat(p, &st) < 0) {
+				st_seterr("sandbox: env.host_paths: %s: no such file or directory", p);
+				goto fail;
+			}
+		}
+		/* os.MkdirAll(RootDir, 0700) */
+		st_buf b = {0};
+		clean_path(c->root_dir[0] ? c->root_dir : ".", &b);
+		for (size_t i = 1; i <= b.n; i++) {
+			if (b.p[i] != '/' && b.p[i] != '\0')
+				continue;
+			char ch = b.p[i];
+			b.p[i] = '\0';
+			struct stat st;
+			if (stat(b.p, &st) < 0 && (mkdir(b.p, 0700) < 0 && errno != EEXIST)) {
+				char e[128];
+				st_seterr("sandbox: mkdir %s: %s", b.p, sb_errtext(errno, e));
+				st_buf_free(&b);
+				goto fail;
+			}
+			b.p[i] = ch;
+		}
+		st_buf_free(&b);
+	}
+	c->inside_home = xstrdup(t->home);
+	if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) < 0) {
+		char e[128];
+		st_seterr("sandbox: socketpair: %s", sb_errtext(errno, e));
+		goto fail;
+	}
+	pid_t pid = fork();
+	if (pid == 0) {
+		close(sv[0]);
+		sb_template_main(c, sv[1]);
+	}
+	int fe = errno;
+	close(sv[1]);
+	t->ctl = sv[0];
+	if (pid < 0) {
+		st_buf b = {0};
+		sb_clone_err(&b, fe);
+		st_seterr("%s", b.p);
+		st_buf_free(&b);
+		goto fail;
+	}
+	t->pid = pid;
+	/* The scope must hold the template before it clones anything; the
+	 * template mounts meanwhile and enters the scope before it pivots. */
+	bool use = false;
+	if (t->budget > 0) {
+		if (st_cgroup_start_scope(pid, (uint64_t)t->budget) == 0)
+			t->cg = st_cgroup_open(pid);
+		if (!t->cg)
+			t->cg_reason = xstrdup(st_errmsg());
+		use = t->cg != NULL;
+	}
+	st_buf req = {0}, rep = {0};
+	st_buf_putc(&req, SB_T_CGROUP);
+	sb_put_u64(&req, use);
+	sb_send(t->ctl, req.p, req.n, NULL, 0); /* a failure shows in the reply */
+	int r = sb_recv(t->ctl, &rep, NULL, NULL, 0);
+	sb_dec d = {rep.p ? rep.p + 1 : NULL, rep.n ? rep.n - 1 : 0, false};
+	if (r <= 0) {
+		char e[128];
+		st_seterr("sandbox: template exited during setup: %s", r == 0 ? "EOF" : sb_errtext(errno, e));
+	} else if (rep.p[0] == SB_T_USERNS) {
+		st_buf b = {0};
+		sb_clone_err(&b, (int)sb_get_u64(&d));
+		st_seterr("%s", b.p);
+		st_buf_free(&b);
+	} else if (rep.p[0] == SB_T_FAIL) {
+		st_seterr("sandbox: %s", sb_get_str(&d));
+	} else if (rep.p[0] != SB_T_READY) {
+		st_seterr("sandbox: malformed control message");
+	} else {
+		const char *reason = sb_get_str(&d);
+		if (reason[0] && t->cg) {
+			st_cgroup_close(t->cg);
+			t->cg = NULL;
+			free(t->cg_reason);
+			t->cg_reason = xstrdup(reason);
+		}
+		r = 2;
+	}
+	st_buf_free(&req);
+	st_buf_free(&rep);
+	if (r != 2) {
+		close(t->ctl);
+		t->ctl = -1;
+		kill(pid, SIGKILL);
+		reap(pid);
+		goto fail;
+	}
+	if (!t->cg_reason)
+		t->cg_reason = xstrdup("");
+	return t;
+fail:
+	if (t->ctl >= 0)
+		close(t->ctl);
+	remove_root(t);
+	t->closed = true;
+	tmpl_unref(t);
+	return NULL;
+}
+
+void st_template_close(st_template *t)
+{
+	if (!t)
+		return;
+	pthread_mutex_lock(&t->mu);
+	if (t->closed) {
+		pthread_mutex_unlock(&t->mu);
+		return;
+	}
+	t->closed = true;
+	close(t->ctl); /* the template kills every init and exits */
+	t->ctl = -1;
+	pthread_mutex_unlock(&t->mu);
+	reap(t->pid);
+	remove_root(t);
+	tmpl_unref(t);
+}
+
+const char *st_template_cgroup_reason(const st_template *t)
+{
+	return t->cg_reason;
+}
+
+st_cgroup_tree *st_template_cgroup(const st_template *t)
+{
+	return t->cg;
+}
+
+bool st_template_env(const st_template *t)
+{
+	return t->c.env;
+}
+
+const char *st_template_home(const st_template *t)
+{
+	return t->home;
+}
+
+const char *st_template_user(const st_template *t)
+{
+	return t->user;
+}
+
+pid_t st_template_pid(const st_template *t)
+{
+	return t->pid;
+}
+
+static bool init_alive(const st_sandbox *sb)
+{
+	struct pollfd p = {sb->pidfd, POLLIN, 0};
+	return poll(&p, 1, 0) == 0;
+}
+
+int st_template_live(st_template *t)
+{
+	pthread_mutex_lock(&t->mu);
+	int n = 0;
+	for (size_t i = 0; i < t->nsbs; i++)
+		n += init_alive(t->sbs[i]);
+	pthread_mutex_unlock(&t->mu);
+	return n;
+}
+
+const char *const *st_template_host_paths(const st_template *t, size_t *n)
+{
+	*n = t->c.n_host_paths;
+	return (const char *const *)t->c.host_paths;
+}
+
+char **st_template_identity_paths(const st_template *t, size_t *n)
+{
+	size_t k = 0, cap = 4 + t->c.n_home_files;
+	char **v = st_xcalloc(cap + 1, sizeof *v);
+	v[k++] = xstrdup("etc/hosts");
+	v[k++] = xstrdup("etc/resolv.conf");
+	if (t->c.self) {
+		v[k++] = xstrdup("etc/passwd");
+		v[k++] = xstrdup("etc/group");
+	}
+	st_buf in = {0}, out = {0};
+	for (size_t i = 0; i < t->c.n_home_files; i++) {
+		st_buf_reset(&in);
+		st_buf_printf(&in, "%s/%s", t->home + 1, t->c.home_files[i]);
+		clean_path(in.p, &out);
+		v[k++] = xstrdup(out.p);
+	}
+	st_buf_free(&in);
+	st_buf_free(&out);
+	*n = k;
+	return v;
+}
+
+int64_t st_template_size(const st_template *t, const st_sandbox_opts *o)
+{
+	int64_t size = o ? o->size_bytes : 0;
+	if (size == 0) {
+		int pct = o && o->size_percent ? o->size_percent : 50;
+		size = mem_share(pct);
+		if (size < 0)
+			return -1;
+	}
+	if (size <= 0) {
+		st_seterr("sandbox: bad size %lld", (long long)size);
+		return -1;
+	}
+	if (t->budget > 0 && size > t->budget)
+		size = t->budget;
+	return size;
+}
+
+/* Go insideTree: a tree directory of a store tier as the template sees it
+ * (/.sting/ram/... or /.sting/disk/...). */
+static char *inside_tree(const st_template *t, const char *tree)
+{
+	const char *tiers[][2] = {{t->c.ram_tier, "/.sting/ram"}, {t->c.disk_tier, "/.sting/disk"}};
+	st_buf a = {0}, b = {0};
+	char *out = NULL;
+	clean_path(tree, &b);
+	for (size_t i = 0; i < 2 && !out; i++) {
+		if (!tiers[i][0][0])
+			continue;
+		clean_path(tiers[i][0], &a);
+		if (!strcmp(a.p, b.p)) {
+			st_buf r = {0};
+			st_buf_printf(&r, "%s/.", tiers[i][1]);
+			out = r.p;
+		} else if (!strncmp(b.p, a.p, a.n) && (b.p[a.n] == '/' || !strcmp(a.p, "/"))) {
+			st_buf r = {0};
+			st_buf_printf(&r, "%s/%s", tiers[i][1], b.p + a.n + (strcmp(a.p, "/") ? 1 : 0));
+			out = r.p;
+		}
+	}
+	st_buf_free(&a);
+	st_buf_free(&b);
+	if (!out)
+		st_seterr("sandbox: tree %s is not in a store tier", tree);
+	return out;
+}
+
+static void kill_init(int pidfd)
+{
+	syscall(SYS_pidfd_send_signal, pidfd, SIGKILL, NULL, 0);
+}
+
+st_sandbox *st_template_new(st_template *t, const char *lower, const st_sandbox_opts *o)
+{
+	char *abs = resolve_dir(lower), *tree = NULL;
+	if (!abs)
+		return NULL;
+	struct stat st;
+	char e[128];
+	st_cgroup_leaf *leaf = NULL;
+	if (stat(abs, &st) < 0) {
+		st_seterr("sandbox: stat %s: %s", abs, sb_errtext(errno, e));
+		goto fail;
+	}
+	if (!S_ISDIR(st.st_mode)) {
+		st_seterr("sandbox: %s is not a directory", abs);
+		goto fail;
+	}
+	if (!strcmp(abs, "/")) {
+		st_seterr("sandbox: cannot overlay the root directory");
+		goto fail;
+	}
+	if (t->c.env) {
+		if (sb_reserved(abs)) {
+			st_seterr("sandbox: %s: reserved inside the sandbox", abs);
+			goto fail;
+		}
+		if (!o || !o->tree || !o->tree[0] || !o->env_id || !o->env_id[0]) {
+			st_seterr("sandbox: no environment tree");
+			goto fail;
+		}
+		tree = inside_tree(t, o->tree);
+		if (!tree)
+			goto fail;
+		char **in;
+		size_t nin;
+		if (sb_points_below(abs, &in, &nin) < 0) {
+			st_seterr("sandbox: open /proc/self/mountinfo: %s", sb_errtext(errno, e));
+			goto fail;
+		}
+		if (nin) {
+			st_seterr("sandbox: %s contains mount points (%s)", abs, in[0]);
+			sb_strv_free(in, nin);
+			goto fail;
+		}
+	}
+	int64_t size = st_template_size(t, o);
+	if (size < 0)
+		goto fail;
+	pthread_mutex_lock(&t->mu);
+	int n = ++t->leaf_n;
+	pthread_mutex_unlock(&t->mu);
+	if (t->cg) {
+		leaf = st_cgroup_leaf_new(t->cg, n, (uint64_t)size);
+		if (!leaf) {
+			st_seterr("sandbox: %s", st_errmsg());
+			goto fail;
+		}
+	}
+	st_buf req = {0}, rep = {0};
+	st_buf_putc(&req, SB_T_NEW);
+	sb_put_str(&req, abs);
+	sb_put_str(&req, tree);
+	sb_put_str(&req, t->c.env ? o->env_id : "");
+	sb_put_u64(&req, o && o->no_net);
+	sb_put_u64(&req, (uint64_t)size);
+	sb_put_u64(&req, leaf != NULL);
+	int lfd = leaf ? st_cgroup_leaf_fd(leaf) : -1, rf[2], nr;
+	pthread_mutex_lock(&t->mu);
+	int r = tmpl_call(t, &req, &lfd, leaf ? 1 : 0, &rep, rf, &nr);
+	pthread_mutex_unlock(&t->mu);
+	st_buf_free(&req);
+	sb_dec d = {rep.p ? rep.p + 1 : NULL, rep.n ? rep.n - 1 : 0, false};
+	pid_t pid = 0;
+	if (!r) {
+		st_seterr("sandbox: closed");
+	} else if (rep.p[0] == SB_T_ERR) {
+		const char *m = sb_get_str(&d);
+		st_seterr("sandbox: %s", m[0] ? m : "closed");
+	} else if (rep.p[0] != SB_T_SPAWNED || nr != 2 || (pid = (pid_t)sb_get_u64(&d)) <= 0 || d.err) {
+		st_seterr("sandbox: malformed control message");
+	} else {
+		r = 2;
+	}
+	st_buf_free(&rep);
+	if (r != 2) {
+		sb_close_fds(rf, nr);
+		goto fail;
+	}
+	st_sandbox *sb = st_xcalloc(1, sizeof *sb);
+	*sb = (st_sandbox){.lower = abs,
+			   .t = t,
+			   .env = t->c.env,
+			   .init = pid,
+			   .pidfd = rf[1],
+			   .ctl = rf[0],
+			   .upper = -1,
+			   .rupper = -1,
+			   .size = size,
+			   .env_id = xstrdup(t->c.env ? o->env_id : ""),
+			   .tree = xstrdup(t->c.env ? o->tree : ""),
+			   .leaf = leaf};
+	free(tree);
+	/* The init's report: its upper layers, or why it could not mount. */
+	st_buf m = {0};
+	int fds[2], nf = 0;
+	int got = sb_recv(sb->ctl, &m, fds, &nf, 2);
+	int want = sb->env ? 2 : 1;
+	d = (sb_dec){m.p ? m.p + 1 : NULL, m.n ? m.n - 1 : 0, false};
+	if (got <= 0)
+		st_seterr("sandbox: init exited during setup: %s", got == 0 ? "EOF" : sb_errtext(errno, e));
+	else if (m.n && m.p[0] == SB_I_FAIL)
+		st_seterr("sandbox: %s", sb_get_str(&d));
+	else if (m.n != 1 || m.p[0] != SB_I_READY || nf != want)
+		st_seterr("sandbox: malformed control message");
+	else
+		got = 2;
+	st_buf_free(&m);
+	if (got != 2) {
+		sb_close_fds(fds, nf);
+		kill_init(sb->pidfd);
+		close(sb->ctl);
+		close(sb->pidfd);
+		if (leaf)
+			st_cgroup_leaf_destroy(leaf);
+		free(sb->env_id);
+		free(sb->tree);
+		free(sb->lower);
+		free(sb);
+		return NULL;
+	}
+	sb->upper = fds[0];
+	if (sb->env)
+		sb->rupper = fds[1];
+	pthread_mutex_init(&sb->mu, NULL);
+	pthread_mutex_lock(&t->mu);
+	t->refs++;
+	t->sbs = st_xrealloc(t->sbs, (t->nsbs + 1) * sizeof *t->sbs);
+	t->sbs[t->nsbs++] = sb;
+	pthread_mutex_unlock(&t->mu);
+	return sb;
+fail:
+	if (leaf)
+		st_cgroup_leaf_destroy(leaf);
+	free(tree);
+	free(abs);
+	return NULL;
+}
+
+/* ------------------------------------------------------------ sandboxes */
 
 st_sandbox *st_sandbox_new(const char *lower, const st_sandbox_opts *opts)
 {
-	int64_t size_bytes = opts ? opts->size_bytes : 0;
-	int pct = opts && opts->size_percent ? opts->size_percent : 50;
-	bool no_net = opts && opts->no_net;
-	char *abs = realpath(lower, NULL);
-	if (!abs) {
-		st_seterr("sandbox: %s: %s", lower, strerror(errno));
+	st_template_conf c = {0};
+	st_template *t = st_template_start(&c);
+	if (!t)
+		return NULL;
+	st_sandbox *sb = st_template_new(t, lower, opts);
+	if (!sb) {
+		st_template_close(t);
 		return NULL;
 	}
-	struct stat st;
-	char exe[PATH_MAX];
-	ssize_t en = -1;
-	if (stat(abs, &st) < 0 || !S_ISDIR(st.st_mode))
-		st_seterr("sandbox: %s: not a directory", abs);
-	else if (!strcmp(abs, "/"))
-		st_seterr("sandbox: cannot overlay the root directory");
-	else if (size_bytes < 0 || pct < 1 || pct > 100)
-		st_seterr("sandbox: invalid size");
-	else if (size_bytes == 0 && (size_bytes = mem_share(pct)) < 0) {
-		/* st_err set */
-	} else if ((en = readlink("/proc/self/exe", exe, sizeof exe - 1)) < 0)
-		st_seterr("sandbox: /proc/self/exe: %s", strerror(errno));
-	if (en < 0) {
-		free(abs);
-		return NULL;
-	}
-	exe[en] = '\0';
-	char size_arg[32];
-	snprintf(size_arg, sizeof size_arg, "%lld", (long long)size_bytes);
-	char *argv[] = {"sting", "__sandbox-init", abs, size_arg, NULL};
-	int flags = CLONE_NEWUSER | CLONE_NEWNS | CLONE_NEWPID | (no_net ? CLONE_NEWNET : 0);
-
-	int sv[2], pp[2];
-	if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) < 0) {
-		st_seterr("sandbox: socketpair: %s", strerror(errno));
-		free(abs);
-		return NULL;
-	}
-	if (pipe2(pp, O_CLOEXEC) < 0) {
-		st_seterr("sandbox: pipe: %s", strerror(errno));
-		close(sv[0]);
-		close(sv[1]);
-		free(abs);
-		return NULL;
-	}
-	/* A short-lived helper clones init, so init is not sting's child: as
-	 * PID 1 its exit waits until sting has reaped the sandboxed children
-	 * (which are sting's), and sting must never block on that. */
-	pid_t helper = fork();
-	if (helper == 0) {
-		/* Only async-signal-safe calls: sting may have other threads. */
-		long pid = syscall(SYS_clone, flags | SIGCHLD, 0, 0, 0, 0);
-		if (pid == 0) {
-			if (sv[1] == CTL_FD)
-				fcntl(CTL_FD, F_SETFD, 0);
-			else
-				dup2(sv[1], CTL_FD);
-			char go;
-			if (read(CTL_FD, &go, 1) != 1)
-				_exit(1);
-			if (keep_caps() < 0) {
-				static const char c[] =
-					"error: cannot keep namespace capabilities for sandbox init";
-				send(CTL_FD, c, sizeof c - 1, MSG_NOSIGNAL);
-				_exit(127);
-			}
-			execve(exe, argv, environ);
-			static const char m[] = "error: cannot re-execute sting as sandbox init";
-			send(CTL_FD, m, sizeof m - 1, MSG_NOSIGNAL);
-			_exit(127);
-		}
-		int rec[2] = {(int)pid, pid < 0 ? errno : 0};
-		ssize_t w = write(pp[1], rec, sizeof rec);
-		_exit(w == (ssize_t)sizeof rec ? 0 : 1);
-	}
-	close(sv[1]);
-	close(pp[1]);
-	int ctl = sv[0];
-	int rec[2] = {-1, helper < 0 ? errno : EIO};
-	if (helper > 0) {
-		read_full(pp[0], rec, sizeof rec);
-		reap(helper);
-	}
-	close(pp[0]);
-	if (rec[0] < 0) {
-		st_seterr("sandbox: cannot create user+mount+pid%s namespaces (clone: %s); "
-			  "unprivileged user namespaces are unavailable on this host (check "
-			  "kernel.unprivileged_userns_clone, user.max_user_namespaces, "
-			  "kernel.apparmor_restrict_unprivileged_userns)",
-			  no_net ? "+net" : "", strerror(rec[1]));
-		close(ctl);
-		free(abs);
-		return NULL;
-	}
-	pid_t pid = rec[0];
-	int pidfd = (int)syscall(SYS_pidfd_open, pid, 0);
-	int fd = -1;
-	int bad = -1;
-	if (pidfd < 0)
-		st_seterr("sandbox: pidfd_open: %s", strerror(errno));
-	else if (write_maps(pid) < 0) {
-		/* st_err set */
-	} else if (send(ctl, "g", 1, MSG_NOSIGNAL) != 1)
-		st_seterr("sandbox: init vanished before start: %s", strerror(errno));
-	else
-		bad = recv_ready(ctl, &fd);
-	if (bad) {
-		if (pidfd >= 0) {
-			syscall(SYS_pidfd_send_signal, pidfd, SIGKILL, NULL, 0);
-			close(pidfd);
-		} else {
-			kill(pid, SIGKILL);
-		}
-		close(ctl);
-		free(abs);
-		return NULL;
-	}
-	st_sandbox *sb = st_xcalloc(1, sizeof *sb);
-	*sb = (st_sandbox){abs, pid, pidfd, ctl, fd, no_net};
+	sb->own = true;
 	return sb;
 }
 
@@ -401,20 +808,88 @@ pid_t st_sandbox_init_pid(const st_sandbox *sb)
 	return sb->init;
 }
 
+int64_t st_sandbox_size(const st_sandbox *sb)
+{
+	return sb->size;
+}
+
+bool st_sandbox_is_env(const st_sandbox *sb)
+{
+	return sb->env;
+}
+
+const char *st_sandbox_env_id(const st_sandbox *sb)
+{
+	return sb->env_id;
+}
+
+const char *st_sandbox_tree(const st_sandbox *sb)
+{
+	return sb->tree;
+}
+
+st_template *st_sandbox_template(const st_sandbox *sb)
+{
+	return sb->t;
+}
+
+int st_sandbox_root_upper(const st_sandbox *sb)
+{
+	return sb->rupper;
+}
+
+char **st_sandbox_environ(const st_sandbox *sb, const char *term)
+{
+	if (!sb->env)
+		return NULL;
+	char **v = st_xcalloc(8, sizeof *v);
+	st_buf b = {0};
+	size_t k = 0;
+	const char *const vars[][2] = {{"PATH", ENV_PATH},       {"HOME", sb->t->home},     {"USER", sb->t->user},
+				       {"LOGNAME", sb->t->user}, {"SHELL", "/bin/bash"},    {"LANG", "C.UTF-8"},
+				       {"TERM", term}};
+	for (size_t i = 0; i < ST_ARRAY_LEN(vars); i++) {
+		if (!vars[i][1] || !vars[i][1][0])
+			continue;
+		st_buf_reset(&b);
+		st_buf_printf(&b, "%s=%s", vars[i][0], vars[i][1]);
+		v[k++] = xstrdup(b.p);
+	}
+	st_buf_free(&b);
+	return v;
+}
+
+int st_sandbox_oom_killed(st_sandbox *sb, bool *killed)
+{
+	*killed = false;
+	return sb->leaf ? st_cgroup_leaf_oom_killed(sb->leaf, killed) : 0;
+}
+
+int st_sandbox_watch_oom(st_sandbox *sb, st_loop *loop, void (*fn)(void *ud), void *ud)
+{
+	return sb->leaf ? st_cgroup_leaf_watch_oom(sb->leaf, loop, fn, ud) : 0;
+}
+
+void st_sandbox_at_close(st_sandbox *sb, void (*fn)(void *ud), void *ud)
+{
+	sb->atc = st_xrealloc(sb->atc, (sb->natc + 1) * sizeof *sb->atc);
+	sb->atc[sb->natc++] = (struct at_close){fn, ud};
+}
+
 int st_sandbox_supported(void)
 {
+	static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
 	static int state; /* 0 unknown, 1 yes, -1 no */
-	static char why[512];
+	static char why[PATH_MAX + 512];
+	pthread_mutex_lock(&mu);
 	if (!state) {
-		char dir[] = "/tmp/sting-probe-XXXXXX";
 		const char *tmp = getenv("TMPDIR");
 		char path[PATH_MAX];
 		snprintf(path, sizeof path, "%s/sting-probe-XXXXXX", tmp && tmp[0] ? tmp : "/tmp");
 		char *d = mkdtemp(path);
-		if (!d)
-			d = mkdtemp(dir);
 		if (!d) {
-			snprintf(why, sizeof why, "sandbox: %s", strerror(errno));
+			char e[128];
+			snprintf(why, sizeof why, "sandbox: mkdirtemp %s: %s", path, sb_errtext(errno, e));
 			state = -1;
 		} else {
 			st_sandbox_opts o = {.size_bytes = 1 << 20};
@@ -426,608 +901,176 @@ int st_sandbox_supported(void)
 			rmdir(d);
 		}
 	}
-	if (state < 0) {
+	int s = state;
+	pthread_mutex_unlock(&mu);
+	if (s < 0) {
 		st_seterr("%s", why);
 		return -1;
 	}
 	return 0;
 }
 
-/* Killing PID 1 of the sandbox kills every process in its PID namespace
- * (pid_namespaces(7)); the tmpfs and overlays go with the last reference
- * to the mount namespace. Never blocks: init is not sting's child. */
 void st_sandbox_free(st_sandbox *sb)
 {
 	if (!sb)
 		return;
-	syscall(SYS_pidfd_send_signal, sb->pidfd, SIGKILL, NULL, 0);
+	st_template *t = sb->t;
+	pthread_mutex_lock(&t->mu);
+	for (size_t i = 0; i < t->nsbs; i++) {
+		if (t->sbs[i] == sb) {
+			t->sbs[i] = t->sbs[--t->nsbs];
+			break;
+		}
+	}
+	pthread_mutex_unlock(&t->mu);
+	/* Killing PID 1 of the sandbox kills every process in its PID
+	 * namespace (pid_namespaces(7)); the tmpfs and overlays go with the
+	 * namespace and the descriptors held here. Init is not waited for: its
+	 * exit completes once the caller has reaped its own children there. */
 	close(sb->ctl);
+	kill_init(sb->pidfd);
+	if (sb->leaf)
+		st_cgroup_leaf_destroy(sb->leaf);
 	close(sb->pidfd);
-	close(sb->root);
+	close(sb->upper);
+	if (sb->rupper >= 0)
+		close(sb->rupper);
+	for (size_t i = 0; i < sb->natc; i++)
+		sb->atc[i].fn(sb->atc[i].ud);
+	free(sb->atc);
+	if (sb->own)
+		st_template_close(t);
+	tmpl_unref(t);
+	free(sb->env_id);
+	pthread_mutex_destroy(&sb->mu);
+	free(sb->tree);
 	free(sb->lower);
 	free(sb);
 }
 
-/* ----------------------------------------------------------------- init */
-
-static void init_report(const char *fmt, const char *arg)
-{
-	char msg[512];
-	int n = snprintf(msg, sizeof msg, fmt, arg, strerror(errno));
-	if (n > (int)sizeof msg - 1)
-		n = (int)sizeof msg - 1;
-	send(CTL_FD, msg, (size_t)n, MSG_NOSIGNAL);
-}
-
-/* path is dir or below it. */
-static bool within(const char *path, const char *dir)
-{
-	size_t n = strlen(dir);
-	if (n == 1 && dir[0] == '/')
-		return path[0] == '/';
-	return !strncmp(path, dir, n) && (path[n] == '\0' || path[n] == '/');
-}
-
-struct mnt {
-	char *at; /* mount point */
-	bool rw;  /* per-mount option "rw" */
-};
-
-/* Mounts of the namespace as it is now (mountinfo fields 5 and 6, octal
- * escapes decoded), in mount order. */
-static struct mnt *mount_table(size_t *count)
-{
-	FILE *f = fopen("/proc/self/mountinfo", "re");
-	if (!f)
-		return NULL;
-	struct mnt *v = NULL;
-	size_t n = 0, cap = 0;
-	char *line = NULL;
-	size_t lcap = 0;
-	while (getline(&line, &lcap, f) > 0) {
-		char *save, *tok = strtok_r(line, " ", &save);
-		for (int i = 1; tok && i < 5; i++)
-			tok = strtok_r(NULL, " ", &save);
-		char *opts = tok ? strtok_r(NULL, " ", &save) : NULL;
-		if (!opts)
-			continue;
-		char *o = tok;
-		for (const char *s = tok; *s; s++) {
-			if (s[0] == '\\' && s[1] >= '0' && s[1] <= '3' && s[2] >= '0' && s[2] <= '7' &&
-			    s[3] >= '0' && s[3] <= '7') {
-				*o++ = (char)((s[1] - '0') << 6 | (s[2] - '0') << 3 | (s[3] - '0'));
-				s += 3;
-			} else {
-				*o++ = *s;
-			}
-		}
-		*o = '\0';
-		if (n == cap) {
-			cap = cap ? cap * 2 : 64;
-			v = st_xrealloc(v, cap * sizeof *v);
-		}
-		v[n++] = (struct mnt){st_xstrndup(tok, strlen(tok)), !strncmp(opts, "rw", 2) &&
-									 (opts[2] == ',' || !opts[2])};
-	}
-	free(line);
-	fclose(f);
-	*count = n;
-	return v ? v : st_xcalloc(1, sizeof *v);
-}
-
-static void free_table(struct mnt *v, size_t n)
-{
-	for (size_t i = 0; i < n; i++)
-		free(v[i].at);
-	free(v);
-}
-
-/* Every mount becomes read-only (mount_setattr(2), AT_RECURSIVE from /),
- * then /proc, /sys, /dev and the mounts below them get their writability
- * back when they had it. */
-static int remount_readonly(const struct mnt *m, size_t n)
-{
-	struct st_mount_attr ro = {.attr_set = ST_MOUNT_ATTR_RDONLY};
-	if (syscall(SYS_mount_setattr, AT_FDCWD, "/", AT_RECURSIVE, &ro, sizeof ro) < 0) {
-		init_report("error: making the host filesystems read-only%s (mount_setattr needs "
-			    "Linux >= 5.12): %s",
-			    "");
-		return -1;
-	}
-	struct st_mount_attr rw = {.attr_clr = ST_MOUNT_ATTR_RDONLY};
-	for (size_t i = 0; i < n; i++) {
-		if (!m[i].rw ||
-		    !(within(m[i].at, "/proc") || within(m[i].at, "/sys") || within(m[i].at, "/dev")))
-			continue;
-		if (syscall(SYS_mount_setattr, AT_FDCWD, m[i].at, 0, &rw, sizeof rw) < 0 &&
-		    errno != EACCES && errno != ENOENT && errno != EPERM) {
-			init_report("error: restoring writability of %s: %s", m[i].at);
-			return -1;
-		}
-	}
-	return 0;
-}
-
-/* mkdir -p for a mount point that a fresh tmpfs may have hidden. */
-static int ensure_dir(const char *path)
-{
-	char p[PATH_MAX];
-	size_t n = strlen(path);
-	if (n >= sizeof p) {
-		errno = ENAMETOOLONG;
-		return -1;
-	}
-	memcpy(p, path, n + 1);
-	for (size_t i = 1; i <= n; i++) {
-		if (p[i] != '/' && p[i] != '\0')
-			continue;
-		char c = p[i];
-		p[i] = '\0';
-		struct stat st;
-		if (stat(p, &st) < 0 && (errno != ENOENT || mkdir(p, 0755) < 0))
-			return -1;
-		p[i] = c;
-	}
-	return 0;
-}
-
-static int mount_overlay(int lfd, int root, const char *layer, const char *target)
-{
-	char opt[256];
-	snprintf(opt, sizeof opt,
-		 "lowerdir=/proc/self/fd/%d,upperdir=/proc/self/fd/%d/%s/upper,"
-		 "workdir=/proc/self/fd/%d/%s/work,userxattr",
-		 lfd, root, layer, root, layer);
-	if (ensure_dir(target) < 0 || mount("overlay", target, "overlay", MS_NOSUID | MS_NODEV, opt) < 0) {
-		init_report("error: mounting overlayfs (userxattr: needs Linux >= 5.11) over %s: %s",
-			    target);
-		return -1;
-	}
-	return 0;
-}
-
-/* A mount point strictly below path (outside the project, which gets its
- * own overlay): such a mount is locked in a user namespace, and overlayfs
- * refuses a lower directory with locked mounts below it. */
-static bool has_mounts_below(const struct mnt *mt, size_t n, const char *path, const char *lower)
-{
-	for (size_t i = 0; i < n; i++)
-		if (within(mt[i].at, path) && strcmp(mt[i].at, path) != 0 && !within(mt[i].at, lower))
-			return true;
-	return false;
-}
-
-static bool is_mount_point(const struct mnt *mt, size_t n, const char *path)
-{
-	for (size_t i = 0; i < n; i++)
-		if (!strcmp(mt[i].at, path))
-			return true;
-	return false;
-}
-
-struct home_ctx {
-	const struct mnt *mt;
-	size_t nmt;
-	const char *lower;
-	int root;
-	int layers;
-};
-
-/* Discarded overlay over the host directory dfd at path; where mounts sit
- * below path, overlay each directory entry instead, descending only into
- * directories that contain mounts. Plain files and symlinks directly in
- * such directories, and the mounts themselves, stay read-only. */
-static int overlay_home(struct home_ctx *c, int dfd, const char *path)
-{
-	if (!strcmp(path, c->lower))
-		return 0; /* the project overlay covers it */
-	if (!has_mounts_below(c->mt, c->nmt, path, c->lower)) {
-		char layer[32], up[48], work[48];
-		int n = c->layers++;
-		snprintf(layer, sizeof layer, "home/%d", n);
-		snprintf(up, sizeof up, "home/%d/upper", n);
-		snprintf(work, sizeof work, "home/%d/work", n);
-		struct stat st;
-		if (fstat(dfd, &st) < 0 || mkdirat(c->root, layer, 0700) < 0 ||
-		    mkdirat(c->root, up, 0700) < 0 || fchmodat(c->root, up, st.st_mode & 07777, 0) < 0 ||
-		    mkdirat(c->root, work, 0700) < 0) {
-			init_report("error: preparing the overlay for %s: %s", path);
-			return -1;
-		}
-		return mount_overlay(dfd, c->root, layer, path);
-	}
-	int rd = openat(dfd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-	DIR *d = rd < 0 ? NULL : fdopendir(rd);
-	if (!d) {
-		if (rd >= 0)
-			close(rd);
-		return 0; /* unreadable: stays read-only */
-	}
-	int rc = 0;
-	struct dirent *de;
-	while (rc == 0 && (de = readdir(d))) {
-		if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, ".."))
-			continue;
-		char child[PATH_MAX];
-		if (snprintf(child, sizeof child, "%s/%s", path, de->d_name) >= (int)sizeof child)
-			continue;
-		struct stat st;
-		if (is_mount_point(c->mt, c->nmt, child) ||
-		    fstatat(dirfd(d), de->d_name, &st, AT_SYMLINK_NOFOLLOW) < 0 || !S_ISDIR(st.st_mode))
-			continue;
-		int cfd = openat(dirfd(d), de->d_name, O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-		if (cfd < 0)
-			continue;
-		rc = overlay_home(c, cfd, child);
-		close(cfd);
-	}
-	closedir(d);
-	return rc;
-}
-
-/* Inside the new mount namespace (spec section 9): everything read-only
- * but the project overlay, discarded $HOME overlays and fresh /tmp,
- * /var/tmp and /dev/shm. One size-capped tmpfs holds every writable layer,
- * so the cap bounds the sandbox's whole RAM use. Returns the tmpfs root fd
- * (its "proj/upper" is what Diff and Apply see) or -1 after reporting. */
-static int init_mounts(const char *lower, long long size)
-{
-	/* No mount event may propagate back to the host. */
-	if (mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL) < 0) {
-		init_report("error: making mounts private%s: %s", "");
-		return -1;
-	}
-	size_t nmt = 0;
-	struct mnt *mt = mount_table(&nmt);
-	if (!mt) {
-		init_report("error: reading /proc/self/mountinfo%s: %s", "");
-		return -1;
-	}
-	int rc = -1, root = -1, lfd = -1, hfd = -1;
-	char *home = NULL;
-	const char *inner = NULL; /* bytewise-first mount point below the project */
-	for (size_t i = 0; i < nmt; i++)
-		if (within(mt[i].at, lower) && strcmp(mt[i].at, lower) != 0 &&
-		    (!inner || strcmp(mt[i].at, inner) < 0))
-			inner = mt[i].at;
-	if (inner) {
-		char msg[512];
-		int n = snprintf(msg, sizeof msg, "%s contains mount points (%s)", lower, inner);
-		send(CTL_FD, msg, n < (int)sizeof msg ? (size_t)n : sizeof msg - 1, MSG_NOSIGNAL);
-		goto out;
-	}
-	if (remount_readonly(mt, nmt) < 0)
-		goto out;
-	/* The lower fds are opened inside this namespace: overlay clones the
-	 * lower mount and refuses one owned by another namespace. */
-	lfd = open(lower, O_PATH | O_DIRECTORY | O_CLOEXEC);
-	struct stat ls;
-	if (lfd < 0 || fstat(lfd, &ls) < 0) {
-		init_report("error: %s: %s", lower);
-		goto out;
-	}
-	/* $HOME gets discarded overlays unless it is the project itself or
-	 * unusable; writes to a missing $HOME fail read-only. */
-	const char *henv = getenv("HOME");
-	home = henv && henv[0] == '/' ? realpath(henv, NULL) : NULL;
-	struct stat hs;
-	if (home && (!strcmp(home, "/") || !strcmp(home, lower) || stat(home, &hs) < 0 ||
-		     !S_ISDIR(hs.st_mode) ||
-		     (hfd = open(home, O_PATH | O_DIRECTORY | O_CLOEXEC)) < 0)) {
-		free(home);
-		home = NULL;
-	}
-	char opt[64];
-	snprintf(opt, sizeof opt, "size=%lld,mode=0700", size);
-	if (mount("tmpfs", lower, "tmpfs", MS_NOSUID | MS_NODEV, opt) < 0) {
-		init_report("error: mounting tmpfs over %s: %s", lower);
-		goto out;
-	}
-	root = open(lower, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-	static const char *const dirs[] = {"proj", "proj/upper", "proj/work", "home",
-					   "tmp", "vartmp", "shm"};
-	for (size_t i = 0; root >= 0 && i < ST_ARRAY_LEN(dirs); i++) {
-		if (mkdirat(root, dirs[i], 0700) < 0) {
-			init_report("error: preparing the sandbox tmpfs%s: %s", "");
-			goto out;
-		}
-	}
-	if (root < 0 || fchmodat(root, "proj/upper", ls.st_mode & 07777, 0) < 0 ||
-	    fchmodat(root, "tmp", 01777, 0) < 0 || fchmodat(root, "vartmp", 01777, 0) < 0 ||
-	    fchmodat(root, "shm", 01777, 0) < 0) {
-		init_report("error: preparing the sandbox tmpfs%s: %s", "");
-		goto out;
-	}
-	/* An empty runtime dir hides the session socket, ssh/gpg agents and
-	 * D-Bus (spec section 9, Containment). Looked up before the fresh
-	 * scratch mounts, which may hide it (then it is re-created empty). */
-	char rundir[PATH_MAX];
-	const char *xdg = getenv("XDG_RUNTIME_DIR");
-	if (xdg && xdg[0] == '/')
-		snprintf(rundir, sizeof rundir, "%s", xdg);
-	else
-		snprintf(rundir, sizeof rundir, "/run/user/%u", (unsigned)getuid());
-	struct stat rs;
-	bool have_run = stat(rundir, &rs) == 0 && S_ISDIR(rs.st_mode);
-	static const char *const scratch[][2] = {{"tmp", "/tmp"}, {"vartmp", "/var/tmp"},
-						 {"shm", "/dev/shm"}};
-	for (size_t i = 0; i < ST_ARRAY_LEN(scratch); i++) {
-		struct stat st;
-		if (lstat(scratch[i][1], &st) < 0 || !S_ISDIR(st.st_mode))
-			continue; /* absent, or a symlink to one of the others */
-		char src[64];
-		snprintf(src, sizeof src, "/proc/self/fd/%d/%s", root, scratch[i][0]);
-		if (mount(src, scratch[i][1], NULL, MS_BIND, NULL) < 0) {
-			init_report("error: mounting a fresh %s: %s", scratch[i][1]);
-			goto out;
-		}
-	}
-	/* $HOME overlays first unless $HOME lies inside the project. */
-	bool home_first = home && !within(home, lower);
-	if (!home_first && mount_overlay(lfd, root, "proj", lower) < 0)
-		goto out;
-	struct home_ctx hc = {mt, nmt, lower, root, 0};
-	if (home && overlay_home(&hc, hfd, home) < 0)
-		goto out;
-	if (home_first && mount_overlay(lfd, root, "proj", lower) < 0)
-		goto out;
-	/* The runtime dir cover comes after every overlay, so no $HOME or
-	 * project overlay can stack on top of it and show the real one. */
-	if (have_run) {
-		char src[64];
-		snprintf(src, sizeof src, "/proc/self/fd/%d/run", root);
-		if (mkdirat(root, "run", 0700) < 0 || ensure_dir(rundir) < 0 ||
-		    mount(src, rundir, NULL, MS_BIND, NULL) < 0) {
-			init_report("error: hiding the runtime directory %s: %s", rundir);
-			goto out;
-		}
-	}
-	/* A /proc for the sandbox PID namespace: host processes disappear. */
-	if (mount("proc", "/proc", "proc", MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL) < 0) {
-		init_report("error: mounting /proc for the sandbox PID namespace%s: %s", "");
-		goto out;
-	}
-	rc = root;
-out:
-	free_table(mt, nmt);
-	free(home);
-	if (lfd >= 0)
-		close(lfd);
-	if (hfd >= 0)
-		close(hfd);
-	if (rc < 0 && root >= 0)
-		close(root);
-	return rc;
-}
-
-int st_sandbox_init_main(int argc, char **argv)
-{
-	if (argc != 3) {
-		fprintf(stderr, "sting __sandbox-init: internal command, started by sting itself\n");
-		return 2;
-	}
-	setsid(); /* off the terminal: Ctrl-C must not reach init */
-	char *end;
-	long long size = strtoll(argv[2], &end, 10);
-	if (*end || size <= 0) {
-		errno = EINVAL;
-		init_report("error: bad size %s: %s", argv[2]);
-		_exit(1);
-	}
-	int root = init_mounts(argv[1], size);
-	if (root < 0)
-		_exit(1);
-	drop_caps();
-	char ok[] = "ok";
-	union {
-		struct cmsghdr h;
-		char b[CMSG_SPACE(sizeof(int))];
-	} cbuf;
-	memset(&cbuf, 0, sizeof cbuf);
-	struct iovec iov = {ok, 2};
-	struct msghdr mh = {.msg_iov = &iov, .msg_iovlen = 1, .msg_control = cbuf.b,
-			    .msg_controllen = sizeof cbuf.b};
-	struct cmsghdr *c = CMSG_FIRSTHDR(&mh);
-	c->cmsg_level = SOL_SOCKET;
-	c->cmsg_type = SCM_RIGHTS;
-	c->cmsg_len = CMSG_LEN(sizeof(int));
-	memcpy(CMSG_DATA(c), &root, sizeof root);
-	if (sendmsg(CTL_FD, &mh, MSG_NOSIGNAL) < 0)
-		_exit(1);
-	close(root);
-	/* sting sends nothing after start: any return (EOF) is shutdown.
-	 * Exiting as PID 1 kills every process in the namespace. */
-	char b;
-	while (recv(CTL_FD, &b, 1, 0) < 0 && errno == EINTR) {
-	}
-	_exit(0);
-}
-
 /* ---------------------------------------------------------------- spawn */
 
-enum { STAGE_PID, STAGE_SETNS, STAGE_CLONE, STAGE_PRIVS, STAGE_SETSID, STAGE_FDS, STAGE_CTTY,
-       STAGE_CHDIR, STAGE_EXEC };
-
-static const char *const stage_names[] = {"pid", "joining the sandbox namespaces", "clone",
-					  "dropping privileges", "setsid", "setting up fds",
-					  "TIOCSCTTY", "chdir", "exec"};
-
-static ST_NORETURN void fail(int fd, int stage)
+/* The pid a pidfd refers to in this process's PID namespace, from the
+ * "Pid:" line of its fdinfo (Go pidfdPid); -1 with errno. */
+static pid_t pidfd_pid(int pidfd)
 {
-	int rec[2] = {stage, errno};
-	ssize_t w = write(fd, rec, sizeof rec);
-	(void)w;
-	_exit(127);
-}
-
-/* No capability and no way to gain one: no_new_privs, ambient set
- * cleared, effective/permitted/inheritable zeroed. Async-signal-safe. */
-static int drop_privs(void)
-{
-	struct __user_cap_header_struct h = {_LINUX_CAPABILITY_VERSION_3, 0};
-	struct __user_cap_data_struct d[2];
-	memset(d, 0, sizeof d);
-	if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0 ||
-	    prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0) < 0 ||
-	    syscall(SYS_capset, &h, d) < 0)
+	char p[64], buf[1024];
+	snprintf(p, sizeof p, "/proc/self/fdinfo/%d", pidfd);
+	int fd = open(p, O_RDONLY | O_CLOEXEC);
+	if (fd < 0)
 		return -1;
-	return 0;
+	ssize_t n = read(fd, buf, sizeof buf - 1);
+	close(fd);
+	if (n < 0)
+		return -1;
+	buf[n] = '\0';
+	for (char *l = buf; l; l = strchr(l, '\n')) {
+		if (*l == '\n')
+			l++;
+		long v;
+		if (sscanf(l, "Pid: %ld", &v) == 1 && v > 0)
+			return (pid_t)v;
+	}
+	errno = ESRCH;
+	return -1;
 }
 
-/* The sandboxed process, already inside every sandbox namespace;
- * async-signal-safe calls only. Never returns. */
-static ST_NORETURN void child_exec(char *const argv[], char *const envp[], const char *dir,
-				   const int *fds, int n_fds, bool new_session, bool ctty,
-				   const char *path, int errfd)
-{
-	struct sigaction sa;
-	memset(&sa, 0, sizeof sa);
-	sa.sa_handler = SIG_DFL;
-	for (int s = 1; s < NSIG; s++)
-		sigaction(s, &sa, NULL);
-	sigset_t none;
-	sigemptyset(&none);
-	sigprocmask(SIG_SETMASK, &none, NULL);
-	if (drop_privs() < 0)
-		fail(errfd, STAGE_PRIVS);
-	if (new_session && setsid() < 0)
-		fail(errfd, STAGE_SETSID);
-	/* Move every source fd above the target range first, so placing
-	 * fds[i] at i can never clobber a later source. */
-	int base = n_fds > 3 ? n_fds : 3;
-	int tmp[MAX_SPAWN_FDS];
-	errfd = fcntl(errfd, F_DUPFD_CLOEXEC, base);
-	for (int i = 0; i < n_fds; i++) {
-		tmp[i] = fds[i] >= 0 ? fcntl(fds[i], F_DUPFD_CLOEXEC, base) : -1;
-		if (fds[i] >= 0 && tmp[i] < 0)
-			fail(errfd, STAGE_FDS);
-	}
-	for (int i = 0; i < n_fds; i++) {
-		if (tmp[i] < 0)
-			close(i);
-		else if (dup2(tmp[i], i) < 0)
-			fail(errfd, STAGE_FDS);
-	}
-	syscall(SYS_close_range, (unsigned)base, ~0U, CLOSE_RANGE_CLOEXEC);
-	if (ctty && ioctl(0, TIOCSCTTY, 0) < 0)
-		fail(errfd, STAGE_CTTY);
-	if (chdir(dir) < 0)
-		fail(errfd, STAGE_CHDIR);
-	if (strchr(argv[0], '/')) {
-		execve(argv[0], argv, envp);
-		fail(errfd, STAGE_EXEC);
-	}
-	/* PATH search as execvp(3) does it, with stack buffers only. */
-	int err = ENOENT;
-	size_t alen = strlen(argv[0]);
-	for (const char *p = path;; p++) {
-		const char *e = strchr(p, ':');
-		size_t dl = e ? (size_t)(e - p) : strlen(p);
-		char buf[PATH_MAX];
-		if (dl + alen + 3 <= sizeof buf) {
-			if (dl == 0)
-				buf[dl++] = '.';
-			else
-				memcpy(buf, p, dl);
-			buf[dl] = '/';
-			memcpy(buf + dl + 1, argv[0], alen + 1);
-			execve(buf, argv, envp);
-			if (errno == EACCES)
-				err = EACCES;
-			else if (errno != ENOENT && errno != ENOTDIR) {
-				err = errno;
-				break;
-			}
-		}
-		if (!e)
-			break;
-		p = e;
-	}
-	errno = err;
-	fail(errfd, STAGE_EXEC);
-}
-
+/* The sandbox init starts the process (Go Sandbox.Spawn): it is the
+ * init's child, in the sandbox's namespaces and cgroup leaf, and is
+ * registered (st_child_register) so st_wait_child and
+ * st_loop_watch_child get its status from the init. */
 pid_t st_sandbox_spawn(void *ud, char *const argv[], char *const envp[], const char *dir,
 		       const int *fds, int n_fds, bool new_session, bool ctty)
 {
 	st_sandbox *sb = ud;
 	if (!argv || !argv[0] || !argv[0][0]) {
-		st_seterr("sandbox spawn: empty argv");
+		st_seterr("proc: empty argv");
 		return -1;
 	}
 	if (n_fds < 0 || n_fds > MAX_SPAWN_FDS) {
-		st_seterr("sandbox spawn: %d fds (max %d)", n_fds, MAX_SPAWN_FDS);
+		st_seterr("sandbox: at most %d files", MAX_SPAWN_FDS);
 		return -1;
 	}
+	char **own_env = NULL;
+	if (!envp && sb->env)
+		envp = own_env = st_sandbox_environ(sb, getenv("TERM")); /* no host variable passes through */
 	if (!envp)
 		envp = environ;
-	const char *path = "/usr/local/bin:/usr/bin:/bin";
-	for (char *const *e = envp; *e; e++)
-		if (!strncmp(*e, "PATH=", 5))
-			path = *e + 5;
-	const char *cwd = dir && dir[0] ? dir : sb->lower;
-	/* pp: the helper reports the pid (or its failure); ep: the target
-	 * reports a failure before exec, or closes it by exec'ing. */
-	int pp[2], ep[2];
-	if (pipe2(pp, O_CLOEXEC) < 0) {
-		st_seterr("sandbox spawn: pipe: %s", strerror(errno));
+	size_t na = 0, ne = 0;
+	while (argv[na])
+		na++;
+	while (envp[ne])
+		ne++;
+	st_buf req = {0}, rep = {0};
+	st_buf_putc(&req, SB_I_SPAWN);
+	sb_put_u64(&req, (new_session || ctty ? SB_X_SETSID : 0) | (ctty ? SB_X_CTTY : 0));
+	sb_put_str(&req, dir && dir[0] ? dir : sb->lower);
+	sb_put_strs(&req, (const char *const *)argv, na);
+	sb_put_strs(&req, (const char *const *)envp, ne);
+	sb_put_u64(&req, (uint64_t)n_fds);
+	for (size_t i = 0; own_env && own_env[i]; i++)
+		free(own_env[i]);
+	free(own_env);
+	int sp[2];
+	if (pipe2(sp, O_CLOEXEC) < 0) {
+		char e[128];
+		st_seterr("sandbox: spawn: %s", sb_errtext(errno, e));
+		st_buf_free(&req);
 		return -1;
 	}
-	if (pipe2(ep, O_CLOEXEC) < 0) {
-		st_seterr("sandbox spawn: pipe: %s", strerror(errno));
-		close(pp[0]);
-		close(pp[1]);
-		return -1;
+	uint64_t mask = 0;
+	int send_fds[MAX_SPAWN_FDS + 1], ns = 0;
+	send_fds[ns++] = sp[1];
+	for (int i = 0; i < n_fds; i++) {
+		if (fds[i] >= 0) {
+			mask |= 1ULL << i;
+			send_fds[ns++] = fds[i];
+		}
 	}
-	int ns = CLONE_NEWUSER | CLONE_NEWNS | CLONE_NEWPID | (sb->no_net ? CLONE_NEWNET : 0);
-	pid_t helper = fork();
-	if (helper == 0) {
-		/* setns(CLONE_NEWPID) only affects children: the helper clones
-		 * the target into the sandbox PID namespace, with CLONE_PARENT so
-		 * that sting (not the helper) is its parent. */
-		close(ep[0]);
-		if (setns(sb->pidfd, ns) < 0)
-			fail(pp[1], STAGE_SETNS);
-		long pid = syscall(SYS_clone, CLONE_PARENT, 0, 0, 0, 0);
-		if (pid == 0)
-			child_exec(argv, envp, cwd, fds, n_fds, new_session, ctty, path, ep[1]);
-		if (pid < 0)
-			fail(pp[1], STAGE_CLONE);
-		int rec[2] = {STAGE_PID, (int)pid};
-		ssize_t w = write(pp[1], rec, sizeof rec);
-		_exit(w == (ssize_t)sizeof rec ? 0 : 1);
-	}
-	close(pp[1]);
-	close(ep[1]);
-	if (helper < 0) {
-		st_seterr("sandbox spawn: fork: %s", strerror(errno));
-		close(pp[0]);
-		close(ep[0]);
-		return -1;
-	}
-	int rec[2] = {STAGE_SETNS, EIO};
-	ssize_t n = read_full(pp[0], rec, sizeof rec);
-	close(pp[0]);
-	reap(helper);
-	if (n == (ssize_t)sizeof rec && rec[0] == STAGE_PID) {
-		pid_t pid = rec[1];
-		n = read_full(ep[0], rec, sizeof rec);
-		close(ep[0]);
-		if (n == 0)
-			return pid; /* EOF: exec succeeded (close-on-exec) */
-		reap(pid);
+	sb_put_u64(&req, mask);
+	pid_t pid = -1;
+	int rf[2], nr = 0;
+	pthread_mutex_lock(&sb->mu);
+	int r = sb->ctl >= 0 && sb_send(sb->ctl, req.p, req.n, send_fds, ns) == 0 ? 1 : 0;
+	close(sp[1]);
+	if (r)
+		r = sb_recv(sb->ctl, &rep, rf, &nr, 2) == 1 && rep.n > 0;
+	sb_dec d = {rep.p ? rep.p + 1 : NULL, rep.n ? rep.n - 1 : 0, false};
+	if (!r) {
+		st_seterr("sandbox: closed");
+	} else if (rep.p[0] == SB_I_SPAWNERR) {
+		const char *m = sb_get_str(&d);
+		if (!strncmp(m, "sandbox: ", 9))
+			m += 9;
+		st_seterr("sandbox: %s", m[0] ? m : "spawn failed");
+	} else if (rep.p[0] != SB_I_PID || nr != 1 || (sb_get_u64(&d), d.err)) {
+		st_seterr("sandbox: malformed control message");
 	} else {
-		close(ep[0]);
+		/* Init reaps nothing until the ack, so the child (alive or a
+		 * zombie) still has its pid and the pidfd resolves it. */
+		pid = pidfd_pid(rf[0]);
+		int e = errno;
+		char op = SB_I_ACK;
+		bool acked = sb_send(sb->ctl, &op, 1, NULL, 0) == 0;
+		if (pid < 0) {
+			char t[128];
+			syscall(SYS_pidfd_send_signal, rf[0], SIGKILL, NULL, 0);
+			st_seterr("sandbox: spawn: %s", sb_errtext(e, t));
+		} else if (!acked) {
+			st_seterr("sandbox: closed");
+			pid = -1;
+		}
 	}
-	if (n != (ssize_t)sizeof rec || rec[0] < 0 || rec[0] > STAGE_EXEC)
-		st_seterr("sandbox spawn %s: child failed before exec", argv[0]);
-	else if (rec[0] == STAGE_SETNS && rec[1] == ESRCH)
-		st_seterr("sandbox spawn %s: the sandbox is gone", argv[0]);
-	else if (rec[0] == STAGE_CHDIR)
-		st_seterr("sandbox spawn %s: chdir %s: %s", argv[0], cwd, strerror(rec[1]));
-	else
-		st_seterr("sandbox spawn %s: %s: %s", argv[0], stage_names[rec[0]], strerror(rec[1]));
-	return -1;
+	pthread_mutex_unlock(&sb->mu);
+	sb_close_fds(rf, nr);
+	st_buf_free(&req);
+	st_buf_free(&rep);
+	if (pid < 0) {
+		close(sp[0]);
+		return -1;
+	}
+	st_child_register(pid, sp[0]);
+	return pid;
 }
 
 /* ----------------------------------------------------------------- diff */
@@ -1143,7 +1186,7 @@ int st_sandbox_diff(st_sandbox *sb, st_change **out, size_t *n_out)
 		st_seterr("sandbox diff: %s: %s", sb->lower, strerror(errno));
 		return -1;
 	}
-	int up = openat(sb->root, "proj/upper", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+	int up = openat(sb->upper, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
 	int rc = -1;
 	if (up < 0)
 		st_seterr("sandbox diff: upper: %s", strerror(errno));
@@ -1652,7 +1695,7 @@ long st_sandbox_apply(st_sandbox *sb, const char *const *paths, size_t n_paths, 
 		st_seterr("sandbox apply: %s: %s", dpath, strerror(errno));
 		goto out;
 	}
-	upper = openat(sb->root, "proj/upper", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+	upper = openat(sb->upper, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
 	if (upper < 0) {
 		st_seterr("sandbox apply: upper: %s", strerror(errno));
 		goto out;
@@ -1734,128 +1777,4 @@ out:
 	free(sel);
 	st_changes_free(ch, n);
 	return result;
-}
-
-/* ------------------------------------------------------------ command */
-
-static void sandbox_usage(const st_config *c)
-{
-	fprintf(stderr,
-		"usage: sting sandbox [--dir D] [--size S] [--apply] [--no-net] -- cmd [args...]\n"
-		"  -apply\n"
-		"    \twrite the changes to the directory after the command exits\n"
-		"  -dir string\n"
-		"    \tdirectory to overlay (default: current directory)\n"
-		"  -no-net\n"
-		"    \tno network: own network namespace (also cuts off the host's abstract Unix sockets)\n"
-		"  -size string\n"
-		"    \ttmpfs cap: N%% of MemAvailable, or bytes with an optional k, M, G or T suffix, "
-		"1024-based (default \"%s\")\n",
-		c->sandbox.size);
-}
-
-int cmd_sandbox(int argc, char **argv)
-{
-	const char *dir = ".";
-	/* sandbox.size and sandbox.network, under the flags (spec/config.md) */
-	const st_config *conf = st_config_current();
-	st_sandbox_opts opts = {.size_bytes = conf->sandbox.size_bytes,
-				.size_percent = conf->sandbox.size_percent,
-				.no_net = !conf->sandbox.network};
-	bool apply = false;
-	int i = 1;
-	/* Flags as Go's flag package takes them: -x or --x, values as
-	 * "-x v" or "-x=v"; parsing stops at "--" or the first argument. */
-	for (; i < argc && argv[i][0] == '-' && argv[i][1]; i++) {
-		if (!strcmp(argv[i], "--")) {
-			i++;
-			break;
-		}
-		const char *name = argv[i] + (argv[i][1] == '-' ? 2 : 1);
-		const char *eq = strchr(name, '=');
-		size_t nl = eq ? (size_t)(eq - name) : strlen(name);
-		const char *val = eq ? eq + 1 : NULL;
-		bool takes = (nl == 3 && !strncmp(name, "dir", 3)) || (nl == 4 && !strncmp(name, "size", 4));
-		if (takes && !val) {
-			if (i + 1 >= argc) {
-				fprintf(stderr, "flag needs an argument: -%.*s\n", (int)nl, name);
-				sandbox_usage(conf);
-				return 2;
-			}
-			val = argv[++i];
-		}
-		if ((nl == 1 && name[0] == 'h') || (nl == 4 && !strncmp(name, "help", 4))) {
-			sandbox_usage(conf);
-			return 2;
-		} else if (nl == 5 && !strncmp(name, "apply", 5) && !val) {
-			apply = true;
-		} else if (nl == 6 && !strncmp(name, "no-net", 6) && !val) {
-			opts.no_net = true;
-		} else if (nl == 3 && !strncmp(name, "dir", 3)) {
-			dir = val;
-		} else if (nl == 4 && !strncmp(name, "size", 4)) {
-			if (st_config_parse_size(val, &opts.size_bytes, &opts.size_percent) < 0) {
-				st_buf q = {0};
-				st_config_quote(&q, val, strlen(val));
-				fprintf(stderr,
-					"sting sandbox: --size: %s is not a size (N%%, or bytes with an optional k, M, G "
-					"or T suffix)\n",
-					q.p);
-				st_buf_free(&q);
-				return 2;
-			}
-		} else {
-			fprintf(stderr, "flag provided but not defined: -%.*s\n", (int)nl, name);
-			sandbox_usage(conf);
-			return 2;
-		}
-	}
-	if (i >= argc) {
-		sandbox_usage(conf);
-		return 2;
-	}
-	st_sandbox *sb = st_sandbox_new(dir, &opts);
-	if (!sb) {
-		fprintf(stderr, "sting: %s\n", st_errmsg());
-		return 1;
-	}
-	/* The terminal's Ctrl-C belongs to the command, not to us. */
-	struct sigaction ign = {.sa_handler = SIG_IGN}, oint, oquit;
-	sigaction(SIGINT, &ign, &oint);
-	sigaction(SIGQUIT, &ign, &oquit);
-	static const int fds[3] = {0, 1, 2};
-	pid_t pid = st_sandbox_spawn(sb, argv + i, environ, st_sandbox_lower(sb), fds, 3, false,
-				     false);
-	int status = 1;
-	if (pid < 0) {
-		fprintf(stderr, "sting: %s\n", st_errmsg());
-	} else {
-		int ws = 0;
-		while (waitpid(pid, &ws, 0) < 0 && errno == EINTR) {
-		}
-		status = WIFSIGNALED(ws) ? 128 + WTERMSIG(ws) : WEXITSTATUS(ws);
-	}
-	sigaction(SIGINT, &oint, NULL);
-	sigaction(SIGQUIT, &oquit, NULL);
-	st_change *ch;
-	size_t n;
-	if (st_sandbox_diff(sb, &ch, &n) < 0) {
-		fprintf(stderr, "sting: %s\n", st_errmsg());
-		st_sandbox_free(sb);
-		return status ? status : 1;
-	}
-	for (size_t k = 0; k < n; k++)
-		fprintf(stderr, "%s %s%s\n", ch[k].op.p, ch[k].path.p, ch[k].ignored ? " (ignored)" : "");
-	st_changes_free(ch, n);
-	if (apply) {
-		long applied = st_sandbox_apply(sb, NULL, 0, NULL);
-		if (applied < 0) {
-			fprintf(stderr, "sting: %s\n", st_errmsg());
-			status = status ? status : 1;
-		} else {
-			fprintf(stderr, "applied %ld to %s\n", applied, st_sandbox_lower(sb));
-		}
-	}
-	st_sandbox_free(sb);
-	return status;
 }

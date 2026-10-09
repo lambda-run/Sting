@@ -8,7 +8,9 @@
 #ifndef STING_LOOP_H
 #define STING_LOOP_H
 
+#include <stddef.h>
 #include <stdint.h>
+#include <sys/types.h>
 
 typedef struct st_loop st_loop;
 
@@ -40,9 +42,22 @@ void st_loop_defer(st_loop *l, st_task_cb cb, void *ud);
 void st_loop_post(st_loop *l, st_task_cb cb, void *ud);
 
 /* Child-process exit notifications (pidfd-based). status is shell-style
- * (128+signal when killed). */
+ * (128+signal when killed). Also for registered processes (below). */
 typedef void (*st_child_cb)(st_loop *l, int pid, int status, void *ud);
 int st_loop_watch_child(st_loop *l, int pid, st_child_cb cb, void *ud);
+
+/* Processes that are not this process's children but are waited for as
+ * if they were (those a sandbox init starts, spec/env.md 8.2): their raw
+ * wait status arrives on status_fd (one int, written when they are
+ * reaped; EOF without it means they died with their sandbox: SIGKILL).
+ * The registry owns status_fd until the process is waited for. */
+void st_child_register(pid_t pid, int status_fd);
+/* waitpid(pid, ws, options) for children and registered processes alike
+ * (options 0 or WNOHANG; EINTR retried): pid, 0 (WNOHANG, still running)
+ * or -1 with errno. */
+pid_t st_wait_child(pid_t pid, int *ws, int options);
+/* Registered processes not waited for yet. */
+size_t st_child_pending(void);
 
 /* Run until st_loop_stop; returns 0, or -1 with st_err on failure. */
 int st_loop_run(st_loop *l);

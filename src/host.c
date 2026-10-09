@@ -10,6 +10,7 @@
 #include "sting/agent.h"
 #include "sting/hooks.h"
 #include "sting/json.h"
+#include "sting/rt.h"
 #include "sting/session.h"
 
 #include <errno.h>
@@ -140,8 +141,8 @@ int64_t host_applicable(const st_changes *c)
 
 /* ---- meta-commands ---- */
 
-static const char *const meta_names[] = {"help", "quit", "agents", "spawn", "stop", "diff",
-					 "apply", "judge", "model", "login", "hook"};
+static const char *const meta_names[] = {"help", "quit", "agents", "spawn", "stop", "diff", "apply",
+					 "judge", "model", "login", "hook", "env", "commit"};
 
 /* A line whose exact first word is a meta-command (no newlines). */
 bool parse_meta(const char *text, size_t n, meta_cmd *out)
@@ -328,6 +329,9 @@ struct host {
 	bool done;
 	bool sh_exited; /* bash has exited (on_sh_exit) */
 	bool closing;   /* host_free waits for bash to finish ~/.bash_logout */
+
+	st_rt *rt;      /* sandboxes of the session (NULL with sandbox.enabled = false) */
+	struct commit_ctx *commits; /* /commit runs in the background */
 };
 
 static void host_pub(host *h, const char *principal, const char *op, st_kind kind, const void *body)
@@ -448,7 +452,7 @@ static bool fg_take(host *h, st_str op)
 
 static int spawn_agent(host *h, const char *name)
 {
-	st_agent_config cfg = {.name = name, .model = h->model, .dir = h->dir, .conf = &h->conf};
+	st_agent_config cfg = {.name = name, .model = h->model, .dir = h->dir, .conf = &h->conf, .rt = h->rt};
 	if (!st_agent_spawn(h->sys, &cfg))
 		return -1;
 	h->agents = st_xrealloc(h->agents, (h->nagents + 1) * sizeof *h->agents);
@@ -757,6 +761,104 @@ static const char *agent_arg(host *h, char **args, size_t n, size_t *used)
 	return DEFAULT_AGENT;
 }
 
+/* ---- /commit ---- */
+
+struct commit_ctx {
+	host *h;
+	char *principal, *op;
+	struct commit_ctx *next;
+};
+
+static void commit_ctx_free(struct commit_ctx *c)
+{
+	free(c->principal);
+	free(c->op);
+	free(c);
+}
+
+static void host_pub_error(host *h, const char *principal, const char *op, const char *code, const char *msg)
+{
+	st_error e = {S(code), S(msg), false};
+	host_pub(h, principal, op, ST_KIND_ERROR, &e);
+}
+
+static void commit_done(void *ud, const char *notice, const char *err)
+{
+	struct commit_ctx *c = ud;
+	host *h = c->h;
+	for (struct commit_ctx **pp = &h->commits; *pp; pp = &(*pp)->next) {
+		if (*pp == c) {
+			*pp = c->next;
+			break;
+		}
+	}
+	if (err) {
+		host_pub_error(h, c->principal, c->op, "commit", err);
+	} else {
+		st_buf b = {0};
+		st_buf_printf(&b, "%s\n", notice);
+		st_notice nb = {S(b.p)};
+		host_pub(h, c->principal, c->op, ST_KIND_NOTICE, &nb);
+		st_buf_free(&b);
+	}
+	commit_ctx_free(c);
+}
+
+/* /commit AGENT [NAME] (spec/env.md section 9); the walk and the publish
+ * run in the background. */
+static void commit_cmd(host *h, char **args, size_t n, const char *principal, const char *op)
+{
+	if (n < 1 || n > 2) {
+		host_pub_error(h, principal, op, "usage", "/commit AGENT [NAME]");
+		return;
+	}
+	const char *ag = args[0], *name = n == 2 ? args[1] : NULL;
+	st_buf m = {0};
+	if (!has_agent(h, ag)) {
+		st_buf_puts(&m, "/commit: no agent ");
+		st_config_quote(&m, ag, strlen(ag));
+	} else if (!h->rt) {
+		st_buf_puts(&m, "/commit: sandboxes are disabled (sandbox.enabled = false)");
+	} else if (!st_rt_is_env(h->rt)) {
+		st_buf_printf(&m, "/commit: %s does not run in an environment (sandbox.root = \"host\")", ag);
+	} else if (!st_rt_lookup(h->rt, ag)) {
+		st_buf_printf(&m, "/commit: %s has no sandbox yet", ag);
+	}
+	if (m.n) {
+		host_pub_error(h, principal, op, "commit", m.p);
+		st_buf_free(&m);
+		return;
+	}
+	struct commit_ctx *c = st_xcalloc(1, sizeof *c);
+	c->h = h;
+	c->principal = st_xstrndup(principal ? principal : "", principal ? strlen(principal) : 0);
+	c->op = st_xstrndup(op ? op : "", op ? strlen(op) : 0);
+	c->next = h->commits;
+	h->commits = c;
+	st_rt_commit(h->rt, st_rt_lookup(h->rt, ag), ag, name, commit_done, c);
+}
+
+/* The runtime's warnings (store notices, the cgroup warning) go to every
+ * member as notices. */
+static void rt_warn(void *ud, const char *line)
+{
+	host *h = ud;
+	st_buf b = {0};
+	st_buf_printf(&b, "%s\n", line);
+	host_say(h, b.p);
+	st_buf_free(&b);
+}
+
+/* A runtime that could not start: published once (spec/env.md 8.4). */
+static void rt_ready(void *ud, int kind, const char *msg)
+{
+	host *h = ud;
+	if (kind == ST_RT_ENV)
+		host_error(h, "env", msg);
+	else if (kind)
+		host_error(h, "sandbox", !strncmp(msg, "sandbox: ", 9) ? msg + 9 : msg);
+}
+
 /* Runs a meta-command entered by principal as operation op. */
 static void meta(host *h, const char *name, char **args, size_t n, const char *principal, const char *op)
 {
@@ -844,6 +946,14 @@ static void meta(host *h, const char *name, char **args, size_t n, const char *p
 		st_buf_free(&cmd);
 	} else if (!strcmp(name, "hook")) {
 		hook_cmd(h, args, n, principal);
+	} else if (!strcmp(name, "env")) {
+		st_buf b = {0};
+		st_rt_status(h->rt, &b);
+		st_notice nb = {S(b.p)};
+		host_pub(h, principal, op, ST_KIND_NOTICE, &nb);
+		st_buf_free(&b);
+	} else if (!strcmp(name, "commit")) {
+		commit_cmd(h, args, n, principal, op);
 	}
 }
 
@@ -1239,6 +1349,10 @@ int host_start(host *h, const st_config *loaded, const host_opts *o)
 	h->ui = st_actor_spawn(h->sys, "ui", ui_receive, NULL, h, NULL);
 	if (!h->ui)
 		return -1;
+	if (h->conf.sandbox.enabled) {
+		st_rt_opts ro = {.project = h->dir, .warn = rt_warn, .warn_ud = h, .shell = st_agent_shell_opts};
+		h->rt = st_rt_new(h->loop, &h->conf, &ro);
+	}
 	if (spawn_agent(h, DEFAULT_AGENT) < 0)
 		return -1;
 	char *sock = st_session_socket_path(h->session);
@@ -1265,6 +1379,12 @@ int host_start(host *h, const st_config *loaded, const host_opts *o)
 		return -1;
 	}
 	publish_state(h, true);
+	if (h->rt) {
+		/* The store, the env, the template and the pool start after the
+		 * first prompt (spec/env.md 8.4); agents that need them wait. */
+		st_rt_begin(h->rt);
+		st_rt_when_ready(h->rt, rt_ready, h);
+	}
 	return 0;
 }
 
@@ -1300,6 +1420,13 @@ void host_free(host *h, bool unmask)
 		st_session_close(h->sess);
 	if (h->sys)
 		st_system_free(h->sys);
+	st_rt_free(h->rt); /* after the agents, whose sandboxes came from it */
+	h->rt = NULL;
+	while (h->commits) {
+		struct commit_ctx *c = h->commits;
+		h->commits = c->next;
+		commit_ctx_free(c);
+	}
 	if (h->sh) {
 		static bool tick;
 		/* An idle bash gets end of input, so it exits as it would at the

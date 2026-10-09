@@ -1,0 +1,820 @@
+/* test_store.c - the environment store (spec/env.md section 2): every
+ * family of spec/vectors/env/store (esc, fmtsize, duration, ref names, RAM
+ * names, manifests, apply, env texts, ids and build keys) byte for byte,
+ * then a store in temporary tiers ($HOME, $XDG_CACHE_HOME and a tmpfs
+ * $XDG_RUNTIME_DIR under /dev/shm): objects (small, streamed, unreadable
+ * modes, duplicates), write-behind, manifests, keys, refs and rollback,
+ * materialization and loading, verify and gc.
+ */
+#include "sting/store.h"
+
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <glob.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include "sting/http.h"
+
+static int failures;
+#define CHECK(c)                                                                          \
+	do {                                                                              \
+		if (!(c)) {                                                               \
+			fprintf(stderr, "%s:%d: CHECK(%s) failed\n", __FILE__, __LINE__, #c); \
+			failures++;                                                       \
+		}                                                                         \
+	} while (0)
+
+#define VEC "spec/vectors/env/store/"
+
+static char *slurp(const char *path, size_t *n)
+{
+	FILE *f = fopen(path, "rb");
+	if (!f)
+		return NULL;
+	st_buf b = {0};
+	char buf[4096];
+	size_t r;
+	while ((r = fread(buf, 1, sizeof buf, f)) > 0)
+		st_buf_put(&b, buf, r);
+	st_buf_put(&b, "", 0);
+	fclose(f);
+	*n = b.n;
+	return b.p;
+}
+
+static void expect_file(const char *path, const char *got, size_t n)
+{
+	size_t wn;
+	char *want = slurp(path, &wn);
+	if (!want || wn != n || memcmp(want, got, n)) {
+		fprintf(stderr, "%s differs:\n--- got\n%.*s--- want\n%s\n", path, (int)n, got, want ? want : "(missing)");
+		failures++;
+	}
+	free(want);
+}
+
+static int unhex1(char c)
+{
+	return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1;
+}
+
+/* hex (or "=" for empty) -> bytes, NUL-terminated; *n = length. */
+static char *unhex(const char *s, size_t len, size_t *n)
+{
+	char *out = malloc(len / 2 + 1);
+	size_t k = 0;
+	if (!(len == 1 && s[0] == '='))
+		for (size_t i = 0; i + 1 < len; i += 2)
+			out[k++] = (char)(unhex1(s[i]) << 4 | unhex1(s[i + 1]));
+	out[k] = 0;
+	if (n)
+		*n = k;
+	return out;
+}
+
+/* Rows of a TSV vector (comment lines skipped): fields split at TAB. */
+typedef void (*row_fn)(char **f, size_t nf);
+
+static void tsv(const char *name, row_fn fn)
+{
+	char path[256];
+	snprintf(path, sizeof path, VEC "%s", name);
+	size_t n;
+	char *text = slurp(path, &n);
+	CHECK(text != NULL);
+	if (!text)
+		return;
+	int rows = 0;
+	for (char *line = text; *line;) {
+		char *nl = strchr(line, '\n');
+		if (nl)
+			*nl = 0;
+		if (*line != '#') {
+			char *f[8];
+			size_t nf = 0;
+			for (char *p = line;;) {
+				char *t = strchr(p, '\t');
+				if (t)
+					*t = 0;
+				if (nf < 8)
+					f[nf++] = p;
+				if (!t)
+					break;
+				p = t + 1;
+			}
+			fn(f, nf);
+			rows++;
+		}
+		if (!nl)
+			break;
+		line = nl + 1;
+	}
+	CHECK(rows > 0);
+	free(text);
+}
+
+static void esc_row(char **f, size_t nf)
+{
+	size_t in_n, want_n;
+	char *in = unhex(f[0], strlen(f[0]), &in_n), *want = unhex(nf > 1 ? f[1] : "", nf > 1 ? strlen(f[1]) : 0, &want_n);
+	st_buf b = {0};
+	st_esc(&b, in, in_n);
+	if (b.n != want_n || memcmp(b.p, want, want_n)) {
+		fprintf(stderr, "esc(%s) differs\n", f[0]);
+		failures++;
+	}
+	st_buf back = {0};
+	CHECK(st_unesc(&back, b.p, b.n) == 0 && back.n == in_n && !memcmp(back.p, in, in_n));
+	st_buf_free(&back);
+	st_buf_free(&b);
+	free(in);
+	free(want);
+}
+
+static void fmtsize_row(char **f, size_t nf)
+{
+	char out[ST_FMT_MAX];
+	st_fmtsize(strtoll(f[0], NULL, 10), out);
+	if (strcmp(out, f[1])) {
+		fprintf(stderr, "fmtsize(%s) = %s, want %s\n", f[0], out, f[1]);
+		failures++;
+	}
+}
+
+static void duration_row(char **f, size_t nf)
+{
+	char out[ST_FMT_MAX];
+	st_fmtduration(strtoll(f[0], NULL, 10), out);
+	if (strcmp(out, f[1])) {
+		fprintf(stderr, "duration(%s) = %s, want %s\n", f[0], out, f[1]);
+		failures++;
+	}
+}
+
+static void refname_row(char **f, size_t nf)
+{
+	const char *got = st_valid_ref_name(f[0]) == 0 ? "ok" : st_errmsg();
+	if (strcmp(got, f[1])) {
+		fprintf(stderr, "ref name %s: %s, want %s\n", f[0], got, f[1]);
+		failures++;
+	}
+}
+
+static void ramname_row(char **f, size_t nf)
+{
+	char out[17];
+	st_ram_name(f[0], out);
+	if (strcmp(out, f[1])) {
+		fprintf(stderr, "ramname(%s) = %s, want %s\n", f[0], out, f[1]);
+		failures++;
+	}
+}
+
+/* A .in file: manifests separated by "---" lines. */
+static size_t read_vec(const char *path, st_manifest **out, size_t max)
+{
+	size_t n;
+	char *text = slurp(path, &n);
+	CHECK(text != NULL);
+	if (!text)
+		return 0;
+	size_t k = 0;
+	st_manifest *m = NULL;
+	for (char *line = text; *line;) {
+		char *nl = strchr(line, '\n');
+		if (nl)
+			*nl = 0;
+		char *f[16];
+		size_t nf = 0;
+		for (char *p = line; nf < 16;) {
+			f[nf++] = p;
+			char *sp = strchr(p, ' ');
+			if (!sp)
+				break;
+			*sp = 0;
+			p = sp + 1;
+		}
+		if (!strcmp(f[0], "---")) {
+			m = NULL;
+		} else if (!strcmp(f[0], "kind")) {
+			st_manifest_kind kind = !strcmp(f[1], "layer") ? ST_KIND_LAYER
+						: !strcmp(f[1], "tree") ? ST_KIND_TREE
+									: ST_KIND_PKG;
+			CHECK(k < max);
+			m = out[k++] = st_manifest_new(kind);
+		} else if (!strcmp(f[0], "meta") && m) {
+			char *fields[16];
+			for (size_t i = 2; i < nf; i++)
+				fields[i - 2] = unhex(f[i], strlen(f[i]), NULL);
+			st_manifest_add_meta(m, f[1], (const char *const *)fields, nf - 2);
+			for (size_t i = 2; i < nf; i++)
+				free(fields[i - 2]);
+		} else if (!strcmp(f[0], "entry") && m) {
+			st_entry e = {.type = f[1][0]};
+			e.mode = (uint32_t)strtoul(f[2], NULL, 8);
+			if (strcmp(f[3], "-")) {
+				e.size = strtoll(f[3], NULL, 10);
+				for (int i = 0; i < 32; i++)
+					e.sum[i] = (uint8_t)(unhex1(f[4][2 * i]) << 4 | unhex1(f[4][2 * i + 1]));
+			}
+			char *epath = unhex(f[5], strlen(f[5]), NULL), *target = nf > 6 ? unhex(f[6], strlen(f[6]), NULL) : NULL;
+			e.path = epath;
+			e.target = target;
+			st_manifest_add(m, &e);
+			free(epath);
+			free(target);
+		} else if (*f[0]) {
+			fprintf(stderr, "%s: bad line %s\n", path, f[0]);
+			failures++;
+		}
+		if (!nl)
+			break;
+		line = nl + 1;
+	}
+	free(text);
+	return k;
+}
+
+static void with_ext(char *out, size_t cap, const char *in, const char *ext)
+{
+	snprintf(out, cap, "%.*s%s", (int)(strlen(in) - 3), in, ext);
+}
+
+static void check_id_file(const char *in, const char *ext, const char *id)
+{
+	char path[512], line[66];
+	with_ext(path, sizeof path, in, ext);
+	snprintf(line, sizeof line, "%s\n", id);
+	expect_file(path, line, 65);
+}
+
+static void vec_manifests(void)
+{
+	glob_t g;
+	CHECK(glob(VEC "manifests/*.in", 0, NULL, &g) == 0 && g.gl_pathc > 0);
+	for (size_t i = 0; i < g.gl_pathc; i++) {
+		st_manifest *ms[4];
+		size_t n = read_vec(g.gl_pathv[i], ms, 4);
+		CHECK(n >= 1);
+		st_buf b = {0};
+		if (st_manifest_encode(ms[0], &b) < 0) {
+			fprintf(stderr, "%s: %s\n", g.gl_pathv[i], st_errmsg());
+			failures++;
+		} else {
+			char path[512], id[65];
+			with_ext(path, sizeof path, g.gl_pathv[i], ".txt");
+			expect_file(path, b.p, b.n);
+			st_text_id(b.p, b.n, id);
+			check_id_file(g.gl_pathv[i], ".id", id);
+			st_manifest *back = st_manifest_parse(b.p, b.n);
+			CHECK(back != NULL);
+			if (back) {
+				st_buf again = {0};
+				CHECK(st_manifest_encode(back, &again) == 0 && again.n == b.n && !memcmp(again.p, b.p, b.n));
+				st_buf_free(&again);
+				st_manifest_free(back);
+			}
+		}
+		st_buf_free(&b);
+		for (size_t j = 0; j < n; j++)
+			st_manifest_free(ms[j]);
+	}
+	globfree(&g);
+}
+
+static void vec_apply(void)
+{
+	glob_t g;
+	CHECK(glob(VEC "apply/*.in", 0, NULL, &g) == 0 && g.gl_pathc > 0);
+	for (size_t i = 0; i < g.gl_pathc; i++) {
+		st_manifest *ms[8];
+		size_t n = read_vec(g.gl_pathv[i], ms, 8);
+		st_tree *t = st_tree_new();
+		for (size_t j = 0; j < n; j++) {
+			st_buf b = {0};
+			CHECK(st_manifest_encode(ms[j], &b) == 0);
+			CHECK(st_tree_apply(t, ms[j]) == 0);
+			st_buf_free(&b);
+		}
+		st_manifest *tm = st_tree_manifest(t);
+		st_buf b = {0};
+		CHECK(st_manifest_encode(tm, &b) == 0);
+		char path[512], id[65];
+		with_ext(path, sizeof path, g.gl_pathv[i], ".txt");
+		expect_file(path, b.p, b.n);
+		st_text_id(b.p, b.n, id);
+		check_id_file(g.gl_pathv[i], ".id", id);
+		CHECK(st_tree_len(t) == tm->n_ent);
+		st_buf_free(&b);
+		st_manifest_free(tm);
+		st_tree_free(t);
+		for (size_t j = 0; j < n; j++)
+			st_manifest_free(ms[j]);
+	}
+	globfree(&g);
+}
+
+static void vec_env(void)
+{
+	glob_t g;
+	CHECK(glob(VEC "env/*.in", 0, NULL, &g) == 0 && g.gl_pathc > 0);
+	for (size_t i = 0; i < g.gl_pathc; i++) {
+		st_manifest *ms[2];
+		size_t n = read_vec(g.gl_pathv[i], ms, 2);
+		CHECK(n == 1);
+		st_buf text = {0};
+		st_buf_puts(&text, "sting-env-v1\n");
+		for (size_t j = 0; j < ms[0]->n_meta; j++) {
+			st_buf_puts(&text, ms[0]->meta[j].key);
+			for (size_t k = 0; k < ms[0]->meta[j].n; k++) {
+				st_buf_putc(&text, ' ');
+				st_esc(&text, ms[0]->meta[j].fields[k], strlen(ms[0]->meta[j].fields[k]));
+			}
+			st_buf_putc(&text, '\n');
+		}
+		st_env *e = st_env_parse(text.p, text.n);
+		if (!e) {
+			fprintf(stderr, "%s: %s\n", g.gl_pathv[i], st_errmsg());
+			failures++;
+		} else {
+			st_buf b = {0};
+			CHECK(st_env_encode(e, &b) == 0);
+			char path[512], id[65], key[65];
+			with_ext(path, sizeof path, g.gl_pathv[i], ".txt");
+			expect_file(path, b.p, b.n);
+			st_text_id(b.p, b.n, id);
+			check_id_file(g.gl_pathv[i], ".id", id);
+			st_env_build_key(e, key);
+			check_id_file(g.gl_pathv[i], ".key", key);
+			st_buf_free(&b);
+			st_env_free(e);
+		}
+		st_buf_free(&text);
+		st_manifest_free(ms[0]);
+	}
+	globfree(&g);
+}
+
+static void text_rules(void)
+{
+	/* parse rejects non-canonical texts */
+	static const char *const bad[] = {
+		"sting-tree-v1\n",                                /* no empty line */
+		"sting-tree-v1\n\nd 0755 - - b\nd 0755 - - a\n",  /* unsorted */
+		"sting-tree-v1\n\nd 0755 - - a/b\n",              /* parent missing */
+		"sting-tree-v1\n\nw 0000 - - a\n",                /* w outside a layer */
+		"sting-tree-v1\n\nd 0755 - - a%20\n",             /* fine */
+		"sting-pkg-v1\n\nf 0644 05 2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824 a\n",
+		"sting-pkg-v1\n\nd 0755 - - a%2f\n",              /* lowercase escape */
+		"sting-pkg-v1\n\nd 0755 - - %41\n",               /* escaped plain byte */
+		"sting-tree-v1\nx y\n\n",                         /* tree with metadata */
+	};
+	for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+		st_manifest *m = st_manifest_parse(bad[i], strlen(bad[i]));
+		CHECK((m != NULL) == (i == 4));
+		st_manifest_free(m);
+	}
+	/* tree diff */
+	st_manifest *a = st_manifest_parse("sting-tree-v1\n\nd 0755 - - a\nd 0755 - - b\nl 0777 - - c x\n",
+					   strlen("sting-tree-v1\n\nd 0755 - - a\nd 0755 - - b\nl 0777 - - c x\n"));
+	st_manifest *b = st_manifest_parse("sting-tree-v1\n\nd 0700 - - b\nl 0777 - - c x\nd 0755 - - d\n",
+					   strlen("sting-tree-v1\n\nd 0700 - - b\nl 0777 - - c x\nd 0755 - - d\n"));
+	CHECK(a && b);
+	if (a && b) {
+		st_tree_change *c;
+		size_t n = st_diff_trees(a, b, &c);
+		CHECK(n == 3 && c[0].op == 'D' && !strcmp(c[0].path, "a") && c[1].op == 'M' && !strcmp(c[1].path, "b") &&
+		      c[2].op == 'A' && !strcmp(c[2].path, "d"));
+		free(c);
+	}
+	st_manifest_free(a);
+	st_manifest_free(b);
+}
+
+/* ---- a store in temporary tiers ---- */
+
+static char tmp_home[64], tmp_run[64];
+
+static void rm_rf(const char *p)
+{
+	char cmd[256];
+	snprintf(cmd, sizeof cmd, "chmod -R u+rwx '%s' 2>/dev/null; rm -rf '%s'", p, p);
+	if (system(cmd) != 0)
+		fprintf(stderr, "cleanup of %s failed\n", p);
+}
+
+static char *capture(int (*fn)(st_store *, FILE *, void *), st_store *s, void *ud, int *rc)
+{
+	char *buf = NULL;
+	size_t n = 0;
+	FILE *f = open_memstream(&buf, &n);
+	*rc = fn(s, f, ud);
+	fclose(f);
+	return buf;
+}
+
+static int do_verify(st_store *s, FILE *f, void *ud)
+{
+	int problems = -1;
+	int rc = st_store_verify(s, f, &problems);
+	*(int *)ud = problems;
+	return rc;
+}
+
+static int do_gc(st_store *s, FILE *f, void *ud)
+{
+	return st_store_gc(s, f);
+}
+
+static st_store *open_store(const char *mode)
+{
+	st_store_opts o = {.store = mode, .ram_store_max_percent = 25, .keep = 1, .index_ttl = 3600};
+	st_store *s = st_store_open(&o, stderr);
+	if (!s)
+		fprintf(stderr, "open: %s\n", st_errmsg());
+	return s;
+}
+
+static size_t tmp_entries(st_store *s, st_tier t)
+{
+	char p[512];
+	snprintf(p, sizeof p, "%s/tmp", st_store_root(s, t));
+	DIR *d = opendir(p);
+	size_t n = 0;
+	struct dirent *de;
+	while (d && (de = readdir(d)))
+		n += strcmp(de->d_name, ".") && strcmp(de->d_name, "..");
+	if (d)
+		closedir(d);
+	return n;
+}
+
+struct group_arg {
+	st_store *s;
+	int i, created;
+	bool failed;
+};
+
+/* One batch of 20 objects, half of them shared with every other batch. */
+static void *group_writer(void *p)
+{
+	struct group_arg *a = p;
+	st_batch *b = st_store_batch(a->s, ST_TIER_DISK);
+	if (!b) {
+		a->failed = true;
+		return NULL;
+	}
+	for (int j = 0; j < 20; j++) {
+		char c[64];
+		if (j % 2)
+			snprintf(c, sizeof c, "own%d-%d", a->i, j);
+		else
+			snprintf(c, sizeof c, "shared%d", j);
+		st_object o;
+		if (st_batch_put(b, c, strlen(c), 0644, &o) < 0)
+			a->failed = true;
+	}
+	if (st_batch_commit(b, &a->created, NULL) < 0)
+		a->failed = true;
+	return NULL;
+}
+
+/* Batches (spec/env.md 2.7: one syncfs per batch before its renames). */
+static void batch_tests(void)
+{
+	st_store *s = open_store("ram");
+	CHECK(s != NULL);
+	if (!s)
+		return;
+	size_t big_n = 200000;
+	char *big = malloc(big_n + 1);
+	memset(big, 'b', big_n);
+	big[big_n] = 'x';
+	st_batch *b = st_store_batch(s, ST_TIER_DISK);
+	CHECK(b != NULL);
+	const char *data[] = {"one", "two", "one", big, ""};
+	size_t lens[] = {3, 3, 3, big_n, 0};
+	st_object o[5];
+	for (int i = 0; i < 5; i++) {
+		CHECK(st_batch_put(b, data[i], lens[i], 0644, &o[i]) == 0 && !o[i].created &&
+		      o[i].size == (int64_t)lens[i]);
+		uint8_t sum[32];
+		CHECK(st_sha256(data[i], lens[i], sum) == 0 && !memcmp(sum, o[i].sum, 32));
+	}
+	CHECK(!st_store_has_object(s, o[0].sum, 0644, NULL)); /* invisible until commit */
+	int created = -1;
+	int64_t bytes = -1;
+	CHECK(st_batch_commit(b, &created, &bytes) == 0 && created == 4 && bytes == (int64_t)(3 + 3 + big_n));
+	for (int i = 0; i < 5; i++) {
+		st_tier where;
+		CHECK(st_store_has_object(s, o[i].sum, 0644, &where) && where == ST_TIER_DISK);
+	}
+	/* the same objects again create nothing */
+	b = st_store_batch(s, ST_TIER_DISK);
+	CHECK(st_batch_put(b, big, big_n, 0644, NULL) == 0 && st_batch_put(b, "one", 3, 0644, NULL) == 0);
+	CHECK(st_batch_commit(b, &created, NULL) == 0 && created == 0);
+	/* abort leaves nothing behind */
+	b = st_store_batch(s, ST_TIER_DISK);
+	st_object ab;
+	CHECK(st_batch_put(b, big, big_n + 1, 0600, &ab) == 0);
+	st_batch_abort(b);
+	CHECK(!st_store_has_object(s, ab.sum, 0600, NULL) && tmp_entries(s, ST_TIER_DISK) == 0);
+	/* RAM batches publish at once and still count */
+	b = st_store_batch(s, ST_TIER_RAM);
+	st_object ro;
+	CHECK(st_batch_put(b, "ram", 3, 04111, &ro) == 0 && st_store_has_object(s, ro.sum, 04111, NULL));
+	CHECK(st_batch_commit(b, &created, NULL) == 0 && created == 1);
+	free(big);
+	/* the store lock was released: gc can take it exclusively */
+	char *out = NULL;
+	size_t on = 0;
+	FILE *f = open_memstream(&out, &on);
+	CHECK(st_store_gc(s, f) == 0);
+	fclose(f);
+	free(out);
+	CHECK(st_store_close(s) == 0);
+
+	/* 16 concurrent batches share syncfs calls; shared objects are
+	 * created once */
+	s = open_store("disk");
+	CHECK(s != NULL);
+	if (!s)
+		return;
+	pthread_t th[16];
+	struct group_arg args[16];
+	for (int i = 0; i < 16; i++) {
+		args[i] = (struct group_arg){s, i, 0, false};
+		CHECK(pthread_create(&th[i], NULL, group_writer, &args[i]) == 0);
+	}
+	int total = 0;
+	for (int i = 0; i < 16; i++) {
+		pthread_join(th[i], NULL);
+		CHECK(!args[i].failed);
+		total += args[i].created;
+	}
+	CHECK(total == 10 + 16 * 10);
+	int problems = -1, rc;
+	out = capture(do_verify, s, &problems, &rc);
+	CHECK(rc == 0 && problems == 0);
+	free(out);
+	CHECK(tmp_entries(s, ST_TIER_DISK) == 0);
+	CHECK(st_store_close(s) == 0);
+}
+
+static void store_tests(void)
+{
+	snprintf(tmp_home, sizeof tmp_home, "/tmp/sting-store-test-XXXXXX");
+	snprintf(tmp_run, sizeof tmp_run, "/dev/shm/sting-store-test-XXXXXX");
+	CHECK(mkdtemp(tmp_home) != NULL);
+	CHECK(mkdtemp(tmp_run) != NULL);
+	setenv("HOME", tmp_home, 1);
+	char cache[128];
+	snprintf(cache, sizeof cache, "%s/cache", tmp_home);
+	setenv("XDG_CACHE_HOME", cache, 1);
+	setenv("XDG_RUNTIME_DIR", tmp_run, 1);
+
+	st_buf d = {0};
+	CHECK(st_store_disk_dir(&d) == 0);
+	char want[256];
+	snprintf(want, sizeof want, "%s/cache/sting/store", tmp_home);
+	CHECK(!strcmp(d.p, want));
+	st_store *s = open_store("ram");
+	CHECK(s != NULL);
+	if (!s)
+		return;
+	CHECK(st_store_has_ram(s));
+	char name[17];
+	st_ram_name(d.p, name);
+	char ramdir[256];
+	snprintf(ramdir, sizeof ramdir, "%s/sting/%s", tmp_run, name);
+	CHECK(!strcmp(st_store_root(s, ST_TIER_RAM), ramdir));
+
+	/* objects */
+	st_object o1, o2, o3, o4;
+	CHECK(st_store_put_object(s, ST_TIER_RAM, "hello", 5, 0644, &o1) == 0 && o1.created && o1.size == 5);
+	CHECK(st_store_put_object(s, ST_TIER_RAM, "hello", 5, 0644, &o2) == 0 && !o2.created);
+	size_t big = 300000;
+	char *bigbuf = malloc(big);
+	for (size_t i = 0; i < big; i++)
+		bigbuf[i] = (char)(i * 7);
+	st_objw *w = st_objw_begin(s, ST_TIER_RAM, 0755);
+	CHECK(w != NULL);
+	for (size_t off = 0; off < big; off += 1000)
+		CHECK(st_objw_write(w, bigbuf + off, 1000) == 0);
+	CHECK(st_objw_commit(w, &o3) == 0 && o3.created && o3.size == (int64_t)big);
+	uint8_t sum[32];
+	CHECK(st_sha256(bigbuf, big, sum) == 0 && !memcmp(sum, o3.sum, 32));
+	free(bigbuf);
+	CHECK(st_store_put_object(s, ST_TIER_RAM, "setuid", 6, 04111, &o4) == 0 && o4.created);
+	int objects = 0;
+	int64_t bytes = 0;
+	CHECK(st_store_flush(s, &objects, &bytes) == 0);
+	CHECK(objects == 3 && bytes == (int64_t)(5 + big + 6));
+	char *p = st_store_object_path(s, ST_TIER_DISK, o4.sum, 04111);
+	struct stat st;
+	CHECK(stat(p, &st) == 0 && (st.st_mode & 07777) == 04111);
+	free(p);
+
+	/* manifests, env, refs */
+	st_manifest *tm = st_manifest_new(ST_KIND_TREE);
+	st_entry e = {.type = ST_ENT_DIR, .mode = 0755, .path = "bin"};
+	st_manifest_add(tm, &e);
+	e = (st_entry){.type = ST_ENT_FILE, .mode = 0644, .size = 5, .path = "bin/hello"};
+	memcpy(e.sum, o1.sum, 32);
+	st_manifest_add(tm, &e);
+	e = (st_entry){.type = ST_ENT_FILE, .mode = 0755, .size = (int64_t)big, .path = "bin/big"};
+	memcpy(e.sum, o3.sum, 32);
+	st_manifest_add(tm, &e);
+	e = (st_entry){.type = ST_ENT_FILE, .mode = 04111, .size = 6, .path = "bin/su"};
+	memcpy(e.sum, o4.sum, 32);
+	st_manifest_add(tm, &e);
+	e = (st_entry){.type = ST_ENT_SYMLINK, .mode = 0777, .path = "bin/sh", .target = "hello"};
+	st_manifest_add(tm, &e);
+	e = (st_entry){.type = ST_ENT_DIR, .mode = 0555, .path = "ro"};
+	st_manifest_add(tm, &e);
+	e = (st_entry){.type = ST_ENT_DIR, .mode = 0700, .path = "ro/x y"};
+	st_manifest_add(tm, &e);
+	char tree[65], layer[65], envid[65], envid2[65];
+	CHECK(st_store_put_manifest(s, tm, tree) == 0);
+	st_manifest *lm = st_manifest_new(ST_KIND_LAYER);
+	const char *kf[] = {"scripts"}, *bf[] = {tree};
+	st_manifest_add_meta(lm, "kind", kf, 1);
+	st_manifest_add_meta(lm, "base", bf, 1);
+	CHECK(st_store_put_manifest(s, lm, layer) == 0);
+	st_env_repo repo = {"-", "v2", "https://example.org/main"};
+	const char *world[] = {"bash"};
+	st_env env = {.arch = "x86_64",
+		      .alpine = "v3.24",
+		      .mirror = "https://example.org",
+		      .repos = &repo,
+		      .n_repos = 1,
+		      .world = world,
+		      .n_world = 1,
+		      .scripts = true,
+		      .layer = layer,
+		      .tree = tree};
+	CHECK(st_store_put_env(s, &env, envid) == 0);
+	char bk[65], keyname[80], got[65];
+	st_env_build_key(&env, bk);
+	snprintf(keyname, sizeof keyname, "build-%s", bk);
+	CHECK(st_store_key(s, keyname, got) == 0);
+	CHECK(st_store_set_key(s, keyname, envid) == 0);
+	CHECK(st_store_key(s, keyname, got) == 1 && !strcmp(got, envid));
+	snprintf(keyname, sizeof keyname, "resolve-%s", tree);
+	CHECK(st_store_set_key(s, keyname, bk) == 0);
+	CHECK(st_store_key(s, keyname, got) == 1 && !strcmp(got, bk));
+	CHECK(st_store_key(s, "bogus-1", got) < 0);
+
+	int gen = 0;
+	bool changed = false;
+	CHECK(st_store_update_ref(s, "default", envid, "build", &gen, &changed) == 0 && gen == 1 && changed);
+	CHECK(st_store_update_ref(s, "default", envid, "build", &gen, &changed) == 0 && gen == 1 && !changed);
+	st_env env2 = {.parent = envid, .layer = layer, .tree = tree};
+	CHECK(st_store_put_env(s, &env2, envid2) == 0);
+	CHECK(st_store_update_ref(s, "default", envid2, "commit a1", &gen, &changed) == 0 && gen == 2 && changed);
+	char rid[65];
+	CHECK(st_store_resolve(s, NULL, rid) == 0 && !strcmp(rid, envid2));
+	char prefix[9];
+	memcpy(prefix, envid, 8);
+	prefix[8] = 0;
+	CHECK(st_store_resolve(s, prefix, rid) == 0 && !strcmp(rid, envid));
+	CHECK(st_store_resolve(s, "nope", rid) < 0 && !strcmp(st_errmsg(), "no environment named \"nope\""));
+	CHECK(st_store_rollback(s, "default", &gen, rid) == 0 && gen == 1 && !strcmp(rid, envid));
+	CHECK(st_store_rollback(s, "default", &gen, rid) < 0 &&
+	      !strcmp(st_errmsg(), "default has no generation before 1"));
+	st_generation g;
+	CHECK(st_store_current(s, "default", &g) == 1 && g.n == 1 && !strcmp(g.env_id, envid));
+	char **refs;
+	size_t nrefs;
+	CHECK(st_store_refs(s, &refs, &nrefs) == 0 && nrefs == 1 && !strcmp(refs[0], "default"));
+	st_store_strv_free(refs, nrefs);
+
+	/* load: materialized in RAM */
+	st_use *u = st_store_load(s, envid);
+	CHECK(u != NULL);
+	if (u) {
+		CHECK(u->tier == ST_TIER_RAM);
+		char *f = malloc(strlen(u->path) + 32);
+		sprintf(f, "%s/bin/hello", u->path);
+		struct stat fs, os;
+		char *op = st_store_object_path(s, ST_TIER_RAM, o1.sum, 0644);
+		CHECK(stat(f, &fs) == 0 && stat(op, &os) == 0 && fs.st_ino == os.st_ino);
+		sprintf(f, "%s/ro", u->path);
+		CHECK(stat(f, &fs) == 0 && (fs.st_mode & 07777) == 0555);
+		free(op);
+		free(f);
+	}
+
+	/* verify: clean, then a tampered object */
+	int problems = -1, rc;
+	char *out = capture(do_verify, s, &problems, &rc);
+	CHECK(rc == 0 && problems == 0);
+	CHECK(strstr(out, "checked 6 objects, 4 manifests, 1 trees: 0 problems\n") != NULL);
+	if (problems)
+		fputs(out, stderr);
+	free(out);
+	p = st_store_object_path(s, ST_TIER_DISK, o1.sum, 0644);
+	chmod(p, 0600);
+	FILE *tf = fopen(p, "w");
+	fputs("HELLO", tf);
+	fclose(tf);
+	out = capture(do_verify, s, &problems, &rc);
+	CHECK(problems == 1);
+	char line[256];
+	char hex[65];
+	st_hex(o1.sum, 32, hex);
+	snprintf(line, sizeof line, "disk: objects/%.2s/%s-0644: content does not match its id\n", hex, hex + 2);
+	CHECK(out && !strncmp(out, line, strlen(line)));
+	free(out);
+	unlink(p);
+	free(p);
+
+	/* gc: the RAM tree is held by u; unreferenced objects go */
+	st_object junk;
+	CHECK(st_store_put_object(s, ST_TIER_RAM, "junk", 4, 0644, &junk) == 0);
+	CHECK(st_store_flush(s, NULL, NULL) == 0);
+	out = capture(do_gc, s, NULL, &rc);
+	CHECK(rc == 0 && out && strstr(out, "disk: removed 0 envs, 0 manifests, 0 trees, 1 objects, ") == out);
+	CHECK(out && strstr(out, "\nram: removed 0 envs, 0 manifests, 0 trees, 1 objects, "));
+	free(out);
+	CHECK(!st_store_has_object(s, junk.sum, 0644, NULL));
+	st_use_release(u);
+
+	/* a result tree held by a tree root survives gc while held */
+	{
+		st_use *tu = st_store_load_tree(s, tree, envid);
+		CHECK(tu && tu->tier == ST_TIER_RAM && !strcmp(tu->tree_id, tree));
+		if (tu) {
+			struct stat rs;
+			CHECK(tu->root && strstr(tu->root, "-tree-") && stat(tu->root, &rs) == 0);
+		}
+		st_use_release(tu);
+	}
+	CHECK(st_store_disk_usage(s) > 0);
+	int64_t used, cap;
+	st_store_ram_usage(s, &used, &cap);
+	CHECK(used > 0 && cap > used);
+
+	/* rollback to an env that is gone */
+	{
+		char logp[512], line2[200];
+		snprintf(logp, sizeof logp, "%s/refs/x.log", st_store_root(s, ST_TIER_DISK));
+		FILE *lf = fopen(logp, "w");
+		fprintf(lf, "1 %064d 1 build\n2 %s 2 build\n", 0, envid);
+		fclose(lf);
+		snprintf(logp, sizeof logp, "%s/refs/x", st_store_root(s, ST_TIER_DISK));
+		lf = fopen(logp, "w");
+		fprintf(lf, "%s\n", envid);
+		fclose(lf);
+		CHECK(st_store_rollback(s, "x", &gen, rid) < 0);
+		snprintf(line2, sizeof line2, "env %064d is missing", 0);
+		CHECK(!strcmp(st_errmsg(), line2));
+	}
+	CHECK(st_store_close(s) == 0);
+
+	/* the disk-only store materializes from disk objects (the deleted
+	 * object comes back from the RAM tier through load) */
+	s = open_store("disk");
+	CHECK(s && !st_store_has_ram(s));
+	if (s) {
+		st_use *du = st_store_load(s, envid2);
+		CHECK(du == NULL); /* bin/hello's disk object was deleted, no source */
+		CHECK(strstr(st_errmsg(), "is missing (needed by env ") != NULL);
+		st_use_release(du);
+		CHECK(st_store_close(s) == 0);
+	}
+	st_manifest_free(tm);
+	st_manifest_free(lm);
+	st_buf_free(&d);
+	snprintf(cache, sizeof cache, "%s/cache2", tmp_home);
+	setenv("XDG_CACHE_HOME", cache, 1);
+	batch_tests();
+	rm_rf(tmp_home);
+	rm_rf(tmp_run);
+}
+
+int main(void)
+{
+	tsv("esc.tsv", esc_row);
+	tsv("fmtsize.tsv", fmtsize_row);
+	tsv("duration.tsv", duration_row);
+	tsv("refnames.tsv", refname_row);
+	tsv("ramname.tsv", ramname_row);
+	vec_manifests();
+	vec_apply();
+	vec_env();
+	text_rules();
+	store_tests();
+	if (failures) {
+		fprintf(stderr, "test_store: %d failures\n", failures);
+		return 1;
+	}
+	puts("test_store: ok");
+	return 0;
+}

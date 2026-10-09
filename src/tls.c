@@ -19,6 +19,8 @@
 #include <openssl/err.h>
 #include <openssl/evp.h>
 #include <openssl/ssl.h>
+#include <openssl/pem.h>
+#include <openssl/rsa.h>
 #include <openssl/x509.h>
 
 #define FN(name) static __typeof__(name) *p_##name
@@ -50,6 +52,22 @@ FN(EVP_MD_CTX_free);
 FN(EVP_DigestInit_ex);
 FN(EVP_DigestUpdate);
 FN(EVP_DigestFinal_ex);
+FN(EVP_sha1);
+FN(EVP_sha512);
+FN(BIO_new_mem_buf);
+FN(BIO_free);
+FN(PEM_read_bio_PUBKEY);
+FN(EVP_PKEY_free);
+FN(EVP_PKEY_get_base_id);
+FN(EVP_PKEY_CTX_new);
+FN(EVP_PKEY_CTX_free);
+FN(EVP_PKEY_verify_init);
+FN(EVP_PKEY_CTX_set_rsa_padding);
+FN(EVP_PKEY_CTX_set_signature_md);
+FN(EVP_PKEY_verify);
+FN(EVP_PKEY_new_raw_public_key);
+FN(EVP_DigestVerifyInit);
+FN(EVP_DigestVerify);
 #undef FN
 
 static SSL_CTX *ctx;
@@ -106,6 +124,23 @@ static void load_crypto(void)
 	SYM(EVP_DigestInit_ex);
 	SYM(EVP_DigestUpdate);
 	SYM(EVP_DigestFinal_ex);
+	SYM(EVP_sha1);
+	SYM(EVP_sha512);
+	SYM(BIO_new_mem_buf);
+	SYM(BIO_free);
+	SYM(PEM_read_bio_PUBKEY);
+	SYM(EVP_PKEY_free);
+	SYM(EVP_PKEY_get_base_id);
+	SYM(EVP_PKEY_CTX_new);
+	SYM(EVP_PKEY_CTX_free);
+	SYM(EVP_PKEY_verify_init);
+	SYM(EVP_PKEY_CTX_set_rsa_padding);
+	SYM(EVP_PKEY_CTX_set_signature_md);
+	SYM(EVP_PKEY_verify);
+	SYM(ERR_clear_error);
+	SYM(EVP_PKEY_new_raw_public_key);
+	SYM(EVP_DigestVerifyInit);
+	SYM(EVP_DigestVerify);
 #undef SYM
 }
 
@@ -354,4 +389,139 @@ void st_sha256_free(st_sha256_ctx *h)
 		return;
 	p_EVP_MD_CTX_free(h->md);
 	free(h);
+}
+
+/* ---- generic digests and RSA (Alpine signatures and identities) ---- */
+
+static const EVP_MD *digest_md(st_digest_alg alg)
+{
+	switch (alg) {
+	case ST_SHA1:
+		return p_EVP_sha1();
+	case ST_SHA512:
+		return p_EVP_sha512();
+	case ST_SHA256:
+		break;
+	}
+	return p_EVP_sha256();
+}
+
+size_t st_digest_size(st_digest_alg alg)
+{
+	return alg == ST_SHA1 ? 20 : alg == ST_SHA512 ? 64 : 32;
+}
+
+int st_digest(st_digest_alg alg, const void *p, size_t n, uint8_t *out)
+{
+	if (crypto_init() < 0)
+		return -1;
+	unsigned int len = 0;
+	if (!p_EVP_Digest(p, n, out, &len, digest_md(alg), NULL) || len != st_digest_size(alg)) {
+		st_seterr("digest: EVP_Digest failed");
+		return -1;
+	}
+	return 0;
+}
+
+struct st_digest_ctx {
+	EVP_MD_CTX *md;
+	st_digest_alg alg;
+};
+
+st_digest_ctx *st_digest_new(st_digest_alg alg)
+{
+	if (crypto_init() < 0)
+		return NULL;
+	EVP_MD_CTX *md = p_EVP_MD_CTX_new();
+	if (!md || !p_EVP_DigestInit_ex(md, digest_md(alg), NULL)) {
+		p_EVP_MD_CTX_free(md);
+		st_seterr("digest: EVP_DigestInit_ex failed");
+		return NULL;
+	}
+	st_digest_ctx *h = st_xmalloc(sizeof *h);
+	h->md = md;
+	h->alg = alg;
+	return h;
+}
+
+void st_digest_update(st_digest_ctx *h, const void *p, size_t n)
+{
+	p_EVP_DigestUpdate(h->md, p, n);
+}
+
+int st_digest_final(st_digest_ctx *h, uint8_t *out)
+{
+	unsigned int len = 0;
+	if (!p_EVP_DigestFinal_ex(h->md, out, &len) || len != st_digest_size(h->alg)) {
+		st_seterr("digest: EVP_DigestFinal_ex failed");
+		return -1;
+	}
+	return 0;
+}
+
+int st_digest_reset(st_digest_ctx *h)
+{
+	if (!p_EVP_DigestInit_ex(h->md, digest_md(h->alg), NULL)) {
+		st_seterr("digest: EVP_DigestInit_ex failed");
+		return -1;
+	}
+	return 0;
+}
+
+void st_digest_free(st_digest_ctx *h)
+{
+	if (!h)
+		return;
+	p_EVP_MD_CTX_free(h->md);
+	free(h);
+}
+
+int st_rsa_verify(const char *pem, size_t pem_n, st_digest_alg alg, const uint8_t *digest, const uint8_t *sig,
+		  size_t sig_n)
+{
+	if (crypto_init() < 0)
+		return -1;
+	BIO *bio = p_BIO_new_mem_buf(pem, (int)pem_n);
+	EVP_PKEY *key = bio ? p_PEM_read_bio_PUBKEY(bio, NULL, NULL, NULL) : NULL;
+	if (bio)
+		p_BIO_free(bio);
+	if (!key || p_EVP_PKEY_get_base_id(key) != EVP_PKEY_RSA) {
+		if (key)
+			p_EVP_PKEY_free(key);
+		st_seterr("rsa: not an RSA public key");
+		return -1;
+	}
+	EVP_PKEY_CTX *pc = p_EVP_PKEY_CTX_new(key, NULL);
+	int r = -1;
+	if (pc && p_EVP_PKEY_verify_init(pc) > 0 && p_EVP_PKEY_CTX_set_rsa_padding(pc, RSA_PKCS1_PADDING) > 0 &&
+	    p_EVP_PKEY_CTX_set_signature_md(pc, digest_md(alg)) > 0)
+		r = p_EVP_PKEY_verify(pc, sig, sig_n, digest, st_digest_size(alg)) == 1 ? 1 : 0;
+	else
+		st_seterr("rsa: EVP_PKEY_verify_init failed");
+	p_ERR_clear_error();
+	p_EVP_PKEY_CTX_free(pc);
+	p_EVP_PKEY_free(key);
+	return r;
+}
+
+int st_ed25519_verify(const uint8_t pub[32], const void *msg, size_t n, const uint8_t sig[64])
+{
+	if (crypto_init() < 0)
+		return -1;
+	EVP_PKEY *key = p_EVP_PKEY_new_raw_public_key(EVP_PKEY_ED25519, NULL, pub, 32);
+	if (!key) {
+		/* Not a point of the curve: no signature verifies with it. */
+		p_ERR_clear_error();
+		return 0;
+	}
+	EVP_MD_CTX *md = p_EVP_MD_CTX_new();
+	int r = -1;
+	if (md && p_EVP_DigestVerifyInit(md, NULL, NULL, NULL, key) == 1)
+		r = p_EVP_DigestVerify(md, sig, 64, msg, n) == 1 ? 1 : 0;
+	else
+		st_seterr("ed25519: EVP_DigestVerifyInit failed");
+	p_ERR_clear_error();
+	p_EVP_MD_CTX_free(md);
+	p_EVP_PKEY_free(key);
+	return r;
 }

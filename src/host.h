@@ -40,6 +40,9 @@ static inline char *dupstr(st_str s)
 
 const char *host_user_name(char *buf, size_t n); /* $USER, else "uid<N>" */
 bool host_live(const char *path);                /* a session socket answers */
+/* src/ui.c: the socket of session name, else "default" when it is live,
+ * else the only live session (malloc'd); NULL with st_err "attach: ...". */
+char *ui_find_session(const char *name);
 int64_t host_applicable(const st_changes *c);    /* changes /apply writes: the ones not ignored */
 void host_trim_start(st_loop *l);
 void host_trim_kick(void);

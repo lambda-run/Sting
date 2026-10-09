@@ -34,16 +34,23 @@ ST_WEAK int cmd_proxy(int argc, char **argv);    /* src/proxy.c */
 ST_WEAK int cmd_login(int argc, char **argv);    /* src/auth.c */
 ST_WEAK int cmd_serve(int argc, char **argv);    /* src/host.c (transport in src/session.c) */
 ST_WEAK int cmd_attach(int argc, char **argv);   /* src/ui.c (transport in src/session.c) */
-ST_WEAK int cmd_sandbox(int argc, char **argv);  /* src/sandbox.c */
+ST_WEAK int cmd_sandbox(int argc, char **argv);  /* src/rt.c */
 ST_WEAK int cmd_ask(int argc, char **argv);      /* src/agent.c: one-shot agent run */
 ST_WEAK int cmd_bench(int argc, char **argv);    /* src/bench.c */
 ST_WEAK int cmd_llm(int argc, char **argv);      /* src/llm.c: stream one model turn to stdout */
 ST_WEAK int cmd_toml(int argc, char **argv);     /* src/toml.c: TOML on stdin as tagged JSON */
-/* Hidden: the sandbox's init process re-executes the binary as
- * `sting __sandbox-init ...` (src/sandbox.c). */
-ST_WEAK int st_sandbox_init_main(int argc, char **argv);
+ST_WEAK int cmd_env(int argc, char **argv);      /* src/cmd_env.c: sting env build|ls|show|diff|run|shell|... */
+/* `sting env run|shell|commit` (the sandbox runtime; spec/env.md 9): exit
+ * statuses, errors printed. env NULL = default; argv = CMD [ARG...]. */
+ST_WEAK int st_env_run(const st_config *conf, const char *env, int argc, char **argv);
+ST_WEAK int st_env_shell(const st_config *conf, const char *env);
+ST_WEAK int st_env_commit(const st_config *conf, const char *agent, const char *name);
 /* Hidden: `sting __decode gzip|zstd|xz|bzip2`, stdin -> stdout
  * (src/codec_common.c; env design "Decoder contract"). */
 ST_WEAK int cmd_decode(int argc, char **argv);
+/* Hidden: `sting __apk-test FILE`, `sting __apk-version` (src/apk_test.c;
+ * spec/env.md 3.5). */
+ST_WEAK int cmd_apk_test(int argc, char **argv);
+ST_WEAK int cmd_apk_version(int argc, char **argv);
 
 #endif

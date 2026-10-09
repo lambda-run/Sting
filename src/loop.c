@@ -2,7 +2,8 @@
  *
  * epoll (level-triggered) for fds, a binary min-heap for timers, a FIFO of
  * deferred tasks, a mutex-protected list of posted tasks woken through an
- * eventfd, and pidfd_open(2) for child exits.
+ * eventfd, and pidfd_open(2) for child exits (or, for processes a sandbox
+ * init started, the status descriptor they were registered with).
  */
 #include "sting/loop.h"
 #include "sting/base.h"
@@ -15,6 +16,7 @@
 #include <string.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
+#include <poll.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -109,6 +111,8 @@ st_loop *st_loop_new(void)
 }
 
 static void child_ready(st_loop *l, int fd, uint32_t events, void *ud);
+static void status_ready(st_loop *l, int fd, uint32_t events, void *ud);
+static void reg_drop(pid_t pid);
 
 void st_loop_free(st_loop *l)
 {
@@ -119,6 +123,10 @@ void st_loop_free(st_loop *l)
 		 * (no callback; the loop is going away). */
 		if (l->fds[i] && l->fds[i]->cb == child_ready) {
 			close((int)i);
+			free(l->fds[i]->ud);
+		}
+		if (l->fds[i] && l->fds[i]->cb == status_ready) {
+			reg_drop(((struct child *)l->fds[i]->ud)->pid);
 			free(l->fds[i]->ud);
 		}
 		free(l->fds[i]);
@@ -287,6 +295,111 @@ void st_loop_post(st_loop *l, st_task_cb cb, void *ud)
 
 /* ---- children ---- */
 
+/* Processes that are not this process's children: pid -> the descriptor
+ * their wait status arrives on. */
+static pthread_mutex_t reg_mu = PTHREAD_MUTEX_INITIALIZER;
+static struct reg {
+	pid_t pid;
+	int fd;
+} *regs;
+static size_t nregs, capregs;
+
+void st_child_register(pid_t pid, int status_fd)
+{
+	pthread_mutex_lock(&reg_mu);
+	if (nregs == capregs) {
+		capregs = capregs ? 2 * capregs : 8;
+		regs = st_xrealloc(regs, capregs * sizeof *regs);
+	}
+	regs[nregs++] = (struct reg){pid, status_fd};
+	pthread_mutex_unlock(&reg_mu);
+}
+
+size_t st_child_pending(void)
+{
+	pthread_mutex_lock(&reg_mu);
+	size_t n = nregs;
+	pthread_mutex_unlock(&reg_mu);
+	return n;
+}
+
+/* The status fd of a registered pid, or -1. */
+static int reg_fd(pid_t pid)
+{
+	int fd = -1;
+	pthread_mutex_lock(&reg_mu);
+	for (size_t i = 0; i < nregs && fd < 0; i++)
+		if (regs[i].pid == pid)
+			fd = regs[i].fd;
+	pthread_mutex_unlock(&reg_mu);
+	return fd;
+}
+
+/* Forgets pid and closes its status fd. */
+static void reg_drop(pid_t pid)
+{
+	pthread_mutex_lock(&reg_mu);
+	for (size_t i = 0; i < nregs; i++) {
+		if (regs[i].pid == pid) {
+			close(regs[i].fd);
+			regs[i] = regs[--nregs];
+			break;
+		}
+	}
+	pthread_mutex_unlock(&reg_mu);
+}
+
+/* The raw wait status a status fd delivers; EOF without one means the
+ * process died with its sandbox (SIGKILL). */
+static int read_status(int fd)
+{
+	int ws;
+	ssize_t n;
+	do
+		n = read(fd, &ws, sizeof ws);
+	while (n < 0 && errno == EINTR);
+	return n == (ssize_t)sizeof ws ? ws : SIGKILL;
+}
+
+pid_t st_wait_child(pid_t pid, int *ws, int options)
+{
+	int fd = reg_fd(pid), st;
+	if (fd < 0) {
+		pid_t r;
+		while ((r = waitpid(pid, ws ? ws : &st, options)) < 0 && errno == EINTR) {
+		}
+		return r;
+	}
+	if (options & WNOHANG) {
+		struct pollfd p = {fd, POLLIN, 0};
+		if (poll(&p, 1, 0) == 0)
+			return 0;
+	}
+	st = read_status(fd);
+	reg_drop(pid);
+	if (ws)
+		*ws = st;
+	return pid;
+}
+
+static int shell_status(int ws)
+{
+	return WIFEXITED(ws) ? WEXITSTATUS(ws) : 128 + WTERMSIG(ws);
+}
+
+static void status_ready(st_loop *l, int fd, uint32_t events, void *ud)
+{
+	struct child *c = ud;
+	int ws = read_status(fd);
+	st_loop_del_fd(l, fd);
+	reg_drop(c->pid);
+	st_child_cb cb = c->cb;
+	void *cud = c->ud;
+	int pid = c->pid;
+	free(c);
+	cb(l, pid, shell_status(ws), cud);
+}
+
 static void child_ready(st_loop *l, int fd, uint32_t events, void *ud)
 {
 	struct child *c = ud;
@@ -314,7 +427,17 @@ static void child_ready(st_loop *l, int fd, uint32_t events, void *ud)
 
 int st_loop_watch_child(st_loop *l, int pid, st_child_cb cb, void *ud)
 {
-	int fd = (int)syscall(SYS_pidfd_open, pid, 0);
+	int fd = reg_fd(pid);
+	if (fd >= 0) {
+		struct child *c = st_xmalloc(sizeof *c);
+		*c = (struct child){l, pid, -1, cb, ud};
+		if (st_loop_add_fd(l, fd, ST_EV_READ, status_ready, c) < 0) {
+			free(c);
+			return -1;
+		}
+		return 0;
+	}
+	fd = (int)syscall(SYS_pidfd_open, pid, 0);
 	if (fd < 0) {
 		st_seterr("pidfd_open %d: %s", pid, strerror(errno));
 		return -1;

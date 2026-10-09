@@ -38,6 +38,17 @@ build/gen/default_config.h: spec/default-config.toml
 build/obj/config.o: build/gen/default_config.h
 build/obj/config.o: CFLAGS += -Ibuild/gen
 
+# spec/keys/alpine/<arch>/*.rsa.pub are embedded (spec/env.md section 3.1),
+# sorted by path; src/alpine_index.c includes them.
+ALPINE_KEYS := $(sort $(wildcard spec/keys/alpine/*/*.rsa.pub))
+build/gen/alpine_keys.h: $(ALPINE_KEYS)
+	@mkdir -p $(@D)
+	{ i=0; for f in $^; do echo "static const char alpine_key$$i[] = {"; od -An -v -tx1 $$f | sed 's/\([0-9a-f][0-9a-f]\)/0x\1,/g'; echo '0};'; i=$$((i+1)); done; \
+	  echo 'static const alp_key alpine_keys[] = {'; i=0; for f in $^; do a=$${f#spec/keys/alpine/}; \
+	  echo "{\"$${a%%/*}\", \"$${a#*/}\", alpine_key$$i, sizeof alpine_key$$i - 1},"; i=$$((i+1)); done; echo '};'; } > $@
+build/obj/alpine_index.o: build/gen/alpine_keys.h
+build/obj/alpine_index.o: CFLAGS += -Ibuild/gen
+
 build/tests/%: tests/%.c $(LIBOBJ) $(wildcard tests/*.h)
 	@mkdir -p $(@D)
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $(filter %.c %.o,$^) $(LDLIBS)

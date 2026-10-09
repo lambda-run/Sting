@@ -99,6 +99,19 @@ static void test_defaults(void)
 	CHECK(c->judge.enabled && !strcmp(c->judge.model, "") && c->judge.spec_checks && c->judge.max_failures == 5);
 	CHECK(c->sandbox.enabled && c->sandbox.network && !strcmp(c->sandbox.size, "50%") &&
 	      c->sandbox.size_bytes == 0 && c->sandbox.size_percent == 50);
+	CHECK(!strcmp(c->sandbox.root, "env") && c->sandbox.pool == 2 && !strcmp(c->sandbox.ram_budget, "50%") &&
+	      c->sandbox.ram_budget_bytes == 0 && c->sandbox.ram_budget_percent == 50);
+	CHECK(!strcmp(c->env.alpine, "3.24") && !strcmp(c->env.mirror, "https://dl-cdn.alpinelinux.org/alpine"));
+	CHECK(c->env.repositories.n == 2 && !strcmp(c->env.repositories.v[0], "main") &&
+	      !strcmp(c->env.repositories.v[1], "community"));
+	CHECK(c->env.packages.n == 15 && !strcmp(c->env.packages.v[0], "alpine-base") &&
+	      !strcmp(c->env.packages.v[14], "make"));
+	CHECK(!strcmp(c->env.nix_cache, "https://cache.nixos.org") && c->env.nix_keys.n == 1 &&
+	      !strcmp(c->env.nix_keys.v[0], "cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY="));
+	CHECK(!strcmp(c->env.store, "ram") && !strcmp(c->env.ram_store_max, "25%") &&
+	      c->env.ram_store_max_bytes == 0 && c->env.ram_store_max_percent == 25 && c->env.scripts);
+	CHECK(c->env.host_paths.n == 0 && c->env.home_files.n == 1 && !strcmp(c->env.home_files.v[0], ".gitconfig"));
+	CHECK(!strcmp(c->env.user, "root") && c->env.keep == 5 && c->env.index_ttl == 3600);
 	CHECK(!strcmp(c->providers.anthropic, "https://api.anthropic.com"));
 	CHECK(!strcmp(c->providers.openai, "https://api.openai.com"));
 	CHECK(!strcmp(c->providers.codex, "https://chatgpt.com/backend-api/codex"));
@@ -342,6 +355,144 @@ static void test_file_diagnostics(void)
 	unsetenv("STING_ANTHROPIC_BASE_URL");
 }
 
+static void set_error(const char *arg, const char *want);
+
+/* The [sandbox] and [env] keys of spec/env.md: element and whole-key
+ * problems, types, the values kept, and --set with array keys. */
+static void test_env_keys(void)
+{
+	reset();
+	char up[200];
+	snprintf(up, sizeof up, "%s/u/sting/config.toml", root);
+	write_file(up, "[sandbox]\n"
+		       "root = \"chroot\"\n"
+		       "pool = 17\n"
+		       "ram_budget = \"0%\"\n"
+		       "[env]\n"
+		       "alpine = \"3\"\n"
+		       "mirror = \"dl-cdn\"\n"
+		       "repositories = [\"main\", \"main\", \"Main\"]\n"
+		       "packages = [\"bash\", \"py thon\", \"nix:\", \"nix:hello\", \"foo@edge>=1.0\"]\n"
+		       "nix_keys = [\"nokey\", \"k:AAAA\", \"a\\u0000b:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=\"]\n"
+		       "store = \"tmpfs\"\n"
+		       "ram_store_max = \"25 %\"\n"
+		       "scripts = \"yes\"\n"
+		       "host_paths = [\"/\", \"/a/../b\", \"/a/\", \"/ok\", \"/a\\u0000b\"]\n"
+		       "home_files = [\"/abs\", \"a//b\", \"./x\", \"ok/file\", \"\"]\n"
+		       "user = \"nobody\"\n"
+		       "keep = 0\n"
+		       "index_ttl = 604801\n");
+	st_config *c = load(NULL, 0);
+	st_buf w = {0};
+	const char *P = up;
+	st_buf_printf(&w, "%s:2:1: error: sandbox.root: \"chroot\" is not env or host\n", P);
+	st_buf_printf(&w, "%s:3:1: error: sandbox.pool: must be between 0 and 16, got 17\n", P);
+	st_buf_printf(&w,
+		      "%s:4:1: error: sandbox.ram_budget: \"0%%\" is not a size (N%%, or bytes with an optional k, "
+		      "M, G or T suffix)\n",
+		      P);
+	st_buf_printf(&w, "%s:6:1: error: env.alpine: \"3\" is not an Alpine release (N.N or edge)\n", P);
+	st_buf_printf(&w, "%s:7:1: error: env.mirror: \"dl-cdn\" is not an http:// or https:// URL\n", P);
+	st_buf_printf(&w, "%s:8:1: error: env.repositories[1]: \"main\" is listed twice\n", P);
+	st_buf_printf(&w,
+		      "%s:8:1: error: env.repositories[2]: \"Main\" is not a repository (a name, or [v2|ndx] [@tag] "
+		      "url [component…], or set [-default] key=value)\n",
+		      P);
+	static const char pkg[] =
+	    " is not a package (name[@tag][op version], nix:<attribute> or nix:/nix/store/<hash>-<name>)\n";
+	st_buf_printf(&w, "%s:9:1: error: env.packages[1]: \"py thon\"%s", P, pkg);
+	st_buf_printf(&w, "%s:9:1: error: env.packages[2]: \"nix:\"%s", P, pkg);
+	st_buf_printf(&w,
+		      "%s:10:1: error: env.nix_keys[0]: \"nokey\" is not a Nix public key (name:base64 of 32 "
+		      "bytes)\n",
+		      P);
+	st_buf_printf(&w,
+		      "%s:10:1: error: env.nix_keys[1]: \"k:AAAA\" is not a Nix public key (name:base64 of 32 "
+		      "bytes)\n",
+		      P);
+	st_buf_printf(&w, "%s:11:1: error: env.store: \"tmpfs\" is not ram or disk\n", P);
+	st_buf_printf(&w,
+		      "%s:12:1: error: env.ram_store_max: \"25 %%\" is not a size (N%%, or bytes with an optional "
+		      "k, M, G or T suffix)\n",
+		      P);
+	st_buf_printf(&w, "%s:13:1: error: env.scripts: expected boolean, got string\n", P);
+	st_buf_printf(&w, "%s:14:1: error: env.host_paths[0]: \"/\" is not an absolute path\n", P);
+	st_buf_printf(&w, "%s:14:1: error: env.host_paths[1]: \"/a/../b\" is not an absolute path\n", P);
+	st_buf_printf(&w, "%s:14:1: error: env.host_paths[2]: \"/a/\" is not an absolute path\n", P);
+	st_buf_printf(&w, "%s:15:1: error: env.home_files[0]: \"/abs\" is not a path relative to $HOME\n", P);
+	st_buf_printf(&w, "%s:15:1: error: env.home_files[1]: \"a//b\" is not a path relative to $HOME\n", P);
+	st_buf_printf(&w, "%s:15:1: error: env.home_files[2]: \"./x\" is not a path relative to $HOME\n", P);
+	st_buf_printf(&w, "%s:15:1: error: env.home_files[4]: \"\" is not a path relative to $HOME\n", P);
+	st_buf_printf(&w, "%s:16:1: error: env.user: \"nobody\" is not root or self\n", P);
+	st_buf_printf(&w, "%s:17:1: error: env.keep: must be between 1 and 1000, got 0\n", P);
+	st_buf_printf(&w, "%s:18:1: error: env.index_ttl: must be between 0 and 604800, got 604801\n", P);
+	CHECK(diags_are(c, w.p));
+	st_buf_free(&w);
+	/* a key with any problem keeps the layer below, whole */
+	CHECK(!strcmp(c->sandbox.root, "env") && c->sandbox.pool == 2 && c->sandbox.ram_budget_percent == 50);
+	CHECK(!strcmp(c->env.alpine, "3.24") && c->env.repositories.n == 2 && c->env.packages.n == 15);
+	CHECK(c->env.nix_keys.n == 1 && c->env.host_paths.n == 0 && c->env.home_files.n == 1);
+	CHECK(!strcmp(c->env.store, "ram") && c->env.scripts && c->env.keep == 5 && c->env.index_ttl == 3600);
+	CHECK(!strcmp(c->keys[ST_CK_ENV_PACKAGES].source, "default"));
+	st_config_free(c);
+
+	/* types: the whole value, then each element */
+	write_file(up, "[env]\n"
+		       "repositories = \"main\"\n"
+		       "packages = [\"bash\", 1, true]\n"
+		       "nix_keys = [[\"nested\"]]\n"
+		       "keep = \"5\"\n");
+	c = load(NULL, 0);
+	st_buf_printf(&w, "%s:2:1: error: env.repositories: expected array, got string\n", P);
+	st_buf_printf(&w, "%s:3:1: error: env.packages[1]: expected string, got integer\n", P);
+	st_buf_printf(&w, "%s:3:1: error: env.packages[2]: expected string, got boolean\n", P);
+	st_buf_printf(&w, "%s:4:1: error: env.nix_keys[0]: expected string, got array\n", P);
+	st_buf_printf(&w, "%s:5:1: error: env.keep: expected integer, got string\n", P);
+	CHECK(diags_are(c, w.p));
+	st_buf_free(&w);
+	st_config_free(c);
+
+	/* valid values; repositories expand against the mirror and release
+	 * set earlier in the same file */
+	write_file(up, "[sandbox]\nroot = \"host\"\npool = 0\nram_budget = \"8G\"\n"
+		       "[env]\nalpine = \"edge\"\nmirror = \"http://m.example/alpine\"\n"
+		       "repositories = [\"main\", \"set -default base=https://m.example\", \"@edge ${base}/edge\", "
+		       "\"/srv/local\"]\n"
+		       "packages = [\"python3>=3.14\", \"foo@edge\", \"!bar\", \"nix:hello\"]\n"
+		       "nix_keys = []\nstore = \"disk\"\nram_store_max = \"1k\"\nscripts = false\n"
+		       "host_paths = [\"/opt/toolchain\", \"/data\"]\nhome_files = [\".config/git/ignore\"]\n"
+		       "user = \"self\"\nkeep = 1000\nindex_ttl = 0\n");
+	c = load(NULL, 0);
+	CHECK(diags_are(c, ""));
+	CHECK(!strcmp(c->sandbox.root, "host") && c->sandbox.pool == 0 &&
+	      c->sandbox.ram_budget_bytes == 8LL << 30 && c->sandbox.ram_budget_percent == 0);
+	CHECK(!strcmp(c->env.alpine, "edge") && !strcmp(c->env.mirror, "http://m.example/alpine"));
+	CHECK(c->env.repositories.n == 4 && !strcmp(c->env.repositories.v[2], "@edge ${base}/edge"));
+	CHECK(c->env.packages.n == 4 && !strcmp(c->env.packages.v[3], "nix:hello") && c->env.nix_keys.n == 0);
+	CHECK(!strcmp(c->env.store, "disk") && c->env.ram_store_max_bytes == 1024 &&
+	      c->env.ram_store_max_percent == 0 && !c->env.scripts);
+	CHECK(c->env.host_paths.n == 2 && !strcmp(c->env.host_paths.v[1], "/data"));
+	CHECK(c->env.home_files.n == 1 && !strcmp(c->env.home_files.v[0], ".config/git/ignore"));
+	CHECK(!strcmp(c->env.user, "self") && c->env.keep == 1000 && c->env.index_ttl == 0);
+	st_config_free(c);
+	unlink(up);
+
+	/* --set: an array is TOML, anything else the string verbatim */
+	const char *sets[] = {"env.packages=[\"bash\", \"nix:hello\"]", "env.host_paths=[]", "sandbox.pool=16"};
+	c = load(sets, ST_ARRAY_LEN(sets));
+	CHECK(c->n_diags == 0 && c->env.packages.n == 2 && !strcmp(c->env.packages.v[1], "nix:hello"));
+	CHECK(c->env.host_paths.n == 0 && c->sandbox.pool == 16 &&
+	      !strcmp(c->keys[ST_CK_ENV_PACKAGES].source, "--set"));
+	st_config_free(c);
+	set_error("env.packages=bash", "--set env.packages=bash: env.packages: expected array, got string");
+	set_error("env.home_files=[\"ok\", \"/abs\"]",
+		  "--set env.home_files=[\"ok\", \"/abs\"]: env.home_files[1]: \"/abs\" is not a path relative to "
+		  "$HOME");
+	set_error("env.repositories=[]",
+		  "--set env.repositories=[]: env.repositories: must have between 1 and 32 repositories, got 0");
+	set_error("env.keep=[1]", "--set env.keep=[1]: env.keep: expected integer, got array");
+}
+
 static void set_error(const char *arg, const char *want)
 {
 	const char *sets[] = {"model=openai/fine", arg};
@@ -499,6 +650,18 @@ static void test_commands(void)
 		      "\n[judge]\nenabled = false  # --set\nmodel = \"\"  # default\nspec_checks = true  # default\n"
 		      "max_failures = 5  # default\n"
 		      "\n[sandbox]\nenabled = true  # default\nnetwork = true  # default\nsize = \"50%%\"  # default\n"
+		      "root = \"env\"  # default\npool = 2  # default\nram_budget = \"50%%\"  # default\n"
+		      "\n[env]\nalpine = \"3.24\"  # default\n"
+		      "mirror = \"https://dl-cdn.alpinelinux.org/alpine\"  # default\n"
+		      "repositories = [\"main\", \"community\"]  # default\n"
+		      "packages = [\"alpine-base\", \"bash\", \"coreutils\", \"findutils\", \"grep\", \"sed\", \"gawk\", "
+		      "\"diffutils\", \"patch\", \"git\", \"curl\", \"ca-certificates\", \"python3\", \"python3-pyc\", "
+		      "\"make\"]  # default\n"
+		      "nix_cache = \"https://cache.nixos.org\"  # default\n"
+		      "nix_keys = [\"cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=\"]  # default\n"
+		      "store = \"ram\"  # default\nram_store_max = \"25%%\"  # default\nscripts = true  # default\n"
+		      "host_paths = []  # default\nhome_files = [\".gitconfig\"]  # default\n"
+		      "user = \"root\"  # default\nkeep = 5  # default\nindex_ttl = 3600  # default\n"
 		      "\n[providers.anthropic]\nbase_url = \"https://api.anthropic.com\"  # default\n"
 		      "\n[providers.openai]\nbase_url = \"https://api.openai.com\"  # default\n"
 		      "\n[providers.codex]\nbase_url = \"https://chatgpt.com/backend-api/codex\"  # default\n"
@@ -637,6 +800,7 @@ int main(void)
 	test_precedence();
 	test_file_diagnostics();
 	test_set_errors();
+	test_env_keys();
 	test_args();
 	test_commands();
 	test_vectors();

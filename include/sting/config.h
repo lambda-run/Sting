@@ -35,6 +35,23 @@ typedef enum {
 	ST_CK_SANDBOX_ENABLED,
 	ST_CK_SANDBOX_NETWORK,
 	ST_CK_SANDBOX_SIZE,
+	ST_CK_SANDBOX_ROOT,
+	ST_CK_SANDBOX_POOL,
+	ST_CK_SANDBOX_RAM_BUDGET,
+	ST_CK_ENV_ALPINE,
+	ST_CK_ENV_MIRROR,
+	ST_CK_ENV_REPOSITORIES,
+	ST_CK_ENV_PACKAGES,
+	ST_CK_ENV_NIX_CACHE,
+	ST_CK_ENV_NIX_KEYS,
+	ST_CK_ENV_STORE,
+	ST_CK_ENV_RAM_STORE_MAX,
+	ST_CK_ENV_SCRIPTS,
+	ST_CK_ENV_HOST_PATHS,
+	ST_CK_ENV_HOME_FILES,
+	ST_CK_ENV_USER,
+	ST_CK_ENV_KEEP,
+	ST_CK_ENV_INDEX_TTL,
 	ST_CK_ANTHROPIC_BASE_URL,
 	ST_CK_OPENAI_BASE_URL,
 	ST_CK_CODEX_BASE_URL,
@@ -52,6 +69,12 @@ typedef struct {
 	const char *const *v;
 	size_t n;
 } st_config_hook;
+
+/* An array-of-strings key's value, in order. */
+typedef struct {
+	const char *const *v;
+	size_t n;
+} st_config_list;
 
 /* A diagnostic: line is "<where>: <severity>: <message>" (no newline). */
 typedef struct {
@@ -80,7 +103,31 @@ typedef struct st_config {
 		const char *size;   /* as configured, e.g. "50%" */
 		int64_t size_bytes; /* parsed: bytes, or 0 with size_percent */
 		int size_percent;   /* 1..100 of MemAvailable when size_bytes is 0 */
+		const char *root;   /* "env" or "host" */
+		int64_t pool;       /* parked sandboxes, 0..16 */
+		const char *ram_budget;   /* as configured, e.g. "50%" */
+		int64_t ram_budget_bytes; /* parsed: bytes, or 0 with ram_budget_percent */
+		int ram_budget_percent;   /* 1..100 of MemTotal when ram_budget_bytes is 0 */
 	} sandbox;
+	/* The [env] table (spec/env.md). */
+	struct {
+		const char *alpine;          /* "N.N" or "edge" */
+		const char *mirror;          /* http:// or https:// URL */
+		st_config_list repositories; /* names or apk repositories lines */
+		st_config_list packages;     /* world entries, nix: entries */
+		const char *nix_cache;       /* http:// or https:// URL */
+		st_config_list nix_keys;     /* name:base64 of 32 bytes */
+		const char *store;           /* "ram" or "disk" */
+		const char *ram_store_max;   /* as configured, e.g. "25%" */
+		int64_t ram_store_max_bytes; /* parsed: bytes, or 0 with ram_store_max_percent */
+		int ram_store_max_percent;   /* 1..100 of MemTotal when ram_store_max_bytes is 0 */
+		bool scripts;
+		st_config_list host_paths; /* absolute paths */
+		st_config_list home_files; /* paths relative to $HOME */
+		const char *user;          /* "root" or "self" */
+		int64_t keep;              /* generations kept per ref, 1..1000 */
+		int64_t index_ttl;         /* seconds, 0..604800 */
+	} env;
 	struct {
 		const char *anthropic, *openai, *codex; /* base URLs */
 	} providers;

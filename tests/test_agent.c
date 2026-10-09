@@ -407,7 +407,7 @@ static void drain_check(st_loop *l, void *ud)
 {
 	int64_t *until = ud;
 	siginfo_t si;
-	if ((waitid(P_ALL, 0, &si, WEXITED | WNOHANG | WNOWAIT) < 0 && errno == ECHILD) ||
+	if ((waitid(P_ALL, 0, &si, WEXITED | WNOHANG | WNOWAIT) < 0 && errno == ECHILD && !st_child_pending()) ||
 	    st_mono_ns() > *until) {
 		st_loop_stop(l);
 		return;
@@ -1375,7 +1375,7 @@ static void run_checks(st_loop *l, st_sandbox *sb, const st_check *c, size_t n, 
 		       int64_t budget)
 {
 	run_res = NULL;
-	st_agent_run_checks(l, st_sandbox_lower(sb), c, n, apply_tree, sb, timeout, budget, run_done,
+	st_agent_run_checks(l, st_sandbox_lower(sb), c, n, NULL, NULL, apply_tree, sb, timeout, budget, run_done,
 			    l);
 	st_loop_timer(l, 30LL * 1000000000, deadline, NULL);
 	st_loop_run(l);
@@ -1451,8 +1451,6 @@ static void test_run_checks(void)
 
 int main(int argc, char **argv)
 {
-	if (argc > 1 && !strcmp(argv[1], "__sandbox-init"))
-		return st_sandbox_init_main(argc - 1, argv + 1);
 	char root[] = "/tmp/sting-test-agent-XXXXXX";
 	if (!mkdtemp(root))
 		return 1;

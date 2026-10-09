@@ -35,6 +35,7 @@
 #include "sting/judge.h"
 #include "sting/llm.h"
 #include "sting/loop.h"
+#include "sting/rt.h"
 #include "sting/sandbox.h"
 #include "sting/shell.h"
 
@@ -392,6 +393,9 @@ struct touched {
  * file tools to the project, and the agent shell. */
 struct ws {
 	st_sandbox *sb;
+	st_rt *rt;    /* where sb came from (NULL without a sandbox) */
+	bool own_rt;  /* rt was started for this workspace alone */
+	char *name;   /* the agent, as registered for /commit */
 	st_shell *sh;
 	bool ready;   /* startup barrier seen */
 	int root;     /* O_PATH: the project as the sandbox sees it */
@@ -565,8 +569,8 @@ static bool is_secret(const char *kv)
 	return false;
 }
 
-/* st_spawn_fn for the agent shell: the environment minus the harness's
- * API keys, then the sandbox (or, without one, posix_spawn on the host). */
+/* st_spawn_fn for agent shells: the environment minus the harness's API
+ * keys, then the sandbox (or, without one, posix_spawn on the host). */
 static pid_t ws_spawn(void *ud, char *const argv[], char *const envp[], const char *dir,
 		      const int *fds, int n_fds, bool setsid_, bool ctty)
 {
@@ -625,6 +629,35 @@ static pid_t ws_spawn(void *ud, char *const argv[], char *const envp[], const ch
 		return -1;
 	}
 	return pid;
+}
+
+/* st_spawn_fn in a sandbox (ud): the environment minus the API keys. */
+static pid_t sb_spawn(void *ud, char *const argv[], char *const envp[], const char *dir, const int *fds,
+		      int n_fds, bool setsid_, bool ctty)
+{
+	size_t n = 0;
+	for (char *const *e = envp; *e; e++)
+		n++;
+	char **env = st_xcalloc(n + 1, sizeof *env);
+	size_t k = 0;
+	for (char *const *e = envp; *e; e++)
+		if (!is_secret(*e))
+			env[k++] = *e;
+	pid_t pid = st_sandbox_spawn(ud, argv, env, dir, fds, n_fds, setsid_, ctty);
+	free(env);
+	return pid;
+}
+
+void st_agent_shell_opts(st_sandbox *sb, st_shell_opts *o, char ***env)
+{
+	*o = (st_shell_opts){.pty = false, .dir = st_sandbox_lower(sb), .no_user_rc = true, .spawn = sb_spawn,
+			     .spawn_ud = sb};
+	*env = NULL;
+	if (st_sandbox_is_env(sb)) {
+		*env = st_sandbox_environ(sb, "dumb");
+		o->env = *env;
+		o->bash = "/bin/bash"; /* the env's bash, never a nix:bash on PATH */
+	}
 }
 
 /* ================================================= specification checks */
@@ -893,6 +926,8 @@ enum check_stage { CK_START, CK_CMD, CK_STDERR, CK_OVER };
 struct st_check_run {
 	st_loop *loop;
 	char *dir;
+	st_check_sandbox_fn make;
+	void *make_ud;
 	st_check_tree_fn tree;
 	void *tree_ud;
 	int64_t timeout, deadline;
@@ -943,8 +978,12 @@ static void throwaway_free(struct st_check_run *r)
  * fingerprint of its changes. */
 static int throwaway(struct st_check_run *r)
 {
-	st_sandbox_opts o = {.no_net = true};
-	r->tb = st_sandbox_new(r->dir, &o);
+	if (r->make) {
+		r->tb = r->make(r->make_ud);
+	} else {
+		st_sandbox_opts o = {.no_net = true};
+		r->tb = st_sandbox_new(r->dir, &o);
+	}
 	if (!r->tb)
 		return -1;
 	char view[PATH_MAX + 64];
@@ -1184,10 +1223,18 @@ static void ck_start(struct st_check_run *r)
 	cap_init(&r->out, ST_AGENT_CHECK_OUTPUT_CAP);
 	st_buf_reset(&r->err);
 	r->stage = CK_START;
-	st_shell_opts o = {.pty = false, .dir = r->dir, .no_user_rc = true, .spawn = check_spawn,
-			   .spawn_ud = r, .ud = r, .on_output = ck_output, .on_done = ck_done,
-			   .on_exit = ck_exit};
+	st_shell_opts o;
+	char **env;
+	st_agent_shell_opts(r->tb, &o, &env);
+	o.dir = r->dir;
+	o.spawn = check_spawn;
+	o.spawn_ud = r;
+	o.ud = r;
+	o.on_output = ck_output;
+	o.on_done = ck_done;
+	o.on_exit = ck_exit;
 	r->sh = st_shell_start(r->loop, &o);
+	st_rt_strv_free(env);
 	if (!r->sh) {
 		set_note(&r->runs[r->i], "check shell: %s", st_errmsg());
 		ck_finish(r);
@@ -1214,12 +1261,15 @@ static void ck_begin(st_loop *l, void *ud)
 }
 
 st_check_run *st_agent_run_checks(st_loop *loop, const char *dir, const st_check *checks, size_t n,
-				  st_check_tree_fn tree, void *tree_ud, int64_t timeout_ns,
-				  int64_t budget_ns, st_check_run_cb cb, void *ud)
+				  st_check_sandbox_fn make, void *make_ud, st_check_tree_fn tree,
+				  void *tree_ud, int64_t timeout_ns, int64_t budget_ns, st_check_run_cb cb,
+				  void *ud)
 {
 	struct st_check_run *r = st_xcalloc(1, sizeof *r);
 	r->loop = loop;
 	r->dir = xdup(dir);
+	r->make = make;
+	r->make_ud = make_ud;
 	r->tree = tree;
 	r->tree_ud = tree_ud;
 	r->timeout = timeout_ns;
@@ -1340,7 +1390,7 @@ struct callctx {
 	st_llm_call *call;
 };
 
-enum phase { PH_IDLE, PH_START, PH_TURN, PH_TOOLS, PH_RETRY };
+enum phase { PH_IDLE, PH_START, PH_WS, PH_TURN, PH_TOOLS, PH_RETRY };
 
 /* A task's verifier checks, and their runs on the pre-change tree, kept
  * while the verifier's input (key: its prompt) is unchanged, so repeated
@@ -1412,6 +1462,10 @@ struct agent {
 	int64_t max_tokens, bash_timeout, max_failures;
 	struct meter *meter;
 	struct ws *ws;
+	st_config conf;          /* the configuration (own runtime) */
+	st_rt *rt;               /* the session's runtime (NULL: own) */
+	struct ws *ws_pending;   /* waiting for its sandbox */
+	st_rt_req *ws_req;
 	st_arena *conv_arena;
 	st_message *conv;
 	size_t n_conv, cap_conv;
@@ -1577,11 +1631,18 @@ static void sh_exit(void *ud, int status);
 static int start_shell(struct agent *a, const char *dir)
 {
 	struct ws *w = a->ws;
-	st_shell_opts o = {.pty = false, .dir = dir, .no_user_rc = true, .spawn = ws_spawn,
-			   .spawn_ud = w, .ud = a, .on_output = sh_output, .on_done = sh_done,
-			   .on_exit = sh_exit};
+	st_shell_opts o = {.pty = false, .no_user_rc = true, .spawn = ws_spawn, .spawn_ud = w};
+	char **env = NULL;
+	if (w->sb)
+		st_agent_shell_opts(w->sb, &o, &env);
+	o.dir = dir;
+	o.ud = a;
+	o.on_output = sh_output;
+	o.on_done = sh_done;
+	o.on_exit = sh_exit;
 	w->ready = false;
 	w->sh = st_shell_start(a->loop, &o);
+	st_rt_strv_free(env);
 	if (!w->sh) {
 		char m[600];
 		snprintf(m, sizeof m, "agent shell: %s", st_errmsg());
@@ -1599,63 +1660,149 @@ static void ws_free(struct ws *w)
 		st_shell_free(w->sh);
 	if (w->root >= 0)
 		close(w->root);
+	if (w->sb && w->rt)
+		st_rt_unregister(w->rt, w->name, w->sb);
 	st_sandbox_free(w->sb);
+	if (w->own_rt)
+		st_rt_free(w->rt);
 	for (size_t i = 0; i < w->nt; i++) {
 		free(w->t[i].rel);
 		free(w->t[i].data);
 	}
 	free(w->t);
+	free(w->name);
 	free(w->dir);
 	free(w->view);
 	free(w->cwd);
 	free(w);
 }
 
-static struct ws *ws_open(struct agent *a)
+/* Completes the workspace on sb from the runtime; sh is a parked agent
+ * shell taken with it (NULL: one is started). -1 with st_err. */
+static int ws_attach(struct agent *a, struct ws *w, st_sandbox *sb, st_shell *sh)
+{
+	w->sb = sb;
+	st_rt_register(w->rt, w->name, sb);
+	free(w->dir);
+	w->dir = xdup(st_sandbox_lower(sb));
+	char v[PATH_MAX + 64];
+	snprintf(v, sizeof v, "/proc/%d/root%s", (int)st_sandbox_init_pid(sb), w->dir);
+	w->view = xdup(v);
+	w->root = open(w->view, O_PATH | O_DIRECTORY | O_CLOEXEC);
+	if (w->root < 0) {
+		st_seterr("sandbox: %s: %s", w->view, strerror(errno));
+		if (sh)
+			st_shell_free(sh);
+		return -1;
+	}
+	w->cwd = xdup(w->dir);
+	a->ws = w;
+	if (sh) {
+		w->sh = sh;
+		st_shell_set_callbacks(sh, a, sh_output, sh_done, sh_exit);
+		w->ready = !st_shell_busy(sh);
+		return 0;
+	}
+	if (start_shell(a, w->dir) < 0) {
+		a->ws = NULL;
+		return -1;
+	}
+	return 0;
+}
+
+static void begin(struct agent *a);
+static void finish_run(struct agent *a, const char *state, const char *detail);
+
+/* The error event and failure detail of a workspace that could not start
+ * (Go workspaceErr): env errors as they are, sandbox errors without their
+ * "sandbox: " prefix. */
+static void ws_fail(struct agent *a, const char *code, const char *msg)
+{
+	struct run *r = a->cur;
+	if (!r || r->phase != PH_WS)
+		return;
+	if (!strcmp(code, "sandbox") && !strncmp(msg, "sandbox: ", 9))
+		msg += 9;
+	char *m = xdup(msg);
+	emit_error(a, r->op, code, m, false);
+	finish_run(a, "failed", m);
+	free(m);
+}
+
+static void ws_arrived(void *ud, st_sandbox *sb, st_shell *sh, int kind, const char *msg)
+{
+	struct agent *a = ud;
+	struct ws *w = a->ws_pending;
+	a->ws_pending = NULL;
+	a->ws_req = NULL;
+	if (!sb) {
+		char *m = xdup(msg);
+		ws_free(w);
+		ws_fail(a, kind == ST_RT_ENV ? "env" : "sandbox", m);
+		free(m);
+		return;
+	}
+	if (ws_attach(a, w, sb, sh) < 0) {
+		char *m = xdup(st_errmsg());
+		ws_free(w);
+		ws_fail(a, "sandbox", m);
+		free(m);
+		return;
+	}
+	if (a->cur && a->cur->phase == PH_WS)
+		begin(a);
+}
+
+/* The workspace: 1 when a->ws is ready, 0 when it is on its way (the run
+ * waits in PH_WS), -1 with st_err when it cannot start (*code). */
+static int ws_open(struct agent *a, const char **code)
 {
 	if (a->ws)
-		return a->ws;
-	struct ws *w = st_xcalloc(1, sizeof *w);
-	w->root = -1;
+		return 1;
+	if (a->ws_pending)
+		return 0;
+	*code = "workspace";
 	char *abs = realpath(a->dir ? a->dir : ".", NULL);
 	if (!abs) {
 		st_seterr("%s: %s", a->dir ? a->dir : ".", strerror(errno));
-		free(w);
-		return NULL;
+		return -1;
 	}
-	w->dir = abs;
 	if (!a->sandbox && !a->net) {
+		free(abs);
 		st_seterr("no network requires the sandbox: NoNet and NoSandbox cannot be combined");
-		ws_free(w);
-		return NULL;
+		return -1;
 	}
-	if (!a->sandbox) {
-		w->view = xdup(abs);
-	} else {
-		st_sandbox_opts so = {.size_bytes = a->size, .size_percent = a->size_pct, .no_net = !a->net};
-		w->sb = st_sandbox_new(abs, &so);
-		if (!w->sb) {
-			ws_free(w);
-			return NULL;
+	struct ws *w = st_xcalloc(1, sizeof *w);
+	w->root = -1;
+	w->dir = abs;
+	w->name = xdup(a->name);
+	if (a->sandbox) {
+		w->rt = a->rt;
+		if (!w->rt) {
+			st_rt_opts ro = {.shell = st_agent_shell_opts};
+			w->rt = st_rt_new(a->loop, &a->conf, &ro);
+			w->own_rt = true;
 		}
-		char v[PATH_MAX + 64];
-		snprintf(v, sizeof v, "/proc/%d/root%s", (int)st_sandbox_init_pid(w->sb), abs);
-		w->view = xdup(v);
+		a->ws_pending = w;
+		st_sandbox_opts so = {.size_bytes = a->size, .size_percent = a->size_pct, .no_net = !a->net};
+		a->ws_req = st_rt_agent(w->rt, abs, &so, ws_arrived, a);
+		return 0;
 	}
+	w->view = xdup(abs);
 	w->root = open(w->view, O_PATH | O_DIRECTORY | O_CLOEXEC);
 	if (w->root < 0) {
 		st_seterr("%s: %s", w->view, strerror(errno));
 		ws_free(w);
-		return NULL;
+		return -1;
 	}
 	w->cwd = xdup(abs);
 	a->ws = w;
 	if (start_shell(a, abs) < 0) {
 		a->ws = NULL;
 		ws_free(w);
-		return NULL;
+		return -1;
 	}
-	return w;
+	return 1;
 }
 
 /* ---- run bookkeeping ---- */
@@ -2470,6 +2617,23 @@ static void vjob_post_done(void *ud, st_check_outcome *runs, size_t n)
 	vjob_runs_done(j);
 }
 
+/* The judge's sandboxes from the agent's runtime (spec/env.md 8.7): the
+ * pre-change tree on the agent's env, the post-change one on its result
+ * tree. */
+static st_sandbox *judge_pre(void *ud)
+{
+	struct ws *w = ud;
+	int kind;
+	return st_rt_judge(w->rt, w->dir, w->sb, false, &kind);
+}
+
+static st_sandbox *judge_post(void *ud)
+{
+	struct ws *w = ud;
+	int kind;
+	return st_rt_judge(w->rt, w->dir, w->sb, true, &kind);
+}
+
 /* Run the checks on both trees (pre: the cached runs when given). With the
  * agent's sandbox the pre-change tree is the lower layer as it is and the
  * post-change tree has the agent's changes replayed; without it the
@@ -2483,16 +2647,16 @@ static void vjob_run(struct vjob *j, const st_check *checks, size_t n,
 	j->checks = st_xcalloc(n ? n : 1, sizeof *j->checks);
 	for (size_t i = 0; i < n; i++)
 		st_check_copy(&j->checks[i], &checks[i]);
+	bool rt = w->sb && w->rt;
 	if (cached_pre)
 		j->pre = outcomes_dup(cached_pre, n);
 	else
-		j->pre_run = st_agent_run_checks(j->a->loop, w->dir, checks, n,
-						 w->sb ? NULL : tree_restore, w,
-						 ST_AGENT_CHECK_TIMEOUT_NS, ST_AGENT_CHECKS_BUDGET_NS,
-						 vjob_pre_done, j);
-	j->post_run = st_agent_run_checks(j->a->loop, w->dir, checks, n, w->sb ? tree_apply : NULL,
-					  w->sb, ST_AGENT_CHECK_TIMEOUT_NS, ST_AGENT_CHECKS_BUDGET_NS,
-					  vjob_post_done, j);
+		j->pre_run = st_agent_run_checks(j->a->loop, w->dir, checks, n, rt ? judge_pre : NULL, w,
+						 w->sb ? NULL : tree_restore, w, ST_AGENT_CHECK_TIMEOUT_NS,
+						 ST_AGENT_CHECKS_BUDGET_NS, vjob_pre_done, j);
+	j->post_run = st_agent_run_checks(j->a->loop, w->dir, checks, n, rt ? judge_post : NULL, w,
+					  w->sb ? tree_apply : NULL, w->sb, ST_AGENT_CHECK_TIMEOUT_NS,
+					  ST_AGENT_CHECKS_BUDGET_NS, vjob_post_done, j);
 }
 
 static void vjob_verified(void *ud, const st_check *ok, size_t n_ok, const st_check_result *bad,
@@ -3041,6 +3205,16 @@ static void run_tools(struct agent *a)
 			return;
 	}
 	append_user(a, r->results, r->n_results);
+	bool oom = false;
+	if (a->ws && a->ws->sb && st_sandbox_oom_killed(a->ws->sb, &oom) == 0 && oom) {
+		/* The kernel killed every process of the sandbox: its changes
+		 * are lost (spec/env.md 8.5). */
+		st_buf m = {0};
+		st_rt_oom_message(a->ws->sb, &m);
+		finish_run(a, "failed", m.p);
+		st_buf_free(&m);
+		return;
+	}
 	if (!r->end && r->cancelled)
 		r->end = "cancelled";
 	if (r->end) {
@@ -3057,12 +3231,20 @@ static void run_tools(struct agent *a)
 static void begin(struct agent *a)
 {
 	struct run *r = a->cur;
-	emit_op(a, r->op, "running", NULL);
-	emit_state(a, r->op, "thinking", NULL);
-	if (!ws_open(a)) {
+	if (r->phase == PH_START) {
+		emit_op(a, r->op, "running", NULL);
+		emit_state(a, r->op, "thinking", NULL);
+	}
+	const char *code = "workspace";
+	int rc = ws_open(a, &code);
+	if (rc == 0) {
+		r->phase = PH_WS; /* ws_arrived continues */
+		return;
+	}
+	if (rc < 0) {
 		char m[600];
 		snprintf(m, sizeof m, "%s", st_errmsg());
-		emit_error(a, r->op, "workspace", m, false);
+		emit_error(a, r->op, code, m, false);
 		finish_run(a, "failed", m);
 		return;
 	}
@@ -3093,6 +3275,7 @@ static void step(st_loop *l, void *ud)
 			run_tools(a);
 		break;
 	case PH_IDLE:
+	case PH_WS:
 	case PH_RETRY:
 		break;
 	}
@@ -3311,6 +3494,9 @@ static void stop(st_actor *self)
 		free(o->op);
 		free(o);
 	}
+	if (a->ws_req)
+		st_rt_cancel(a->ws_req);
+	ws_free(a->ws_pending);
 	ws_free(a->ws);
 	run_free(a->cur);
 	run_free(a->last);
@@ -3336,6 +3522,10 @@ st_actor *st_agent_spawn(st_system *sys, const st_agent_config *cfg)
 	a->loop = st_system_loop(sys);
 	a->name = xdup(cfg->name ? cfg->name : "agent");
 	const st_config *conf = cfg->conf ? cfg->conf : st_config_current();
+	a->conf = *conf;
+	if (!cfg->conf)
+		a->conf.sandbox.root = "host"; /* Go: config.Default() with the host root */
+	a->rt = cfg->rt;
 	a->model = xdup(cfg->model ? cfg->model : conf->model);
 	a->judge_model = *conf->judge.model ? xdup(conf->judge.model) : NULL;
 	a->dir = xdup(cfg->dir);
@@ -3601,7 +3791,7 @@ static void drain_check(st_loop *l, void *ud)
 {
 	int64_t *until = ud;
 	siginfo_t si;
-	if ((waitid(P_ALL, 0, &si, WEXITED | WNOHANG | WNOWAIT) < 0 && errno == ECHILD) ||
+	if ((waitid(P_ALL, 0, &si, WEXITED | WNOHANG | WNOWAIT) < 0 && errno == ECHILD && !st_child_pending()) ||
 	    st_mono_ns() > *until) {
 		st_loop_stop(l);
 		return;

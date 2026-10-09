@@ -33,6 +33,7 @@
 #include "sting/judge.h"
 #include "sting/loop.h"
 #include "sting/sandbox.h"
+#include "sting/shell.h"
 #include "sting/types.h"
 
 #define ST_AGENT_OUTPUT_CAP (64 << 10) /* per tool result: head and tail kept */
@@ -41,12 +42,24 @@
  * agent.max_tokens, agent.bash_timeout, judge.* and sandbox.*. A command's
  * flags are applied to a copy of the configuration (spec/config.md layer
  * 6) before it is passed here; everything is copied at spawn. */
+typedef struct st_rt st_rt;
+
 typedef struct {
 	const char *name;       /* actor name (default "agent") */
 	const char *model;      /* "anthropic/<id>" or "openai/<id>"; NULL = conf->model */
 	const char *dir;        /* project directory (default: cwd) */
-	const st_config *conf;  /* NULL = st_config_current() */
+	const st_config *conf;  /* NULL = st_config_current(); must outlive the agent */
+	/* The session's sandbox runtime (rt.h): the agent takes its sandbox
+	 * from it and registers it for /commit. NULL = a runtime of the
+	 * agent's own, started when the first task needs the sandbox. */
+	st_rt *rt;
 } st_agent_config;
+
+/* How an agent shell starts in sb (Go agent.ShellOptions): pipe shell in
+ * the project, no user rc, the harness's API keys removed, and in env mode
+ * the env's /bin/bash with the environment of spec/env.md 8.2 (*env: NULL
+ * or an array to free with st_rt_strv_free after st_shell_start). */
+void st_agent_shell_opts(st_sandbox *sb, st_shell_opts *o, char ***env);
 
 /* Spawn the agent actor. The sandbox and shell are created on the first
  * agent.ask (failures are reported as error + agent.state{failed}). */
@@ -78,17 +91,22 @@ typedef void (*st_check_run_cb)(void *ud, st_check_outcome *runs, size_t n);
  * the project inside it, view the host path of the same directory. 0, or
  * -1 with st_err. */
 typedef int (*st_check_tree_fn)(void *ud, int root, const char *view);
+/* Makes a fresh throwaway over the project (the judge's sandboxes of
+ * spec/env.md 8.7); NULL with st_err. */
+typedef st_sandbox *(*st_check_sandbox_fn)(void *ud);
 
 /* Run checks[0..n) (copied) on one tree of dir: each in a fresh
  * non-interactive pipe shell (no user rc, harness API keys removed,
  * PYTHONDONTWRITEBYTECODE=1) started in dir inside a throwaway sandbox
- * without network over dir, prepared by tree (NULL: dir as it is). A check
- * that changes project files is invalid and the throwaway is rebuilt.
- * timeout_ns bounds one run, budget_ns all of them. cb runs exactly once
- * unless cancelled, never from inside this call. */
+ * without network over dir, made by make (NULL: st_sandbox_new over dir)
+ * and prepared by tree (NULL: dir as it is). A check that changes project
+ * files is invalid and the throwaway is rebuilt. timeout_ns bounds one
+ * run, budget_ns all of them. cb runs exactly once unless cancelled,
+ * never from inside this call. */
 st_check_run *st_agent_run_checks(st_loop *loop, const char *dir, const st_check *checks, size_t n,
-				  st_check_tree_fn tree, void *tree_ud, int64_t timeout_ns,
-				  int64_t budget_ns, st_check_run_cb cb, void *ud);
+				  st_check_sandbox_fn make, void *make_ud, st_check_tree_fn tree,
+				  void *tree_ud, int64_t timeout_ns, int64_t budget_ns, st_check_run_cb cb,
+				  void *ud);
 /* Stop a run: processes and the throwaway go; cb is not called. */
 void st_check_run_cancel(st_check_run *r);
 
