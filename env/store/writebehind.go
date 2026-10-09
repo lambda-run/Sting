@@ -156,7 +156,7 @@ func (s *Store) stage(sum [32]byte, mode uint32) (staged, error) {
 	}
 	n, err := io.Copy(f, src)
 	if err == nil {
-		err = finishObject(f, RAM, mode) // chmod and close; syncfs follows
+		err = finishObject(f, mode) // syncfs follows in persistBatch
 	} else {
 		f.Close()
 	}

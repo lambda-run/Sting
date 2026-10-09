@@ -59,6 +59,7 @@ type Store struct {
 	rootsMu sync.Mutex
 	roots   map[string]int // temp root path -> users in this process
 	fitMu   sync.Mutex
+	group   groupCommit // shared syncfs of disk-tier object writes
 }
 
 var diskDirs = []string{"objects", "pkgs", "trees", "envs", "refs", "keys", "cache", "logs", "roots", "tmp"}
@@ -404,16 +405,38 @@ var bufPool = sync.Pool{New: func() any { b := make([]byte, smallObject); return
 
 // PutObject stores r's content as object (sha256, mode) in tier t,
 // hashing while it streams. An object already present is kept (the new
-// copy is discarded); a new RAM object is queued for write-behind.
+// copy is discarded); a new RAM object is queued for write-behind. In the
+// disk tier the object is durable when PutObject returns (one syncfs
+// shared with concurrent writers, then the rename).
 func (s *Store) PutObject(t Tier, r io.Reader, mode uint32) (Object, error) {
-	if mode > 07777 {
-		return Object{}, errors.New("invalid object mode " + strconv.FormatUint(uint64(mode), 8))
-	}
 	if s.root[t] == "" {
 		return Object{}, errors.New("no " + t.String() + " tier")
 	}
 	s.Begin()
 	defer s.End()
+	o, p, err := s.stageObject(t, r, mode)
+	if err != nil || p == nil {
+		return o, err
+	}
+	err = s.publish(t, []*pending{p})
+	if err != nil {
+		return o, err
+	}
+	o.New = p.created
+	if t == RAM && mode&0400 != 0 && (o.New || !s.hasObject(Disk, p.rel)) {
+		s.wb.add(o.Sum, mode)
+	}
+	return o, nil
+}
+
+// stageObject writes r's content into tier t's tmp/ with its mode, not
+// yet renamed nor synced; p is nil when the tier already has the object
+// (known only for contents shorter than 64 KiB, which are hashed before
+// anything is written). The caller holds the shared lock.
+func (s *Store) stageObject(t Tier, r io.Reader, mode uint32) (Object, *pending, error) {
+	if mode > 07777 {
+		return Object{}, nil, errors.New("invalid object mode " + strconv.FormatUint(uint64(mode), 8))
+	}
 	bp := bufPool.Get().(*[]byte)
 	defer bufPool.Put(bp)
 	buf := *bp
@@ -421,7 +444,7 @@ func (s *Store) PutObject(t Tier, r io.Reader, mode uint32) (Object, error) {
 	o := Object{Mode: mode}
 	small := err == io.EOF || err == io.ErrUnexpectedEOF
 	if err != nil && !small {
-		return o, err
+		return o, nil, err
 	}
 	var h hash.Hash
 	if small {
@@ -434,13 +457,13 @@ func (s *Store) PutObject(t Tier, r io.Reader, mode uint32) (Object, error) {
 			if t == RAM && !s.hasObject(Disk, rel) {
 				created, size, err := s.copyInto(Disk, bytes.NewReader(buf[:n]), o.Sum, mode)
 				if err != nil {
-					return o, err
+					return o, nil, err
 				}
 				if created {
 					s.wb.count(size)
 				}
 			}
-			return o, nil
+			return o, nil, nil
 		}
 	} else {
 		h = sha256.New()
@@ -448,7 +471,7 @@ func (s *Store) PutObject(t Tier, r io.Reader, mode uint32) (Object, error) {
 	tmp := s.TempPath(t, "")
 	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 	if err != nil {
-		return o, err
+		return o, nil, err
 	}
 	err = writeContent(f, buf[:n], r, h, &o)
 	if err == nil && t == RAM && mode&0400 == 0 {
@@ -457,21 +480,14 @@ func (s *Store) PutObject(t Tier, r io.Reader, mode uint32) (Object, error) {
 		err = s.persistNow(tmp, o)
 	}
 	if err == nil {
-		err = finishObject(f, t, mode)
+		err = finishObject(f, mode)
 	}
 	if err != nil {
 		f.Close()
 		os.Remove(tmp)
-		return o, err
+		return o, nil, err
 	}
-	o.New, err = s.placeObject(t, tmp, objRel(o.Sum, mode))
-	if err != nil {
-		return o, err
-	}
-	if t == RAM && mode&0400 != 0 && (o.New || !s.hasObject(Disk, objRel(o.Sum, mode))) {
-		s.wb.add(o.Sum, mode)
-	}
-	return o, nil
+	return o, &pending{tmp: tmp, rel: objRel(o.Sum, mode), size: o.Size}, nil
 }
 
 // persistNow copies a RAM temp object to the disk tier at once, counting
@@ -511,18 +527,12 @@ func writeContent(f *os.File, head []byte, r io.Reader, h hash.Hash, o *Object) 
 	return nil
 }
 
-// finishObject gives a written temp object its mode, syncs it on the
-// disk tier and closes it.
-func finishObject(f *os.File, t Tier, mode uint32) error {
+// finishObject gives a written temp object its mode and closes it; disk
+// durability comes from the syncfs of publish.
+func finishObject(f *os.File, mode uint32) error {
 	err := f.Chmod(fs.FileMode(mode&0777) | modeBits(mode))
 	if err != nil {
 		return err
-	}
-	if t == Disk {
-		err = f.Sync()
-		if err != nil {
-			return err
-		}
 	}
 	return f.Close()
 }
@@ -583,7 +593,8 @@ func (s *Store) copyObject(from, to Tier, sum [32]byte, mode uint32) (bool, int6
 	return s.copyInto(to, src, sum, mode)
 }
 
-// copyInto writes src's content as object (sum, mode) of tier to.
+// copyInto writes src's content as object (sum, mode) of tier to; in the
+// disk tier it is durable when copyInto returns.
 func (s *Store) copyInto(to Tier, src io.Reader, sum [32]byte, mode uint32) (bool, int64, error) {
 	tmp := s.TempPath(to, "")
 	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
@@ -592,7 +603,7 @@ func (s *Store) copyInto(to Tier, src io.Reader, sum [32]byte, mode uint32) (boo
 	}
 	n, err := io.Copy(f, src)
 	if err == nil {
-		err = finishObject(f, to, mode)
+		err = finishObject(f, mode)
 	} else {
 		f.Close()
 	}
@@ -600,8 +611,9 @@ func (s *Store) copyInto(to Tier, src io.Reader, sum [32]byte, mode uint32) (boo
 		os.Remove(tmp)
 		return false, 0, err
 	}
-	created, err := s.placeObject(to, tmp, objRel(sum, mode))
-	return created, n, err
+	p := &pending{tmp: tmp, rel: objRel(sum, mode), size: n}
+	err = s.publish(to, []*pending{p})
+	return p.created, n, err
 }
 
 // writeText writes a disk-tier file through tmp/ (fsync, then rename).

@@ -1092,3 +1092,106 @@ func TestKeysAndCache(t *testing.T) {
 		t.Fatal("escaping cache path")
 	}
 }
+
+func TestBatch(t *testing.T) {
+	s := newTestStore(t, true)
+	big := strings.Repeat("b", 200000)
+	b := s.Batch(Disk)
+	var sums [][32]byte
+	for _, c := range []string{"one", "two", "one", big, ""} {
+		o, err := b.PutObject(strings.NewReader(c), 0644)
+		if err != nil || o.Sum != sha256.Sum256([]byte(c)) || o.Size != int64(len(c)) {
+			t.Fatalf("%v %+v", err, o)
+		}
+		sums = append(sums, o.Sum)
+	}
+	// Invisible until Commit.
+	if s.hasObject(Disk, objRel(sums[0], 0644)) {
+		t.Fatal("object visible before Commit")
+	}
+	n, written, err := b.Commit()
+	if err != nil || n != 4 || written != int64(3+3+len(big)) {
+		t.Fatalf("%d %d %v", n, written, err)
+	}
+	for _, sum := range sums {
+		if !s.hasObject(Disk, objRel(sum, 0644)) {
+			t.Fatal("object missing after Commit")
+		}
+	}
+	_, err = b.PutObject(strings.NewReader("late"), 0644)
+	if err == nil {
+		t.Fatal("put after Commit")
+	}
+	// A second batch of the same objects creates nothing.
+	b2 := s.Batch(Disk)
+	b2.PutObject(strings.NewReader(big), 0644)
+	b2.PutObject(strings.NewReader("one"), 0644)
+	n, _, err = b2.Commit()
+	if err != nil || n != 0 {
+		t.Fatalf("%d %v", n, err)
+	}
+	// Abort leaves nothing behind.
+	b3 := s.Batch(Disk)
+	o, _ := b3.PutObject(strings.NewReader(big+"x"), 0600)
+	b3.Abort()
+	ents, _ := os.ReadDir(filepath.Join(s.Root(Disk), "tmp"))
+	if s.hasObject(Disk, objRel(o.Sum, 0600)) || len(ents) != 0 {
+		t.Fatalf("abort left %d tmp entries", len(ents))
+	}
+	// RAM batches publish at once and still count.
+	b4 := s.Batch(RAM)
+	b4.PutObject(strings.NewReader("ram"), 04111)
+	n, _, err = b4.Commit()
+	if err != nil || n != 1 || !s.hasObject(RAM, objRel(sha256.Sum256([]byte("ram")), 04111)) {
+		t.Fatalf("%d %v", n, err)
+	}
+	// The store lock is released: gc can take it exclusively.
+	var out bytes.Buffer
+	err = s.GC(&out)
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestBatchConcurrentGroupCommit(t *testing.T) {
+	s := newTestStore(t, false)
+	var wg sync.WaitGroup
+	counts := make([]int, 16)
+	for i := range counts {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			b := s.Batch(Disk)
+			for j := range 20 {
+				// Batches share half their objects.
+				c := "shared" + strconv.Itoa(j)
+				if j%2 == 1 {
+					c = "own" + strconv.Itoa(i) + "-" + strconv.Itoa(j)
+				}
+				_, err := b.PutObject(strings.NewReader(c), 0644)
+				if err != nil {
+					t.Error(err)
+				}
+			}
+			n, _, err := b.Commit()
+			if err != nil {
+				t.Error(err)
+			}
+			counts[i] = n
+		}()
+	}
+	wg.Wait()
+	total := 0
+	for _, n := range counts {
+		total += n
+	}
+	// 10 shared objects created once, 10 own objects per batch.
+	if total != 10+16*10 {
+		t.Fatalf("created %d", total)
+	}
+	var out bytes.Buffer
+	p, _ := s.Verify(&out)
+	if p != 0 {
+		t.Fatal(out.String())
+	}
+}
