@@ -21,3 +21,4 @@
 
 # Python bytecode from test helpers
 __pycache__/
+*.test
