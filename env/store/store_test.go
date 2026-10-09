@@ -1195,3 +1195,221 @@ func TestBatchConcurrentGroupCommit(t *testing.T) {
 		t.Fatal(out.String())
 	}
 }
+
+// fakeRAMTier creates a sibling RAM tier with the given `disk` content
+// ("" = no disk file) holding one object and a read-only directory.
+func fakeRAMTier(t *testing.T, parent, name, disk string) string {
+	t.Helper()
+	d := filepath.Join(parent, name)
+	for _, sub := range []string{"objects/ab", "trees/x/ro", "roots", "tmp"} {
+		err := os.MkdirAll(filepath.Join(d, sub), 0700)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	os.WriteFile(filepath.Join(d, "objects/ab", strings.Repeat("c", 62)+"-0444"), []byte("x"), 0444)
+	os.Chmod(filepath.Join(d, "trees/x/ro"), 0555)
+	os.Chmod(filepath.Join(d, "trees/x"), 0555)
+	os.WriteFile(filepath.Join(d, "lock"), nil, 0600)
+	if disk != "" {
+		os.WriteFile(filepath.Join(d, "disk"), []byte(disk), 0644)
+	}
+	return d
+}
+
+func TestRAMTierDiskFileAndSweep(t *testing.T) {
+	s := newTestStore(t, true)
+	b, err := os.ReadFile(filepath.Join(s.Root(RAM), "disk"))
+	if err != nil || string(b) != s.Root(Disk)+"\n" {
+		t.Fatalf("%q %v", b, err)
+	}
+	parent := filepath.Dir(s.Root(RAM))
+	gone := filepath.Join(t.TempDir(), "removed", "sting", "store")
+	kept := t.TempDir()
+	orphan := fakeRAMTier(t, parent, "0000000000000001", gone+"\n")
+	noDisk := fakeRAMTier(t, parent, "0000000000000002", "")
+	badDisk := fakeRAMTier(t, parent, "0000000000000003", kept) // no newline
+	relDisk := fakeRAMTier(t, parent, "0000000000000004", "relative\n")
+	alive := fakeRAMTier(t, parent, "0000000000000005", gone+"\n")
+	os.WriteFile(filepath.Join(alive, "roots", self()+"-"+strings.Repeat("e", 64)), nil, 0644)
+	deadRoot := fakeRAMTier(t, parent, "0000000000000006", gone+"\n")
+	os.WriteFile(filepath.Join(deadRoot, "roots", "1-1-"+strings.Repeat("e", 64)), nil, 0644)
+	locked := fakeRAMTier(t, parent, "0000000000000007", gone+"\n")
+	lf, err := os.OpenFile(filepath.Join(locked, "lock"), os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lf.Close()
+	err = syscall.Flock(int(lf.Fd()), syscall.LOCK_SH)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hasDisk := fakeRAMTier(t, parent, "0000000000000008", kept+"\n")
+	noLock := fakeRAMTier(t, parent, "0000000000000009", gone+"\n")
+	os.Remove(filepath.Join(noLock, "lock"))
+	notHex := fakeRAMTier(t, parent, "000000000000000G", gone+"\n")
+	short := fakeRAMTier(t, parent, "00000000000000a", gone+"\n")
+	link := filepath.Join(parent, "000000000000000a")
+	os.Symlink(orphan, link)
+
+	// Another process opens a store on the same disk tier.
+	s2, err := Open(s.Options(), os.Stderr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s2.Close()
+	for _, c := range []struct {
+		dir  string
+		want bool
+	}{
+		{orphan, false}, {noDisk, false}, {badDisk, false}, {relDisk, false}, {alive, true},
+		{deadRoot, false}, {locked, true}, {hasDisk, true}, {noLock, false},
+		{notHex, true}, {short, true}, {s.Root(RAM), true},
+	} {
+		if fileExists(c.dir) != c.want {
+			t.Errorf("%s exists = %v, want %v", filepath.Base(c.dir), !c.want, c.want)
+		}
+	}
+	_, err = os.Lstat(link)
+	if err != nil {
+		t.Error("symlinked sibling removed")
+	}
+	// The own tier's disk file is never rewritten.
+	os.WriteFile(filepath.Join(s.Root(RAM), "disk"), []byte("/elsewhere\n"), 0644)
+	s3, err := Open(s.Options(), os.Stderr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s3.Close()
+	b, _ = os.ReadFile(filepath.Join(s.Root(RAM), "disk"))
+	if string(b) != "/elsewhere\n" {
+		t.Fatalf("%q", b)
+	}
+}
+
+func TestDiskStoreDoesNotSweep(t *testing.T) {
+	s := newTestStore(t, true)
+	parent := filepath.Dir(s.Root(RAM))
+	orphan := fakeRAMTier(t, parent, "00000000000000ff", "/nonexistent/sting/store\n")
+	o := s.Options()
+	o.Store = "disk"
+	d, err := Open(o, os.Stderr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.Close()
+	if !fileExists(orphan) {
+		t.Fatal("a disk-only store swept a RAM tier")
+	}
+}
+
+// storeFiles lists every path under the store's tiers.
+func storeFiles(t *testing.T, s *Store) []string {
+	var out []string
+	for _, r := range []string{s.Root(Disk), s.Root(RAM)} {
+		filepath.WalkDir(r, func(p string, d fs.DirEntry, err error) error {
+			out = append(out, p)
+			return nil
+		})
+	}
+	return out
+}
+
+func TestGCFailSafe(t *testing.T) {
+	s := newTestStore(t, true)
+	pKept, tKept := treeOf(t, s, RAM, map[string]string{"kept": "K"})
+	pOld, tOld := treeOf(t, s, RAM, map[string]string{"old": "O"})
+	kept := builtEnv(t, s, tKept, pKept)
+	old := builtEnv(t, s, tOld, pOld) // unreferenced: gc would sweep it
+	s.UpdateRef("default", kept, "build")
+	s.Flush()
+	_, err := s.Materialize(tKept, RAM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = old
+	d := s.Root(Disk)
+	cases := []struct {
+		name   string
+		path   string
+		break_ func() func()
+		msg    string
+	}{
+		{"corrupt manifest", filepath.Join(d, "pkgs", pKept), func() func() {
+			p := filepath.Join(d, "pkgs", pKept)
+			b, _ := os.ReadFile(p)
+			os.WriteFile(p, []byte("garbage\n"), 0644)
+			return func() { os.WriteFile(p, b, 0644) }
+		}, "corrupt manifest"},
+		{"corrupt tree manifest", filepath.Join(d, "trees", tKept+".manifest"), func() func() {
+			p := filepath.Join(d, "trees", tKept+".manifest")
+			b, _ := os.ReadFile(p)
+			os.WriteFile(p, b[:len(b)-1], 0644)
+			return func() { os.WriteFile(p, b, 0644) }
+		}, "corrupt manifest"},
+		{"corrupt env", filepath.Join(d, "envs", kept), func() func() {
+			p := filepath.Join(d, "envs", kept)
+			b, _ := os.ReadFile(p)
+			os.WriteFile(p, []byte("sting-env-v1\nbogus\n"), 0644)
+			return func() { os.WriteFile(p, b, 0644) }
+		}, "corrupt env object"},
+		{"corrupt ref", filepath.Join(d, "refs", "default"), func() func() {
+			p := filepath.Join(d, "refs", "default")
+			b, _ := os.ReadFile(p)
+			os.WriteFile(p, []byte("not an id\n"), 0644)
+			return func() { os.WriteFile(p, b, 0644) }
+		}, "corrupt ref"},
+	}
+	if os.Geteuid() != 0 {
+		cases = append(cases, struct {
+			name   string
+			path   string
+			break_ func() func()
+			msg    string
+		}{"unreadable env", filepath.Join(d, "envs", kept), func() func() {
+			p := filepath.Join(d, "envs", kept)
+			os.Chmod(p, 0)
+			return func() { os.Chmod(p, 0644) }
+		}, "permission denied"}, struct {
+			name   string
+			path   string
+			break_ func() func()
+			msg    string
+		}{"unreadable roots", filepath.Join(s.Root(RAM), "roots"), func() func() {
+			p := filepath.Join(s.Root(RAM), "roots")
+			os.Chmod(p, 0)
+			return func() { os.Chmod(p, 0700) }
+		}, "permission denied"})
+	}
+	for _, c := range cases {
+		before := storeFiles(t, s)
+		restore := c.break_()
+		var out bytes.Buffer
+		err := s.GC(&out)
+		restore()
+		want := "gc: " + c.path + ": " + c.msg
+		if err == nil || err.Error() != want || out.Len() != 0 {
+			t.Fatalf("%s: %v (want %q), output %q", c.name, err, want, out.String())
+		}
+		after := storeFiles(t, s)
+		if strings.Join(before, "\n") != strings.Join(after, "\n") {
+			t.Fatalf("%s: gc deleted something", c.name)
+		}
+	}
+	// A missing (not unreadable) env marks nothing and is no error.
+	os.Remove(filepath.Join(d, "envs", old))
+	var out bytes.Buffer
+	err = s.GC(&out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// With everything readable again, gc sweeps the unreferenced package.
+	_, err = os.Lstat(filepath.Join(d, "pkgs", pOld))
+	if err == nil {
+		t.Fatalf("unreferenced manifest kept:\n%s", out.String())
+	}
+	_, err = s.Env(kept)
+	if err != nil {
+		t.Fatal(err)
+	}
+}

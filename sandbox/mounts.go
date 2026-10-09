@@ -402,19 +402,24 @@ func homePlan(homeFD int, home, lower string, sub []string) ([]string, error) {
 }
 
 // homeOverlay mounts a discarded RAM overlay of the real directory
-// lowerPath at target, with its layers in the tmpfs directory layer.
+// lowerPath at target, with its layers in the tmpfs directory layer. A
+// directory removed on the host after homePlan listed it needs no overlay:
+// it is skipped, as the C build skips an entry it can no longer open.
 func homeOverlay(layer, target, lowerPath string) error {
-	for _, d := range []string{layer, layer + "/upper", layer + "/work"} {
-		err := syscall.Mkdir(d, 0o700)
-		if err != nil {
-			return fmt.Errorf("tmpfs %s: %w", d, err)
-		}
-	}
 	fd, mode, err := openDir(lowerPath)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
 	if err != nil {
 		return err
 	}
 	defer syscall.Close(fd)
+	for _, d := range []string{layer, layer + "/upper", layer + "/work"} {
+		err = syscall.Mkdir(d, 0o700)
+		if err != nil {
+			return fmt.Errorf("tmpfs %s: %w", d, err)
+		}
+	}
 	err = syscall.Chmod(layer+"/upper", mode)
 	if err != nil {
 		return fmt.Errorf("chmod %s/upper: %w", layer, err)

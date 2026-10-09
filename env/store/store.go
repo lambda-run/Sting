@@ -197,6 +197,14 @@ func Open(o Options, warn io.Writer) (*Store, error) {
 			return nil, err
 		}
 	}
+	if s.root[RAM] != "" {
+		err := s.writeDiskFile()
+		if err != nil {
+			s.closeFds()
+			return nil, err
+		}
+		s.sweepSiblings()
+	}
 	s.wb.init(s)
 	return s, nil
 }

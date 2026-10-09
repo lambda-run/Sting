@@ -1,8 +1,10 @@
 package store
 
 import (
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
@@ -37,22 +39,88 @@ type marks struct {
 	objects   map[string]bool // objects/ relative names
 }
 
-func (s *Store) mark() *marks {
+// gcError is a mark-phase failure: gc deletes nothing.
+func gcError(path, msg string) error { return errors.New("gc: " + path + ": " + msg) }
+
+// sysText is the system error text of err (errno text when there is one).
+func sysText(err error) string {
+	var errno syscall.Errno
+	if errors.As(err, &errno) {
+		return errno.Error()
+	}
+	return err.Error()
+}
+
+// readMark reads a file gc marks from: absent (ENOENT) gives nil, nil;
+// any other failure is a gc error.
+func readMark(path string) ([]byte, error) {
+	b, err := os.ReadFile(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, gcError(path, sysText(err))
+	}
+	return b, nil
+}
+
+// listMark lists a directory gc marks from (sorted); absent gives none.
+func listMark(dir string) ([]string, error) {
+	f, err := os.Open(dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, gcError(dir, sysText(err))
+	}
+	ns, err := f.Readdirnames(-1)
+	f.Close()
+	if err != nil {
+		return nil, gcError(dir, sysText(err))
+	}
+	sort.Strings(ns)
+	return ns, nil
+}
+
+// mark computes the reachable set (spec/env.md 2.10). Absent files mark
+// nothing; a file or directory that exists but cannot be read, or a ref,
+// env text or manifest that does not parse, is an error, so that gc never
+// sweeps what an unreadable text references.
+func (s *Store) mark() (*marks, error) {
 	mk := &marks{envs: map[string]bool{}, manifests: map[string]bool{}, objects: map[string]bool{}}
 	var roots []string
-	refs, _ := s.Refs()
-	for _, name := range refs {
-		id, ok, _ := s.Ref(name)
-		if ok {
+	refsDir := filepath.Join(s.root[Disk], "refs")
+	ns, err := listMark(refsDir)
+	if err != nil {
+		return nil, err
+	}
+	for _, name := range ns {
+		if ValidRefName(name) != nil {
+			continue
+		}
+		p := filepath.Join(refsDir, name)
+		b, err := readMark(p)
+		if err != nil {
+			return nil, err
+		}
+		if b != nil {
+			id, ok := strings.CutSuffix(string(b), "\n")
+			if !ok || !ValidID(id) {
+				return nil, gcError(p, "corrupt ref")
+			}
 			roots = append(roots, id)
 		}
-		gs, _ := s.Generations(name)
-		ns := map[int]bool{}
+		lb, err := readMark(p + ".log")
+		if err != nil {
+			return nil, err
+		}
+		gs := parseLog(lb)
+		distinct := map[int]bool{}
 		for _, g := range gs {
-			ns[g.N] = true
+			distinct[g.N] = true
 		}
 		var sorted []int
-		for n := range ns {
+		for n := range distinct {
 			sorted = append(sorted, n)
 		}
 		sort.Sort(sort.Reverse(sort.IntSlice(sorted)))
@@ -66,58 +134,85 @@ func (s *Store) mark() *marks {
 			}
 		}
 	}
-	var live []liveRoot
-	live = append(live, s.liveRoots(Disk)...)
-	for _, d := range s.ramRootDirs() {
-		live = append(live, rootsIn(d)...)
-	}
-	for _, r := range live {
-		if r.Tree != "" {
-			s.markManifest(mk, r.Tree, true)
-		} else {
-			roots = append(roots, r.Env)
+	rootDirs := []string{filepath.Join(s.root[Disk], "roots")}
+	rootDirs = append(rootDirs, s.ramRootDirs()...)
+	for _, d := range rootDirs {
+		_, err := listMark(d)
+		if err != nil {
+			return nil, err
+		}
+		for _, r := range rootsIn(d) {
+			if r.Tree != "" {
+				err := s.markManifest(mk, r.Tree, true)
+				if err != nil {
+					return nil, err
+				}
+			} else {
+				roots = append(roots, r.Env)
+			}
 		}
 	}
 	for _, id := range roots {
-		s.markEnv(mk, id)
+		err := s.markEnv(mk, id)
+		if err != nil {
+			return nil, err
+		}
 	}
-	return mk
+	return mk, nil
 }
 
-func (s *Store) markEnv(mk *marks, id string) {
+func (s *Store) markEnv(mk *marks, id string) error {
 	for id != "" && !mk.envs[id] {
 		mk.envs[id] = true
-		e, err := s.Env(id)
+		p := filepath.Join(s.root[Disk], "envs", id)
+		b, err := readMark(p)
+		if err != nil || b == nil {
+			return err
+		}
+		e, err := ParseEnv(b)
 		if err != nil {
-			return
+			return gcError(p, "corrupt env object")
 		}
-		for _, p := range e.Pkgs {
-			s.markManifest(mk, p.ID, false)
+		for _, pk := range e.Pkgs {
+			err := s.markManifest(mk, pk.ID, false)
+			if err != nil {
+				return err
+			}
 		}
-		s.markManifest(mk, e.Layer, false)
-		s.markManifest(mk, e.Tree, true)
+		err = s.markManifest(mk, e.Layer, false)
+		if err != nil {
+			return err
+		}
+		err = s.markManifest(mk, e.Tree, true)
+		if err != nil {
+			return err
+		}
 		id = e.Parent
 	}
+	return nil
 }
 
-func (s *Store) markManifest(mk *marks, id string, tree bool) {
+func (s *Store) markManifest(mk *marks, id string, tree bool) error {
 	if mk.manifests[id] {
-		return
+		return nil
 	}
 	mk.manifests[id] = true
-	var m *Manifest
-	var err error
+	p := filepath.Join(s.root[Disk], "pkgs", id)
 	if tree {
-		m, err = s.TreeManifest(id)
-	} else {
-		m, err = s.Manifest(id)
+		p = filepath.Join(s.root[Disk], "trees", id+".manifest")
 	}
-	if err != nil {
-		return
+	b, err := readMark(p)
+	if err != nil || b == nil {
+		return err
+	}
+	m, err := ParseManifest(b)
+	if err != nil || (m.Kind == KindTree) != tree {
+		return gcError(p, "corrupt manifest")
 	}
 	for _, o := range objects(m) {
 		mk.objects[objRel(o.Sum, o.Mode)] = true
 	}
+	return nil
 }
 
 // gcCount is one tier's line of `sting env gc`.
@@ -138,7 +233,10 @@ func (c *gcCount) rm(path string) bool {
 func (s *Store) GC(w io.Writer) error {
 	unlock := s.lockExclusive()
 	defer unlock()
-	mk := s.mark()
+	mk, err := s.mark()
+	if err != nil {
+		return err
+	}
 	var counts [2]gcCount
 	d := s.root[Disk]
 	c := &counts[Disk]
