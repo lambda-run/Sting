@@ -113,6 +113,8 @@ func Extract(st *store.Store, t store.Tier, r io.Reader, p *PkgInfo) (*store.Man
 	if !ok {
 		return nil, stats, pkgError{"identity mismatch"}
 	}
+	batch := st.Batch(t)
+	defer batch.Abort() // no-op after Commit
 	m := newMembers(r)
 	_, err := m.next(nil)
 	if err != nil {
@@ -228,13 +230,9 @@ func Extract(st *store.Store, t store.Tier, r io.Reader, p *PkgInfo) (*store.Man
 		if !ok {
 			continue
 		}
-		obj, err := st.PutObject(t, bytes.NewReader(b), 0755)
+		obj, err := batch.PutObject(bytes.NewReader(b), 0755)
 		if err != nil {
 			return nil, stats, err
-		}
-		if obj.New {
-			stats.NewObjects++
-			stats.Written += obj.Size
 		}
 		meta("script", typ, hex.EncodeToString(obj.Sum[:]), fmt.Sprint(obj.Size))
 	}
@@ -285,15 +283,11 @@ func Extract(st *store.Store, t store.Tier, r io.Reader, p *PkgInfo) (*store.Man
 			if e.SHA1 == nil {
 				src = io.TeeReader(tr, s1)
 			}
-			obj, err := st.PutObject(t, src, e.Mode)
+			obj, err := batch.PutObject(src, e.Mode)
 			if err != nil {
 				return nil, stats, pkgDecodeError(err)
 			}
 			stats.Files++
-			if obj.New {
-				stats.NewObjects++
-				stats.Written += obj.Size
-			}
 			sum := e.SHA1
 			if sum == nil {
 				sum = s1.Sum(nil)
@@ -339,6 +333,15 @@ func Extract(st *store.Store, t store.Tier, r io.Reader, p *PkgInfo) (*store.Man
 	if !bytes.Equal(got, datahash) {
 		return nil, stats, pkgError{"datahash mismatch"}
 	}
+	// Every check passed: publish the package's objects with one syncfs
+	// in the disk tier (spec/env.md 2.7); the caller publishes the
+	// manifest afterwards.
+	n, written, err := batch.Commit()
+	if err != nil {
+		return nil, stats, err
+	}
+	stats.NewObjects += n
+	stats.Written += written
 	return man, stats, nil
 }
 
