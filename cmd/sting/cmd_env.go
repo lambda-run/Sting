@@ -2,8 +2,10 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
@@ -216,6 +218,9 @@ func envShow(st *store.Store, spec string, w io.Writer) error {
 		return err
 	}
 	b, err := os.ReadFile(filepath.Join(st.Root(store.Disk), "envs", id))
+	if errors.Is(err, fs.ErrNotExist) {
+		return errors.New("env " + id + " is missing")
+	}
 	if err != nil {
 		return err
 	}

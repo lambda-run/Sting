@@ -23,17 +23,29 @@ import (
 )
 
 // httpClient multiplexes every request to a host over one HTTP/2
-// connection (spec/env.md section 7).
-var httpClient = &http.Client{Transport: &http.Transport{
-	Proxy:               http.ProxyFromEnvironment,
-	ForceAttemptHTTP2:   true,
-	MaxConnsPerHost:     1,
-	MaxIdleConnsPerHost: 1,
-	IdleConnTimeout:     90 * time.Second,
-	TLSHandshakeTimeout: 30 * time.Second,
-	TLSClientConfig:     &tls.Config{},
-	DialContext:         (&net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
-}}
+// connection (spec/env.md section 7) and follows at most 10 redirects
+// (section 4.2).
+var httpClient = &http.Client{
+	Transport: &http.Transport{
+		Proxy:               http.ProxyFromEnvironment,
+		ForceAttemptHTTP2:   true,
+		MaxConnsPerHost:     1,
+		MaxIdleConnsPerHost: 1,
+		IdleConnTimeout:     90 * time.Second,
+		TLSHandshakeTimeout: 30 * time.Second,
+		TLSClientConfig:     &tls.Config{},
+		DialContext:         (&net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+	},
+	CheckRedirect: func(req *http.Request, via []*http.Request) error {
+		if len(via) > 10 {
+			return errTooManyRedirects
+		}
+		return nil
+	},
+}
+
+// errTooManyRedirects is a download that was redirected more than 10 times.
+var errTooManyRedirects = errors.New("too many redirects")
 
 // sysError is the system error text of a failed request: the innermost
 // error, as strerror would word it.
@@ -68,11 +80,15 @@ type httpStatusError struct{ code int }
 
 func (e httpStatusError) Error() string { return "HTTP " + strconv.Itoa(e.code) }
 
-// requestError words a failed request: "HTTP <status>" or the system error.
+// requestError words a failed request: "HTTP <status>", "too many
+// redirects" or the system error.
 func requestError(err error) string {
 	var he httpStatusError
 	if errors.As(err, &he) {
 		return he.Error()
+	}
+	if errors.Is(err, errTooManyRedirects) {
+		return errTooManyRedirects.Error()
 	}
 	return sysError(err)
 }
@@ -111,10 +127,12 @@ func (m indexMeta) encode() []byte {
 	return []byte(b.String())
 }
 
-// parseMeta parses a .meta file; ok needs the sha256 and fetched lines.
+// parseMeta parses a .meta file: lines split at their first space,
+// unknown keys ignored, a repeated key keeps its last value; ok needs a
+// decimal fetched and a 64-character sha256.
 func parseMeta(b []byte) (indexMeta, bool) {
 	var m indexMeta
-	haveFetched := false
+	fetched := ""
 	for _, l := range strings.Split(string(b), "\n") {
 		k, v, _ := strings.Cut(l, " ")
 		switch k {
@@ -127,14 +145,18 @@ func parseMeta(b []byte) (indexMeta, bool) {
 		case "sha256":
 			m.sha256 = v
 		case "fetched":
-			n, err := strconv.ParseInt(v, 10, 64)
-			if err == nil {
-				m.fetched = n
-				haveFetched = true
-			}
+			fetched = v
 		}
 	}
-	return m, haveFetched && len(m.sha256) == 64
+	if fetched == "" || strings.Trim(fetched, "0123456789") != "" {
+		return m, false
+	}
+	n, err := strconv.ParseInt(fetched, 10, 64)
+	if err != nil {
+		return m, false
+	}
+	m.fetched = n
+	return m, len(m.sha256) == 64
 }
 
 // IndexCacheName is cache/APKINDEX.<first 8 hex of SHA-1(url)>.tar.gz.

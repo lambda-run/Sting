@@ -312,6 +312,9 @@ func Extract(st *store.Store, t store.Tier, r io.Reader, p *PkgInfo) (*store.Man
 			add(store.Entry{Type: 'f', Mode: f.mode, Size: f.size, Sum: f.sum, Path: path})
 			meta("tar", "h", e.Uname, e.Gname, strconv.FormatInt(e.UID, 10), strconv.FormatInt(e.GID, 10), f.sha1, path)
 		case tarSymlink:
+			if e.Link == "" {
+				return nil, stats, corruptPkg(path + ": empty symlink target")
+			}
 			sum := e.SHA1
 			if sum == nil {
 				s := sha1.Sum([]byte(e.Link))

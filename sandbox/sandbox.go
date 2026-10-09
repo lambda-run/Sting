@@ -85,9 +85,10 @@ type Sandbox struct {
 	spawnErr chan error
 	dead     chan struct{} // closed when the control connection ends
 
-	mu    sync.Mutex
-	procs map[int]*process
-	root  *os.Root
+	mu      sync.Mutex
+	procs   map[int]*process
+	root    *os.Root
+	atClose []func()
 
 	oomOnce sync.Once
 	oom     chan struct{} // closed when the cgroup killed the sandbox
@@ -294,6 +295,22 @@ func (s *Sandbox) release() {
 	if s.own {
 		s.tmpl.Close()
 	}
+	s.mu.Lock()
+	fns := s.atClose
+	s.atClose = nil
+	s.mu.Unlock()
+	for _, fn := range fns {
+		fn()
+	}
+}
+
+// AtClose runs fn once the sandbox is gone (after Close, or a failed
+// start): for what must outlive its processes, such as the temp root of
+// the tree it runs on.
+func (s *Sandbox) AtClose(fn func()) {
+	s.mu.Lock()
+	s.atClose = append(s.atClose, fn)
+	s.mu.Unlock()
 }
 
 // OOM is closed when the kernel killed the sandbox for exceeding its
@@ -421,7 +438,7 @@ func memShare(pct int) (int64, error) {
 		if err != nil || len(f) < 2 || f[1] != "kB" {
 			break
 		}
-		return kb * 1024 / 100 * int64(pct), nil
+		return kb * 1024 * int64(pct) / 100, nil
 	}
 	return 0, errors.New("sandbox: MemAvailable missing from /proc/meminfo")
 }

@@ -120,10 +120,19 @@ func (u *usageScan) dir(fd int, buf []byte) {
 }
 
 // usage is U (spec/env.md section 2.8): Σ st_blocks × 512 over the RAM
-// tier's files, each inode once. objects/ is scanned first, so the
-// hardlinks of the trees need no stat.
-func (s *Store) usage() int64 {
-	r := s.root[RAM]
+// tier's files, each inode once.
+func (s *Store) usage() int64 { return tierUsage(s.root[RAM]) }
+
+// DiskUsage is Σ st_blocks × 512 over the disk tier, each inode once
+// (the disk figure of /env).
+func (s *Store) DiskUsage() int64 { return tierUsage(s.root[Disk]) }
+
+// tierUsage sums st_blocks × 512 over a tier, each inode once. objects/
+// is scanned first, so the hardlinks of the trees need no stat.
+func tierUsage(r string) int64 {
+	if r == "" {
+		return 0
+	}
 	u := &usageScan{seen: map[uint64]struct{}{}}
 	// stat counts one path; with recurse, a directory's contents too.
 	stat := func(p string, recurse bool) {

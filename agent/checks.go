@@ -143,7 +143,7 @@ func (w *workspace) throwaway(pre bool) (*sandbox.Sandbox, map[string]string, er
 	var tb *sandbox.Sandbox
 	var err error
 	if w.rt != nil {
-		tb, err = w.rt.Sandbox(w.dir, sandbox.Options{NoNet: true})
+		tb, err = w.rt.Judge(w.dir, w.sb, !pre)
 	} else {
 		tb, err = sandbox.New(w.dir, sandbox.Options{NoNet: true})
 	}
@@ -253,7 +253,10 @@ func changedPaths(before, after map[string]string, err error) string {
 // runCheck runs one check in a fresh pipe shell and returns the run.
 func (w *workspace) runCheck(ctx context.Context, tb *sandbox.Sandbox, c judge.Check) judge.Run {
 	r := judge.Run{Status: judge.CheckNotRun, Exit: -1}
-	sh, err := shell.Start(shell.Options{Spawner: tb, Dir: w.dir, NoUserRC: true, Env: append(sandboxEnv(tb), "PYTHONDONTWRITEBYTECODE=1")})
+	opts := ShellOptions(tb)
+	opts.Dir = w.dir
+	opts.Env = append(opts.Env, "PYTHONDONTWRITEBYTECODE=1")
+	sh, err := shell.Start(opts)
 	if err != nil {
 		r.Note = "check shell: " + err.Error()
 		return r

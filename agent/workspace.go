@@ -123,7 +123,11 @@ func newWorkspace(cfg Config) (*workspace, error) {
 // shells"; spec/env.md 8.2 for the environment in env mode); the session's
 // pool parks sandboxes with this shell running.
 func ShellOptions(sb *sandbox.Sandbox) shell.Options {
-	return shell.Options{Spawner: sb, Dir: sb.Lower(), NoUserRC: true, Env: sandboxEnv(sb)}
+	o := shell.Options{Spawner: sb, Dir: sb.Lower(), NoUserRC: true, Env: sandboxEnv(sb)}
+	if sb.IsEnv() {
+		o.Bash = "/bin/bash" // the env's Alpine bash, never a nix:bash on PATH
+	}
+	return o
 }
 
 // sandboxEnv is the environment of processes the agent starts in sb.

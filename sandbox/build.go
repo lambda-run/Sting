@@ -22,9 +22,14 @@ import (
 // "Build sandbox"): a helper process, pid 1 of new user (caller mapped to
 // uid and gid 0), mount, PID and network namespaces, keeps an overlay
 // root mounted on <upper>-root (lower layers: hardlink farms, upper: a
-// directory the caller edits only while unmounted) with a fresh /proc and
-// /dev/{null,zero,full,random,urandom,tty} bind mounts, and runs each
-// script chrooted into it.
+// directory the caller edits only while unmounted). Each script runs in a
+// child with its own mount namespace (buildEnterArg, the helper's
+// executable re-executed) that enters the root as an agent sandbox's init
+// enters its root (spec/env.md 8.2): a fresh /proc, /dev with the six
+// nodes bound from the host, devpts and the /dev symlinks, tmp, var/tmp
+// and dev/shm at 1777, then pivot_root into the root with the old root
+// detached (no host path stays visible), every capability dropped and
+// no_new_privs set, and only then the script is executed.
 //
 // The helper is /proc/self/exe re-executed with buildArg; it speaks the
 // framing of wire.go over a SOCK_SEQPACKET socketpair (its fd 3):
@@ -74,10 +79,127 @@ const (
 // buildDevices are bind-mounted from the host's /dev into the root's dev/.
 var buildDevices = []string{"null", "zero", "full", "random", "urandom", "tty"}
 
+// buildEnterArg is argv[1] of a script's child: argv[2] is the root,
+// argv[3:] the script's argv; the environment is the script's.
+const buildEnterArg = "__sandbox-build-enter"
+
 func init() {
-	if len(os.Args) >= 2 && os.Args[1] == buildArg {
-		os.Exit(runBuild())
+	if len(os.Args) < 2 {
+		return
 	}
+	switch os.Args[1] {
+	case buildArg:
+		os.Exit(runBuild())
+	case buildEnterArg:
+		if len(os.Args) >= 4 {
+			os.Exit(runBuildEnter(os.Args[2], os.Args[3:]))
+		}
+	}
+}
+
+// runBuildEnter enters the root and executes the script at fd 3 as
+// /proc/self/fd/3 (spec/env.md 3.6, "Build sandbox"). It returns only on
+// failure: 127 after "execve: <error>" on stderr when the script cannot be
+// executed, as apk does; 126 after "build sandbox: <error>" when the root
+// cannot be entered.
+func runBuildEnter(root string, argv []string) int {
+	runtime.LockOSThread()
+	err := buildEnter(root)
+	if err == nil {
+		err = dropCaps()
+	}
+	if err == nil {
+		_, _, errno := syscall.RawSyscall6(syscall.SYS_PRCTL, prSetNoNewPrivs, 1, 0, 0, 0, 0)
+		if errno != 0 {
+			err = fmt.Errorf("prctl(PR_SET_NO_NEW_PRIVS): %w", errno)
+		}
+	}
+	if err != nil {
+		os.Stderr.WriteString("build sandbox: " + err.Error() + "\n")
+		return 126
+	}
+	err = syscall.Exec("/proc/self/fd/3", argv, os.Environ())
+	os.Stderr.WriteString("execve: " + err.Error() + "\n")
+	return 127
+}
+
+// buildEnter mounts /proc, /dev and the scratch directories in root (a
+// private copy of the helper's mounts) and pivots into it. Mount points
+// are opened under the root without following symlinks and mounted on
+// through their descriptors, so nothing a script left in the upper can
+// redirect a mount outside the root.
+func buildEnter(root string) error {
+	err := syscall.Mount("", "/", "", syscall.MS_REC|syscall.MS_PRIVATE, "")
+	if err != nil {
+		return mountErr("make mounts private", err)
+	}
+	rootfd, err := openPath(root)
+	if err != nil {
+		return fmt.Errorf("open %s: %w", root, err)
+	}
+	defer syscall.Close(rootfd)
+	procfd, err := buildOpenDir(rootfd, root, "proc")
+	if err != nil {
+		return err
+	}
+	err = syscall.Mount("proc", buildFDPath(procfd), "proc", syscall.MS_NOSUID|syscall.MS_NODEV|syscall.MS_NOEXEC, "")
+	syscall.Close(procfd)
+	if err != nil {
+		return mountErr("mount proc", err)
+	}
+	devfd, err := buildOpenDir(rootfd, root, "dev")
+	if err != nil {
+		return err
+	}
+	defer syscall.Close(devfd)
+	for _, n := range buildDevices {
+		fd, err := buildOpenFile(devfd, root+"/dev/"+n, n)
+		if err != nil {
+			return err
+		}
+		err = syscall.Mount("/dev/"+n, buildFDPath(fd), "", syscall.MS_BIND, "")
+		syscall.Close(fd)
+		if err != nil {
+			return mountErr("bind /dev/"+n, err)
+		}
+	}
+	ptsfd, err := buildOpenDir(devfd, root+"/dev", "pts")
+	if err != nil {
+		return err
+	}
+	err = syscall.Mount("devpts", buildFDPath(ptsfd), "devpts", syscall.MS_NOSUID|syscall.MS_NOEXEC, "newinstance,ptmxmode=0666,mode=0620")
+	syscall.Close(ptsfd)
+	if err != nil {
+		return mountErr("mount devpts", err)
+	}
+	// From here on the root is the only filesystem view: pivot first, so
+	// the symlinks and scratch directories are made by path inside it.
+	err = syscall.Fchdir(rootfd)
+	if err == nil {
+		err = syscall.PivotRoot(".", ".")
+	}
+	if err == nil {
+		err = syscall.Unmount(".", syscall.MNT_DETACH)
+	}
+	if err == nil {
+		err = syscall.Chdir("/")
+	}
+	if err != nil {
+		return fmt.Errorf("pivot_root: %w", err)
+	}
+	for _, l := range [][2]string{{"ptmx", "pts/ptmx"}, {"fd", "/proc/self/fd"}, {"stdin", "/proc/self/fd/0"}, {"stdout", "/proc/self/fd/1"}, {"stderr", "/proc/self/fd/2"}} {
+		err = syscall.Symlink(l[1], "/dev/"+l[0])
+		if err != nil && err != syscall.EEXIST {
+			return fmt.Errorf("dev/%s: %w", l[0], err)
+		}
+	}
+	for _, d := range []string{"/tmp", "/var/tmp", "/dev/shm"} {
+		err = ensureDir(d, 0o1777, true)
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // Build is a build sandbox. Its methods are safe for concurrent use; they
@@ -186,7 +308,7 @@ func buildDir(p string) (string, error) {
 }
 
 // SetLowers (re)mounts the root overlay with farms as lower layers,
-// topmost first, then mounts the root's /proc and /dev binds. A mounted
+// topmost first. A mounted
 // overlay is unmounted first (as by Unmount).
 func (b *Build) SetLowers(farms []string) error {
 	if len(farms) == 0 {
@@ -217,8 +339,8 @@ func (b *Build) Unmount() error {
 }
 
 // Run executes script, from a sealed memfd as /proc/self/fd/3 (so it needs
-// a #! line naming an interpreter of the root), chrooted into the mounted
-// root: argv as given, environment exactly env, cwd /, umask 022, stdin
+// a #! line naming an interpreter of the root), in a child that entered
+// the mounted root (see the package comment of this file): argv as given, environment exactly env, cwd /, umask 022, stdin
 // /dev/null, stdout and stderr copied to log (nil discards). After
 // timeout (none when <= 0) the script's process group is killed with
 // SIGKILL. Every process the script left behind is killed before Run
@@ -396,7 +518,7 @@ func buildMemfd(script []byte) (int, error) {
 type buildHelper struct {
 	c                 *conn
 	upper, work, root string
-	mounted           bool     // the root overlay with its /proc and /dev is mounted
+	mounted           bool     // the root overlay is mounted
 	mounts            []string // mounted paths in mount order, to unmount in reverse
 }
 
@@ -509,11 +631,6 @@ func (h *buildHelper) setLowers(farms []string) error {
 		return err
 	}
 	h.mounts = append(h.mounts, h.root)
-	err = h.populate()
-	if err != nil {
-		h.unmount()
-		return err
-	}
 	h.mounted = true
 	return nil
 }
@@ -554,49 +671,6 @@ func buildOverlayOpts(farms []string, upper, work string) (string, []int, error)
 }
 
 func buildFDPath(fd int) string { return "/proc/self/fd/" + strconv.Itoa(fd) }
-
-// populate mounts the root's /proc and /dev binds. Mount points are
-// opened under the root without following symlinks and mounted on through
-// their descriptors, so nothing a script left in the upper redirects a
-// mount outside the root.
-func (h *buildHelper) populate() error {
-	rootfd, err := openPath(h.root)
-	if err != nil {
-		return fmt.Errorf("open %s: %w", h.root, err)
-	}
-	defer syscall.Close(rootfd)
-
-	procfd, err := buildOpenDir(rootfd, h.root, "proc")
-	if err != nil {
-		return err
-	}
-	err = syscall.Mount("proc", buildFDPath(procfd), "proc", syscall.MS_NOSUID|syscall.MS_NODEV|syscall.MS_NOEXEC, "")
-	syscall.Close(procfd)
-	if err != nil {
-		return mountErr("mount proc on "+h.root+"/proc", err)
-	}
-	h.mounts = append(h.mounts, h.root+"/proc")
-
-	devfd, err := buildOpenDir(rootfd, h.root, "dev")
-	if err != nil {
-		return err
-	}
-	defer syscall.Close(devfd)
-	for _, n := range buildDevices {
-		target := h.root + "/dev/" + n
-		fd, err := buildOpenFile(devfd, target, n)
-		if err != nil {
-			return err
-		}
-		err = syscall.Mount("/dev/"+n, buildFDPath(fd), "", syscall.MS_BIND, "")
-		syscall.Close(fd)
-		if err != nil {
-			return mountErr("bind /dev/"+n+" on "+target, err)
-		}
-		h.mounts = append(h.mounts, target)
-	}
-	return nil
-}
 
 // buildOpenDir creates dir/name (mode 0755) if missing and opens it as an
 // O_PATH directory, refusing symlinks.
@@ -697,24 +771,27 @@ func (h *buildHelper) run(m message) {
 		return
 	}
 	memfd, logW := m.fds[0], m.fds[1]
-	null, err := syscall.Open(h.root+"/dev/null", syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	// Stdin is the host's /dev/null opened read-only: the same node the
+	// root's dev/null is bound from.
+	null, err := syscall.Open("/dev/null", syscall.O_RDONLY|syscall.O_CLOEXEC, 0)
 	if err != nil {
-		h.reply(fmt.Errorf("open %s/dev/null: %w", h.root, err))
+		h.reply(fmt.Errorf("open /dev/null: %w", err))
 		return
 	}
 	// The memfd is fd 3 without close-on-exec: a #! interpreter reopens
-	// /proc/self/fd/3.
+	// /proc/self/fd/3. The child enters the root in its own mount
+	// namespace, then executes the script (runBuildEnter).
 	attr := &syscall.ProcAttr{
 		Dir:   "/",
 		Env:   env,
 		Files: []uintptr{uintptr(null), uintptr(logW), uintptr(logW), uintptr(memfd)},
 		Sys: &syscall.SysProcAttr{
-			Chroot:    h.root,
-			Setsid:    true,
-			Pdeathsig: syscall.SIGKILL,
+			Cloneflags: syscall.CLONE_NEWNS,
+			Setsid:     true,
+			Pdeathsig:  syscall.SIGKILL,
 		},
 	}
-	pid, err := syscall.ForkExec("/proc/self/fd/3", argv, attr)
+	pid, err := syscall.ForkExec("/proc/self/exe", append([]string{"sting-build-script", buildEnterArg, h.root}, argv...), attr)
 	syscall.Close(null)
 	if err != nil {
 		syscall.Write(logW, []byte("execve: "+err.Error()+"\n"))

@@ -66,9 +66,16 @@ func (s *Store) mark() *marks {
 			}
 		}
 	}
-	for t := Disk; t <= RAM; t++ {
-		if s.root[t] != "" {
-			roots = append(roots, s.liveRoots(t)...)
+	var live []liveRoot
+	live = append(live, s.liveRoots(Disk)...)
+	for _, d := range s.ramRootDirs() {
+		live = append(live, rootsIn(d)...)
+	}
+	for _, r := range live {
+		if r.Tree != "" {
+			s.markManifest(mk, r.Tree, true)
+		} else {
+			roots = append(roots, r.Env)
 		}
 	}
 	for _, id := range roots {

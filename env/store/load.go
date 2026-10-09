@@ -14,7 +14,10 @@ import (
 
 // Refetch writes the objects of a package manifest into tier t again,
 // fetching and verifying the package from its source (spec/env.md 2.8).
-type Refetch func(s *Store, t Tier, pkg *Manifest) error
+// e is the built env the package belongs to (the nearest built ancestor
+// of the env being loaded): its repository lines name where an Alpine
+// package is fetched from.
+type Refetch func(s *Store, t Tier, e *Env, pkg *Manifest) error
 
 var (
 	sourcesMu sync.Mutex
@@ -35,8 +38,9 @@ func source(name string) Refetch {
 	return sources[name]
 }
 
-// Use is a loaded env: its tree materialized in Tier at Path and held by
-// a temp root until Release.
+// Use is a loaded env (or a tree that belongs to no env, with Env nil
+// and EnvID ""): its tree materialized in Tier at Path and held by a temp
+// root until Release.
 type Use struct {
 	Env    *Env
 	EnvID  string
@@ -53,14 +57,15 @@ func (u *Use) Release() {
 	u.once.Do(func() { u.s.dropRoot(u.root) })
 }
 
-// rootPath is roots/<pid>-<starttime>-<env id> in tier t.
-func (s *Store) rootPath(t Tier, envID string) string {
-	return filepath.Join(s.root[t], "roots", self()+"-"+envID)
+// rootPath is roots/<pid>-<starttime>-<suffix> in tier t; suffix is an
+// env id or "tree-<tree id>".
+func (s *Store) rootPath(t Tier, suffix string) string {
+	return filepath.Join(s.root[t], "roots", self()+"-"+suffix)
 }
 
 // takeRoot creates (or shares, within this process) a temp root.
-func (s *Store) takeRoot(t Tier, envID string) (string, error) {
-	p := s.rootPath(t, envID)
+func (s *Store) takeRoot(t Tier, suffix string) (string, error) {
+	p := s.rootPath(t, suffix)
 	s.rootsMu.Lock()
 	defer s.rootsMu.Unlock()
 	if s.roots[p] == 0 {
@@ -152,20 +157,36 @@ func (s *Store) Load(envID string) (*Use, error) {
 	if err != nil {
 		return nil, err
 	}
+	return s.load(&Use{Env: e, EnvID: envID, TreeID: e.Tree, s: s}, envID)
+}
+
+// LoadTree is Load for a tree that belongs to no env (a result tree,
+// spec/env.md 8.7): same tier choice, the temp root
+// roots/<pid>-<starttime>-tree-<tree id>. Its objects must be in a tier
+// (nothing can be re-fetched).
+func (s *Store) LoadTree(treeID string) (*Use, error) {
+	if !ValidID(treeID) {
+		return nil, errors.New("invalid tree id " + strconv.Quote(treeID))
+	}
+	return s.load(&Use{TreeID: treeID, s: s}, "tree-"+treeID)
+}
+
+func (s *Store) load(u *Use, rootName string) (*Use, error) {
 	s.Begin()
 	defer s.End()
-	u := &Use{Env: e, EnvID: envID, TreeID: e.Tree, s: s}
+	tree := u.TreeID
 	var m *Manifest
 	var objs []Entry
+	var err error
 	if s.HasRAM() {
-		u.root, err = s.takeRoot(RAM, envID)
+		u.root, err = s.takeRoot(RAM, rootName)
 		if err != nil {
 			return nil, err
 		}
-		if s.Resident(RAM, e.Tree) {
+		if s.Resident(RAM, tree) {
 			return s.used(u, RAM), nil
 		}
-		m, err = s.TreeManifest(e.Tree)
+		m, err = s.TreeManifest(tree)
 		if err != nil {
 			u.Release()
 			return nil, err
@@ -181,7 +202,7 @@ func (s *Store) Load(envID string) (*Use, error) {
 			return needOf(miss)
 		})
 		if err == nil && fits {
-			err = s.fill(e, envID, m, objs, miss, RAM)
+			err = s.fill(u, m, objs, miss, RAM)
 			if err != nil {
 				u.Release()
 				return nil, err
@@ -192,21 +213,21 @@ func (s *Store) Load(envID string) (*Use, error) {
 		if err != nil {
 			return nil, err
 		}
-		u = &Use{Env: e, EnvID: envID, TreeID: e.Tree, s: s}
+		u = &Use{Env: u.Env, EnvID: u.EnvID, TreeID: tree, s: s}
 	}
-	u.root, err = s.takeRoot(Disk, envID)
+	u.root, err = s.takeRoot(Disk, rootName)
 	if err != nil {
 		return nil, err
 	}
-	if !s.Resident(Disk, e.Tree) {
+	if !s.Resident(Disk, tree) {
 		if m == nil {
-			m, err = s.TreeManifest(e.Tree)
+			m, err = s.TreeManifest(tree)
 		}
 		if err == nil {
 			if objs == nil {
 				objs = objects(m)
 			}
-			err = s.fill(e, envID, m, objs, s.absent(Disk, objs), Disk)
+			err = s.fill(u, m, objs, s.absent(Disk, objs), Disk)
 		}
 		if err != nil {
 			u.Release()
@@ -219,14 +240,14 @@ func (s *Store) Load(envID string) (*Use, error) {
 // fill puts the objects miss of the tree into tier t and materializes it
 // there, once more when an object vanished in between (the RAM eviction
 // of another process runs without the exclusive lock).
-func (s *Store) fill(e *Env, envID string, m *Manifest, objs, miss []Entry, t Tier) error {
+func (s *Store) fill(u *Use, m *Manifest, objs, miss []Entry, t Tier) error {
 	var err error
 	for range 2 {
-		err = s.ensureObjects(e, envID, miss, t)
+		err = s.ensureObjects(u, miss, t)
 		if err != nil {
 			return err
 		}
-		_, err = s.materializeManifest(e.Tree, m, t)
+		_, err = s.materializeManifest(u.TreeID, m, t)
 		var me *missingObject
 		if !errors.As(err, &me) {
 			return err
@@ -245,7 +266,7 @@ func (s *Store) used(u *Use, t Tier) *Use {
 
 // ensureObjects puts the objects miss (absent from tier t) into t: copied
 // from the other tier, or re-fetched from their package's source.
-func (s *Store) ensureObjects(e *Env, envID string, miss []Entry, t Tier) error {
+func (s *Store) ensureObjects(u *Use, miss []Entry, t Tier) error {
 	if len(miss) == 0 {
 		return nil
 	}
@@ -255,7 +276,7 @@ func (s *Store) ensureObjects(e *Env, envID string, miss []Entry, t Tier) error 
 	}
 	nowhere := s.absent(other, miss)
 	if len(nowhere) > 0 {
-		err := s.refetch(e, envID, nowhere, t)
+		err := s.refetch(u, nowhere, t)
 		if err != nil {
 			return err
 		}
@@ -312,36 +333,42 @@ func (s *Store) copyAll(from, to Tier, list []Entry) error {
 	return ferr
 }
 
-// pkgManifests returns the package manifests of an env: its own, or for
-// a committed env those of its first built ancestor.
-func (s *Store) pkgManifests(e *Env) ([]*Manifest, error) {
+// builtEnv returns the env itself when built, else its nearest built
+// ancestor (following parent), with that env's package manifests.
+func (s *Store) builtEnv(e *Env) (*Env, []*Manifest, error) {
 	for depth := 0; e.Committed(); depth++ {
-		if depth > 1<<16 {
-			return nil, errors.New("env parent chain does not end")
+		if depth >= 1<<16 {
+			return nil, nil, errors.New("env parent chain does not end")
 		}
 		var err error
 		e, err = s.Env(e.Parent)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
 	ms := make([]*Manifest, 0, len(e.Pkgs))
 	for _, p := range e.Pkgs {
 		m, err := s.Manifest(p.ID)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		ms = append(ms, m)
 	}
-	return ms, nil
+	return e, ms, nil
 }
 
-// refetch re-fetches the packages that hold the missing objects.
-func (s *Store) refetch(e *Env, envID string, missing []Entry, t Tier) error {
+// refetch re-fetches the packages that hold the missing objects through
+// their sources, which get the env's nearest built ancestor (its
+// repository lines name where Alpine packages come from).
+func (s *Store) refetch(u *Use, missing []Entry, t Tier) error {
 	miss := func(o Entry) error {
-		return errors.New("object " + o.Object() + " is missing (needed by env " + envID + ")")
+		return errors.New("object " + o.Object() + " is missing (needed by env " + u.EnvID + ")")
 	}
-	pkgs, err := s.pkgManifests(e)
+	if u.Env == nil {
+		// A tree of no env: nothing names a source.
+		return &missingObject{missing[0].Object()}
+	}
+	built, pkgs, err := s.builtEnv(u.Env)
 	if err != nil {
 		return err
 	}
@@ -382,7 +409,7 @@ func (s *Store) refetch(e *Env, envID string, missing []Entry, t Tier) error {
 			}
 			continue
 		}
-		err := fn(s, t, m)
+		err := fn(s, t, built, m)
 		if err != nil {
 			return err
 		}
@@ -496,26 +523,76 @@ func (s *Store) dropSingleObjects() {
 	}
 }
 
-// liveRoots returns the env ids of a tier's live temp roots.
-func (s *Store) liveRoots(t Tier) []string {
-	var ids []string
-	ents, _ := os.ReadDir(filepath.Join(s.root[t], "roots"))
-	for _, d := range ents {
-		n := d.Name()
-		i := strings.LastIndexByte(n, '-')
-		if i < 0 || !ValidID(n[i+1:]) || !alive(n) {
+// liveRoot is one live temp root: an env's (Env set) or a tree's that
+// belongs to no env (Tree set).
+type liveRoot struct {
+	Env, Tree string
+}
+
+// rootsIn returns the live roots of a roots/ directory: names
+// <pid>-<starttime>-<env id> and <pid>-<starttime>-tree-<tree id> whose
+// process runs.
+func rootsIn(dir string) []liveRoot {
+	var out []liveRoot
+	for _, n := range names(dir) {
+		pid, rest, ok1 := strings.Cut(n, "-")
+		_, id, ok2 := strings.Cut(rest, "-")
+		if !ok1 || !ok2 || pid == "" || !alive(n) {
 			continue
 		}
-		ids = append(ids, n[i+1:])
+		tree, isTree := strings.CutPrefix(id, "tree-")
+		switch {
+		case isTree && ValidID(tree):
+			out = append(out, liveRoot{Tree: tree})
+		case ValidID(id):
+			out = append(out, liveRoot{Env: id})
+		}
 	}
-	return ids
+	return out
+}
+
+// liveRoots returns a tier's live temp roots.
+func (s *Store) liveRoots(t Tier) []liveRoot {
+	if s.root[t] == "" {
+		return nil
+	}
+	return rootsIn(filepath.Join(s.root[t], "roots"))
+}
+
+// ramRootDirs returns the roots/ directories of this disk tier's RAM
+// tier locations that exist, without creating or checking anything (gc
+// with env.store = "disk" still honours roots another process holds
+// there, spec/env.md 2.10).
+func (s *Store) ramRootDirs() []string {
+	if s.root[RAM] != "" {
+		return []string{filepath.Join(s.root[RAM], "roots")}
+	}
+	name := RAMName(s.root[Disk])
+	var cands []string
+	r := os.Getenv("XDG_RUNTIME_DIR")
+	if filepath.IsAbs(r) {
+		cands = append(cands, filepath.Join(r, "sting", name, "roots"))
+	}
+	cands = append(cands, filepath.Join(shmDir, "sting-"+strconv.Itoa(os.Geteuid()), name, "roots"))
+	var out []string
+	for _, c := range cands {
+		fi, err := os.Stat(c)
+		if err == nil && fi.IsDir() {
+			out = append(out, c)
+		}
+	}
+	return out
 }
 
 // heldTrees returns the trees of a tier's live roots.
 func (s *Store) heldTrees(t Tier) map[string]bool {
 	held := map[string]bool{}
-	for _, id := range s.liveRoots(t) {
-		e, err := s.Env(id)
+	for _, r := range s.liveRoots(t) {
+		if r.Tree != "" {
+			held[r.Tree] = true
+			continue
+		}
+		e, err := s.Env(r.Env)
 		if err == nil {
 			held[e.Tree] = true
 		}

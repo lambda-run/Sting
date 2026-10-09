@@ -60,7 +60,7 @@ func tarPad(b []byte, size int) []byte {
 // tarWriteEntry is apk_tar_write_entry for a regular file.
 func tarWriteEntry(b []byte, name string, mode uint32, mtime uint64, data []byte) []byte {
 	if len(name) > 99 {
-		b = append(b, tarHeader('L', "././@LongLink", len(name), 0, 0)...)
+		b = append(b, tarHeader('L', "././@LongLink", len(name), mode, mtime)...)
 		b = append(b, name...)
 		b = append(b, 0)
 		b = tarPad(b, len(name)+1)

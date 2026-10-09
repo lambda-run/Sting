@@ -8,12 +8,20 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"fmt"
 	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/lambda-run/Sting/env/store"
+	"github.com/lambda-run/Sting/toml"
 )
 
 func TestExpandRepositories(t *testing.T) {
@@ -315,5 +323,125 @@ func TestWorld(t *testing.T) {
 	_, err = World([]string{"a b"}, nil)
 	if err == nil || err.Error() != `"a b" is not a package (name[@tag][op version], nix:<attribute> or nix:/nix/store/<hash>-<name>)` {
 		t.Fatal(err)
+	}
+}
+
+func TestWorldInvalid(t *testing.T) {
+	for _, s := range []string{"", "nix:", "nix:/nix/store/x", "a b"} {
+		_, err := World([]string{"a", s}, nil)
+		want := toml.Quote(s) + ` is not a package (name[@tag][op version], nix:<attribute> or nix:/nix/store/<hash>-<name>)`
+		if err == nil || err.Error() != want {
+			t.Errorf("%q: %v", s, err)
+		}
+	}
+	w, err := World([]string{"nix:hello", "!bash"}, nil)
+	if err != nil || strings.Join(w, " ") != "nix:hello !bash" {
+		t.Errorf("%v %v", w, err)
+	}
+}
+
+func TestTooManyRedirects(t *testing.T) {
+	n := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hops, _ := strconv.Atoi(r.URL.Query().Get("n"))
+		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+		n++
+		if hops < limit {
+			http.Redirect(w, r, fmt.Sprintf("/?n=%d&limit=%d", hops+1, limit), http.StatusFound)
+			return
+		}
+		w.Write([]byte("ok"))
+	}))
+	defer srv.Close()
+	body, err := fetch(srv.URL + "/?n=0&limit=10")
+	if err != nil {
+		t.Fatalf("10 redirects: %v", err)
+	}
+	body.Close()
+	_, err = fetch(srv.URL + "/?n=0&limit=11")
+	if err == nil || requestError(err) != "too many redirects" {
+		t.Fatalf("11 redirects: %v", err)
+	}
+}
+
+func TestParseMeta(t *testing.T) {
+	sum := strings.Repeat("a", 64)
+	m, ok := parseMeta([]byte("url u\netag \"x\"\nsha256 " + sum + "\nfetched 5\nfetched 7\nother z\n"))
+	if !ok || m.fetched != 7 || m.etag != `"x"` || m.url != "u" {
+		t.Errorf("%+v %v", m, ok)
+	}
+	for _, bad := range []string{"sha256 " + sum + "\nfetched 5\nfetched x\n", "sha256 " + sum + "\nfetched -5\n", "sha256 abc\nfetched 5\n", "fetched 5\n"} {
+		_, ok := parseMeta([]byte(bad))
+		if ok {
+			t.Errorf("accepted %q", bad)
+		}
+	}
+	meta := indexMeta{url: "u", sha256: sum, fetched: 9}
+	if string(meta.encode()) != "url u\nsha256 "+sum+"\nfetched 9\n" {
+		t.Errorf("%q", meta.encode())
+	}
+}
+
+func TestDBOrder(t *testing.T) {
+	in := &installer{}
+	for _, n := range []string{"zlib", "Abc", "abc", "B", "a"} {
+		p := ParseRecord([]string{"C:Q1" + base64.StdEncoding.EncodeToString(make([]byte, 20)), "P:" + n, "V:1"})
+		in.pkgs = append(in.pkgs, &instPkg{pkg: p})
+	}
+	var got []string
+	for _, p := range in.dbOrder() {
+		got = append(got, p.pkg.Name.Name)
+	}
+	if strings.Join(got, " ") != "a Abc abc B zlib" {
+		t.Errorf("%v", got)
+	}
+}
+
+func TestLongScriptName(t *testing.T) {
+	long := strings.Repeat("n", 120)
+	b := tarWriteEntry(nil, long, 0755, 1234, []byte("x"))
+	if b[156] != 'L' {
+		t.Fatalf("no L header")
+	}
+	if string(b[100:108]) != "0000755\x00" || string(b[136:148]) != "000000002322" {
+		t.Errorf("L header mode %q mtime %q", b[100:108], b[136:148])
+	}
+}
+
+func TestLayerBelowOpaque(t *testing.T) {
+	st := testStore(t)
+	upper := t.TempDir()
+	err := os.MkdirAll(filepath.Join(upper, "etc/sub"), 0755)
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.WriteFile(filepath.Join(upper, "etc/a"), []byte("same"), 0644)
+	os.WriteFile(filepath.Join(upper, "keep"), []byte("same"), 0644)
+	err = syscall.Setxattr(filepath.Join(upper, "etc"), "user.overlay.opaque", []byte("y"), 0)
+	if err != nil {
+		t.Skipf("user xattrs: %v", err)
+	}
+	in := &installer{st: st, tier: store.Disk, union: store.NewTree(), upper: upper}
+	same := sha256.Sum256([]byte("same"))
+	for _, e := range []store.Entry{
+		{Type: store.TypeDir, Mode: 0755, Path: "etc"},
+		{Type: store.TypeDir, Mode: 0755, Path: "etc/sub"},
+		{Type: store.TypeFile, Mode: 0644, Size: 4, Sum: same, Path: "etc/a"},
+		{Type: store.TypeFile, Mode: 0644, Size: 4, Sum: same, Path: "etc/b"},
+		{Type: store.TypeFile, Mode: 0644, Size: 4, Sum: same, Path: "keep"},
+	} {
+		in.union.Set(e)
+	}
+	layer, err := in.layerEntries()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for p, e := range layer {
+		got = append(got, string(e.Type)+" "+p)
+	}
+	slices.Sort(got)
+	if strings.Join(got, ",") != "d etc/sub,f etc/a,o etc" {
+		t.Errorf("layer %v", got)
 	}
 }

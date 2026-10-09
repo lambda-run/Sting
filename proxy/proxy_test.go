@@ -321,6 +321,7 @@ func TestCodexNonStreamAssembly(t *testing.T) {
 	if u.InputTokens != 5 || u.CacheRead != 4 || u.OutputTokens != 2 || u.Errors != 0 {
 		t.Fatalf("usage %+v", u)
 	}
+	waitRequests(t, s, 1)
 	reqs := s.Requests(0)
 	if len(reqs) != 1 || reqs[0].Stream || reqs[0].Status != 200 || reqs[0].InputTokens != 5 || reqs[0].Model != "gpt-5.5" {
 		t.Fatalf("log %+v", reqs)
@@ -367,6 +368,21 @@ func TestNonStreamingForwardCountsJSONUsage(t *testing.T) {
 	}
 }
 
+// waitRequests waits until the request log holds n entries. A handler logs
+// its request after the response is complete, which a client can observe
+// (end of a stream, or a closed body) slightly before the handler returns;
+// the log is in completion order (spec/protocol.md section 7).
+func waitRequests(t *testing.T, s *Server, n int) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for len(s.Requests(0)) < n {
+		if time.Now().After(deadline) {
+			t.Fatalf("request log has %d entries, want %d", len(s.Requests(0)), n)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
 func TestUsageAndRequestsJSON(t *testing.T) {
 	isolate(t)
 	t.Setenv("ANTHROPIC_API_KEY", "sk-key")
@@ -386,11 +402,14 @@ func TestUsageAndRequestsJSON(t *testing.T) {
 	resp := post(t, hs.URL+"/v1/messages?beta=true", `{"model":"claude-x","max_tokens":5,"stream":true,"messages":[]}`)
 	io.Copy(io.Discard, resp.Body)
 	resp.Body.Close()
+	waitRequests(t, s, 1)
 	status = 400
 	resp = post(t, hs.URL+"/v1/messages", `{"model":"claude-y","max_tokens":5,"messages":[]}`)
 	resp.Body.Close()
+	waitRequests(t, s, 2)
 	resp = post(t, hs.URL+"/v1/messages", `not json`)
 	resp.Body.Close()
+	waitRequests(t, s, 3)
 
 	get := func(path string) string {
 		resp, err := http.Get(hs.URL + path)
@@ -538,6 +557,7 @@ func TestStingThroughProxy(t *testing.T) {
 		sys[0].(map[string]any)["text"] != llm.ClaudeCodeIdentity || sys[1].(map[string]any)["text"] != "agent prompt" {
 		t.Fatalf("anthropic upstream %v %v", a.hdr, a.body["system"])
 	}
+	waitRequests(t, s, 1)
 	turn, err = c.Stream(context.Background(), types.ModelRequest{Model: "openai/gpt-5.5", System: "agent prompt", MaxTokens: 50, Messages: msgs}, nil)
 	if err != nil || turn.Done.Usage.OutputTokens != 2 || turn.Done.Usage.InputTokens != 5 {
 		t.Fatalf("openai: %+v %v", turn.Done, err)
@@ -547,6 +567,7 @@ func TestStingThroughProxy(t *testing.T) {
 	if o.path != "/codex/responses" || o.hdr.Get("Authorization") != "Bearer codex-real" || o.hdr.Get("Chatgpt-Account-Id") != "acct" || hasMax || o.body["store"] != false {
 		t.Fatalf("openai upstream %s %v %v", o.path, o.hdr, o.body)
 	}
+	waitRequests(t, s, 2)
 	reqs := s.Requests(0)
 	if len(reqs) != 2 || reqs[0].Account != "claude-code" || reqs[1].Account != "codex" || !reqs[0].Stream || reqs[1].OutputTokens != 2 {
 		t.Fatalf("log %+v", reqs)

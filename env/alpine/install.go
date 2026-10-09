@@ -41,6 +41,7 @@ type scriptObj struct {
 // instPkg is one package of the changeset being installed.
 type instPkg struct {
 	pkg      *Package
+	rec      *Package // parsed from the manifest's index lines
 	man      *store.Manifest
 	id       string
 	tag      string // tag without '@' the solver assigned, or ""
@@ -55,6 +56,11 @@ type instPkg struct {
 	unpacked bool // I: is non-zero
 	entries  map[string]store.Entry
 	won      []string // paths this package set in the union
+	// Owners of the first tar line, resolved before the pre-install (apk
+	// resolves each header as it parses it and runs the pre-install at
+	// the first data entry).
+	firstUID, firstGID int
+	haveFirst          bool
 }
 
 // diri is apk's directory instance: a package's view of one directory.
@@ -115,6 +121,10 @@ type installer struct {
 
 func newInstallPkg(db *Database, p *Package, man *store.Manifest, id string, tag string) (*instPkg, error) {
 	ip := &instPkg{pkg: p, man: man, id: id, tag: tag, label: p.String(), scripts: map[string]scriptObj{}, dirIndex: map[string]*diri{}, entries: map[string]store.Entry{}, unpacked: p.InstalledSize != 0}
+	ip.rec = ParseRecord(man.Get("index"))
+	if ip.rec == nil {
+		ip.rec = p
+	}
 	for _, m := range man.Meta {
 		if !ip.unpacked {
 			// apk never reads the control member of a package with
@@ -287,12 +297,19 @@ func (in *installer) unpack(p *instPkg) error {
 	if !p.unpacked {
 		return nil
 	}
+	first := true
 	for _, m := range p.man.Meta {
 		if m.Key != "tar" {
 			continue
 		}
 		t, name := m.Fields[0], m.Fields[6]
-		uid, gid := in.resolveIDs(m.Fields[1], m.Fields[2], m.Fields[3], m.Fields[4])
+		var uid, gid int
+		if first && p.haveFirst {
+			uid, gid = p.firstUID, p.firstGID
+		} else {
+			uid, gid = in.resolveIDs(m.Fields[1], m.Fields[2], m.Fields[3], m.Fields[4])
+		}
+		first = false
 		sha := m.Fields[5]
 		e := p.entries[name]
 		if t == "d" {
@@ -310,7 +327,18 @@ func (in *installer) unpack(p *instPkg) error {
 		bdir := parentDir(name)
 		d := in.diriGet(p, bdir)
 		old, ok := in.files[name]
-		if ok && old.p != p {
+		if ok && old.p == p {
+			// The package ships the path again: apk reuses its file
+			// entry, the last occurrence counts.
+			old.f.uid, old.f.gid, old.f.mode, old.f.sha1 = uid, gid, e.Mode, sha
+			if e.Type == store.TypeSymlink {
+				old.f.mode = 0777
+			}
+			in.ensureAncestors(name)
+			in.union.Set(e)
+			continue
+		}
+		if ok {
 			switch replacesFile(old.p, p) {
 			case replacesConflict:
 				return fmt.Errorf("%s: trying to overwrite %s owned by %s.", p.label, name, old.p.label)
@@ -516,7 +544,10 @@ func (in *installer) runScript(p *instPkg, typ string, args []string) error {
 		p.broken = true
 		in.nFailed++
 		fmt.Fprintf(in.warn, "sting: env: %s: %s\n", name, why)
+		return nil
 	}
+	// The script may have changed etc/passwd or etc/group.
+	in.idValid = false
 	return nil
 }
 
@@ -643,8 +674,8 @@ func (in *installer) install(scripts bool) error {
 		}
 	}
 	for _, p := range in.pkgs {
-		if p.unpacked && !in.idValid {
-			in.loadIDs()
+		if p.unpacked {
+			p.resolveFirst(in)
 		}
 		if scripts && p.unpacked {
 			_, ok := p.scripts["pre-install"]
@@ -785,8 +816,10 @@ func (in *installer) layerEntries() (map[string]store.Entry, error) {
 	if in.upper == "" {
 		return out, nil
 	}
-	var walk func(rel string) error
-	walk = func(rel string) error {
+	// Below an o directory every entry is listed (2.5): opq makes the
+	// walk treat the union as empty there.
+	var walk func(rel string, opq bool) error
+	walk = func(rel string, opq bool) error {
 		dir := in.upperPath(rel)
 		os.Chmod(dir, 0700)
 		ents, err := os.ReadDir(dir)
@@ -817,6 +850,9 @@ func (in *installer) layerEntries() (map[string]store.Entry, error) {
 				mode |= 01000
 			}
 			old, inUnion := in.union.Get(p)
+			if opq {
+				inUnion = false
+			}
 			switch {
 			case isWhiteout(fi):
 				if inUnion {
@@ -829,13 +865,14 @@ func (in *installer) layerEntries() (map[string]store.Entry, error) {
 				if xerr == nil && n == 1 && buf[0] == 'y' {
 					opaque = true
 				}
+				isO := opaque && inUnion && old.Type == store.TypeDir
 				switch {
-				case opaque && inUnion && old.Type == store.TypeDir:
+				case isO:
 					out[p] = store.Entry{Type: store.TypeOpaque, Mode: mode, Path: p}
 				case !inUnion || old.Type != store.TypeDir || old.Mode != mode:
 					out[p] = store.Entry{Type: store.TypeDir, Mode: mode, Path: p}
 				}
-				err = walk(p)
+				err = walk(p, opq || isO)
 				if err != nil {
 					return err
 				}
@@ -865,7 +902,7 @@ func (in *installer) layerEntries() (map[string]store.Entry, error) {
 		}
 		return nil
 	}
-	return out, walk("")
+	return out, walk("", false)
 }
 
 // --- the installed database and Sting's files (spec/env.md 3.7) ---
@@ -982,13 +1019,19 @@ func q1(sha1hex string) (string, bool) {
 	return "Q1" + base64.StdEncoding.EncodeToString(b), true
 }
 
+// dbOrder returns the packages in installed-database order:
+// apk_pkg_cmp_display (names by strcasecmp, then strcmp).
+func (in *installer) dbOrder() []*instPkg {
+	pkgs := slices.Clone(in.pkgs)
+	slices.SortStableFunc(pkgs, func(a, b *instPkg) int { return nameCmpDisplay(a.pkg.Name, b.pkg.Name) })
+	return pkgs
+}
+
 // installedDB writes lib/apk/db/installed (apk_db_fdb_write).
 func (in *installer) installedDB() string {
-	pkgs := slices.Clone(in.pkgs)
-	slices.SortStableFunc(pkgs, func(a, b *instPkg) int { return strings.Compare(a.pkg.Name.Name, b.pkg.Name.Name) })
 	var b strings.Builder
-	for _, p := range pkgs {
-		b.WriteString(IndexHeader(p.pkg))
+	for _, p := range in.dbOrder() {
+		b.WriteString(IndexHeader(p.rec))
 		if len(p.replaces) > 0 {
 			b.WriteString("r:" + PushDeps(in.db, p.replaces) + "\n")
 		}
@@ -1030,17 +1073,12 @@ func (in *installer) installedDB() string {
 
 // scriptsTar is the tar of lib/apk/db/scripts.tar.gz (apk_db_scriptdb_write).
 func (in *installer) scriptsTar() ([]byte, error) {
-	pkgs := slices.Clone(in.pkgs)
-	slices.SortStableFunc(pkgs, func(a, b *instPkg) int { return strings.Compare(a.pkg.Name.Name, b.pkg.Name.Name) })
 	var out []byte
-	for _, p := range pkgs {
+	for _, p := range in.dbOrder() {
 		if len(p.scripts) == 0 {
 			continue
 		}
-		id, _ := ParseIdentity(p.manIdentity())
-		if !id.SHA1 {
-			return nil, fmt.Errorf("%s: scripts need a SHA-1 identity", p.label)
-		}
+		id := hex.EncodeToString(p.idHead())
 		for _, typ := range ScriptTypes {
 			o, ok := p.scripts[typ]
 			if !ok {
@@ -1055,31 +1093,32 @@ func (in *installer) scriptsTar() ([]byte, error) {
 			if err != nil {
 				return nil, err
 			}
-			name := p.label + ".X1" + id.Hex() + "." + typ
-			out = tarWriteEntry(out, name, 0755, uint64(p.pkg.BuildTime), data)
+			name := p.label + ".X1" + id + "." + typ
+			out = tarWriteEntry(out, name, 0755, p.rec.BuildTime, data)
 		}
 	}
 	return tarEnd(out), nil
 }
 
-func (p *instPkg) manIdentity() string {
+// idHead is the first 20 bytes of the package's identity, which apk
+// records for SHA-1 and SHA-256 identities alike.
+func (p *instPkg) idHead() []byte {
 	v := p.man.Get("identity")
 	if len(v) == 0 {
-		return ""
+		return nil
 	}
-	return v[0]
+	id, _ := ParseIdentity(v[0])
+	return id.Sum[:min(len(id.Sum), 20)]
 }
 
 // triggersDB writes lib/apk/db/triggers (apk_db_triggers_write).
 func (in *installer) triggersDB() string {
-	pkgs := slices.Clone(in.pkgs)
-	slices.SortStableFunc(pkgs, func(a, b *instPkg) int { return strings.Compare(a.pkg.Name.Name, b.pkg.Name.Name) })
 	var b strings.Builder
-	for _, p := range pkgs {
+	for _, p := range in.dbOrder() {
 		if len(p.triggers) == 0 {
 			continue
 		}
-		b.WriteString(p.manIdentity())
+		b.WriteString("Q1" + base64.StdEncoding.EncodeToString(p.idHead()))
 		for _, t := range p.triggers {
 			b.WriteString(" " + t)
 		}
@@ -1187,7 +1226,22 @@ func (in *installer) invalidateIDs(p *instPkg) {
 // resolveIDs is apk_id_cache_resolve_uid/gid: the name through the
 // cache, "root" as 0, else the tar's numeric id.
 func (in *installer) resolveIDs(uname, gname, uid, gid string) (int, int) {
+	if !in.idValid {
+		in.loadIDs()
+	}
 	return resolveID(in.users, uname, uid), resolveID(in.groups, gname, gid)
+}
+
+// resolveFirst resolves the owners of p's first tar line with the cache as
+// it is before p's pre-install.
+func (p *instPkg) resolveFirst(in *installer) {
+	for _, m := range p.man.Meta {
+		if m.Key == "tar" {
+			p.firstUID, p.firstGID = in.resolveIDs(m.Fields[1], m.Fields[2], m.Fields[3], m.Fields[4])
+			p.haveFirst = true
+			return
+		}
+	}
 }
 
 func resolveID(m map[string]int, name, num string) int {

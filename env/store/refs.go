@@ -221,6 +221,10 @@ func (s *Store) Rollback(name string) (int, string, error) {
 	if target == nil {
 		return 0, "", errors.New(name + " has no generation before " + strconv.Itoa(cur))
 	}
+	_, err = os.Lstat(filepath.Join(s.root[Disk], "envs", target.EnvID))
+	if err != nil {
+		return 0, "", errors.New("env " + target.EnvID + " is missing")
+	}
 	g := Generation{N: target.N, EnvID: target.EnvID, Time: time.Now().Unix(), Reason: "rollback"}
 	return g.N, g.EnvID, s.setRef(f, name, g)
 }
