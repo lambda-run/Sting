@@ -27,6 +27,9 @@ var (
 // `[!]name[@tag][op version]` (apk_blob_pull_dep with tags allowed, nothing
 // following, version valid), as `apk add` accepts it.
 func ParseWorldDep(s string) error {
+	if s == "" {
+		return ErrDependencyFormat
+	}
 	db := NewDatabase("")
 	_, ok := db.ParseDep(s, true)
 	if !ok {

@@ -8,6 +8,7 @@ import (
 
 	"github.com/lambda-run/Sting/hooks"
 	"github.com/lambda-run/Sting/llm"
+	"github.com/lambda-run/Sting/toml"
 	"github.com/lambda-run/Sting/types"
 )
 
@@ -138,10 +139,14 @@ func (h *Host) commit(args []string, principal string, op types.ID) {
 		name = args[1]
 	}
 	if !h.hasAgent(ag) {
-		h.PublishAs(principal, op, types.Error{Code: "commit", Message: "/commit: no agent " + strconv.Quote(ag)})
+		h.PublishAs(principal, op, types.Error{Code: "commit", Message: "/commit: no agent " + toml.Quote(ag)})
 		return
 	}
-	if h.rt == nil || !h.rt.IsEnv() {
+	if h.rt == nil {
+		h.PublishAs(principal, op, types.Error{Code: "commit", Message: "/commit: sandboxes are disabled (sandbox.enabled = false)"})
+		return
+	}
+	if !h.rt.IsEnv() {
 		h.PublishAs(principal, op, types.Error{Code: "commit", Message: "/commit: " + ag + " does not run in an environment (sandbox.root = \"host\")"})
 		return
 	}

@@ -83,6 +83,10 @@ func (s *Store) materialize(m *Manifest, t Tier, dst string) error {
 		return err
 	}
 	err = Farm(m, s.objfd[t], tmp)
+	if err == nil && t == Disk {
+		// A disk tree is durable before it is published (spec 2.7).
+		err = s.syncDisk()
+	}
 	if err == nil {
 		err = renameNoReplace(-100, tmp, -100, dst)
 		if errnoIs(err, syscall.EEXIST) {

@@ -203,7 +203,7 @@ func (r *Runtime) budget() (int64, error) {
 	if err != nil {
 		return 0, errors.New("sandbox: " + err.Error())
 	}
-	return total / 100 * int64(pct), nil
+	return total * int64(pct) / 100, nil
 }
 
 // loadEnv opens the store, builds the ref default when 8.4 says so, and
@@ -377,9 +377,9 @@ func (r *Runtime) Agent(dir string, o sandbox.Options) (*sandbox.Sandbox, *shell
 	return sb, sh, nil
 }
 
-// Sandbox returns a sandbox over dir without a shell (the judge's check
-// sandboxes, one-shot commands): a parked one of the same key, its shell
-// closed, when there is one, else a new one.
+// Sandbox returns a new sandbox over dir on the current env, without a
+// shell (one-shot commands, the judge's pre-change checks). It never takes
+// a parked sandbox: those are kept for agents (8.4, 8.7).
 func (r *Runtime) Sandbox(dir string, o sandbox.Options) (*sandbox.Sandbox, error) {
 	err := r.Ready()
 	if err != nil {
@@ -392,14 +392,6 @@ func (r *Runtime) Sandbox(dir string, o sandbox.Options) (*sandbox.Sandbox, erro
 	abs, err := absDir(dir)
 	if err != nil {
 		return nil, err
-	}
-	p := r.take(keyOf(abs, o, u))
-	if p != nil {
-		r.kick()
-		if p.sh != nil {
-			p.sh.Close()
-		}
-		return p.sb, nil
 	}
 	return r.newSandbox(abs, o, u)
 }

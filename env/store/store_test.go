@@ -668,15 +668,17 @@ func TestLoadRootsAndRefetch(t *testing.T) {
 		os.Remove(s.ObjectPath(tier, sumA, 0644))
 	}
 	called := 0
-	RegisterSource("test", func(st *Store, tier Tier, m *Manifest) error {
+	var gotEnv *Env
+	RegisterSource("test", func(st *Store, tier Tier, e *Env, m *Manifest) error {
 		called++
+		gotEnv = e
 		_, err := st.PutObject(tier, strings.NewReader("A"), 0644)
 		return err
 	})
 	defer RegisterSource("test", nil)
 	u, err = s.Load(env)
-	if err != nil || called != 1 {
-		t.Fatalf("%v called %d", err, called)
+	if err != nil || called != 1 || gotEnv == nil || gotEnv.Tree != tree {
+		t.Fatalf("%v called %d env %+v", err, called, gotEnv)
 	}
 	u.Release()
 	// An object only a layer references cannot be re-fetched.
@@ -700,7 +702,12 @@ func TestLoadRootsAndRefetch(t *testing.T) {
 
 func TestRefsAndRollback(t *testing.T) {
 	s := newTestStore(t, false)
-	a, b, c := ID([]byte("a")), ID([]byte("b")), ID([]byte("c"))
+	var ids []string
+	for _, c := range []string{"a", "b", "c"} {
+		pkg, tree := treeOf(t, s, Disk, map[string]string{c: c})
+		ids = append(ids, builtEnv(t, s, tree, pkg))
+	}
+	a, b, c := ids[0], ids[1], ids[2]
 	step := func(id string, wantGen int, wantChanged bool) {
 		t.Helper()
 		g, ch, err := s.UpdateRef("default", id, "build")
@@ -732,12 +739,12 @@ func TestRefsAndRollback(t *testing.T) {
 	gs, _ := s.Generations("default")
 	reasons := []string{"build", "build", "build", "rollback", "rollback", "build"}
 	ns := []int{1, 2, 3, 2, 1, 4}
-	ids := []string{a, b, c, b, a, c}
+	want := []string{a, b, c, b, a, c}
 	if len(gs) != 6 {
 		t.Fatalf("%+v", gs)
 	}
 	for i, g := range gs {
-		if g.N != ns[i] || g.EnvID != ids[i] || g.Reason != reasons[i] || g.Time < time.Now().Unix()-60 {
+		if g.N != ns[i] || g.EnvID != want[i] || g.Reason != reasons[i] || g.Time < time.Now().Unix()-60 {
 			t.Fatalf("line %d: %+v", i, g)
 		}
 	}
@@ -752,6 +759,100 @@ func TestRefsAndRollback(t *testing.T) {
 	refs, _ := s.Refs()
 	if len(refs) != 1 || refs[0] != "default" {
 		t.Fatalf("%v", refs)
+	}
+	// The target (generation 3, env c) was swept: no change, no log line.
+	step(b, 5, true)
+	os.Remove(filepath.Join(s.Root(Disk), "envs", c))
+	_, _, err = s.Rollback("default")
+	if err == nil || err.Error() != "env "+c+" is missing" {
+		t.Fatalf("%v", err)
+	}
+	cur, _, _ = s.Ref("default")
+	gs, _ = s.Generations("default")
+	if cur != b || len(gs) != 7 {
+		t.Fatalf("ref %s, %d log lines", cur, len(gs))
+	}
+}
+
+func TestLoadTreeAndRoots(t *testing.T) {
+	s := newTestStore(t, true)
+	_, tree := treeOf(t, s, RAM, map[string]string{"r/x": "result"})
+	u, err := s.LoadTree(tree)
+	if err != nil || u.Tier != RAM || u.Env != nil || u.Path != s.TreePath(RAM, tree) {
+		t.Fatalf("%v %+v", err, u)
+	}
+	root := filepath.Join(s.Root(RAM), "roots", self()+"-tree-"+tree)
+	if !fileExists(root) {
+		t.Fatal("no tree root")
+	}
+	roots := s.liveRoots(RAM)
+	if len(roots) != 1 || roots[0].Tree != tree || !s.heldTrees(RAM)[tree] {
+		t.Fatalf("%+v", roots)
+	}
+	// gc keeps a tree held only by a live tree root, with its objects.
+	var out bytes.Buffer
+	err = s.GC(&out)
+	if err != nil || !s.Resident(RAM, tree) || !s.hasObject(RAM, objRel(sha256.Sum256([]byte("result")), 0644)) {
+		t.Fatalf("%v\n%s", err, out.String())
+	}
+	u.Release()
+	if fileExists(root) {
+		t.Fatal("tree root kept")
+	}
+	out.Reset()
+	s.GC(&out)
+	if s.Resident(RAM, tree) || fileExists(filepath.Join(s.Root(Disk), "trees", tree+".manifest")) {
+		t.Fatalf("unheld tree kept:\n%s", out.String())
+	}
+	_, err = s.LoadTree("nope")
+	if err == nil {
+		t.Fatal("invalid tree id")
+	}
+}
+
+func TestGCDiskStoreHonoursRAMRoots(t *testing.T) {
+	s := newTestStore(t, true)
+	pkg, tree := treeOf(t, s, RAM, map[string]string{"k": "kept"})
+	env := builtEnv(t, s, tree, pkg)
+	s.Flush()
+	u, err := s.Load(env)
+	if err != nil || u.Tier != RAM {
+		t.Fatalf("%v %+v", err, u)
+	}
+	defer u.Release()
+	// Another process with env.store = "disk" on the same disk tier.
+	d, err := Open(Options{Store: "disk", Keep: 5, IndexTTL: 3600}, os.Stderr)
+	if err != nil || d.HasRAM() {
+		t.Fatalf("%v", err)
+	}
+	defer d.Close()
+	var out bytes.Buffer
+	err = d.GC(&out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.String() != "disk: removed 0 envs, 0 manifests, 0 trees, 0 objects, 0 B freed\n" {
+		t.Fatalf("%q", out.String())
+	}
+	_, err = d.Env(env)
+	if err != nil {
+		t.Fatal("env held by a RAM-tier root swept")
+	}
+}
+
+func TestDiskUsageCountsInodesOnce(t *testing.T) {
+	s := newTestStore(t, false)
+	big := strings.Repeat("x", 1<<20)
+	_, tree := treeOf(t, s, Disk, map[string]string{"a": big, "b": big})
+	before := s.DiskUsage()
+	_, err := s.Materialize(tree, Disk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	after := s.DiskUsage()
+	// The farm adds directories, not another copy of the 1 MiB object.
+	if before < 1<<20 || after-before >= 1<<20 {
+		t.Fatalf("%d -> %d", before, after)
 	}
 }
 

@@ -104,7 +104,7 @@ func init() { store.RegisterSource("nix", refetch) }
 // (section 2.8): the path's narinfo (cache/narinfo or the binary cache of
 // the store's configuration) is verified, must name the manifest's NarHash
 // and NarSize, and its NAR is fetched, verified and unpacked as in a build.
-func refetch(st *store.Store, t store.Tier, pkg *store.Manifest) error {
+func refetch(st *store.Store, t store.Tier, _ *store.Env, pkg *store.Manifest) error {
 	cfg := st.Options()
 	warn := func(msg string) { os.Stderr.WriteString("sting: env: " + msg + "\n") }
 	s, err := NewSource(st, Config{Cache: cfg.NixCache, Keys: cfg.NixKeys, TTL: time.Duration(cfg.IndexTTL) * time.Second}, nil, warn)

@@ -1,6 +1,7 @@
 package alpine
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"github.com/lambda-run/Sting/env/nix"
+	"github.com/lambda-run/Sting/env/nix/storepath"
 	"github.com/lambda-run/Sting/env/store"
 	"github.com/lambda-run/Sting/toml"
 )
@@ -80,7 +82,9 @@ type buildError struct{ lines []string }
 func (e buildError) Error() string { return strings.Join(e.lines, "\n") }
 
 // World returns the world of spec/env.md 3.5: packages + args, duplicates
-// removed, bash appended when no Alpine entry names it.
+// removed, bash appended when no Alpine entry names it. The first entry
+// that is neither an Alpine dependency nor a Nix spec (the empty string
+// included) is the error.
 func World(packages, args []string) ([]string, error) {
 	var w []string
 	seen := map[string]bool{}
@@ -90,13 +94,17 @@ func World(packages, args []string) ([]string, error) {
 			continue
 		}
 		seen[s] = true
-		if !strings.HasPrefix(s, "nix:") {
-			if ParseWorldDep(s) != nil {
-				return nil, fmt.Errorf("%s is not a package (name[@tag][op version], nix:<attribute> or nix:/nix/store/<hash>-<name>)", toml.Quote(s))
-			}
-			if depName(s) == "bash" {
+		valid := false
+		if strings.HasPrefix(s, "nix:") {
+			_, valid = storepath.ParseSpec(s)
+		} else {
+			valid = ParseWorldDep(s) == nil
+			if valid && depName(s) == "bash" {
 				bash = true
 			}
+		}
+		if !valid {
+			return nil, fmt.Errorf("%s is not a package (name[@tag][op version], nix:<attribute> or nix:/nix/store/<hash>-<name>)", toml.Quote(s))
 		}
 		w = append(w, s)
 	}
@@ -273,8 +281,6 @@ func (s *spool) Read(p []byte) (int, error) {
 }
 
 func build(st *store.Store, opts Options, name string, args []string, out, warnW io.Writer, cmd bool) (string, error) {
-	o := opts
-	lastOptions.Store(&o)
 	st.Begin()
 	defer st.End()
 	rep := &report{w: out}
@@ -297,15 +303,20 @@ func build(st *store.Store, opts Options, name string, args []string, out, warnW
 	now := time.Now()
 	states := make([]*IndexState, len(repos))
 	errs := make([]error, len(repos))
+	warns := make([]bytes.Buffer, len(repos))
 	var wg sync.WaitGroup
 	for i, r := range repos {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			states[i], errs[i] = RefreshIndex(st, r, opts.Arch, opts.IndexTTL, now, warnW)
+			states[i], errs[i] = RefreshIndex(st, r, opts.Arch, opts.IndexTTL, now, &warns[i])
 		}()
 	}
 	wg.Wait()
+	// Fallback warnings in repository index order, then the first error.
+	for i := range warns {
+		warnW.Write(warns[i].Bytes())
+	}
 	for _, e := range errs {
 		if e != nil {
 			return "", e
@@ -446,7 +457,7 @@ func build(st *store.Store, opts Options, name string, args []string, out, warnW
 		if !ok {
 			return "", fmt.Errorf("%s: no repository has it", p.String())
 		}
-		f.url = r.PackageURL(opts.Arch, p.Name.Name, p.Version)
+		f.url = r.PackageURL(p.Arch, p.Name.Name, p.Version)
 		if r.Local() {
 			f.path = localPath(f.url)
 		}
@@ -507,13 +518,16 @@ func build(st *store.Store, opts Options, name string, args []string, out, warnW
 	}
 	var fetchSpan, verifySpan, extractSpan span
 	var mu sync.Mutex
+	// With several failing packages the first in install order is
+	// reported (spec/env.md 3.3).
 	var firstErr error
+	firstIdx := -1
 	var bytesDown int64
 	var stats ExtractStats
-	fail := func(e error) {
+	fail := func(idx int, e error) {
 		mu.Lock()
-		if firstErr == nil {
-			firstErr = e
+		if firstIdx < 0 || idx < firstIdx {
+			firstIdx, firstErr = idx, e
 		}
 		mu.Unlock()
 	}
@@ -530,14 +544,14 @@ func build(st *store.Store, opts Options, name string, args []string, out, warnW
 			if f.path != "" {
 				fh, err := os.Open(f.path)
 				if err != nil {
-					fail(fmt.Errorf("%s: %s", f.path, sysError(err)))
+					fail(f.idx, fmt.Errorf("%s: %s", f.path, sysError(err)))
 					return
 				}
 				body = fh
 			} else {
 				b, err := fetch(f.url)
 				if err != nil {
-					fail(fmt.Errorf("%s: %s: %s", label, f.url, requestError(err)))
+					fail(f.idx, fmt.Errorf("%s: %s: %s", label, f.url, requestError(err)))
 					return
 				}
 				body = b
@@ -562,10 +576,14 @@ func build(st *store.Store, opts Options, name string, args []string, out, warnW
 			mu.Unlock()
 			if err != nil {
 				if sp.err != nil && !isPkgError(err) {
-					fail(fmt.Errorf("%s: %s: %s", label, f.url, sysError(sp.err)))
+					if f.path != "" {
+						fail(f.idx, fmt.Errorf("%s: %s", f.path, sysError(sp.err)))
+					} else {
+						fail(f.idx, fmt.Errorf("%s: %s: %s", label, f.url, requestError(sp.err)))
+					}
 					return
 				}
-				fail(fmt.Errorf("%s: %s", label, err))
+				fail(f.idx, fmt.Errorf("%s: %s", label, err))
 				return
 			}
 			verifySpan.add(es, ee)
@@ -576,7 +594,7 @@ func build(st *store.Store, opts Options, name string, args []string, out, warnW
 				err = st.SetKey("apk-"+ident.Hex(), id)
 			}
 			if err != nil {
-				fail(err)
+				fail(f.idx, err)
 				return
 			}
 			mu.Lock()

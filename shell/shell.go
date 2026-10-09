@@ -54,6 +54,10 @@ type Options struct {
 	NoProfile bool             // login session without the profile files (--noprofile)
 	NoRC      bool             // non-login session without ~/.bashrc (--norc)
 	RCFile    string           // --rcfile/--init-file FILE, read instead of ~/.bashrc
+	// Bash is the bash executed ("" = "bash" looked up in the PATH of
+	// Env): an absolute path such as the env's /bin/bash in an env
+	// sandbox (spec/env.md 8.2), then also argv[0] of a non-login shell.
+	Bash string
 }
 
 // Result is the outcome of Exec.
@@ -403,7 +407,12 @@ func (s *Shell) spawn(dir string, rc *os.File) (*incarnation, error) {
 	}
 	argv := s.argv()
 	path := ""
-	if argv[0] != "bash" {
+	switch {
+	case s.opts.Bash != "" && argv[0] == "bash":
+		argv[0] = s.opts.Bash
+	case s.opts.Bash != "":
+		path = s.opts.Bash // login: argv[0] is "-bash"
+	case argv[0] != "bash":
 		path = "bash" // login: argv[0] is "-bash"
 	}
 	p, err := s.spawner.Spawn(proc.Spec{

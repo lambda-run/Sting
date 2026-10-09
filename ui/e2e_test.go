@@ -417,7 +417,10 @@ func TestServeAndAttach(t *testing.T) {
 	m.Write([]byte("for i in 1 2\r"))
 	mark = log.waitFor(t, mark, "> ", 5*time.Second) // the session said "more"
 	m.Write([]byte("do echo n$i; done\r"))
-	mark = log.waitFor(t, mark, "n1\r\nn2\r\n", 5*time.Second)
+	// Each line in order: under load the two lines can arrive in separate
+	// PTY reads, with a status-line redraw between them.
+	mark = log.waitFor(t, mark, "n1\r\n", 5*time.Second)
+	mark = log.waitFor(t, mark, "n2\r\n", 5*time.Second)
 	m.Write([]byte("what is the capital of france?\r"))
 	mark = log.waitFor(t, mark, "Paris (fake).", 10*time.Second)
 	mark = log.waitFor(t, mark, "[main] done", 15*time.Second)

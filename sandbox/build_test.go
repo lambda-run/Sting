@@ -355,3 +355,57 @@ func TestBuildClose(t *testing.T) {
 		t.Fatal("root mount point created for a missing upper")
 	}
 }
+
+// Scripts enter the root like an agent sandbox (spec/env.md 3.6, "Build
+// sandbox"): pivot_root with the old root detached, a private /proc and
+// /dev with devpts and the /dev symlinks, 1777 scratch directories, no
+// capabilities, no_new_privs; the mount points land in the upper.
+func TestBuildEnteredRoot(t *testing.T) {
+	farm := buildTestFarm(t)
+	b, upper := newTestBuild(t)
+	err := b.SetLowers([]string{farm})
+	if err != nil {
+		t.Fatal(err)
+	}
+	host := t.TempDir()
+	script := "#!/bin/sh\n" +
+		"test -e " + farm + " && echo FARM-VISIBLE\n" +
+		"test -e " + host + " && echo HOST-VISIBLE\n" +
+		"test -e " + upper + " && echo UPPER-VISIBLE\n" +
+		"echo mounts=$(cut -d' ' -f2 /proc/self/mounts | tr '\\n' ' ')\n" +
+		"for d in /tmp /var/tmp /dev/shm; do echo $d=$(stat -c %a $d); done\n" +
+		"echo ptmx=$(readlink /dev/ptmx) fd=$(readlink /dev/fd) stderr=$(readlink /dev/stderr)\n" +
+		"for n in null zero full random urandom tty; do test -c /dev/$n || echo MISSING $n; done\n" +
+		"grep -E '^(Cap(Inh|Prm|Eff|Bnd|Amb)|NoNewPrivs):' /proc/self/status | tr '\\t\\n' '  '; echo\n"
+	res, log, _ := buildRun(t, b, script, 10*time.Second)
+	t.Logf("%s", log)
+	want := []string{
+		"mounts=/ /proc /dev/null /dev/zero /dev/full /dev/random /dev/urandom /dev/tty /dev/pts\n",
+		"/tmp=1777\n/var/tmp=1777\n/dev/shm=1777\n",
+		"ptmx=pts/ptmx fd=/proc/self/fd stderr=/proc/self/fd/2\n",
+		"CapInh: 0000000000000000 CapPrm: 0000000000000000 CapEff: 0000000000000000 CapBnd: 0000000000000000 CapAmb: 0000000000000000 NoNewPrivs: 1 \n",
+	}
+	if res != (BuildResult{}) {
+		t.Fatalf("result %+v", res)
+	}
+	for _, w := range want {
+		if !strings.Contains(log, w) {
+			t.Errorf("log lacks %q", w)
+		}
+	}
+	for _, bad := range []string{"VISIBLE", "MISSING"} {
+		if strings.Contains(log, bad) {
+			t.Errorf("log has %s", bad)
+		}
+	}
+	err = b.Unmount()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for p, mode := range map[string]os.FileMode{"proc": os.ModeDir | 0o755, "dev": os.ModeDir | 0o755, "dev/null": 0o644, "tmp": os.ModeDir | os.ModeSticky | 0o777} {
+		fi, err := os.Lstat(filepath.Join(upper, p))
+		if err != nil || fi.Mode() != mode&^os.FileMode(umask()&0o022) && fi.Mode() != mode {
+			t.Errorf("upper %s: %v %v", p, fi, err)
+		}
+	}
+}
