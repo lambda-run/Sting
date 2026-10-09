@@ -37,7 +37,7 @@ Sting runs on Linux.
 
 ```sh
 git clone https://github.com/lambda-run/Sting && cd Sting
-git checkout go && make build      # builds ./bin/sting
+make build                         # builds ./bin/sting (the Go build; the C build is on branch c)
 ./bin/sting login claude           # or: ./bin/sting login codex, or set ANTHROPIC_API_KEY / OPENAI_API_KEY
 ./bin/sting                        # start typing
 ```
@@ -64,9 +64,9 @@ The rest of this README is for people working on Sting itself.
 
 | Branch | Contents |
 | --- | --- |
-| `main` | Vision ([todo.md](todo.md)), the shared contract ([spec/](spec/README.md)), the prior designs ([c-agent-harness-design/](c-agent-harness-design/README.md), [go-agent-harness-plan/](go-agent-harness-plan/README.md)), reference manifests |
-| `go` | Primary implementation (Go 1.26, standard library + `mvdan.cc/sh/v3`) |
-| `c` | Parity implementation (C17, libc; OpenSSL loaded with `dlopen` only for TLS) |
+| `main` | The Go implementation (Go 1.26, standard library + `mvdan.cc/sh/v3`) with the vision ([todo.md](todo.md)), the shared contract ([spec/](spec/README.md)), the prior designs ([c-agent-harness-design/](c-agent-harness-design/README.md), [go-agent-harness-plan/](go-agent-harness-plan/README.md)) and reference manifests |
+| `go` | Same tree as `main` (Go development branch) |
+| `c` | Parity implementation (C17, libc; OpenSSL loaded with `dlopen` for TLS, hashes and signatures); takes `spec/` from `main` |
 
 Both implementations follow [spec/](spec/README.md) and are checked against the same conformance vectors: [classify.tsv](spec/vectors/classify.tsv) (82 routing cases), [envelopes.jsonl](spec/vectors/envelopes.jsonl) (byte-exact wire format) and [bash/core.jsonl](spec/vectors/bash/core.jsonl) (Bash ASTs; the C parser port reproduces mvdan's AST JSON byte for byte on all 303 core and 2700 corpus inputs).
 
@@ -86,11 +86,11 @@ Both implementations follow [spec/](spec/README.md) and are checked against the 
 ## Run
 
 ```sh
-git checkout go && make build && ./bin/sting      # Go
+make build && ./bin/sting                         # Go (main)
 git checkout c  && make && ./bin/sting            # C
 ```
 
-Subcommands: `classify`, `ast`, `ask` (headless agent task), `llm` (one model turn), `proxy`, `login claude|codex`, `serve`, `attach`, `sandbox`, `bench`, `config path|show|check|init`, `toml` (TOML → tagged JSON), `shell` (always the terminal), `help`, `version`. Global options `--config FILE` and `--set KEY=VALUE` go before the subcommand or the terminal options (`--session NAME`, `--model M`, `--no-sandbox`, `--no-net`, `-l`/`--login`, `-i`, `--noprofile`, `--norc`, `--rcfile FILE`). Linux only for now (user namespaces, overlayfs).
+Subcommands: `classify`, `ast`, `ask` (headless agent task), `llm` (one model turn), `proxy`, `login claude|codex`, `serve`, `attach`, `sandbox`, `bench`, `config path|show|check|init`, `toml` (TOML → tagged JSON), `env build|ls|show|diff|run|shell|commit|rollback|gc|verify` (environments), `shell` (always the terminal), `help`, `version`. Global options `--config FILE` and `--set KEY=VALUE` go before the subcommand or the terminal options (`--session NAME`, `--model M`, `--no-sandbox`, `--no-net`, `-l`/`--login`, `-i`, `--noprofile`, `--norc`, `--rcfile FILE`). Linux only for now (user namespaces, overlayfs).
 
 ## Measured on this host
 
@@ -104,6 +104,8 @@ Subcommands: `classify`, `ast`, `ask` (headless agent task), `llm` (one model tu
 | actor ping-pong | 220 k msg/s | 430 k msg/s |
 | SSE stream (local fixture) | 0.76 M tok/s | 4.3 M tok/s |
 | peak RSS over the bench | 22.8 MB | 5.8 MB |
+
+Sandbox start (`sting sandbox -- /bin/true` from a small spawner, load average about 35, best of 15): env mode Go 88 ms, C 42 ms, including config, the store check and the systemd scope request; host mode Go 340 ms, C 440 ms on this machine's `$HOME`, whose 37 FUSE mounts each need their own overlay. Inside a session these costs are paid once: a sandbox taken from the warm pool, with its shell already running, is ready in 83-157 µs (C) and about 100 µs (Go); a cold sandbox from the session's template takes 9.5 ms (C) and 23 ms (Go) in env mode. A warm `sting env build` of the default world (73 Alpine packages) takes 11-25 ms (Go) and 1.4 ms (C); a cold one about 1.7 s from the network into RAM, and 2.1 s with `env.store = "disk"`.
 
 Interactive `sting` idle RSS after settling: Go 9.4 MB; C 1.5 MB (it releases unused code pages after 2 s idle; glibc alone is 1.5 MB). A live TLS model call raises the peak (Go 17.4 MB, C 8.3 MB with OpenSSL loaded). The sub-2 MB target is met by the idle C terminal only.
 
@@ -126,4 +128,4 @@ Judge v1 passed 3 (Go) and 5 (C) runs that failed the hidden tests; v3's differe
 
 ## Not done yet
 
-macOS/Metal front end, Wasm/browser build, ZFS-in-RAM backend, and the full-fidelity language layer for languages other than Bash described in the prior designs. "TMC's MetalX" from todo.md could not be identified (candidates in [reference/todo/README.md](reference/todo/README.md)); "NAC" is taken to be `arcee-ai/nac`.
+macOS/Metal front end, Wasm/browser build, ZFS-in-RAM backend (not needed: environments are content-addressed trees on tmpfs, see [reference/ram-env/README.md](reference/ram-env/README.md)), and the full-fidelity language layer for languages other than Bash described in the prior designs. "TMC's MetalX" from todo.md could not be identified (candidates in [reference/todo/README.md](reference/todo/README.md)); "NAC" is taken to be `arcee-ai/nac`.
