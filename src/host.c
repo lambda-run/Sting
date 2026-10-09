@@ -339,6 +339,11 @@ static void host_pub(host *h, const char *principal, const char *op, st_kind kin
 	st_envelope *e = st_envelope_new(h->self, A(NULL), op, kind, body);
 	if (principal && *principal)
 		e->principal = (st_str){st_arena_strndup(e->arena, principal, strlen(principal)), strlen(principal)};
+	/* Input is control traffic, but PTY output is drawn directly. Draw the
+	 * owner's routed line before dispatch so output cannot overtake it.
+	 * Inputs received during startup are deferred until host_ready. */
+	if (kind == ST_KIND_ROUTE && h->ready)
+		TERM(h, render, e);
 	st_publish(h->sys, e);
 }
 
@@ -1070,7 +1075,8 @@ static void on_bus(void *ud, const st_envelope *env)
 		return;
 	}
 	if (str_is(env->from.actor, "ui") &&
-	    (env->kind == ST_KIND_PTY_OUTPUT || env->kind == ST_KIND_SHELL_START || env->kind == ST_KIND_SHELL_DONE))
+	    (env->kind == ST_KIND_ROUTE || env->kind == ST_KIND_PTY_OUTPUT ||
+	     env->kind == ST_KIND_SHELL_START || env->kind == ST_KIND_SHELL_DONE))
 		return; /* drawn locally already */
 	TERM(h, render, env);
 	switch (env->kind) {

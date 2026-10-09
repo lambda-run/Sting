@@ -15,6 +15,8 @@ Having the task goroutine send `task.finished` / `task.workspace` to its own act
 
 The session host is package `host` on `go`: the shell and its job queue, agents, hooks and meta-commands, remote members and `session.state`. `ui` drives it through the `host.Terminal` interface (passthrough, PTY output, rendering, prompt redraws, help, editor text), and `sting serve` runs `host.Run` without `ui`. The C port matches: `src/host.c` is the host, `src/ui.c` fills in `host_terminal` (`src/host.h`), and `sting serve` calls `host_run`.
 
+The owner terminal draws routed input synchronously before dispatch, then ignores its own queued route copy. PTY output still uses the direct, backpressured data path; other terminals receive route and output envelopes in publication order. The owner reads the shell's current cwd for the line, rather than a potentially pending `session.state`, so the member label stays correct after `cd`. Go and C use the same rule, checked by the shared PTY-driven multiplayer test.
+
 ## 4. Shared behaviour tests across Go and C — done
 
 `spec/vectors/behaviour/agent.jsonl` holds scripted fake-model tasks, each with its expected final state, tool results, verdicts and files on disk. Go (`agent/vectors_test.go`) and C (`test_behaviour_vectors`) replay it. Add a vector with every change to agent behaviour. Not covered yet: cancel mid-tool, pause/resume, sandboxed diff/apply, the proxy and the host.

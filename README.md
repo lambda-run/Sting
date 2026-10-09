@@ -27,9 +27,9 @@ Sting is a terminal that also has an AI coding assistant built in. You don't swi
 
 ### Use one session from several terminals
 
-![You start a session with sting serve; your other terminals, including ssh logins as the same user, join with sting attach and share one shell and its agents.](docs/img/share-session.svg)
+![You start Sting with a session name; your other terminals, including ssh logins as the same user, join with sting attach and share one shell and its agents.](docs/img/share-session.svg)
 
-Start a shared session with `sting serve --session demo`, then join it from any other terminal with `sting attach demo`: a second window, a tmux pane, or an ssh login to the same machine. Only your own user account can join; Sting refuses other users. Every terminal sees the same screen and can type, and each line shows which terminal typed it.
+Start Sting with a session name, `sting --session demo`, then join it from any other terminal with `sting attach demo`: a second window, a tmux pane, or an ssh login to the same machine. Only your own user account can join; Sting refuses other users. Every terminal sees the same screen and can type, and each line shows which terminal typed it. (`sting serve --session demo` runs a session with no screen of its own, for example on a server you only attach to.)
 
 ### Try it
 
@@ -37,9 +37,16 @@ Sting runs on Linux.
 
 ```sh
 git clone https://github.com/lambda-run/Sting && cd Sting
-git checkout go && make build      # builds ./bin/sting
-./bin/sting login claude           # or: ./bin/sting login codex, or set ANTHROPIC_API_KEY / OPENAI_API_KEY
+git checkout go && make build      # builds ./bin/sting; the C build is on branch c
+./bin/sting login claude           # or set ANTHROPIC_API_KEY
 ./bin/sting                        # start typing
+```
+
+Using ChatGPT/Codex or an OpenAI key instead? Sting uses a Claude model by default, so pick an OpenAI one when you start:
+
+```sh
+./bin/sting login codex            # or set OPENAI_API_KEY
+./bin/sting --model openai/gpt-5.5
 ```
 
 ### Handy commands
@@ -64,9 +71,11 @@ The rest of this README is for people working on Sting itself.
 
 | Branch | Contents |
 | --- | --- |
-| `main` | Vision ([todo.md](todo.md)), the shared contract ([spec/](spec/README.md)), the prior designs ([c-agent-harness-design/](c-agent-harness-design/README.md), [go-agent-harness-plan/](go-agent-harness-plan/README.md)), reference manifests |
-| `go` | Primary implementation (Go 1.26, standard library + `mvdan.cc/sh/v3`) |
-| `c` | Parity implementation (C17, libc; OpenSSL loaded with `dlopen` only for TLS) |
+| `main` | Shared design and contract ([spec/](spec/README.md)), [optimization backlog](todo.md#aggressive-optimization-backlog), prior designs, research, diagrams and documentation; no Go or C implementation |
+| `go` | Primary implementation (Go 1.26, standard library + `mvdan.cc/sh/v3`); Go sources, build files and implementation tests stay here |
+| `c` | Parity implementation (C17, libc; OpenSSL loaded with `dlopen` for TLS, hashes and signatures); C sources, build files and implementation tests stay here |
+
+Three-way parity is `main`'s contract ↔ Go ↔ C. Keep the newer design and onboarding on `main`; synchronize shared files into both implementation branches by path. Never merge an implementation into `main`, or merge `main`'s source-removal commits into an implementation branch. The Go embedding adapter `spec/embed.go` stays only on `go`.
 
 Both implementations follow [spec/](spec/README.md) and are checked against the same conformance vectors: [classify.tsv](spec/vectors/classify.tsv) (82 routing cases), [envelopes.jsonl](spec/vectors/envelopes.jsonl) (byte-exact wire format) and [bash/core.jsonl](spec/vectors/bash/core.jsonl) (Bash ASTs; the C parser port reproduces mvdan's AST JSON byte for byte on all 303 core and 2700 corpus inputs).
 
@@ -76,7 +85,7 @@ Both implementations follow [spec/](spec/README.md) and are checked against the 
 - **Your shell.** `sting` can be the login shell (`chsh`), `$SHELL`, tmux's `default-shell` or a terminal's command ([spec/shell.md](spec/shell.md)): on an interactive terminal it starts the inverted terminal, reading the startup files bash would (`/etc/profile` and `~/.bash_profile` for a login shell, `~/.bashrc` otherwise, `--norc`, `--noprofile`, `--rcfile`; `~/.bash_logout` on exit); everything else (`-c`, scripts, `ssh host cmd`, `scp`, no terminal) is handed to bash unchanged. If the terminal cannot start, it says why and runs bash.
 - **Rendering.** Direct TTY writes, no TUI framework: one `write(2)` per flush (≤ 8 ms or 16 KiB), synchronized output, Unicode 14 cell widths, explicit row breaks. The status line shows session, model, agents, the token burn rate (only while a call is active), token totals, sandbox change count and cwd; when the terminal is too narrow it drops whole segments in a fixed order instead of cutting text.
 - **Agents.** Tool loop (`bash`, `read`, `write`, `edit`, `done`) over Anthropic Messages, OpenAI Responses and the ChatGPT/Codex backend, using API keys or existing Claude/Codex subscription logins. `/spawn N task` runs agents in parallel.
-- **RAM sandboxes.** Rootless user + mount + PID namespaces; the project is an overlay with a tmpfs upper layer at its real path; `$HOME`, `/tmp`, `/var/tmp`, `/dev/shm` writes stay in RAM; the rest is read-only; no capabilities, `no_new_privs`, hidden runtime dir, optional `--no-net`. `/diff` lists changes, `/apply` dumps them to disk. Changes the project ignores (`git check-ignore`) and tool caches (`__pycache__`, `.pytest_cache`, …) are listed dimmed but not applied or judged unless named explicitly.
+- **RAM sandboxes.** Rootless user + mount + PID namespaces. By default (`sandbox.root = "env"`) every sandbox's root is an Alpine environment kept in RAM ([spec/env.md](spec/env.md)): an overlay of the session's identity layer and a content-addressed tree, with the agent's writes in its tmpfs, `apk add` working inside, only the project (at its real path) and `env.host_paths` coming from the host, and no host `$HOME`, runtime dir or environment variables; `/commit AGENT` turns an agent's root changes into a new environment, `/env` shows the environment, pool, store and memory. With `sandbox.root = "host"` the host root stays visible read-only and `$HOME`, `/tmp`, `/var/tmp`, `/dev/shm` writes stay in RAM. Either way the project is an overlay with a tmpfs upper layer; sandboxes are cloned from one template process per session (`sting __env-template`, its init `sting __sandbox-init`), `sandbox.pool` of them wait parked with the agent shell running, each gets its own cgroup leaf under a systemd user scope (`memory.max`, no swap); no capabilities, `no_new_privs`, optional `--no-net`. `/diff` lists changes, `/apply` dumps them to disk. Changes the project ignores (`git check-ignore`) and tool caches (`__pycache__`, `.pytest_cache`, …) are listed dimmed but not applied or judged unless named explicitly.
 - **Completion is judged, not claimed.** `done` triggers: a mechanical placeholder scan of the added lines; a verifier model call that writes checks from the task and the original docstrings only, which the harness runs against the code before and after the change in throwaway sandboxes (fixed / regressed / still-failing / stable); and a separate rubric call whose criteria are compiled into a strict JSON Schema (typed constraints) and that sees the changed files, the diff, the post-edit commands and the check results. Unknown counts as fail; five failed verdicts (`judge.max_failures`) stop the agent.
 - **Actors and multiplayer.** Bounded mailboxes (count and bytes), a control lane that stop/cancel always get through, incarnation fencing, bounded restarts. `sting serve` / `sting attach` share one session over a Unix socket; peers from other uids or user namespaces are refused. Every terminal shows the same transcript, including each line another member types as `<principal> <dir> $ <command>`; a second terminal of the same user gets its own principal (`human:you#2`), and attached terminals take the model and the shell's aliases/functions from the session.
 - **Hooks.** Ten hotkey slots (F1–F10, Alt-1..Alt-0), each a stack of `builtin:`, `shell:` or `llm:` actions, plus event hooks such as `shell.fail`, set in the `[hooks]` table of the configuration.
@@ -90,11 +99,11 @@ git checkout go && make build && ./bin/sting      # Go
 git checkout c  && make && ./bin/sting            # C
 ```
 
-Subcommands: `classify`, `ast`, `ask` (headless agent task), `llm` (one model turn), `proxy`, `login claude|codex`, `serve`, `attach`, `sandbox`, `bench`, `config path|show|check|init`, `toml` (TOML → tagged JSON), `shell` (always the terminal), `help`, `version`. Global options `--config FILE` and `--set KEY=VALUE` go before the subcommand or the terminal options (`--session NAME`, `--model M`, `--no-sandbox`, `--no-net`, `-l`/`--login`, `-i`, `--noprofile`, `--norc`, `--rcfile FILE`). Linux only for now (user namespaces, overlayfs).
+Subcommands: `classify`, `ast`, `ask` (headless agent task), `llm` (one model turn), `proxy`, `login claude|codex`, `serve`, `attach`, `sandbox`, `bench`, `config path|show|check|init`, `toml` (TOML → tagged JSON), `env build|ls|show|diff|run|shell|commit|rollback|gc|verify` (environments), `shell` (always the terminal), `help`, `version`. Global options `--config FILE` and `--set KEY=VALUE` go before the subcommand or the terminal options (`--session NAME`, `--model M`, `--no-sandbox`, `--no-net`, `-l`/`--login`, `-i`, `--noprofile`, `--norc`, `--rcfile FILE`). Linux only for now (user namespaces, overlayfs).
 
 ## Measured on this host
 
-`sting bench` (same workloads in both builds; 64-CPU Linux 6.8, go1.26.0 `-ldflags '-s -w'`, gcc 12.3 `-O2`):
+Earlier `sting bench` runs (not rerun by this sandbox-only optimization pass; same workloads in both builds; 64-CPU Linux 6.8, go1.26.0 `-ldflags '-s -w'`, gcc 12.3 `-O2`):
 
 | Measurement | Go | C |
 | --- | ---: | ---: |
@@ -104,6 +113,19 @@ Subcommands: `classify`, `ast`, `ask` (headless agent task), `llm` (one model tu
 | actor ping-pong | 220 k msg/s | 430 k msg/s |
 | SSE stream (local fixture) | 0.76 M tok/s | 4.3 M tok/s |
 | peak RSS over the bench | 22.8 MB | 5.8 MB |
+
+One-shot sandbox start, before/after the current optimization pass: `sting --set sandbox.root=MODE sandbox -- /bin/true` from `/tmp/sbx`, 11 interleaved runs per build/mode/revision, alternating before/after order. This is whole-CLI wall time, including config, the store check, systemd scope request, setup and teardown. Original sources: Go `e7256b7`, C `525e339`.
+
+| Build / root mode | Before median | After median | Change |
+| --- | ---: | ---: | ---: |
+| Go / env | 174.02 ms | 172.05 ms | −1.1% |
+| Go / host | 847.60 ms | 824.86 ms | −2.7% |
+| C / env | 120.89 ms | 134.76 ms | +11.5% |
+| C / host | 751.71 ms | 701.75 ms | −6.6% |
+
+The shared host was heavily loaded (one-minute load 149 → 153); every before/after range overlaps. These are observations, not a general speedup claim. C now mounts disjoint HOME overlays with four workers; Go avoids parsing allocations, redundant stat/open work and empty/single-plan workers. Host mode still needs hundreds of per-directory overlays around this HOME's 37 FUSE mounts: the original C trace made 890 `mount` calls. Reducing that mount count and selecting concurrency from wider measurements remain [todos](todo.md#sandbox-startup). Full ranges, paired deltas and verification are in [reference/ram-env/README.md](reference/ram-env/README.md#sandbox-optimization-pass).
+
+Earlier session measurements: a sandbox taken from the warm pool, with its shell already running, is ready in 83–157 µs (C) and about 100 µs (Go); a cold sandbox from the session's template takes 9.5 ms (C) and 23 ms (Go) in env mode. A warm `sting env build` of the default world (73 Alpine packages) takes 11–25 ms (Go) and 1.4 ms (C); a cold one about 1.7 s from the network into RAM, and 2.1 s with `env.store = "disk"`.
 
 Interactive `sting` idle RSS after settling: Go 9.4 MB; C 1.5 MB (it releases unused code pages after 2 s idle; glibc alone is 1.5 MB). A live TLS model call raises the peak (Go 17.4 MB, C 8.3 MB with OpenSSL loaded). The sub-2 MB target is met by the idle C terminal only.
 
@@ -126,4 +148,4 @@ Judge v1 passed 3 (Go) and 5 (C) runs that failed the hidden tests; v3's differe
 
 ## Not done yet
 
-macOS/Metal front end, Wasm/browser build, ZFS-in-RAM backend, and the full-fidelity language layer for languages other than Bash described in the prior designs. "TMC's MetalX" from todo.md could not be identified (candidates in [reference/todo/README.md](reference/todo/README.md)); "NAC" is taken to be `arcee-ai/nac`.
+macOS/Metal front end, Wasm/browser build, ZFS-in-RAM backend (not needed: environments are content-addressed trees on tmpfs, see [reference/ram-env/README.md](reference/ram-env/README.md)), and the full-fidelity language layer for languages other than Bash described in the prior designs. "TMC's MetalX" from todo.md could not be identified (candidates in [reference/todo/README.md](reference/todo/README.md)); "NAC" is taken to be `arcee-ai/nac`.

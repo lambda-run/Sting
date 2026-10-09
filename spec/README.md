@@ -1,6 +1,6 @@
 # Sting shared contract
 
-Both implementations (`go` branch = primary, `c` branch = parity and footprint) build exactly this. Changes land on `main` first and are merged into both branches.
+Three-way parity is this contract on `main` ↔ the primary implementation on `go` ↔ the parity/footprint implementation on `c`. Changes to observable behavior land here first. `main` contains design, shared specifications, vectors and research, not either implementation; Go and C sources and their build files stay on their respective branches. Synchronize shared files by path rather than merging implementation branches into `main` or source-removal commits into either implementation branch. The Go embedding adapter `spec/embed.go` belongs only to `go` and is excluded from shared-file synchronization.
 
 | File | Fixes |
 | --- | --- |
@@ -33,4 +33,4 @@ Both implementations (`go` branch = primary, `c` branch = parity and footprint) 
 
 ## References
 
-`reference/<plan>/` holds the cloned packages, papers and docs each plan names: `reference/todo/` (on `main`, merged into both branches: oh-my-pi, openai/codex, claude-code, rubrify, hermes-agent, rlm, nac, ghostty, GNU bash, mvdan/sh, overlayfs/tmpfs/zram docs, judge papers), `reference/shell-config/` (on `main`: TOML 1.1 and toml-test, kitty, VS Code, opencode, alacritty, OpenSSH, tmux, XDG), `reference/ram-env/` (on `main`: Puppy woof-CE, Tiny Core, Alpine, Debian live-boot, Porteus, Linux 6.8, bubblewrap, Apptainer, fuse-overlayfs, squashfuse, user namespace and cgroup delegation docs; its README holds the findings on running agents in RAM), `reference/go-plan/` (on `go`) and `reference/c-design/` (on `c`). Only each `manifest.tsv`, `fetch.sh` and `README.md` are tracked; run `reference/<plan>/fetch.sh` to rebuild. Clones exist only in the worktree that fetched them.
+`reference/<plan>/` holds the cloned packages, papers and docs each plan names: `reference/todo/` (on `main`, synchronized by path into both implementation branches: oh-my-pi, openai/codex, claude-code, rubrify, hermes-agent, rlm, nac, ghostty, GNU bash, mvdan/sh, overlayfs/tmpfs/zram docs, judge papers), `reference/shell-config/` (on `main`: TOML 1.1 and toml-test, kitty, VS Code, opencode, alacritty, OpenSSH, tmux, XDG), `reference/ram-env/` (on `main`: Puppy woof-CE, Tiny Core, Alpine, Debian live-boot, Porteus, Linux 6.8, bubblewrap, Apptainer, fuse-overlayfs, squashfuse, user namespace and cgroup delegation docs; its README holds the findings on running agents in RAM), `reference/go-plan/` (on `go`) and `reference/c-design/` (on `c`). Only each `manifest.tsv`, `fetch.sh` and `README.md` are tracked; run `reference/<plan>/fetch.sh` to rebuild. Clones exist only in the worktree that fetched them.

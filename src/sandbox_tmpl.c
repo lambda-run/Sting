@@ -32,6 +32,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <poll.h>
+#include <pthread.h>
 #include <sys/signalfd.h>
 #include <sched.h>
 #include <signal.h>
@@ -119,8 +120,8 @@ static struct {
 	size_t nkids, capkids;
 } T;
 
-/* The message of the last failure. */
-static st_buf E;
+/* The message of the last failure, isolated for HOME mount workers. */
+static _Thread_local st_buf E;
 
 /* ------------------------------------------------------------- errors */
 
@@ -468,15 +469,42 @@ static int open_path(const char *p)
 	return open(p, O_PATH | O_DIRECTORY | O_CLOEXEC);
 }
 
-/* Go openDir: an O_PATH descriptor of the directory p and its mode. */
-static int open_dir(const char *p, mode_t *mode)
+/* Go openDir: an O_PATH descriptor and, when requested, that directory's
+ * mode. With missing non-NULL, ENOENT sets it without an error message. */
+static int open_dir(const char *p, mode_t *mode, bool *missing)
 {
-	struct stat st;
-	if (stat(p, &st) < 0)
-		return errf(errno, "stat %s", p);
+	if (missing)
+		*missing = false;
 	int fd = open_path(p);
-	if (fd < 0)
-		return errf(errno, "open %s", p);
+	if (fd < 0) {
+		int e = errno;
+		struct stat st;
+		if (stat(p, &st) < 0) {
+			e = errno;
+			if (missing && e == ENOENT) {
+				*missing = true;
+				return -1;
+			}
+			return errf(e, "stat %s", p);
+		}
+		if (missing && e == ENOENT) {
+			*missing = true;
+			return -1;
+		}
+		return errf(e, "open %s", p);
+	}
+	if (!mode)
+		return fd;
+	struct stat st;
+	if (fstat(fd, &st) < 0) {
+		int e = errno;
+		close(fd);
+		if (missing && e == ENOENT) {
+			*missing = true;
+			return -1;
+		}
+		return errf(e, "stat %s", p);
+	}
 	*mode = st.st_mode & 07777;
 	return fd;
 }
@@ -493,11 +521,11 @@ static int overlay(const char *target, int lowerfd, const char *upper, const cha
 		if (mkdir_all(target, 0755, failed) < 0)
 			return errf(errno, "overlay target %s: mkdir %s", target, failed);
 	}
-	st_buf opt = {0};
-	st_buf_printf(&opt, "lowerdir=/proc/self/fd/%d,upperdir=%s,workdir=%s,userxattr", lowerfd, upper, work);
-	int r = mount("overlay", target, "overlay", 0, opt.p);
+	char opt[2 * PATH_MAX + 96];
+	snprintf(opt, sizeof opt, "lowerdir=/proc/self/fd/%d,upperdir=%s,workdir=%s,userxattr", lowerfd,
+		 upper, work);
+	int r = mount("overlay", target, "overlay", 0, opt);
 	int e = errno;
-	st_buf_free(&opt);
 	if (r < 0) {
 		char what[PATH_MAX + 32];
 		snprintf(what, sizeof what, "mount overlay on %s", target);
@@ -608,7 +636,7 @@ static int mount_env_layers(const struct init_args *a, int *fds, int *nf)
 	/* 3. The project is the template's bind at its real path; the overlay
 	 * names it through a descriptor (paths may hold ',' or ':'). */
 	mode_t lmode;
-	int lowerfd = open_dir(project, &lmode);
+	int lowerfd = open_dir(project, &lmode, NULL);
 	if (lowerfd < 0)
 		return -1;
 	int rc = -1;
@@ -742,12 +770,13 @@ static int mount_scratch(const char *size)
 
 struct plan {
 	char **v;
-	size_t n;
+	size_t n, cap;
 };
 
 static void plan_add(struct plan *pl, const char *rel)
 {
-	pl->v = st_xrealloc(pl->v, (pl->n + 1) * sizeof *pl->v);
+	if (pl->n == pl->cap)
+		pl->v = st_xrealloc(pl->v, (pl->cap = pl->cap ? pl->cap * 2 : 32) * sizeof *pl->v);
 	pl->v[pl->n++] = st_xstrndup(rel, strlen(rel));
 }
 
@@ -765,12 +794,13 @@ static int home_walk(struct plan *pl, int homefd, const char *home, const char *
 		return errf(e, "read %s%s", home, rel);
 	}
 	char **names = NULL;
-	size_t nn = 0;
+	size_t nn = 0, ncap = 0;
 	struct dirent *de;
 	while ((errno = 0, de = readdir(d))) {
 		if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, ".."))
 			continue;
-		names = st_xrealloc(names, (nn + 1) * sizeof *names);
+		if (nn == ncap)
+			names = st_xrealloc(names, (ncap = ncap ? ncap * 2 : 32) * sizeof *names);
 		names[nn++] = st_xstrndup(de->d_name, strlen(de->d_name));
 	}
 	int e = errno;
@@ -807,20 +837,25 @@ static int home_walk(struct plan *pl, int homefd, const char *home, const char *
 }
 
 /* Go homeOverlay: a discarded RAM overlay of the real directory lower_path
- * at target, with its layers in the tmpfs directory layer. */
+ * at target, with its layers in the tmpfs directory layer. Entries removed
+ * on the host after planning are skipped before creating any layer. */
 static int home_overlay(const char *layer, const char *target, const char *lower_path)
 {
+	mode_t mode;
+	bool missing;
+	int fd = open_dir(lower_path, &mode, &missing);
+	if (fd < 0)
+		return missing ? 0 : -1;
 	char p[PATH_MAX];
 	const char *sfx[] = {"", "/upper", "/work"};
-	for (size_t i = 0; i < 3; i++) {
+	for (size_t i = 0; i < ST_ARRAY_LEN(sfx); i++) {
 		snprintf(p, sizeof p, "%s%s", layer, sfx[i]);
-		if (mkdir(p, 0700) < 0)
-			return errf(errno, "tmpfs %s", p);
+		if (mkdir(p, 0700) < 0) {
+			errf(errno, "tmpfs %s", p);
+			close(fd);
+			return -1;
+		}
 	}
-	mode_t mode;
-	int fd = open_dir(lower_path, &mode);
-	if (fd < 0)
-		return -1;
 	snprintf(p, sizeof p, "%s/upper", layer);
 	int rc;
 	if (chmod(p, mode) < 0) {
@@ -831,6 +866,80 @@ static int home_overlay(const char *layer, const char *target, const char *lower
 		rc = overlay(target, fd, p, w);
 	}
 	close(fd);
+	return rc;
+}
+
+struct home_worker {
+	const struct plan *plan;
+	const char *scratch, *home;
+	int homefd;
+	size_t first, stride;
+	st_buf error;
+};
+
+static int mount_home_entry(const struct home_worker *w, size_t i)
+{
+	char layer[96], target[PATH_MAX], lp[PATH_MAX];
+	snprintf(layer, sizeof layer, "%s/home/%zu", w->scratch, i);
+	snprintf(target, sizeof target, "%s%s", w->home, w->plan->v[i]);
+	snprintf(lp, sizeof lp, "/proc/self/fd/%d%s", w->homefd, w->plan->v[i]);
+	return home_overlay(layer, target, lp);
+}
+
+static void *mount_home_worker(void *arg)
+{
+	struct home_worker *w = arg;
+	st_buf saved = E;
+	E = (st_buf){0};
+	for (size_t i = w->first; i < w->plan->n; i += w->stride)
+		if (mount_home_entry(w, i) < 0)
+			break;
+	/* Transfer ownership before the thread exits; TLS does not free buffers.
+	 * Saving/restoring also isolates stripes run by the calling thread. */
+	w->error = E;
+	E = saved;
+	return NULL;
+}
+
+/* The plan excludes submounts and its entries are disjoint. pthreads share
+ * the init's mount namespace and descriptors; join them before mounting a
+ * deeper project or returning to init's capability drop. */
+static int mount_home_plan(const struct plan *pl, const char *scratch, const char *home, int homefd)
+{
+	if (!pl->n)
+		return 0;
+	enum { WORKERS = 4 };
+	size_t n = pl->n < WORKERS ? pl->n : WORKERS;
+	struct home_worker w[WORKERS] = {0};
+	for (size_t i = 0; i < n; i++)
+		w[i] = (struct home_worker){pl, scratch, home, homefd, i, n, {0}};
+	if (n == 1)
+		return mount_home_entry(&w[0], 0);
+	pthread_t th[WORKERS];
+	bool started[WORKERS] = {0};
+	for (size_t i = 1; i < n; i++)
+		started[i] = pthread_create(&th[i], NULL, mount_home_worker, &w[i]) == 0;
+	mount_home_worker(&w[0]);
+	/* Resource limits may prevent a pthread: its stripe still runs, without
+	 * losing plans or abandoning any successfully started worker. */
+	for (size_t i = 1; i < n; i++)
+		if (!started[i])
+			mount_home_worker(&w[i]);
+	for (size_t i = 1; i < n; i++)
+		if (started[i])
+			pthread_join(th[i], NULL);
+	int rc = 0;
+	for (size_t i = 0; i < n; i++) {
+		if (w[i].error.n) {
+			if (rc == 0)
+				st_buf_reset(&E);
+			else
+				st_buf_putc(&E, '\n');
+			st_buf_put(&E, w[i].error.p, w[i].error.n);
+			rc = -1;
+		}
+		st_buf_free(&w[i].error);
+	}
 	return rc;
 }
 
@@ -846,15 +955,15 @@ static int home_overlay(const char *layer, const char *target, const char *lower
 static int mount_layers(const struct init_args *a, int *fds, int *nf)
 {
 	const char *lower = a->project, *home = T.c->home;
-	mode_t lmode, hmode;
-	int lowerfd = open_dir(lower, &lmode), homefd = -1, scratch = -1, rc = -1;
+	mode_t lmode;
+	int lowerfd = open_dir(lower, &lmode, NULL), homefd = -1, scratch = -1, rc = -1;
 	struct plan pl = {0};
 	char **sub = NULL, **inside = NULL;
 	size_t nsub = 0, ninside = 0, nmt = 0;
 	struct mnt *mt = NULL;
 	if (lowerfd < 0)
 		return -1;
-	if (home[0] && strcmp(home, lower) != 0 && (homefd = open_dir(home, &hmode)) < 0)
+	if (home[0] && strcmp(home, lower) != 0 && (homefd = open_dir(home, NULL, NULL)) < 0)
 		goto out;
 	mt = mount_table(&nmt);
 	if (!mt) {
@@ -900,14 +1009,8 @@ static int mount_layers(const struct init_args *a, int *fds, int *nf)
 			if (overlay(lower, lowerfd, p, w) < 0)
 				goto out;
 		} else if (pass == 1 && homefd >= 0) {
-			for (size_t i = 0; i < pl.n; i++) {
-				char layer[96], target[PATH_MAX], lp[PATH_MAX];
-				snprintf(layer, sizeof layer, "%s/home/%zu", sp, i);
-				snprintf(target, sizeof target, "%s%s", home, pl.v[i]);
-				snprintf(lp, sizeof lp, "/proc/self/fd/%d%s", homefd, pl.v[i]);
-				if (home_overlay(layer, target, lp) < 0)
-					goto out;
-			}
+			if (mount_home_plan(&pl, sp, home, homefd) < 0)
+				goto out;
 		}
 	}
 	snprintf(p, sizeof p, "%s/upper", sp);

@@ -1056,7 +1056,17 @@ static void t_pty(void *ud, const char *p, size_t n)
 static void t_render(void *ud, const st_envelope *env)
 {
 	app *a = ud;
-	if (trk_observe(&a->track, env)) {
+	bool changed = trk_observe(&a->track, env);
+	if (env->kind == ST_KIND_ROUTE) {
+		/* Local routes precede their queued bus copy; a pending
+		 * session.state must not leave the member's cwd stale. */
+		const st_shell_state *st = st_shell_last_state(host_shell(a->h));
+		if (st && st->cwd && (!a->track.cwd || strcmp(a->track.cwd, st->cwd))) {
+			trk_set_str(&a->track.cwd, S(st->cwd));
+			changed = true;
+		}
+	}
+	if (changed) {
 		status_line l = {0};
 		trk_segments(&a->track, &l);
 		scr_set_status(&a->scr, &l);

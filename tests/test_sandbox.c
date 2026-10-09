@@ -951,11 +951,10 @@ static void test_containment(void)
 		unsetenv("XDG_RUNTIME_DIR");
 }
 
-/* ---- $HOME with a mount inside: per-entry overlays, the mount and the
- * files beside it stay read-only. A helper user+mount namespace mounts a
- * tmpfs on an existing top-level directory (not under /tmp, which every
- * sandbox replaces), builds a HOME there and mounts another tmpfs inside
- * it, so the sandbox sees locked mounts exactly like real submounts. ---- */
+/* ---- $HOME with a mount inside: zero/one/many per-entry overlays, with
+ * the mount and files beside it read-only. A helper user+mount namespace
+ * builds HOME on a top-level tmpfs (not under /tmp, which sandboxes replace)
+ * and mounts another tmpfs inside it, matching locked real submounts. ---- */
 static void test_home_submount(void)
 {
 	char lower[512], home[512];
@@ -1003,7 +1002,8 @@ static void test_home_submount(void)
 			_exit(15);
 		}
 		int bad = 0;
-		bad |= run_in(sb, "set -e; H=\"$HOME\"; printf d > \"$H/dir/w\";"
+		bad |= run_in(sb, "set -e; set -- /proc/1/task/*; test \"$#\" -eq 1;"
+				  "H=\"$HOME\"; printf d > \"$H/dir/w\";"
 				  "! { printf x > \"$H/mnt/w\"; } 2>/dev/null;"
 				  "test \"$(cat \"$H/mnt/deep/in-mount\")\" = m;"
 				  "! { printf z > \"$H/mnt/deep/w\"; } 2>/dev/null;"
@@ -1013,6 +1013,80 @@ static void test_home_submount(void)
 		st_sandbox_free(sb);
 		bad |= exists(home, "dir/w") || exists(home, "mnt/w") || exists(home, "mnt/deep/w");
 		bad |= exists(home, "top");
+		/* More than four disjoint entries exercise every worker's repeated
+		 * stripe, including a directory beside a deeper submount. */
+		for (int i = 0; i < 9; i++) {
+			char dir[640];
+			snprintf(dir, sizeof dir, "%s/dir%d", home, i);
+			mode_t mode = i % 2 ? 0750 : 0700;
+			if (mkdir(dir, mode) < 0 || chmod(dir, mode) < 0)
+				_exit(16);
+		}
+		sh("mkdir -p %s/mnt/side && printf s > %s/mnt/side/seed", home, home);
+		sb = new_sb(lower, 16 << 20);
+		if (!sb) {
+			fprintf(stderr, "parallel HOME sandbox: %s\n", st_errmsg());
+			_exit(16);
+		}
+		bad |= run_in(sb, "set -e; set -- /proc/1/task/*; test \"$#\" -eq 1; H=\"$HOME\";"
+				  "for d in dir dir0 dir1 dir2 dir3 dir4 dir5 dir6 dir7 dir8 mnt/side;"
+				  "do printf d > \"$H/$d/w\"; test \"$(cat \"$H/$d/w\")\" = d; done;"
+				  "test \"$(stat -c %a \"$H/dir0\")\" = 700;"
+				  "test \"$(stat -c %a \"$H/dir1\")\" = 750;"
+				  "test \"$(cat \"$H/mnt/side/seed\")\" = s;"
+				  "test \"$(cat \"$H/mnt/deep/in-mount\")\" = m;"
+				  "! { printf z > \"$H/mnt/deep/w\"; } 2>/dev/null;"
+				  "! { printf z > \"$H/top\"; } 2>/dev/null") != 0;
+		st_sandbox_free(sb);
+		for (int i = 0; i < 9; i++) {
+			char rel[64];
+			snprintf(rel, sizeof rel, "dir%d/w", i);
+			bad |= exists(home, rel);
+		}
+		bad |= exists(home, "dir/w") || exists(home, "mnt/side/w");
+		bad |= exists(home, "mnt/deep/w") || exists(home, "top");
+
+		/* A project below a parallel HOME overlay is mounted only after
+		 * every worker finishes, and only its own writes enter Diff. */
+		char nested[640];
+		snprintf(nested, sizeof nested, "%s/dir0/project", home);
+		make_lower(nested);
+		sb = new_sb(nested, 16 << 20);
+		if (!sb) {
+			fprintf(stderr, "nested parallel HOME sandbox: %s\n", st_errmsg());
+			_exit(16);
+		}
+		bad |= run_in(sb, "set -e; set -- /proc/1/task/*; test \"$#\" -eq 1;"
+				  "test \"$(cat a)\" = A; printf p > parallel-project;"
+				  "printf d > \"$HOME/dir8/w\"") != 0;
+		st_change *changes = NULL;
+		size_t nchanges = 0;
+		int diff_rc = st_sandbox_diff(sb, &changes, &nchanges);
+		bad |= diff_rc < 0 || nchanges != 1;
+		if (diff_rc == 0) {
+			if (nchanges == 1)
+				bad |= strcmp(changes[0].path.p, "parallel-project") != 0;
+			st_changes_free(changes, nchanges);
+		}
+		st_sandbox_free(sb);
+		bad |= exists(nested, "parallel-project") || exists(home, "dir8/w");
+
+		/* With no eligible directories, HOME stays read-only without
+		 * spawning any namespace worker. The original submount survives. */
+		sh("rm -rf %s/dir %s/dir? %s/mnt/side", home, home, home);
+		sb = new_sb(lower, 16 << 20);
+		if (!sb) {
+			fprintf(stderr, "empty HOME plan sandbox: %s\n", st_errmsg());
+			_exit(16);
+		}
+		bad |= run_in(sb, "set -e; set -- /proc/1/task/*; test \"$#\" -eq 1;"
+				  "test \"$(cat \"$HOME/mnt/deep/in-mount\")\" = m;"
+				  "! { printf z > \"$HOME/mnt/deep/w\"; } 2>/dev/null;"
+				  "! { printf z > \"$HOME/top\"; } 2>/dev/null;"
+				  "printf p > zero-plan-project") != 0;
+		st_sandbox_free(sb);
+		bad |= exists(home, "mnt/deep/w") || exists(home, "top");
+		bad |= exists(lower, "zero-plan-project");
 		/* a project containing a mount point is refused precisely */
 		char proj[600];
 		snprintf(proj, sizeof proj, "%s/mnt", home);
