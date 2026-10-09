@@ -143,6 +143,20 @@ func TestHostAndGuestTranscript(t *testing.T) {
 	waitScreen(t, glog, rows, cols, "the host's line on the guest", func(l []string) bool {
 		return followedBy(l, "human:tester "+base+" $ echo from-host", "from-host")
 	})
+	// A direct owner-side route must use the shell's current directory,
+	// not a stale cached session.state after cd.
+	err := os.Mkdir(filepath.Join(project, "after-cd"), 0o755)
+	if err != nil {
+		t.Fatal(err)
+	}
+	host.Write([]byte("cd after-cd\r"))
+	base = "after-cd"
+	waitScreen(t, hlog, rows, cols, "the new cwd on the host", func(l []string) bool {
+		return indexOf(l, base+" $ ") >= 0
+	})
+	waitScreen(t, glog, rows, cols, "the new cwd on the guest", func(l []string) bool {
+		return indexOf(l, base+" $ ") >= 0
+	})
 	guest.Write([]byte("echo from-guest\r"))
 	hs := waitScreen(t, hlog, rows, cols, "the guest's line on the host", func(l []string) bool {
 		return followedBy(l, "human:tester#2 "+base+" $ echo from-guest", "from-guest")
@@ -158,7 +172,7 @@ func TestHostAndGuestTranscript(t *testing.T) {
 	if n != 1 {
 		t.Fatalf("guest shows its own line %d times:\n%s", n, strings.Join(gs, "\n"))
 	}
-	if countPrefixed(hs, "human:tester "+base) != 0 || countPrefixed(gs, "human:tester#2 "+base) != 0 {
+	if countPrefixed(hs, "human:tester ") != 0 || countPrefixed(gs, "human:tester#2 ") != 0 {
 		t.Fatal("a terminal labelled its own line with its principal")
 	}
 

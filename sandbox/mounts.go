@@ -65,7 +65,7 @@ func mountLayers(lower, home, sizeArg string) ([]int, error) {
 	defer syscall.Close(lowerFD)
 	homeFD := -1
 	if home != "" && home != lower {
-		homeFD, _, err = openDir(home)
+		homeFD, err = openDirFD(home)
 		if err != nil {
 			return nil, err
 		}
@@ -77,9 +77,15 @@ func mountLayers(lower, home, sizeArg string) ([]int, error) {
 		return nil, err
 	}
 	// overlayfs refuses a lower directory with (locked) mounts below it.
-	inside := pointsBelow(mounts, lower)
-	if len(inside) > 0 {
-		return nil, fmt.Errorf("%s contains mount points (%s)", lower, inside[0])
+	inside := ""
+	lowerPrefix := lower + "/"
+	for _, m := range mounts {
+		if strings.HasPrefix(m.point, lowerPrefix) && (inside == "" || m.point < inside) {
+			inside = m.point
+		}
+	}
+	if inside != "" {
+		return nil, fmt.Errorf("%s contains mount points (%s)", lower, inside)
 	}
 	// Init is pid 1 of the sandbox's pid namespace: a /proc for that
 	// namespace hides every host process. The kernel requires the flags
@@ -109,11 +115,17 @@ func mountLayers(lower, home, sizeArg string) ([]int, error) {
 	}
 
 	mountHome := func() error {
+		if len(plan) == 0 {
+			return nil
+		}
 		base := "/proc/self/fd/" + strconv.Itoa(homeFD)
+		if len(plan) == 1 {
+			return homeOverlay(scratch+"/home/0", home+plan[0], base+plan[0])
+		}
 		// The plan's directories are disjoint, and most of an overlay
 		// mount's cost is superblock setup outside the namespace lock, so
-		// a few threads mount concurrently.
-		const workers = 4
+		// a few threads mount concurrently, without idle workers.
+		workers := min(4, len(plan))
 		prev := runtime.GOMAXPROCS(workers)
 		defer runtime.GOMAXPROCS(prev)
 		errs := make([]error, workers)
@@ -170,15 +182,31 @@ func mountLayers(lower, home, sizeArg string) ([]int, error) {
 	return []int{upper, merged}, nil
 }
 
-func openDir(p string) (int, uint32, error) {
-	var st syscall.Stat_t
-	err := syscall.Stat(p, &st)
-	if err != nil {
-		return -1, 0, fmt.Errorf("stat %s: %w", p, err)
-	}
+// openDirFD opens a directory without fetching attributes that its caller
+// does not need. The failed-open probe keeps the existing diagnostics.
+func openDirFD(p string) (int, error) {
 	fd, err := openPath(p)
 	if err != nil {
-		return -1, 0, fmt.Errorf("open %s: %w", p, err)
+		var st syscall.Stat_t
+		statErr := syscall.Stat(p, &st)
+		if statErr != nil {
+			return -1, fmt.Errorf("stat %s: %w", p, statErr)
+		}
+		return -1, fmt.Errorf("open %s: %w", p, err)
+	}
+	return fd, nil
+}
+
+func openDir(p string) (int, uint32, error) {
+	fd, err := openDirFD(p)
+	if err != nil {
+		return -1, 0, err
+	}
+	var st syscall.Stat_t
+	err = syscall.Fstat(fd, &st)
+	if err != nil {
+		syscall.Close(fd)
+		return -1, 0, fmt.Errorf("stat %s: %w", p, err)
 	}
 	return fd, st.Mode & 0o7777, nil
 }
@@ -196,16 +224,34 @@ func readMountinfo() ([]mountEntry, error) {
 	if err != nil {
 		return nil, err
 	}
+	return parseMountinfo(string(b)), nil
+}
+
+func parseMountinfo(data string) []mountEntry {
 	var out []mountEntry
-	for line := range strings.Lines(string(b)) {
-		f := strings.Fields(line)
-		if len(f) < 6 {
-			continue
+	for line := range strings.Lines(data) {
+		var point string
+		field := 0
+		for value := range strings.FieldsSeq(line) {
+			field++
+			if field == 5 {
+				point = value
+			}
+			if field != 6 {
+				continue
+			}
+			rw := false
+			for option := range strings.SplitSeq(value, ",") {
+				if option == "rw" {
+					rw = true
+					break
+				}
+			}
+			out = append(out, mountEntry{point: unescapeMount(point), rw: rw})
+			break
 		}
-		rw := slices.Contains(strings.Split(f[5], ","), "rw")
-		out = append(out, mountEntry{point: unescapeMount(f[4]), rw: rw})
 	}
-	return out, nil
+	return out
 }
 
 // mountEscapes undoes the kernel's escaping of space, tab, newline and
@@ -340,8 +386,9 @@ func overlay(target string, lowerFD int, upper, work string) error {
 // pointsBelow lists the distinct mount points strictly below dir, sorted.
 func pointsBelow(mounts []mountEntry, dir string) []string {
 	var out []string
+	prefix := dir + "/"
 	for _, m := range mounts {
-		if strings.HasPrefix(m.point, dir+"/") {
+		if strings.HasPrefix(m.point, prefix) {
 			out = append(out, m.point)
 		}
 	}
@@ -357,7 +404,7 @@ func pointsBelow(mounts []mountEntry, dir string) []string {
 // the submounts themselves stay in place (read-only), and the project
 // directory is left to its own overlay. Entries are taken in bytewise
 // order from the real directory (opened as homeFD before any mount);
-// symlinks are never followed.
+// symlinks are never followed. sub is the sorted list from pointsBelow.
 func homePlan(homeFD int, home, lower string, sub []string) ([]string, error) {
 	if len(sub) == 0 {
 		return []string{""}, nil
@@ -383,10 +430,14 @@ func homePlan(homeFD int, home, lower string, sub []string) ([]string, error) {
 			if err != nil || !fi.IsDir() || p == lower {
 				continue
 			}
-			_, isMount := slices.BinarySearch(sub, p)
+			at, isMount := slices.BinarySearch(sub, p)
+			if isMount {
+				continue
+			}
+			prefix := p + "/"
+			at, _ = slices.BinarySearch(sub, prefix)
 			switch {
-			case isMount:
-			case slices.ContainsFunc(sub, func(q string) bool { return strings.HasPrefix(q, p+"/") }):
+			case at < len(sub) && strings.HasPrefix(sub[at], prefix):
 				err = walk(r)
 				if err != nil {
 					return err

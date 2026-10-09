@@ -19,6 +19,12 @@ func (h *Host) publish(body types.Body) {
 func (h *Host) PublishAs(principal string, op types.ID, body types.Body) {
 	env := types.New(h.self, types.Address{}, op, body)
 	env.Principal = principal
+	// PTY output is drawn directly; the owner's input line must not wait
+	// behind a bus event while its command is already running.
+	_, routed := body.(types.Routed)
+	if routed && h.term != nil {
+		h.term.Render(env)
+	}
 	h.sys.Publish(env)
 }
 

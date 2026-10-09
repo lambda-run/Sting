@@ -967,6 +967,116 @@ func TestAllWritesInRAMElseReadOnly(t *testing.T) {
 	}
 }
 
+// Escaped mount names and per-mount (not superblock) flags determine which
+// paths must stay read-only and which directories can receive overlays.
+func TestMountinfoBoundaries(t *testing.T) {
+	data := strings.Join([]string{
+		`1 0 8:1 / /home/owner rw,relatime - ext4 /dev/root rw`,
+		`2 1 8:2 / /home/owner/space\040dir rw,nosuid shared:1 - ext4 /dev/other ro`,
+		`3 1 8:3 / /home/owner/back\134slash\011tab\012line ro,nosuid - ext4 /dev/other rw`,
+		`4 1 8:4 / /home/owner-old rww,nosuid - ext4 /dev/other rw`,
+		`5 1 8:5 / /home/owner/space\040dir ro - ext4 /dev/other rw`,
+		`6 1 8:6 / /missing-options`,
+	}, "\n")
+	mounts := parseMountinfo(data)
+	want := []mountEntry{
+		{point: "/home/owner", rw: true},
+		{point: "/home/owner/space dir", rw: true},
+		{point: "/home/owner/back\\slash\ttab\nline"},
+		{point: "/home/owner-old"},
+		{point: "/home/owner/space dir"},
+	}
+	if !reflect.DeepEqual(mounts, want) {
+		t.Fatalf("mounts: %v, want %v", mounts, want)
+	}
+	below := pointsBelow(mounts, "/home/owner")
+	wantBelow := []string{"/home/owner/back\\slash\ttab\nline", "/home/owner/space dir"}
+	if !reflect.DeepEqual(below, wantBelow) {
+		t.Fatalf("mount boundaries: %q, want %q", below, wantBelow)
+	}
+}
+
+// Submount exclusion must use path boundaries, leave symlinks alone and
+// tolerate a host directory disappearing between planning and mounting.
+func TestHomePlanBoundariesAndRemoval(t *testing.T) {
+	home := t.TempDir()
+	for _, rel := range []string{"a/mount", "a/plain", "a-/mount", "a-/plain", "ab", "empty", "gone", "mounted", "project"} {
+		err := os.MkdirAll(filepath.Join(home, rel), 0o755)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	err := os.WriteFile(filepath.Join(home, "a/file"), []byte("read-only"), 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = os.Symlink("a", filepath.Join(home, "link"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = os.Symlink("mount", filepath.Join(home, "a/link"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	fd, err := openDirFD(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer syscall.Close(fd)
+	sub := pointsBelow([]mountEntry{
+		{point: home + "/mounted"},
+		{point: home + "/a/mount"},
+		{point: home + "/a-/mount"},
+	}, home)
+	plan, err := homePlan(fd, home, home+"/project", sub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"/a/plain", "/a-/plain", "/ab", "/empty", "/gone"}
+	if !reflect.DeepEqual(plan, want) {
+		t.Fatalf("HOME overlays: %q, want %q", plan, want)
+	}
+	err = os.Remove(home + "/gone")
+	if err != nil {
+		t.Fatal(err)
+	}
+	layer := filepath.Join(t.TempDir(), "layer")
+	err = homeOverlay(layer, home+"/gone", "/proc/self/fd/"+strconv.Itoa(fd)+"/gone")
+	if err != nil {
+		t.Fatalf("removed HOME directory: %v", err)
+	}
+	_, err = os.Stat(layer)
+	if !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("removed directory allocated a layer: %v", err)
+	}
+}
+
+func TestOpenDirDiagnostics(t *testing.T) {
+	dir := t.TempDir()
+	file := filepath.Join(dir, "file")
+	err := os.WriteFile(file, nil, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		path   string
+		prefix string
+		err    error
+	}{
+		{filepath.Join(dir, "missing"), "stat ", syscall.ENOENT},
+		{file, "open ", syscall.ENOTDIR},
+	} {
+		fd, _, err := openDir(tc.path)
+		if fd >= 0 {
+			syscall.Close(fd)
+			t.Fatalf("opened %s as a directory", tc.path)
+		}
+		if !errors.Is(err, tc.err) || !strings.HasPrefix(err.Error(), tc.prefix+tc.path+": ") {
+			t.Fatalf("%s diagnostic: %v", tc.path, err)
+		}
+	}
+}
+
 // The real $HOME of this host has submounts below it (on a desktop: FUSE,
 // portals, ...): its directories get per-entry RAM overlays, its plain
 // files stay read-only, and the submounts stay reachable read-only.

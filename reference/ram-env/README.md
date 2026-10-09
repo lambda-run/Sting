@@ -79,26 +79,53 @@ Experiments:
 - With the base (8.3 MB) and the python layer (43 MB) kept in `/dev/shm`, 8 parallel agents each mounted `lowerdir=python:base` with their own 256 MB tmpfs upper and ran Python. Each upper held 4 kB, and the host's `Shmem` grew by 0 MB: the layers are shared and only writes cost RAM.
 - A scope started with `systemd-run --user --scope -p MemorySwapMax=0` reports `memory.swap.max=0`. In a scope with `-p MemoryMax=64M`, a 200 MB write into a tmpfs inside it was killed at 63 MB.
 
-## Sting today, compared with Puppy
+### Sandbox optimization pass
 
-| Puppy | Sting (`spec/protocol.md` section 9, `worktrees/go/sandbox`) |
+Target: AMD EPYC 7551P, 32 cores / 64 threads, four NUMA nodes, AVX2/SHA, Linux 6.8. C uses four HOME-overlay workers including the caller, with thread-local errors, a joined error handoff, geometric plan storage and a zero/one-plan fast path. Go parses only the needed mountinfo fields, avoids temporary field/sort slices and redundant stat/open work, uses binary search for sorted descendant mounts, and bypasses workers for zero/one HOME plans. Both skip an entry that disappeared before creating its layer.
+
+Whole-CLI command: `sting --set sandbox.root=MODE sandbox -- /bin/true`, cwd `/tmp/sbx`, existing default environment and real HOME. Fresh baseline builds from Go `e7256b7` and C `525e339`; normal Go stripped and gcc `-O2 -g` flags. Eleven paired runs per port/mode, alternating revision, port and mode order. No other build/test jobs from this pass were running. One-minute host load was 148.95 at the start and 153.05 at the end.
+
+| Port / mode | Before median [min, max], ms | After median [min, max], ms | Median paired change |
+|---|---:|---:|---:|
+| Go / env | 174.02 [151.48, 264.36] | 172.05 [139.78, 212.78] | −0.6% |
+| Go / host | 847.60 [754.09, 1082.20] | 824.86 [723.99, 949.91] | −1.5% |
+| C / env | 120.89 [98.81, 147.27] | 134.76 [103.97, 147.27] | +9.7% |
+| C / host | 751.71 [598.42, 943.60] | 701.75 [533.97, 1116.80] | −2.2% |
+
+Ranges overlap; C's env median increased and its worst sampled host start also increased. Do not claim a universal wall-time win. An earlier separate before/after batch was not comparable: host load rose from about 12 to over 142. An original C host-mode syscall trace recorded 890 mounts, 2653 mkdirs and 3963 `newfstatat` calls. Concurrency does not remove that mount count; a detached lower view with preserved read-only submounts and wider concurrency/load measurements remain in [todo.md](../../todo.md#aggressive-optimization-backlog).
+
+Verification for this pass:
+
+- Go `make check` and C's full 27-program gcc suite passed; the affected sandbox/runtime/agent/host/UI paths also passed in env mode.
+- Shared env/config runners: 120/120 and 43/43 for each executable. C matched Go's 303 core and 2700 generated Bash corpus AST records byte for byte.
+- All 62 C source files compiled and linked without clang warnings. A clang 14 `-O1` ASan/UBSan binary exercised zero/one/real-HOME plans and env mode, preserving RAM-only project/HOME/root writes and PID-1 parentage; C PID 1 had one thread after worker join. This throwaway sanitizer build used `-no-pie`: the default PIE build intermittently terminated with SIGSEGV without diagnostic output, even for `version`. Leak detection was disabled for the namespace/fork smoke.
+- Shared PTY-driven multiplayer tests passed for Go and C in host and env modes. Actual tmux sessions also paired a Go owner with a C client and a C owner with a Go client: after `cd`, the owner showed one current-cwd member line before the command's output, with no self-label duplication on the client. Both warm pools reached two parked sandboxes; C's startup refill was observed transitioning from zero to two.
+
+
+## Implemented design, compared with Puppy
+
+The normative contract is [spec/env.md](../../spec/env.md). Go and C implement it on their own branches; `main` keeps this research and the shared contract.
+
+| Puppy | Sting (`spec/env.md` sections 2 and 8; `spec/protocol.md` section 9) |
 |---|---|
 | tmpfs read-write top layer | yes: one capped tmpfs per sandbox holds the upper layers |
 | `PUPMODE` 5: RAM only, discarded | yes: the default; Destroy drops it |
-| Read-only image layers | no: the host root is read-only and the project is a single lowerdir |
-| Copy the base into RAM (`pfix=copy`) | no: reads come from the host disk through the page cache |
-| Save layer separate from the base (13, 66) | no: `/apply` writes into the project itself |
-| Periodic save | no |
+| Read-only image layers | signed Alpine/Nix package files in a shared content-addressed tree; identity layer above it; host mode remains available |
+| Copy the base into RAM (`pfix=copy`) | RAM tier when it fits, with a durable disk tier and write-behind; shared hardlinked objects rather than a second copy per agent |
+| Save layer separate from the base (13, 66) | `/commit` records an agent's root changes as a new environment; rollback follows ref generations; `/apply` is only for project changes |
+| Periodic save | object write-behind drains before process exit; root changes are committed explicitly |
 | Whiteout and opaque-directory merge | yes, including opaque directories, which Puppy's overlay port ignores |
-| RAM limit | tmpfs `size=`, 50% of MemAvailable for each sandbox, measured at its creation; no cgroup and no overall budget |
+| RAM limit | one session budget, a capped per-sandbox tmpfs and delegated cgroup leaves with `memory.max` and `memory.swap.max=0` |
 
-## Corrections the spec needs
+## Corrections implemented
 
-1. Section 9 says nothing a sandboxed process writes reaches the host disk. With a disk swap device this is false: tmpfs pages swap out (`mm/shmem.c:1419-1495`), and `noswap` is refused in a user namespace. Fix: run each sandbox in a delegated cgroup with `memory.swap.max=0`, which works rootless on this host. Where no user manager exists, state the limitation.
-2. Full overlay behaviour on a tmpfs upper needs Linux 6.6, not 5.11. Fix: probe `setxattr("user.overlay.…")` on the sandbox tmpfs and fail with a precise error.
-3. Each sandbox gets 50% of MemAvailable, so several agents together can be promised more RAM than exists. The OOM killer cannot free tmpfs pages, and an oversized tmpfs can deadlock the machine (`Documentation/filesystems/tmpfs.rst:78-81`). Fix: one budget across all sandboxes, plus `memory.max` on each.
+1. A user namespace cannot mount tmpfs with `noswap`. The session requests a delegated systemd scope, gives each sandbox a cgroup leaf with `memory.swap.max=0`, and reports when the manager cannot supply limits.
+2. The template probes tmpfs `user.*` xattrs before using an env root; full overlay behavior needs Linux 6.6 or later.
+3. A shared RAM budget caps per-agent allocations instead of independently promising each agent half of all available memory.
 
-## Design for Puppy-style agent environments
+## Initial Puppy-style proposal
+
+This proposal motivated the implementation but is not its storage format. The current contract materializes a canonical tree from SHA-256 objects and manifests, gives environments parent IDs and refs, and uses the identity layer plus that tree as the root overlay's lower layers. Template processes and parked shells keep repeated setup off the agent-start path.
 
 ```
  agent 1            agent 2            agent N        per-agent tmpfs upper: capped, discarded or saved as a layer

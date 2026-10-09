@@ -484,7 +484,18 @@ func (a *app) Passthrough(on bool) {
 func (a *app) PTY(b []byte) { a.scr.raw(b) }
 
 func (a *app) Render(env types.Envelope) {
-	if a.track.observe(env) {
+	changed := a.track.observe(env)
+	_, routed := env.Body.(types.Routed)
+	if routed {
+		// Local routes are drawn before their queued bus copy. Read cwd
+		// from the shell so a pending session.state cannot leave it stale.
+		cwd := a.h.Shell().State().Cwd
+		if a.track.cwd != cwd {
+			a.track.cwd = cwd
+			changed = true
+		}
+	}
+	if changed {
 		a.scr.setStatus(a.track.segments())
 	}
 	a.view.render(env)

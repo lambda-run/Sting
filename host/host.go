@@ -280,11 +280,11 @@ func (h *Host) Quit(code int) {
 }
 
 // Event handles an envelope from the bus. It reports false for the
-// host's own shell traffic, which it has already handled.
+// host's own routing and shell traffic, which it has already handled.
 func (h *Host) Event(env types.Envelope) bool {
 	if env.From.Actor == h.self.Actor {
 		switch env.Body.(type) {
-		case types.PTYOutput, types.ShellStart, types.ShellDone:
+		case types.Routed, types.PTYOutput, types.ShellStart, types.ShellDone:
 			return false
 		}
 	}
