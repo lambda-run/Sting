@@ -49,6 +49,23 @@ The table below is an excerpt of the generated headline table further down:
 - The proxy totals and each harness's own totals agree exactly wherever a harness reports them: Hermes, NAC, Sting's `agent+judge` line, and RLM's successful runs.
 - No harness traffic bypassed the proxy. Hermes reported 0 auxiliary calls.
 
+### What would establish SOTA
+
+The five-task results above and the T5-only P7 follow-up do **not** establish state of the art. They measure older heads and one small model/task distribution. Judge v3 improved Go from 12/15 to 14/15 on this suite, but proxy tokens per pass rose from 142,391 to 411,806 and wall seconds per pass from 77.6 to 199.0. Treat success, cost, latency and containment as separate axes; an idle-RSS or sandbox-start win is not an agent-quality win.
+
+Before funding another model run:
+
+1. Pin every harness commit, model/provider/reasoning setting, task digest, prompt, attempt policy and dollar/token/time budget. Use paired tasks, interleaved runs and a held-out suite; publish every attempt, including retries, OOMs, timeouts and provider errors. Report task-paired uncertainty and success/cost curves, not only a winner's median.
+2. Use an independent canonical verifier, hidden from the agent. Preserve complete evaluated state, patches and trajectories; project-only `/apply` is insufficient for tasks whose graded artifacts live in the sandbox root or HOME. Do not weaken the completion judge to buy speed, or add another pre-change verifier cache: that cache already exists.
+3. Count all agent, judge, verifier and retry usage. Separate uncached input, cache writes, cache reads and output; apply pinned provider prices. Token totals are not dollars. Measure cold setup-to-completion separately from warm first-useful-output, final completion, tails and useful tasks per second.
+4. Enforce and record the same resource/security profile. The current `base_env` strips `XDG_RUNTIME_DIR` and `DBUS_SESSION_BUS_ADDRESS`; it cannot demonstrate the current delegated-cgroup RAM/swap contract. Establish the manager path without passing provider credentials, and fail a bounded-profile run if delegation is unavailable. Existing 50-ms process-tree PSS excludes the proxy and does not account for unmapped tmpfs/store pages or kernel memory: retain it as a process metric, add full deployment cgroup memory/swap/CPU measurements, and record CPU placement, NUMA and host load. [Infrastructure alone changes agent benchmark scores](https://www.anthropic.com/engineering/infrastructure-noise).
+
+External target: [Terminal-Bench's current submission rules](https://github.com/harbor-framework/terminal-bench/blob/main/leaderboard/SUBMIT.md) require the exact pinned dataset, default resources/timeouts, every task, at least five trials per task, error trials scored zero and auditable ATIF trajectories for rewarded trials. The current [validator](https://github.com/harbor-framework/terminal-bench/blob/main/leaderboard/src/leaderboard/ci/static_analysis.py) pins 66 tasks (at least 330 trials per configuration). Community submissions are currently closed for Terminal-Bench 4.0; only maintainer-run entries are accepted. Freeze the actual dataset and rules at run time rather than treating today's count as permanent.
+
+For repository repair, use a full SWE-bench system evaluation and its [submission checklist](https://github.com/SWE-bench/experiments/blob/main/checklist.md): one submitted prediction per instance, no evaluator test lists or hints exposed to the agent, no solution lookup, and public logs/trajectories. A custom Sting harness is not a model-only Bash-only comparison.
+
+No new paid model evaluation was run for the sandbox metadata optimization. The next local profiles should target repeated store inode walks, materialization/NUMA placement, warm-pool misses and judge/transcript copies; promote only measured wins with containment and Go/C parity intact. A dollar ceiling and canonical-task adapter must precede a funded leaderboard campaign.
+
 ## Method
 
 ### Tasks

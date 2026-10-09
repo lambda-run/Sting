@@ -57,7 +57,9 @@ Target the owner's current machine: AMD EPYC 7551P, 32 cores / 64 threads, four 
 
 - [x] Restore bounded concurrent C host-home overlay mounting: four workers including the caller, joined before running commands, with isolated worker errors and a zero/one-directory fast path.
 - [x] Remove avoidable Go mountinfo parsing allocations, redundant stat/open work and worker startup for empty or single-directory plans.
-- [ ] Reduce host-mode mount count: prototype a detached lower view and preserved read-only submounts rather than hundreds of per-directory overlays; prove nested mounts, HOME/project overlap and host-write isolation before changing the contract.
+- [x] Probe a detached HOME lower view on Linux 6.8: nonrecursive cloning/binding and OverlayFS lower cloning reject locked children; recursive cloning/moving does not permit child detachment. Record the kernel constraint without bypassing hidden-mount protection.
+- [x] Remove per-HOME-overlay metadata work in Go and C: flat upper/work directories, exact-mode mkdir under a restored init-only umask, and mount-first target creation. Verify ordinary/sticky/setuid/setgid modes and restrictive inherited umasks.
+- [ ] Reduce host mount count only with an independently safe lower representation; the detached-clone shortcut is kernel-blocked. Preserve nested read-only submounts, hidden mounted paths, HOME/project overlap and host-write isolation.
 - [ ] Profile Go template/init re-exec and command teardown separately; remove redundant startup work without raw-forking a live Go runtime or bypassing PID 1.
 - [ ] Measure overlay concurrency on this CPU, including namespace-lock contention; select the worker count from measurements rather than assuming 64 workers are faster.
 - [ ] Inject pthread-creation failure and parallel overlay failures; prove fallback stripes, error handoff and joined workers on every failure path.
@@ -87,5 +89,18 @@ Target the owner's current machine: AMD EPYC 7551P, 32 cores / 64 threads, four 
 
 - [x] Record interleaved before/after one-shot startup distributions and their load limits in README and the RAM-environment reference; do not turn overlapping ranges into a general speedup claim.
 - [ ] Record before/after distributions for cold one-shot and in-session starts, warm-pool handoff, builds, materialization and RSS on the same machine.
-- [ ] Exercise zero/one/many HOME overlays, nested submounts, HOME/project overlap, env/host modes, errors and concurrent teardown through the real binaries.
+- [x] Exercise zero/one/many HOME overlays, nested submounts, HOME/project overlap, env/host modes, errors and concurrent teardown through the real binaries and full suites.
 - [x] Run shared conformance vectors, Go checks, gcc/clang C checks and a real tmux interaction for the integrated sandbox optimization pass.
+
+## SOTA evaluation and next profiles
+
+- [x] State what the existing five-task Haiku benchmark does and does not establish; record canonical Terminal-Bench/SWE-bench requirements, cost/resource accounting gaps and the current submission constraints in [the harness report](bench/harnesses/REPORT.md#what-would-establish-sota).
+- [x] Retain 31 interleaved before/after pairs per port/root mode and syscall counts for the metadata pass, with machine, load, raw samples, overlapping ranges and unchanged mount-count caveat.
+- [ ] Give the benchmark's sanitized environment a credential-safe systemd manager path and verify the delegated cgroup profile; missing delegation must fail a run advertised as RAM/swap-bounded.
+- [ ] Add full-deployment cgroup/store/proxy memory, swap and CPU accounting; keep sampled process-tree PSS labeled separately and align cold start/completion timing across harnesses.
+- [ ] Preserve canonical graded state and emit auditable ATIF trajectories; validate a held-out adapter locally before funded rollouts. Project-only apply cannot represent every Terminal-Bench task.
+- [ ] Pin current model/provider/reasoning, dataset digest, harness heads, attempt policy, resource/security profile and a dollar ceiling; run the complete canonical suite with independent grading, all-attempt costs and task-paired uncertainty.
+- [ ] Profile completion-judge, verifier and transcript/snapshot copies without weakening acceptance or duplicating the existing pre-change check cache.
+- [ ] Measure store-fit scans at bounded 10k/100k-entry trees with hardlinks and cross-process mutations; then evaluate incremental accounting against exact full scans.
+- [ ] Measure materialization/NUMA placement and warm-pool bursts at 1/2/4/8 simultaneous starts, including refill, ref changes and cancellation; keep incarnation fencing and resource bounds.
+

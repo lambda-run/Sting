@@ -509,22 +509,29 @@ static int open_dir(const char *p, mode_t *mode, bool *missing)
 	return fd;
 }
 
-/* Mounts an overlay at target with the directory open as lowerfd as its
- * lower layer; a missing target is created first. */
+/* Exact layer modes under init's temporary zero umask. Linux mkdir keeps
+ * sticky but ignores setuid/setgid, which still need chmod. */
+static int mkdir_layer(const char *path, mode_t mode)
+{
+	if (mkdir(path, mode) < 0)
+		return -1;
+	return mode & 06000 ? chmod(path, mode) : 0;
+}
+
+/* Mount resolves existing targets without a stat per overlay. Only paths
+ * hidden by the fresh /tmp need directory creation and a retry. */
 static int overlay(const char *target, int lowerfd, const char *upper, const char *work)
 {
-	struct stat st;
-	char failed[PATH_MAX];
-	if (stat(target, &st) < 0) {
-		if (errno != ENOENT)
-			return errf(errno, "overlay target %s", target);
-		if (mkdir_all(target, 0755, failed) < 0)
-			return errf(errno, "overlay target %s: mkdir %s", target, failed);
-	}
 	char opt[2 * PATH_MAX + 96];
 	snprintf(opt, sizeof opt, "lowerdir=/proc/self/fd/%d,upperdir=%s,workdir=%s,userxattr", lowerfd,
 		 upper, work);
 	int r = mount("overlay", target, "overlay", 0, opt);
+	if (r < 0 && errno == ENOENT) {
+		char failed[PATH_MAX];
+		if (mkdir_all(target, 0755, failed) < 0)
+			return errf(errno, "overlay target %s: mkdir %s", target, failed);
+		r = mount("overlay", target, "overlay", 0, opt);
+	}
 	int e = errno;
 	if (r < 0) {
 		char what[PATH_MAX + 32];
@@ -728,7 +735,7 @@ out:
  * scratch directories in it, the scratch ones bound on /tmp, /var/tmp and
  * /dev/shm (1777, the latter two when they exist), which also hides the
  * tmpfs root. Returns an O_PATH descriptor of the tmpfs root. */
-static int mount_scratch(const char *size)
+static int mount_scratch(const char *size, mode_t project_mode)
 {
 	static const char *const binds[][2] = {{"tmp", "/tmp"}, {"var-tmp", "/var/tmp"}, {"shm", "/dev/shm"}};
 	bool use[3] = {true, is_dir("/var/tmp"), is_dir("/dev/shm")};
@@ -742,7 +749,7 @@ static int mount_scratch(const char *size)
 	static const char *const dirs[] = {"upper", "work", "home"};
 	for (size_t i = 0; i < ST_ARRAY_LEN(dirs); i++) {
 		snprintf(p, sizeof p, "/proc/self/fd/%d/%s", fd, dirs[i]);
-		if (mkdir(p, 0700) < 0) {
+		if (mkdir_layer(p, i == 0 ? project_mode : 0700) < 0) {
 			errf(errno, "tmpfs %s", dirs[i]);
 			close(fd);
 			return -1;
@@ -752,7 +759,7 @@ static int mount_scratch(const char *size)
 		if (!use[i])
 			continue;
 		snprintf(p, sizeof p, "/proc/self/fd/%d/%s", fd, binds[i][0]);
-		if (mkdir(p, 0700) < 0 || chmod(p, 01777) < 0) {
+		if (mkdir_layer(p, 01777) < 0) {
 			errf(errno, "tmpfs %s", binds[i][0]);
 			close(fd);
 			return -1;
@@ -836,9 +843,8 @@ static int home_walk(struct plan *pl, int homefd, const char *home, const char *
 	return rc;
 }
 
-/* Go homeOverlay: a discarded RAM overlay of the real directory lower_path
- * at target, with its layers in the tmpfs directory layer. Entries removed
- * on the host after planning are skipped before creating any layer. */
+/* A discarded RAM overlay with flat upper/work directories named by the
+ * private layer prefix. Removed entries are skipped before allocation. */
 static int home_overlay(const char *layer, const char *target, const char *lower_path)
 {
 	mode_t mode;
@@ -846,25 +852,18 @@ static int home_overlay(const char *layer, const char *target, const char *lower
 	int fd = open_dir(lower_path, &mode, &missing);
 	if (fd < 0)
 		return missing ? 0 : -1;
-	char p[PATH_MAX];
-	const char *sfx[] = {"", "/upper", "/work"};
-	for (size_t i = 0; i < ST_ARRAY_LEN(sfx); i++) {
-		snprintf(p, sizeof p, "%s%s", layer, sfx[i]);
-		if (mkdir(p, 0700) < 0) {
-			errf(errno, "tmpfs %s", p);
+	char p[PATH_MAX], w[PATH_MAX];
+	snprintf(p, sizeof p, "%s-upper", layer);
+	snprintf(w, sizeof w, "%s-work", layer);
+	const char *dirs[] = {p, w};
+	for (size_t i = 0; i < ST_ARRAY_LEN(dirs); i++) {
+		if (mkdir_layer(dirs[i], i == 0 ? mode : 0700) < 0) {
+			errf(errno, "tmpfs %s", dirs[i]);
 			close(fd);
 			return -1;
 		}
 	}
-	snprintf(p, sizeof p, "%s/upper", layer);
-	int rc;
-	if (chmod(p, mode) < 0) {
-		rc = errf(errno, "chmod %s/upper", layer);
-	} else {
-		char w[PATH_MAX];
-		snprintf(w, sizeof w, "%s/work", layer);
-		rc = overlay(target, fd, p, w);
-	}
+	int rc = overlay(target, fd, p, w);
 	close(fd);
 	return rc;
 }
@@ -963,6 +962,9 @@ static int mount_layers(const struct init_args *a, int *fds, int *nf)
 	struct mnt *mt = NULL;
 	if (lowerfd < 0)
 		return -1;
+	/* No commands run before init is ready. Restore this at every exit so
+	 * sandboxed processes retain the caller's umask. */
+	mode_t old_mask = umask(0);
 	if (home[0] && strcmp(home, lower) != 0 && (homefd = open_dir(home, NULL, NULL)) < 0)
 		goto out;
 	mt = mount_table(&nmt);
@@ -989,17 +991,11 @@ static int mount_layers(const struct init_args *a, int *fds, int *nf)
 		else if (home_walk(&pl, homefd, home, lower, sub, nsub, "") < 0)
 			goto out;
 	}
-	scratch = mount_scratch(a->size);
+	scratch = mount_scratch(a->size, lmode);
 	if (scratch < 0)
 		goto out;
 	char sp[64], p[PATH_MAX], w[PATH_MAX];
 	snprintf(sp, sizeof sp, "/proc/self/fd/%d", scratch);
-	snprintf(p, sizeof p, "%s/upper", sp);
-	/* An overlay root takes its attributes from its upper directory. */
-	if (chmod(p, lmode) < 0) {
-		errf(errno, "chmod upper");
-		goto out;
-	}
 	bool project_first = homefd < 0 || (!strncmp(home, lower, strlen(lower)) && home[strlen(lower)] == '/');
 	for (int pass = 0; pass < 3; pass++) {
 		bool proj = pass == (project_first ? 0 : 2);
@@ -1027,6 +1023,7 @@ static int mount_layers(const struct init_args *a, int *fds, int *nf)
 	*nf = 1;
 	rc = 0;
 out:
+	umask(old_mask);
 	if (mt)
 		free_table(mt, nmt);
 	sb_strv_free(sub, nsub);

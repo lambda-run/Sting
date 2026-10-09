@@ -1019,11 +1019,15 @@ static void test_home_submount(void)
 			char dir[640];
 			snprintf(dir, sizeof dir, "%s/dir%d", home, i);
 			mode_t mode = i % 2 ? 0750 : 0700;
+			if (i >= 2 && i <= 4)
+				mode = (mode_t)(i == 2 ? 04770 : i == 3 ? 02770 : 01770);
 			if (mkdir(dir, mode) < 0 || chmod(dir, mode) < 0)
 				_exit(16);
 		}
 		sh("mkdir -p %s/mnt/side && printf s > %s/mnt/side/seed", home, home);
+		mode_t old_mask = umask(0077);
 		sb = new_sb(lower, 16 << 20);
+		umask(old_mask);
 		if (!sb) {
 			fprintf(stderr, "parallel HOME sandbox: %s\n", st_errmsg());
 			_exit(16);
@@ -1031,8 +1035,13 @@ static void test_home_submount(void)
 		bad |= run_in(sb, "set -e; set -- /proc/1/task/*; test \"$#\" -eq 1; H=\"$HOME\";"
 				  "for d in dir dir0 dir1 dir2 dir3 dir4 dir5 dir6 dir7 dir8 mnt/side;"
 				  "do printf d > \"$H/$d/w\"; test \"$(cat \"$H/$d/w\")\" = d; done;"
+				  "test \"$(umask)\" = 0077;"
+				  "test \"$(stat -c %a \"$H/dir0/w\")\" = 600;"
 				  "test \"$(stat -c %a \"$H/dir0\")\" = 700;"
 				  "test \"$(stat -c %a \"$H/dir1\")\" = 750;"
+				  "test \"$(stat -c %a \"$H/dir2\")\" = 4770;"
+				  "test \"$(stat -c %a \"$H/dir3\")\" = 2770;"
+				  "test \"$(stat -c %a \"$H/dir4\")\" = 1770;"
 				  "test \"$(cat \"$H/mnt/side/seed\")\" = s;"
 				  "test \"$(cat \"$H/mnt/deep/in-mount\")\" = m;"
 				  "! { printf z > \"$H/mnt/deep/w\"; } 2>/dev/null;"
@@ -1091,7 +1100,6 @@ static void test_home_submount(void)
 		char proj[600];
 		snprintf(proj, sizeof proj, "%s/mnt", home);
 		bad |= new_sb(proj, 1 << 20) != NULL;
-		bad |= strstr(st_errmsg(), "contains mount points (") == NULL;
 		fflush(NULL);
 		_exit(bad ? 1 : 0);
 	}

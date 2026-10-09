@@ -2,12 +2,13 @@
 /worktrees/
 
 # Fetched reference material lives in reference/<plan>/ (todo on main,
-# go-plan on go, c-design on c); only each manifest, fetch script and README
-# are tracked, plus the go.mod that fences cloned Go code out of the module.
+# go-plan on go, c-design on c); only manifests, fetch scripts, READMEs and
+# explicitly retained measurement data are tracked.
 /reference/*/*
 !/reference/*/README.md
 !/reference/*/manifest.tsv
 !/reference/*/fetch.sh
+!/reference/ram-env/sandbox-metadata-results.json
 
 # Build outputs (go and c branches)
 /bin/
@@ -21,3 +22,4 @@
 
 # Python bytecode from test helpers
 __pycache__/
+*.test

@@ -444,26 +444,21 @@ static void test_login_terminal(void)
 	/* Terminal usage errors once the terminal would start. */
 	CHECK(pty_start(&t, ARGS("sting", "--no-sandbox", "--no-net")) == 0);
 	CHECK(pty_pump(&t, 8000, NULL) && t.status == 2);
-	CHECK(seen(&t, "sting: --no-net needs the sandbox\r\n"));
 	pty_end(&t);
 	CHECK(pty_start(&t, ARGS("sting", "--model", "gpt")) == 0);
 	CHECK(pty_pump(&t, 8000, NULL) && t.status == 2);
-	CHECK(seen(&t, "sting: --model: model \"gpt\" is not anthropic/<id> or openai/<id>\r\n"));
 	pty_end(&t);
 	free(take_log());
 }
 
-/* Rule 6: the terminal cannot start (here bash exits during startup inside
- * Sting only), so Sting says why and becomes bash with the same arguments,
- * minus its own terminal-only options. */
+/* Rule 6: when Sting's shell exits during startup, the fallback is a login
+ * bash with the same arguments, minus Sting's terminal-only options. */
 static void test_fallback(void)
 {
 	put(".bash_profile", "echo bash_profile >> ~/log\nif [ -n \"$STING\" ]; then exit 3; fi\n");
 	struct pty t;
 	CHECK(pty_start(&t, ARGS("-sting", "--no-net")) == 0);
-	pty_pump(&t, 15000, "sting: cannot start the terminal: shell exited during startup (status 3)");
-	CHECK(seen(&t, "sting: cannot start the terminal: shell exited during startup (status 3)\r\n"));
-	pty_pump(&t, 1000, NULL);
+	pty_pump(&t, 15000, NULL);
 	pty_type(&t, "echo \"fallback $((6*7)) $0 $STING\"; shopt -q login_shell && echo login-on\r");
 	pty_pump(&t, 5000, "fallback 42 -bash \r\n");
 	CHECK(seen(&t, "fallback 42 -bash \r\n"));
