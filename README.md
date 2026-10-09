@@ -114,7 +114,7 @@ Earlier `sting bench` runs (not rerun by this sandbox-only optimization pass; sa
 | SSE stream (local fixture) | 0.76 M tok/s | 4.3 M tok/s |
 | peak RSS over the bench | 22.8 MB | 5.8 MB |
 
-One-shot sandbox start, before/after the current optimization pass: `sting --set sandbox.root=MODE sandbox -- /bin/true` from `/tmp/sbx`, 11 interleaved runs per build/mode/revision, alternating before/after order. This is whole-CLI wall time, including config, the store check, systemd scope request, setup and teardown. Original sources: Go `e7256b7`, C `525e339`.
+One-shot sandbox start, before/after the first optimization pass: `sting --set sandbox.root=MODE sandbox -- /bin/true` from `/tmp/sbx`, 11 interleaved runs per build/mode/revision, alternating before/after order. This is whole-CLI wall time, including config, the store check, systemd scope request, setup and teardown. Original sources: Go `e7256b7`, C `525e339`.
 
 | Build / root mode | Before median | After median | Change |
 | --- | ---: | ---: | ---: |
@@ -123,7 +123,9 @@ One-shot sandbox start, before/after the current optimization pass: `sting --set
 | C / env | 120.89 ms | 134.76 ms | +11.5% |
 | C / host | 751.71 ms | 701.75 ms | −6.6% |
 
-The shared host was heavily loaded (one-minute load 149 → 153); every before/after range overlaps. These are observations, not a general speedup claim. C now mounts disjoint HOME overlays with four workers; Go avoids parsing allocations, redundant stat/open work and empty/single-plan workers. Host mode still needs hundreds of per-directory overlays around this HOME's 37 FUSE mounts: the original C trace made 890 `mount` calls. Reducing that mount count and selecting concurrency from wider measurements remain [todos](todo.md#sandbox-startup). Full ranges, paired deltas and verification are in [reference/ram-env/README.md](reference/ram-env/README.md#sandbox-optimization-pass).
+The shared host was heavily loaded (one-minute load 149 → 153); every before/after range overlaps. These are observations, not a general speedup claim. C mounts disjoint HOME overlays with four workers; Go avoids parsing allocations, redundant stat/open work and empty/single-plan workers. The original C trace made 890 `mount` calls around this HOME's then-current 37 FUSE mounts. Full ranges, paired deltas and verification are in [reference/ram-env/README.md](reference/ram-env/README.md#sandbox-optimization-pass).
+
+The second pass removes per-overlay metadata work without weakening containment: flat HOME upper/work directories, exact-mode mkdir under a helper-only zero umask restored before commands, and target creation only when the first mount reports `ENOENT`. Go `c5b90a8` and C `28813e8` are the baselines. On 31 interleaved pairs per port/mode at load 67.2 → 67.5, host medians were Go 460.77 → 446.68 ms and C 416.92 → 402.96 ms (median paired changes −2.6% and −2.5%). Both traces removed 833 mkdirs, 837 chmod calls and 834 target stats; mount count did not fall (841 → 842, including one failed first attempt for the hidden `/tmp` project). Ranges still overlap, and env medians were effectively unchanged. [Raw samples, kernel constraints and verification](reference/ram-env/README.md#sandbox-metadata-pass).
 
 Earlier session measurements: a sandbox taken from the warm pool, with its shell already running, is ready in 83–157 µs (C) and about 100 µs (Go); a cold sandbox from the session's template takes 9.5 ms (C) and 23 ms (Go) in env mode. A warm `sting env build` of the default world (73 Alpine packages) takes 11–25 ms (Go) and 1.4 ms (C); a cold one about 1.7 s from the network into RAM, and 2.1 s with `env.store = "disk"`.
 
@@ -132,6 +134,8 @@ Interactive `sting` idle RSS after settling: Go 9.4 MB; C 1.5 MB (it releases un
 ## Against other harnesses
 
 [bench/harnesses/REPORT.md](bench/harnesses/REPORT.md): 5 small Python tasks × 3 runs, `claude-haiku-4-5` for every harness, every model call through a fresh `sting proxy` (one token ledger), success = visible and hidden tests passing on disk afterwards.
+
+These results are not SOTA evidence. The [evaluation standard and next targets](bench/harnesses/REPORT.md#what-would-establish-sota) require canonical held-out tasks, auditable trajectories, all-attempt cost accounting, matched enforced resources and paired uncertainty. No new paid model evaluation was run for the sandbox optimization.
 
 | Harness | Passed | Proxy tokens / passed task | Wall s / passed task | Peak tree PSS (median) |
 | --- | ---: | ---: | ---: | ---: |

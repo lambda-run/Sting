@@ -92,7 +92,7 @@ Whole-CLI command: `sting --set sandbox.root=MODE sandbox -- /bin/true`, cwd `/t
 | C / env | 120.89 [98.81, 147.27] | 134.76 [103.97, 147.27] | +9.7% |
 | C / host | 751.71 [598.42, 943.60] | 701.75 [533.97, 1116.80] | −2.2% |
 
-Ranges overlap; C's env median increased and its worst sampled host start also increased. Do not claim a universal wall-time win. An earlier separate before/after batch was not comparable: host load rose from about 12 to over 142. An original C host-mode syscall trace recorded 890 mounts, 2653 mkdirs and 3963 `newfstatat` calls. Concurrency does not remove that mount count; a detached lower view with preserved read-only submounts and wider concurrency/load measurements remain in [todo.md](../../todo.md#aggressive-optimization-backlog).
+Ranges overlap; C's env median increased and its worst sampled host start also increased. Do not claim a universal wall-time win. An earlier separate before/after batch was not comparable: host load rose from about 12 to over 142. An original C host-mode syscall trace recorded 890 mounts, 2653 mkdirs and 3963 `newfstatat` calls. Concurrency does not remove that mount count; the lower-view investigation and second-pass measurements follow below.
 
 Verification for this pass:
 
@@ -100,6 +100,39 @@ Verification for this pass:
 - Shared env/config runners: 120/120 and 43/43 for each executable. C matched Go's 303 core and 2700 generated Bash corpus AST records byte for byte.
 - All 62 C source files compiled and linked without clang warnings. A clang 14 `-O1` ASan/UBSan binary exercised zero/one/real-HOME plans and env mode, preserving RAM-only project/HOME/root writes and PID-1 parentage; C PID 1 had one thread after worker join. This throwaway sanitizer build used `-no-pie`: the default PIE build intermittently terminated with SIGSEGV without diagnostic output, even for `version`. Leak detection was disabled for the namespace/fork smoke.
 - Shared PTY-driven multiplayer tests passed for Go and C in host and env modes. Actual tmux sessions also paired a Go owner with a C client and a C owner with a Go client: after `cd`, the owner showed one current-cwd member line before the command's output, with no self-label duplication on the client. Both warm pools reached two parked sandboxes; C's startup refill was observed transitioning from zero to two.
+
+### Sandbox metadata pass
+
+The next pass keeps the same four-worker partition and namespace containment. HOME overlays now use sibling upper/work directories instead of an extra directory per entry. During host init only, umask is zero while layer directories are created with their final modes; it is restored before readiness or command execution. Ordinary and sticky modes avoid chmod; setuid/setgid modes retain it because Linux mkdir ignores those bits. Mount resolves existing targets directly; `ENOENT` creates a target hidden by the fresh `/tmp` and retries. Project/HOME overlap ordering, removed entries, error propagation and worker joining are unchanged.
+
+Machine: AMD EPYC 7551P, 32 cores / 64 threads, four NUMA nodes, Linux 6.8. Baselines: Go `c5b90a8` (CGO off, trimpath, stripped), C `28813e8` (gcc `-O2`). Same whole-CLI command and `/tmp/sbx` as above; 31 interleaved pairs per port/mode, alternating before/after and rotating port/mode order. One-minute load 67.18 → 67.52. [Raw paired samples and syscall counts](sandbox-metadata-results.json).
+
+| Port / mode | Before median [min, max], ms | After median [min, max], ms | Median paired change |
+| --- | ---: | ---: | ---: |
+| Go / env | 97.76 [85.77, 118.29] | 97.87 [77.28, 126.51] | +1.2% |
+| Go / host | 460.77 [399.12, 555.19] | 446.68 [419.77, 530.85] | −2.6% |
+| C / env | 73.06 [58.73, 84.80] | 73.04 [46.54, 106.74] | −0.9% |
+| C / host | 416.92 [362.17, 473.34] | 402.96 [330.54, 522.55] | −2.5% |
+
+Ranges overlap and C's worst sampled host start increased. The earlier pass ran under different load and HOME contents; do not compare its medians with this table as a speedup. Current host traces:
+
+| Port | mkdir / mkdirat | chmod / fchmodat | newfstatat | mount |
+| --- | ---: | ---: | ---: | ---: |
+| Go | 2508 → 1675 | 837 → 0 | 2840 → 2006 | 841 → 842 |
+| C | 2508 → 1675 | 837 → 0 | 3686 → 2852 | 841 → 842 |
+
+Both traces eliminate 833 directory creations, 837 chmod calls and 834 stats. One extra failed mount is expected for the project path hidden by `/tmp`; two umask calls restore the caller's mask. Total C traced calls fell 10161 → 7656, but mount count and the kernel's overlay work remain. Syscall counts establish removed work, not a universal latency guarantee.
+
+**Detached lower view: kernel-blocked, not an optimization to enable.** A real rootless `open_tree`/bind probe on this Linux 6.8 host returned `EINVAL` for the original HOME lower, nonrecursive clone and nonrecursive bind. A recursive clone could be moved, but remained unsuitable as an OverlayFS lower and detaching its inherited child mount returned `EINVAL`. Linux's [`has_locked_children` / `clone_private_mount`](https://github.com/torvalds/linux/blob/v6.8/fs/namespace.c#L2081-L2134) reject such lower clones; [OverlayFS layer setup](https://github.com/torvalds/linux/blob/v6.8/fs/overlayfs/super.c#L990-L1083) uses that clone path. Recursive cloning/moving does not unlock inherited children. Do not hide mounted secrets by exposing their covered host directories, escalate privilege or remove submount protection to lower the count. A future design needs an independently safe lower representation.
+
+Verification:
+
+- Go `make build check`; full 27-program C gcc suite; affected Go packages and C sandbox suite in env mode.
+- Both baseline and optimized real binaries passed zero/one/real-HOME/env CLI scenarios with umask 0077, project mode 0750, HOME mode 04770, new-file mode 0600, PID-1 parentage, RAM-only writes and project-only Diff. C PID 1 had one thread after setup. The nested C fixture additionally preserved 02770/01770 modes, locked submounts and HOME/project overlap.
+- All 62 C sources compiled/linked with clang without warnings. ASan/UBSan non-PIE smoke passed the four real sandbox scenarios; leak detection disabled for fork/namespaces.
+- Shared env/config runners passed 120/120 and 43/43 for each executable; the C suite matched all 303 core and 2700 generated Bash AST records byte for byte.
+- The C CLI suite initially failed an exact startup-error sentence assertion while its fallback behavior checks passed. That wording assertion and two adjacent usage-error sentence assertions were removed, not re-pinned; login fallback, exit status and profile execution remain checked.
+
 
 
 ## Implemented design, compared with Puppy

@@ -102,17 +102,17 @@ func mountLayers(lower, home, sizeArg string) ([]int, error) {
 		}
 	}
 
-	scratchFD, err := mountScratch(sizeArg)
+	// Only this init mounts layers; no commands run until it reports ready.
+	// Create exact modes without one chmod per overlay, then restore the
+	// caller's umask before any sandboxed process can inherit it.
+	mask := syscall.Umask(0)
+	defer syscall.Umask(mask)
+	scratchFD, err := mountScratch(sizeArg, lowerMode)
 	if err != nil {
 		return nil, err
 	}
 	defer syscall.Close(scratchFD)
 	scratch := "/proc/self/fd/" + strconv.Itoa(scratchFD)
-	// An overlay root takes its attributes from its upper directory.
-	err = syscall.Chmod(scratch+"/upper", lowerMode)
-	if err != nil {
-		return nil, fmt.Errorf("chmod upper: %w", err)
-	}
 
 	mountHome := func() error {
 		if len(plan) == 0 {
@@ -312,7 +312,7 @@ func setattrErr(err error) error {
 // /tmp, /var/tmp and /dev/shm (1777, the latter two when they exist),
 // which also hides the tmpfs root. It returns an O_PATH descriptor of the
 // tmpfs root.
-func mountScratch(sizeArg string) (int, error) {
+func mountScratch(sizeArg string, projectMode uint32) (int, error) {
 	type bind struct {
 		dir, target string
 		mode        uint32
@@ -333,19 +333,15 @@ func mountScratch(sizeArg string) (int, error) {
 		return -1, fmt.Errorf("open tmpfs: %w", err)
 	}
 	root := "/proc/self/fd/" + strconv.Itoa(fd)
-	for _, d := range []string{"upper", "work", "home"} {
-		err = syscall.Mkdir(root+"/"+d, 0o700)
+	for _, d := range []bind{{"upper", "", projectMode}, {"work", "", 0o700}, {"home", "", 0o700}} {
+		err = mkdirLayer(root+"/"+d.dir, d.mode)
 		if err != nil {
 			syscall.Close(fd)
-			return -1, fmt.Errorf("tmpfs %s: %w", d, err)
+			return -1, fmt.Errorf("tmpfs %s: %w", d.dir, err)
 		}
 	}
 	for _, b := range binds {
-		err = syscall.Mkdir(root+"/"+b.dir, 0o700)
-		if err == nil {
-			// Explicit chmod: the mkdir mode is filtered by the umask.
-			err = syscall.Chmod(root+"/"+b.dir, b.mode)
-		}
+		err = mkdirLayer(root+"/"+b.dir, b.mode)
 		if err != nil {
 			syscall.Close(fd)
 			return -1, fmt.Errorf("tmpfs %s: %w", b.dir, err)
@@ -364,19 +360,30 @@ func isDir(p string) bool {
 	return err == nil && st.IsDir()
 }
 
-// overlay mounts an overlay at target with the directory open as lowerFD
-// as its lower layer. A target missing from the current view (a path
-// below the fresh /tmp) is created first.
+// mkdirLayer creates an exact-mode directory while init's umask is zero.
+// Linux mkdir preserves sticky but ignores setuid/setgid; only those modes
+// need a subsequent chmod.
+func mkdirLayer(path string, mode uint32) error {
+	err := syscall.Mkdir(path, mode)
+	if err != nil || mode&0o6000 == 0 {
+		return err
+	}
+	return syscall.Chmod(path, mode)
+}
+
+// overlay mounts an overlay at target with lowerFD as its lower layer.
+// Most targets already exist. Only a target hidden by the fresh /tmp needs
+// directory creation, so let mount resolve it rather than stat every one.
 func overlay(target string, lowerFD int, upper, work string) error {
-	_, err := os.Stat(target)
-	if errors.Is(err, fs.ErrNotExist) {
-		err = os.MkdirAll(target, 0o755)
-	}
-	if err != nil {
-		return fmt.Errorf("overlay target %s: %w", target, err)
-	}
 	opts := "lowerdir=/proc/self/fd/" + strconv.Itoa(lowerFD) + ",upperdir=" + upper + ",workdir=" + work + ",userxattr"
-	err = syscall.Mount("overlay", target, "overlay", 0, opts)
+	err := syscall.Mount("overlay", target, "overlay", 0, opts)
+	if err == syscall.ENOENT {
+		err = os.MkdirAll(target, 0o755)
+		if err != nil {
+			return fmt.Errorf("overlay target %s: %w", target, err)
+		}
+		err = syscall.Mount("overlay", target, "overlay", 0, opts)
+	}
 	if err != nil {
 		return mountErr("mount overlay on "+target, err)
 	}
@@ -452,10 +459,10 @@ func homePlan(homeFD int, home, lower string, sub []string) ([]string, error) {
 	return plan, err
 }
 
-// homeOverlay mounts a discarded RAM overlay of the real directory
-// lowerPath at target, with its layers in the tmpfs directory layer. A
-// directory removed on the host after homePlan listed it needs no overlay:
-// it is skipped, as the C build skips an entry it can no longer open.
+// homeOverlay mounts a discarded RAM overlay of lowerPath at target, with
+// flat upper/work directories named by the private layer prefix.
+// A directory removed on the host after homePlan listed it is skipped,
+// as the C build skips an entry it can no longer open.
 func homeOverlay(layer, target, lowerPath string) error {
 	fd, mode, err := openDir(lowerPath)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -465,15 +472,15 @@ func homeOverlay(layer, target, lowerPath string) error {
 		return err
 	}
 	defer syscall.Close(fd)
-	for _, d := range []string{layer, layer + "/upper", layer + "/work"} {
-		err = syscall.Mkdir(d, 0o700)
+	upper, work := layer+"-upper", layer+"-work"
+	for _, d := range []struct {
+		path string
+		mode uint32
+	}{{upper, mode}, {work, 0o700}} {
+		err = mkdirLayer(d.path, d.mode)
 		if err != nil {
-			return fmt.Errorf("tmpfs %s: %w", d, err)
+			return fmt.Errorf("tmpfs %s: %w", d.path, err)
 		}
 	}
-	err = syscall.Chmod(layer+"/upper", mode)
-	if err != nil {
-		return fmt.Errorf("chmod %s/upper: %w", layer, err)
-	}
-	return overlay(target, fd, layer+"/upper", layer+"/work")
+	return overlay(target, fd, upper, work)
 }
