@@ -1,8 +1,8 @@
-# Branch worktrees: go -> worktrees/go, c -> worktrees/c
+# Optional development worktrees
 /worktrees/
 
 # Fetched reference material lives in reference/<plan>/ (todo on main,
-# go-plan on go, c-design on c); only manifests, fetch scripts, READMEs and
+# go-plan and c-design); only manifests, fetch scripts, READMEs and
 # explicitly retained measurement data are tracked.
 /reference/*/*
 !/reference/*/README.md
@@ -10,7 +10,7 @@
 !/reference/*/fetch.sh
 !/reference/ram-env/sandbox-metadata-results.json
 
-# Build outputs (go and c branches)
+# Root build outputs
 /bin/
 /build/
 
@@ -23,3 +23,8 @@
 # Python bytecode from test helpers
 __pycache__/
 *.test
+
+# Implementation-local build outputs
+/impl/go/bin/
+/impl/c/bin/
+/impl/c/build/
