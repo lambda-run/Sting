@@ -37,7 +37,7 @@ Sting runs on Linux.
 
 ```sh
 git clone https://github.com/lambda-run/Sting && cd Sting
-git checkout go && make build      # builds ./bin/sting; the C build is on branch c
+make build                        # Go: ./bin/sting (also ./bin/sting-go)
 ./bin/sting login claude           # or set ANTHROPIC_API_KEY
 ./bin/sting                        # start typing
 ```
@@ -67,15 +67,24 @@ The diagrams are in [docs/img/](docs/img/). Open any `.excalidraw` file at [exca
 
 The rest of this README is for people working on Sting itself.
 
-## Branches
+## Implementations
 
-| Branch | Contents |
-| --- | --- |
-| `main` | Shared design and contract ([spec/](spec/README.md)), [optimization backlog](todo.md#aggressive-optimization-backlog), prior designs, research, diagrams and documentation; no Go or C implementation |
-| `go` | Primary implementation (Go 1.26, standard library + `mvdan.cc/sh/v3`); Go sources, build files and implementation tests stay here |
-| `c` | Parity implementation (C17, libc; OpenSSL loaded with `dlopen` for TLS, hashes and signatures); C sources, build files and implementation tests stay here |
+Both implementations live on `main` and use one shared contract. Use short-lived
+feature branches for changes to either implementation or the specification.
 
-Three-way parity is `main`'s contract ↔ Go ↔ C. Keep the newer design and onboarding on `main`; synchronize shared files into both implementation branches by path. Never merge an implementation into `main`, or merge `main`'s source-removal commits into an implementation branch. The Go embedding adapter `spec/embed.go` stays only on `go`.
+```text
+impl/go/    Go implementation, module, tests and build tools
+impl/c/     C17 implementation, headers, tests and build tools
+spec/       Shared specification, conformance vectors and embedded assets
+docs/       Shared documentation and diagrams
+reference/  Research manifests and fetched reference material
+bench/      Shared benchmark harnesses and recorded results
+```
+
+`spec` is a small Go module so the Go implementation can embed the canonical
+shell bootstrap, configuration defaults and signing keys directly. Its local
+module replacement points at `../../spec`; no generated asset copies or
+implementation branches need synchronization. The C build reads the same files.
 
 Both implementations follow [spec/](spec/README.md) and are checked against the same conformance vectors: [classify.tsv](spec/vectors/classify.tsv) (82 routing cases), [envelopes.jsonl](spec/vectors/envelopes.jsonl) (byte-exact wire format) and [bash/core.jsonl](spec/vectors/bash/core.jsonl) (Bash ASTs; the C parser port reproduces mvdan's AST JSON byte for byte on all 303 core and 2700 corpus inputs).
 
@@ -95,8 +104,9 @@ Both implementations follow [spec/](spec/README.md) and are checked against the 
 ## Run
 
 ```sh
-git checkout go && make build && ./bin/sting      # Go
-git checkout c  && make && ./bin/sting            # C
+make build-go && ./bin/sting-go    # Go (also available as ./bin/sting)
+make build-c && ./bin/sting-c      # C
+make build-all                    # both, without switching branches
 ```
 
 Subcommands: `classify`, `ast`, `ask` (headless agent task), `llm` (one model turn), `proxy`, `login claude|codex`, `serve`, `attach`, `sandbox`, `bench`, `config path|show|check|init`, `toml` (TOML → tagged JSON), `env build|ls|show|diff|run|shell|commit|rollback|gc|verify` (environments), `shell` (always the terminal), `help`, `version`. Global options `--config FILE` and `--set KEY=VALUE` go before the subcommand or the terminal options (`--session NAME`, `--model M`, `--no-sandbox`, `--no-net`, `-l`/`--login`, `-i`, `--noprofile`, `--norc`, `--rcfile FILE`). Linux only for now (user namespaces, overlayfs).
@@ -153,3 +163,22 @@ Judge v1 passed 3 (Go) and 5 (C) runs that failed the hidden tests; v3's differe
 ## Not done yet
 
 macOS/Metal front end, Wasm/browser build, ZFS-in-RAM backend (not needed: environments are content-addressed trees on tmpfs, see [reference/ram-env/README.md](reference/ram-env/README.md)), and the full-fidelity language layer for languages other than Bash described in the prior designs. "TMC's MetalX" from todo.md could not be identified (candidates in [reference/todo/README.md](reference/todo/README.md)); "NAC" is taken to be `arcee-ai/nac`.
+
+## Development checks
+
+Go requires Go 1.26; C requires a C17 compiler and OpenSSL development headers.
+Both require Linux, Make and Bash. Run from the repository root:
+
+```sh
+make test-go       # Go unit and integration tests
+make test-c        # C unit and integration tests
+make conformance  # shared vectors plus direct binary parity checks
+make check        # Go formatting/vet/style, both test suites, conformance
+```
+
+For focused Go commands, use `cd impl/go` before `go test ./...`. The original Go
+module/import path is unchanged. `make -C impl/c test` runs C tests with paths to
+shared fixtures resolved from that directory. Namespace, cgroup and optional
+reference-suite tests may skip when their host prerequisites are absent; inspect
+the reported reasons. The CI workflow runs both implementations on every PR.
+See [the migration notes](docs/implementations.md) for source revisions and scope.

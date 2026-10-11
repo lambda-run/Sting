@@ -1,0 +1,61 @@
+# Working with both implementations
+
+Sting keeps Go and C in one repository so a change to the shared contract can be
+reviewed and tested alongside both implementations. `main` is the integration
+branch; feature branches can change either or both implementations.
+
+## Layout and commands
+
+- `impl/go/`: Go module, packages, tests and Go-specific developer tools.
+- `impl/c/`: C sources, headers, tests and C-specific developer tools.
+- `spec/`: canonical contract, vectors, shell bootstrap, defaults and signing keys.
+- `docs/`, `reference/`, `bench/`: shared documentation, research and benchmarks.
+- `tools/`: tools that compare the implementations.
+
+Run `make build-go`, `make build-c`, or `make build-all` from the repository root.
+The binaries are `bin/sting-go` and `bin/sting-c`; the default `make build` also
+provides the Go binary as `bin/sting`. Each implementation retains its own
+Makefile and local build outputs, so rebuilding one does not overwrite the other.
+
+Run `make test-go` or `make test-c` for the complete implementation suites.
+`make conformance` runs their shared-vector checks and compares both executables
+against the committed Bash AST vectors and configuration defaults. `make check`
+also checks Go formatting, vet and style. CI runs these checks for pull requests.
+Full suites require user namespaces and, for some cases, delegated cgroups.
+Go tests may skip when these are unavailable; some C and UI integration tests
+fail instead. `python3 tools/fetch-test-references.py` fetches the four pinned
+external suites required by the C apk and codec tests. It uses the existing
+research manifest and never falls back to an unpinned revision. Missing required
+fixtures fail those tests. CI installs the build prerequisites and enables user
+namespaces on its disposable runner. Skipped tests do not establish sandbox or
+external-suite correctness.
+
+For focused Go work, change to `impl/go` and run normal Go commands there. Its
+module path remains `github.com/lambda-run/Sting`. A local dependency on the small
+`github.com/lambda-run/Sting/spec` module embeds shared files directly from
+`spec/`; C generates its headers from the same files. Do not copy those assets
+into either implementation. Run the corpus generator from `impl/go` with
+`go run ./tools/bashcorpus`; its default inputs and outputs point to the shared
+root directories. The comparison scripts in `tools/` default to the root named
+binaries and accept explicit paths as before.
+
+## Migration baseline
+
+This migration imports the committed implementations from:
+
+- Go: `08381c206aca2c6e528e9a6ec7509039881fbee4`.
+- C: `c190b7db6882a264395705c383b79b70f87c08e8`.
+- Shared documentation and specification: main at
+  `bfbd8efe61a22baa71bb0f536e21fd328bf13699`.
+
+The shared specification and documentation matched the Go baseline apart from
+its embedding adapter. The C specification matched as well. Both implementations
+therefore use the existing shared contract without selecting competing versions.
+Path adjustments and build integration are the migration's code changes; new
+product features are outside its scope. Uncommitted authentication, setup and
+documentation work in an existing checkout is not included or modified.
+
+The old `go` and `c` branches remain available as historical baselines. Once this
+PR lands, start new work from `main`; do not synchronize shared files between
+long-lived implementation branches. Historical benchmark reports retain their
+original branch names and commands so recorded experiments remain interpretable.
