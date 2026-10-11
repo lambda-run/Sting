@@ -53,7 +53,7 @@ build/tests/%: tests/%.c $(LIBOBJ) $(wildcard tests/*.h)
 	@mkdir -p $(@D)
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $(filter %.c %.o,$^) $(LDLIBS)
 
-# Tests run from the repo root so they can read spec/vectors/.
+# Tests run from impl/c and read the canonical ../../spec/vectors/.
 test: $(TESTS) bin/sting
 	@set -e; for t in $(TESTS); do echo "== $$t"; ./$$t; done
 

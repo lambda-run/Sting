@@ -25,7 +25,8 @@ test-go:
 test-c:
 	$(MAKE) -C impl/c test
 
-check: check-go check-c conformance
+check: check-go check-c
+	$(MAKE) conformance
 
 check-go:
 	$(MAKE) -C impl/go check

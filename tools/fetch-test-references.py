@@ -24,8 +24,18 @@ def main():
                 subprocess.run(['git', 'init', '-q', str(destination)], check=True)
                 subprocess.run(['git', '-C', str(destination), 'remote', 'add',
                                 'origin', row[3]], check=True)
-            subprocess.run(['git', '-C', str(destination), 'fetch', '--depth=1',
-                            'origin', pin], check=True)
+            # Alpine's canonical host may reject cloud runners. The project mirror
+            # carries the identical commit; never fall back to a branch or tag tip.
+            sources = [row[3]]
+            if row[4] == 'repos/alpine__apk-tools':
+                sources.append('https://github.com/alpinelinux/apk-tools.git')
+            for source in sources:
+                result = subprocess.run(['git', '-C', str(destination), 'fetch',
+                                         '--depth=1', source, pin])
+                if result.returncode == 0:
+                    break
+            else:
+                raise SystemExit(f'Cannot fetch pinned revision {pin} for {row[4]}')
             subprocess.run(['git', '-C', str(destination), 'checkout', '--detach',
                             pin], check=True)
     if found != REQUIRED:

@@ -25,7 +25,9 @@ Full suites require user namespaces and, for some cases, delegated cgroups.
 Go tests may skip when these are unavailable; some C and UI integration tests
 fail instead. `python3 tools/fetch-test-references.py` fetches the four pinned
 external suites required by the C apk and codec tests. It uses the existing
-research manifest and never falls back to an unpinned revision. Missing required
+research manifest and never falls back to an unpinned revision. If Alpine’s
+canonical server rejects a runner, it fetches the same commit from Alpine’s
+GitHub mirror. Missing required
 fixtures fail those tests. CI installs the build prerequisites and enables user
 namespaces on its disposable runner. Skipped tests do not establish sandbox or
 external-suite correctness.
