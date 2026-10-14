@@ -2891,36 +2891,39 @@ static void clip(st_buf *b, const char *s, size_t sn, size_t n)
 	st_buf_put(b, s + tail, sn - tail);
 }
 
-/* Rendered entries back to back; off[i] is where entry i starts. */
+/* Selected entries, newest first; off[i] is where entry i starts. */
 typedef struct {
 	st_buf text;
 	size_t *off;
-	size_t n;
+	size_t n, cap;
 } entries;
 
-static void entry_begin(entries *e)
+static bool entry_finish(entries *e, size_t start, size_t budget)
 {
-	e->off = st_xrealloc(e->off, (e->n + 1) * sizeof *e->off);
-	e->off[e->n++] = e->text.n;
+	if (e->text.n > budget) {
+		e->text.n = start;
+		e->text.p[start] = '\0';
+		return false;
+	}
+	if (e->n == e->cap) {
+		e->cap = e->cap ? 2 * e->cap : 8;
+		e->off = st_xrealloc(e->off, e->cap * sizeof *e->off);
+	}
+	e->off[e->n++] = start;
+	return true;
 }
 
-/* The newest entries that fit budget, in order, preceded by a marker
- * counting the omitted older ones. */
-static void write_newest(st_buf *b, entries *e, size_t budget, const char *what)
+/* Selected entries in transcript order, with the omitted count. Selection
+ * stops at the first entry that does not fit, never substituting older
+ * smaller entries. */
+static void write_newest(st_buf *b, entries *e, size_t total, const char *what)
 {
-	size_t first = e->n, size = 0;
-	while (first > 0) {
-		size_t end = first < e->n ? e->off[first] : e->text.n;
-		size_t len = end - e->off[first - 1];
-		if (size + len > budget)
-			break;
-		size += len;
-		first--;
+	if (total > e->n)
+		st_buf_printf(b, "[%zu older %s omitted for length]\n\n", total - e->n, what);
+	for (size_t i = e->n; i > 0; i--) {
+		size_t end = i < e->n ? e->off[i] : e->text.n;
+		st_buf_put(b, e->text.p + e->off[i - 1], end - e->off[i - 1]);
 	}
-	if (first > 0)
-		st_buf_printf(b, "[%zu older %s omitted for length]\n\n", first, what);
-	if (first < e->n)
-		st_buf_put(b, e->text.p + e->off[first], e->text.n - e->off[first]);
 	st_buf_free(&e->text);
 	free(e->off);
 	*e = (entries){0};
@@ -2957,12 +2960,18 @@ static void evidence_rest(st_buf *b, const struct run *r, const st_change *ch, s
 		st_buf_printf(b, "## Commands run after the last file edit (#%d), with exit status\n\n",
 			      last_edit);
 	st_buf_puts(b, "Files changed through bash are not tracked separately; the transcript has the full order.\n\n");
-	entries e = {0};
+	size_t commands = 0;
 	for (size_t i = 0; i < r->n_log; i++) {
 		const struct logent *l = &r->log[i];
+		if (!strcmp(l->name, "bash") && l->seq > last_edit && strcmp(l->status, "denied"))
+			commands++;
+	}
+	entries e = {0};
+	for (size_t i = r->n_log; i > 0; i--) {
+		const struct logent *l = &r->log[i - 1];
 		if (strcmp(l->name, "bash") || l->seq <= last_edit || !strcmp(l->status, "denied"))
 			continue;
-		entry_begin(&e);
+		size_t start = e.text.n;
 		st_buf_printf(&e.text, "#%d $ ", l->seq);
 		clip(&e.text, l->cmd, strlen(l->cmd), 1024);
 		if (l->exit < 0)
@@ -2971,10 +2980,12 @@ static void evidence_rest(st_buf *b, const struct run *r, const st_change *ch, s
 			st_buf_printf(&e.text, " -> exit %d\n", l->exit);
 		clip(&e.text, l->output, l->output_n, EVIDENCE_COMMAND);
 		st_buf_puts(&e.text, "\n\n");
+		if (!entry_finish(&e, start, EVIDENCE_POST_EDIT))
+			break;
 	}
-	if (!e.n)
+	if (!commands)
 		st_buf_puts(b, "(none)\n\n");
-	write_newest(b, &e, EVIDENCE_POST_EDIT, "commands");
+	write_newest(b, &e, commands, "commands");
 
 	st_buf_printf(b, "## Changes in the project (%zu)\n\n", n);
 	for (size_t i = 0; i < n; i++) {
@@ -2998,9 +3009,9 @@ static void evidence_rest(st_buf *b, const struct run *r, const st_change *ch, s
 	st_buf_put(b, files->contents.p ? files->contents.p : "", files->contents.n);
 
 	st_buf_puts(b, "\n## Transcript of tool calls, in order (#n numbering; later entries happened later)\n\n");
-	for (size_t i = 0; i < r->n_log; i++) {
-		const struct logent *l = &r->log[i];
-		entry_begin(&e);
+	for (size_t i = r->n_log; i > 0; i--) {
+		const struct logent *l = &r->log[i - 1];
+		size_t start = e.text.n;
 		st_buf_printf(&e.text, "#%d %s ", l->seq, l->name);
 		clip(&e.text, l->args, strlen(l->args), 1024);
 		st_buf_printf(&e.text, " -> %s\n", l->status);
@@ -3012,8 +3023,10 @@ static void evidence_rest(st_buf *b, const struct run *r, const st_change *ch, s
 		else
 			clip(&e.text, l->output, l->output_n, EVIDENCE_ENTRY);
 		st_buf_puts(&e.text, "\n\n");
+		if (!entry_finish(&e, start, EVIDENCE_TRANSCRIPT))
+			break;
 	}
-	write_newest(b, &e, EVIDENCE_TRANSCRIPT, "entries");
+	write_newest(b, &e, r->n_log, "entries");
 }
 
 /* ---- the turn loop ---- */

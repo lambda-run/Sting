@@ -313,6 +313,14 @@ void st_judge_unified(st_buf *out, const char *path, const char *old, size_t old
 
 /* ------------------------------------------------------- changed files */
 
+static size_t numbered_line_size(size_t number, const line *text)
+{
+	size_t digits = 1;
+	for (size_t n = number; n >= 10; n /= 10)
+		digits++;
+	return (digits < 6 ? 6 : digits) + text->n + 2; /* tab and newline */
+}
+
 /* "=== <path> (<n> lines)" and the 1-based numbered lines; past
  * ST_JUDGE_FILE_CAP whole head lines up to half the cap, then whole tail
  * lines up to the cap, with the cut marked (Go judge/files.go numbered). */
@@ -320,22 +328,27 @@ static void numbered(st_buf *out, const char *path, const char *data, size_t n)
 {
 	size_t nl;
 	line *l = split_lines(data, n, &nl);
-	size_t *len = st_xcalloc(nl ? nl : 1, sizeof *len);
 	size_t total = 0;
 	for (size_t i = 0; i < nl; i++) {
-		int digits = snprintf(NULL, 0, "%6zu", i + 1);
-		len[i] = (size_t)digits + 1 + l[i].n + 1;
-		total += len[i];
+		total += numbered_line_size(i + 1, &l[i]);
+		if (total > ST_JUDGE_FILE_CAP)
+			break;
 	}
 	st_buf_printf(out, "=== %s (%zu lines)\n", path, nl);
 	size_t head = nl, tail = nl;
 	if (total > ST_JUDGE_FILE_CAP) {
 		size_t size = 0;
 		head = 0;
-		while (head < tail && size + len[head] <= ST_JUDGE_FILE_CAP / 2)
-			size += len[head++];
-		while (tail > head && size + len[tail - 1] <= ST_JUDGE_FILE_CAP)
-			size += len[--tail];
+		while (head < tail &&
+		       size + numbered_line_size(head + 1, &l[head]) <= ST_JUDGE_FILE_CAP / 2) {
+			size += numbered_line_size(head + 1, &l[head]);
+			head++;
+		}
+		while (tail > head &&
+		       size + numbered_line_size(tail, &l[tail - 1]) <= ST_JUDGE_FILE_CAP) {
+			size += numbered_line_size(tail, &l[tail - 1]);
+			tail--;
+		}
 	}
 	for (size_t i = 0; i < head; i++) {
 		st_buf_printf(out, "%6zu\t", i + 1);
@@ -351,7 +364,6 @@ static void numbered(st_buf *out, const char *path, const char *data, size_t n)
 			st_buf_putc(out, '\n');
 		}
 	}
-	free(len);
 	free(l);
 }
 

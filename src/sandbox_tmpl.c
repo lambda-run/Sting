@@ -907,15 +907,16 @@ static int mount_home_plan(const struct plan *pl, const char *scratch, const cha
 {
 	if (!pl->n)
 		return 0;
-	enum { WORKERS = 4 };
-	size_t n = pl->n < WORKERS ? pl->n : WORKERS;
-	struct home_worker w[WORKERS] = {0};
+	enum { WORKERS = 16 };
+	size_t limit = pl->n >= 128 ? 16 : pl->n >= 64 ? 8 : 4;
+	size_t n = pl->n < limit ? pl->n : limit;
+	struct home_worker w[WORKERS];
 	for (size_t i = 0; i < n; i++)
 		w[i] = (struct home_worker){pl, scratch, home, homefd, i, n, {0}};
 	if (n == 1)
 		return mount_home_entry(&w[0], 0);
 	pthread_t th[WORKERS];
-	bool started[WORKERS] = {0};
+	bool started[WORKERS];
 	for (size_t i = 1; i < n; i++)
 		started[i] = pthread_create(&th[i], NULL, mount_home_worker, &w[i]) == 0;
 	mount_home_worker(&w[0]);

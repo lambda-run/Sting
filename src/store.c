@@ -2608,7 +2608,7 @@ struct st_objw {
 	st_tier t;
 	uint32_t mode;
 	char *buf;
-	size_t n;
+	size_t n, cap;
 	int fd;
 	char *tmp;
 	st_sha256_ctx *h;
@@ -2632,7 +2632,6 @@ st_objw *st_objw_begin(st_store *s, st_tier t, uint32_t mode)
 	w->t = t;
 	w->mode = mode;
 	w->fd = -1;
-	w->buf = st_xmalloc(SMALL_OBJECT);
 	return w;
 }
 
@@ -2672,18 +2671,34 @@ static int objw_spill(st_objw *w, bool hash)
 		w->h = st_sha256_new();
 		if (!w->h)
 			return -1;
-		st_sha256_update(w->h, w->buf, w->n);
+		if (w->n)
+			st_sha256_update(w->h, w->buf, w->n);
 	}
-	if (write_all(w->fd, w->buf, w->n) < 0)
+	if (w->n && write_all(w->fd, w->buf, w->n) < 0)
 		return path_err("write", w->tmp, errno);
 	w->size = (int64_t)w->n;
+	free(w->buf);
+	w->buf = NULL;
+	w->n = w->cap = 0;
 	return 0;
 }
 
 int st_objw_write(st_objw *w, const void *p, size_t n)
 {
+	if (!n)
+		return 0;
 	if (w->fd < 0) {
-		if (w->n + n < SMALL_OBJECT) {
+		if (n < SMALL_OBJECT - w->n) {
+			size_t need = w->n + n;
+			if (need > w->cap) {
+				size_t cap = w->cap * 2;
+				if (cap < need)
+					cap = need;
+				if (cap > SMALL_OBJECT)
+					cap = SMALL_OBJECT;
+				w->buf = st_xrealloc(w->buf, cap);
+				w->cap = cap;
+			}
 			memcpy(w->buf + w->n, p, n);
 			w->n += n;
 			return 0;
@@ -2723,7 +2738,8 @@ static int objw_stage(st_objw *w, st_object *o, struct pending **pp)
 	char rel[OBJREL_MAX];
 	*pp = NULL;
 	if (w->fd < 0) {
-		sha256_or_die(w->buf, w->n, o->sum);
+		const char *head = w->buf ? w->buf : "";
+		sha256_or_die(head, w->n, o->sum);
 		o->size = (int64_t)w->n;
 		obj_rel(o->sum, o->mode, rel);
 		if (has_object_rel(s, t, rel)) {
@@ -2731,7 +2747,7 @@ static int objw_stage(st_objw *w, st_object *o, struct pending **pp)
 			 * the disk tier must still get every RAM object. */
 			if (t == ST_TIER_RAM && !has_object_rel(s, ST_TIER_DISK, rel)) {
 				int64_t size;
-				int c = copy_into(s, ST_TIER_DISK, w->buf, w->n, -1, o->sum, o->mode, &size);
+				int c = copy_into(s, ST_TIER_DISK, head, w->n, -1, o->sum, o->mode, &size);
 				if (c < 0)
 					return -1;
 				if (c > 0)
@@ -4329,23 +4345,39 @@ static bool source_of(const char *name, st_refetch_fn *fn, void **ud)
 /* ------------------------------------------------------------------ */
 /* RAM usage, fit and eviction (section 2.8)                           */
 
+enum { INO_SHARDS = 32 };
+
 struct inoset {
-	pthread_mutex_t mu;
 	uint64_t *v;
 	size_t cap, n;
 	int64_t total;
 };
 
-/* Marks ino; true when it was new. */
-static bool ino_first(struct inoset *u, uint64_t ino)
+struct inoshard {
+	_Alignas(64) pthread_mutex_t mu;
+	struct inoset set;
+};
+
+struct usage {
+	/* A completed earlier phase of this scan, never a persistent cache. */
+	const struct usage *known;
+	struct inoshard shard[INO_SHARDS];
+};
+
+static uint64_t ino_hash(uint64_t key)
 {
-	pthread_mutex_lock(&u->mu);
+	return key * 0x9e3779b97f4a7c15ULL >> 20;
+}
+
+/* Marks ino after a successful stat and charges its blocks exactly once. */
+static bool ino_add(struct inoset *u, uint64_t key, uint64_t hash, int64_t blocks)
+{
 	if ((u->n + 1) * 2 > u->cap) {
-		size_t ncap = u->cap ? u->cap * 2 : 4096;
+		size_t ncap = u->cap ? u->cap * 2 : 128;
 		uint64_t *nv = st_xcalloc(ncap, sizeof *nv);
 		for (size_t i = 0; i < u->cap; i++)
 			if (u->v[i]) {
-				size_t j = (u->v[i] * 0x9e3779b97f4a7c15ULL) >> 20 & (ncap - 1);
+				size_t j = ino_hash(u->v[i]) / INO_SHARDS & (ncap - 1);
 				while (nv[j])
 					j = (j + 1) & (ncap - 1);
 				nv[j] = u->v[i];
@@ -4354,33 +4386,72 @@ static bool ino_first(struct inoset *u, uint64_t ino)
 		u->v = nv;
 		u->cap = ncap;
 	}
-	uint64_t key = ino + 1; /* 0 marks an empty slot */
-	size_t j = (key * 0x9e3779b97f4a7c15ULL) >> 20 & (u->cap - 1);
-	bool fresh = true;
+	size_t j = hash / INO_SHARDS & (u->cap - 1);
 	while (u->v[j]) {
-		if (u->v[j] == key) {
-			fresh = false;
-			break;
-		}
+		if (u->v[j] == key)
+			return false;
 		j = (j + 1) & (u->cap - 1);
 	}
-	if (fresh) {
-		u->v[j] = key;
-		u->n++;
+	u->v[j] = key;
+	u->n++;
+	u->total += blocks;
+	return true;
+}
+
+/* Only the completed phase is probed without a lock. In particular, the
+ * usual object hardlinks in trees need neither a stat nor a mutex. */
+static bool usage_known(const struct usage *u, uint64_t ino)
+{
+	if (!u->known)
+		return false;
+	uint64_t key = ino + 1; /* 0 marks an empty slot */
+	uint64_t hash = ino_hash(key);
+	const struct inoset *set = &u->known->shard[hash & (INO_SHARDS - 1)].set;
+	if (!set->cap)
+		return false;
+	size_t j = hash / INO_SHARDS & (set->cap - 1);
+	while (set->v[j]) {
+		if (set->v[j] == key)
+			return true;
+		j = (j + 1) & (set->cap - 1);
 	}
-	pthread_mutex_unlock(&u->mu);
+	return false;
+}
+
+static bool usage_add(struct usage *u, const struct stat *st)
+{
+	if (usage_known(u, st->st_ino))
+		return false;
+	uint64_t key = (uint64_t)st->st_ino + 1;
+	uint64_t hash = ino_hash(key);
+	struct inoshard *shard = &u->shard[hash & (INO_SHARDS - 1)];
+	pthread_mutex_lock(&shard->mu);
+	bool fresh = ino_add(&shard->set, key, hash, (int64_t)st->st_blocks * 512);
+	pthread_mutex_unlock(&shard->mu);
 	return fresh;
 }
 
-static void ino_add(struct inoset *u, int64_t n)
+static void usage_init(struct usage *u, const struct usage *known)
 {
-	pthread_mutex_lock(&u->mu);
-	u->total += n;
-	pthread_mutex_unlock(&u->mu);
+	u->known = known;
+	for (size_t i = 0; i < INO_SHARDS; i++)
+		pthread_mutex_init(&u->shard[i].mu, NULL);
+}
+
+/* All workers have joined before their phase is freed or its total read. */
+static int64_t usage_free(struct usage *u)
+{
+	int64_t total = 0;
+	for (size_t i = 0; i < INO_SHARDS; i++) {
+		total += u->shard[i].set.total;
+		free(u->shard[i].set.v);
+		pthread_mutex_destroy(&u->shard[i].mu);
+	}
+	return total;
 }
 
 /* Counts the entries of the open directory fd (closed on return). */
-static void usage_dir(struct inoset *u, int fd)
+static void usage_dir(struct usage *u, int fd)
 {
 	DIR *d = fdopendir(fd);
 	if (!d) {
@@ -4389,13 +4460,12 @@ static void usage_dir(struct inoset *u, int fd)
 	}
 	struct dirent *de;
 	while ((de = readdir(d))) {
-		if (!de->d_ino || !strcmp(de->d_name, ".") || !strcmp(de->d_name, "..") || !ino_first(u, de->d_ino))
+		if (!de->d_ino || !strcmp(de->d_name, ".") || !strcmp(de->d_name, "..") || usage_known(u, de->d_ino))
 			continue;
 		struct stat st;
-		if (fstatat(dirfd(d), de->d_name, &st, AT_SYMLINK_NOFOLLOW) < 0)
+		if (fstatat(dirfd(d), de->d_name, &st, AT_SYMLINK_NOFOLLOW) < 0 || !usage_add(u, &st))
 			continue;
-		ino_add(u, (int64_t)st.st_blocks * 512);
-		if (de->d_type == DT_DIR || (de->d_type == DT_UNKNOWN && S_ISDIR(st.st_mode))) {
+		if (S_ISDIR(st.st_mode)) {
 			int cfd = openat(dirfd(d), de->d_name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
 			if (cfd >= 0)
 				usage_dir(u, cfd);
@@ -4405,12 +4475,11 @@ static void usage_dir(struct inoset *u, int fd)
 }
 
 /* One path: counted, and with recurse, its contents. */
-static void usage_path(struct inoset *u, const char *p, bool recurse)
+static void usage_path(struct usage *u, const char *p, bool recurse)
 {
 	struct stat st;
-	if (lstat(p, &st) < 0 || !ino_first(u, st.st_ino))
+	if (lstat(p, &st) < 0 || !usage_add(u, &st))
 		return;
-	ino_add(u, (int64_t)st.st_blocks * 512);
 	if (!recurse || !S_ISDIR(st.st_mode))
 		return;
 	int fd = open(p, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
@@ -4419,7 +4488,7 @@ static void usage_path(struct inoset *u, const char *p, bool recurse)
 }
 
 struct usage_scan {
-	struct inoset *u;
+	struct usage *u;
 	const char *dir;
 	char **names;
 };
@@ -4432,7 +4501,7 @@ static void usage_one(size_t i, void *ud)
 	free(p);
 }
 
-static void usage_scan_dir(struct inoset *u, const char *dir)
+static void usage_scan_dir(struct usage *u, const char *dir)
 {
 	size_t n;
 	char **names = list_names(dir, &n);
@@ -4441,12 +4510,14 @@ static void usage_scan_dir(struct inoset *u, const char *dir)
 	st_store_strv_free(names, n);
 }
 
-/* U: Σ st_blocks × 512 over the RAM tier's files, each inode once;
- * objects/ first, so the trees' hardlinks need no stat. */
+/* U: Σ st_blocks × 512 over the tier's files, each inode once. Each call
+ * starts a fresh scan, including after every eviction. Freeze objects
+ * and metadata before scanning trees, so their common hardlinks do not
+ * contend with the workers discovering directories and EMLINK copies. */
 static int64_t tier_usage(const char *r)
 {
-	struct inoset u = {0};
-	pthread_mutex_init(&u.mu, NULL);
+	struct usage u = {0}, tree_usage = {0};
+	usage_init(&u, NULL);
 	char *objs = xasprintf("%s/objects", r), *trees = xasprintf("%s/trees", r);
 	usage_path(&u, r, false);
 	usage_path(&u, objs, false);
@@ -4461,12 +4532,12 @@ static int64_t tier_usage(const char *r)
 			free(p);
 		}
 	st_store_strv_free(names, n);
-	usage_scan_dir(&u, trees);
+	usage_init(&tree_usage, &u);
+	usage_scan_dir(&tree_usage, trees);
 	free(objs);
 	free(trees);
-	free(u.v);
-	pthread_mutex_destroy(&u.mu);
-	return u.total;
+	int64_t total = usage_free(&tree_usage);
+	return total + usage_free(&u);
 }
 
 static int64_t ram_usage(st_store *s)

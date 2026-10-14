@@ -819,7 +819,7 @@ static void rfc3339_now(char *out, size_t n)
 	if (ts.tv_nsec) {
 		snprintf(frac, sizeof frac, ".%09ld", ts.tv_nsec);
 		size_t l = strlen(frac);
-		while (frac[l - 1] == '0')
+		while (l > 1 && frac[l - 1] == '0')
 			frac[--l] = '\0';
 	}
 	snprintf(out, n, "%04d-%02d-%02dT%02d:%02d:%02d%sZ", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday,

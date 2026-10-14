@@ -56,19 +56,21 @@ void st_rt_strv_free(char **v)
 
 /* ------------------------------------------------------------ types */
 
-/* A pool key: env, project directory, network, size as configured. */
+/* A pool key, fenced by the runtime's observed env incarnation. */
 struct key {
 	char env[65];
 	char *dir;
 	bool no_net;
 	int64_t bytes;
 	int pct;
+	uint64_t incarnation;
 };
 
 static bool key_eq(const struct key *a, const struct key *b)
 {
 	return !strcmp(a->env, b->env) && a->dir && b->dir && !strcmp(a->dir, b->dir) &&
-	       a->no_net == b->no_net && a->bytes == b->bytes && a->pct == b->pct;
+	       a->no_net == b->no_net && a->bytes == b->bytes && a->pct == b->pct &&
+	       a->incarnation == b->incarnation;
 }
 
 struct parked {
@@ -87,6 +89,7 @@ enum job_kind {
 	J_AGENT_PREP, /* follow the ref, resolve the agent's directory */
 	J_WARN,       /* deliver a warning line (loop only) */
 	J_COMMIT,     /* a commit finished (loop only) */
+	J_ENV_CHANGED, /* discard parked and starting shells of an old incarnation */
 };
 
 struct st_rt_req {
@@ -95,7 +98,7 @@ struct st_rt_req {
 	st_sandbox_opts o;
 	st_rt_agent_cb cb;
 	void *ud;
-	bool cancelled;
+	bool cancelled; /* loop only; queued work is removed under r->mu */
 };
 
 struct job {
@@ -161,6 +164,7 @@ struct st_rt {
 	st_use *use;            /* (mu) */
 	st_use **uses;          /* (mu) every env loaded, held until free */
 	size_t n_uses;
+	uint64_t env_incarnation; /* (mu) advances even when a ref returns to an old env */
 
 	/* pool (loop) */
 	struct parked *pool;
@@ -287,9 +291,9 @@ static void warn_line(st_rt *r, const char *line)
 		fprintf(stderr, "%s\n", line);
 }
 
-/* Loads env id and makes it the one new sandboxes get (Go switchEnv);
- * parked sandboxes of another env go at the next fill step. Kind with
- * st_err on failure. */
+/* Loads env id and makes it the one new sandboxes get (Go switchEnv).
+ * The loop immediately invalidates parked and starting old incarnations.
+ * Kind with st_err on failure. */
 static int switch_env(st_rt *r, const char *id)
 {
 	st_use *u = st_store_load(r->st, id);
@@ -298,20 +302,26 @@ static int switch_env(st_rt *r, const char *id)
 	pthread_mutex_lock(&r->mu);
 	snprintf(r->env_id, sizeof r->env_id, "%s", id);
 	r->use = u;
+	bool changed = r->env_incarnation++ != 0;
 	r->uses = st_xrealloc(r->uses, (r->n_uses + 1) * sizeof *r->uses);
 	r->uses[r->n_uses++] = u;
 	snprintf(r->state, sizeof r->state, "%s", st_tier_name(u->tier));
 	pthread_mutex_unlock(&r->mu);
+	if (changed && r->loop)
+		done_push(r, job_new(J_ENV_CHANGED));
 	return ST_RT_OK;
 }
 
 /* Follows the session's ref when another process (or a commit) moved it
  * (Go current). Fills tree/env_id of o from the current env (env mode). */
-static int current(st_rt *r, st_sandbox_opts *o, char tree[PATH_MAX], char env_id[65])
+static int current(st_rt *r, st_sandbox_opts *o, char tree[PATH_MAX], char env_id[65],
+		   uint64_t *incarnation)
 {
 	if (!r->env) {
 		if (env_id)
 			env_id[0] = '\0';
+		if (incarnation)
+			*incarnation = 0;
 		return ST_RT_OK;
 	}
 	pthread_mutex_lock(&r->env_mu);
@@ -331,6 +341,8 @@ static int current(st_rt *r, st_sandbox_opts *o, char tree[PATH_MAX], char env_i
 			snprintf(tree, PATH_MAX, "%s", r->use->path);
 		if (env_id)
 			snprintf(env_id, 65, "%s", r->env_id);
+		if (incarnation)
+			*incarnation = r->env_incarnation;
 		pthread_mutex_unlock(&r->mu);
 		if (o && tree) {
 			o->tree = tree;
@@ -440,7 +452,7 @@ static void work(st_rt *r, struct job *j)
 		start(r);
 		break;
 	case J_FILL_PREP:
-		j->err_kind = current(r, NULL, NULL, NULL);
+		j->err_kind = current(r, NULL, NULL, NULL, NULL);
 		break;
 	case J_AGENT_PREP: {
 		if (r->err_kind) {
@@ -448,7 +460,7 @@ static void work(st_rt *r, struct job *j)
 			j->msg = xdup(r->err_msg);
 			break;
 		}
-		j->err_kind = current(r, &j->o, j->tree, j->k.env);
+		j->err_kind = current(r, &j->o, j->tree, j->k.env, &j->k.incarnation);
 		if (!j->err_kind) {
 			j->k.dir = abs_dir(j->q->dir);
 			if (!j->k.dir)
@@ -509,10 +521,16 @@ static void parked_free(struct parked *p)
 	free(p);
 }
 
-/* The key a new agent of the session would get now (Go poolKey). */
-static bool pool_key(st_rt *r, struct key *k, st_sandbox_opts *o)
+static bool pool_enabled(const st_rt *r)
 {
-	if (r->conf.sandbox.pool <= 0 || !r->opt_project || !r->o.shell || !r->conf.sandbox.enabled)
+	return r->conf.sandbox.pool > 0 && r->opt_project && r->o.shell && r->conf.sandbox.enabled;
+}
+
+/* The key and tree a new agent of the session would get now (Go poolKey),
+ * captured together: current() may switch envs on another thread. */
+static bool pool_key(st_rt *r, struct key *k, st_sandbox_opts *o, const char **tree)
+{
+	if (!pool_enabled(r))
 		return false;
 	char *abs = realpath(r->opt_project, NULL);
 	if (!abs)
@@ -521,6 +539,9 @@ static bool pool_key(st_rt *r, struct key *k, st_sandbox_opts *o)
 			  .pct = r->conf.sandbox.size_percent};
 	pthread_mutex_lock(&r->mu);
 	snprintf(k->env, sizeof k->env, "%s", r->env_id);
+	k->incarnation = r->env_incarnation;
+	if (tree)
+		*tree = r->use ? r->use->path : NULL; /* uses stay pinned until free */
 	pthread_mutex_unlock(&r->mu);
 	if (o)
 		*o = (st_sandbox_opts){.size_bytes = k->bytes, .size_percent = k->pct, .no_net = k->no_net};
@@ -548,6 +569,16 @@ static void purge(st_rt *r, const struct key *k)
 		} else {
 			pp = &p->next;
 		}
+	}
+	if (r->starting && (r->starting->dead || !k || !key_eq(&r->starting->k, k))) {
+		struct parked *p = r->starting;
+		bool refill = !p->dead && k && !r->closed;
+		r->starting = NULL;
+		parked_free(p);
+		if (refill)
+			work_push(r, job_new(J_FILL_PREP));
+		else
+			r->filling = false;
 	}
 }
 
@@ -590,8 +621,18 @@ static void pool_done(void *ud, const st_shell_state *st)
 	if (r->starting != p)
 		return;
 	r->starting = NULL;
-	p->next = r->pool;
-	r->pool = p;
+	struct key k;
+	bool keep = !r->closed && pool_key(r, &k, NULL, NULL);
+	if (keep) {
+		keep = key_eq(&p->k, &k);
+		free(k.dir);
+	}
+	if (keep) {
+		p->next = r->pool;
+		r->pool = p;
+	} else {
+		parked_free(p);
+	}
 	/* the next fill step */
 	struct job *j = job_new(J_FILL_PREP);
 	work_push(r, j);
@@ -610,10 +651,8 @@ static void pool_exit(void *ud, int status)
 /* Starts refilling unless that runs already (Go kick). */
 static void kick(st_rt *r)
 {
-	struct key k;
-	if (!pool_key(r, &k, NULL))
+	if (!pool_enabled(r))
 		return;
-	free(k.dir);
 	pthread_mutex_lock(&r->mu);
 	bool ok = r->started && !r->err_kind;
 	pthread_mutex_unlock(&r->mu);
@@ -627,7 +666,8 @@ static void fill_prep_done(st_rt *r, struct job *j)
 {
 	struct key k;
 	st_sandbox_opts o;
-	if (j->err_kind || r->closed || !pool_key(r, &k, &o)) {
+	const char *tree = NULL;
+	if (j->err_kind || r->closed || !pool_key(r, &k, &o, &tree)) {
 		r->filling = false;
 		return;
 	}
@@ -640,11 +680,7 @@ static void fill_prep_done(st_rt *r, struct job *j)
 	struct job *n = job_new(J_NEW);
 	n->k = k;
 	n->o = o;
-	if (r->env) {
-		pthread_mutex_lock(&r->mu);
-		snprintf(n->tree, sizeof n->tree, "%s", r->use->path);
-		pthread_mutex_unlock(&r->mu);
-	}
+	snprintf(n->tree, sizeof n->tree, "%s", tree ? tree : "");
 	work_push(r, n);
 }
 
@@ -657,6 +693,19 @@ static void fill_new_done(st_rt *r, struct job *j)
 	if (r->closed) {
 		st_sandbox_free(j->sb);
 		r->filling = false;
+		return;
+	}
+	struct key k;
+	if (!pool_key(r, &k, NULL, NULL)) {
+		st_sandbox_free(j->sb);
+		r->filling = false;
+		return;
+	}
+	bool keep = key_eq(&j->k, &k);
+	free(k.dir);
+	if (!keep) {
+		st_sandbox_free(j->sb);
+		work_push(r, job_new(J_FILL_PREP));
 		return;
 	}
 	struct parked *p = st_xcalloc(1, sizeof *p);
@@ -685,7 +734,7 @@ static void fill_new_done(st_rt *r, struct job *j)
 int st_rt_parked(st_rt *r)
 {
 	struct key k;
-	if (!r || !pool_key(r, &k, NULL))
+	if (!r || !pool_key(r, &k, NULL, NULL))
 		return 0;
 	int n = count_key(r, &k);
 	free(k.dir);
@@ -719,6 +768,7 @@ static void agent_prep_done(st_rt *r, struct job *j)
 	}
 	struct key k = {.no_net = q->o.no_net, .bytes = q->o.size_bytes, .pct = q->o.size_percent, .dir = j->k.dir};
 	snprintf(k.env, sizeof k.env, "%s", j->k.env);
+	k.incarnation = j->k.incarnation;
 	struct parked **pp = &r->pool, *p = NULL;
 	for (; *pp; pp = &(*pp)->next) {
 		if (!(*pp)->dead && key_eq(&(*pp)->k, &k)) {
@@ -779,8 +829,25 @@ st_rt_req *st_rt_agent(st_rt *r, const char *dir, const st_sandbox_opts *o, st_r
 
 void st_rt_cancel(st_rt_req *q)
 {
-	if (q)
-		q->cancelled = true;
+	if (!q)
+		return;
+	st_rt *r = q->r;
+	q->cancelled = true;
+	pthread_mutex_lock(&r->mu);
+	struct job **pp = &r->wq, *prev = NULL;
+	while (*pp && (*pp)->q != q) {
+		prev = *pp;
+		pp = &(*pp)->next;
+	}
+	struct job *j = *pp;
+	if (j) {
+		*pp = j->next;
+		if (r->wq_tail == j)
+			r->wq_tail = prev;
+	}
+	pthread_mutex_unlock(&r->mu);
+	if (j)
+		done_push(r, j);
 }
 
 /* ------------------------------------------------------------ loop side */
@@ -832,6 +899,17 @@ static void handle(st_rt *r, struct job *j)
 		if (j->ccb)
 			j->ccb(j->cud, j->notice, j->err_kind ? j->msg : NULL);
 		break;
+	case J_ENV_CHANGED: {
+		struct key k;
+		if (pool_key(r, &k, NULL, NULL)) {
+			purge(r, &k);
+			free(k.dir);
+		} else {
+			purge(r, NULL);
+		}
+		kick(r);
+		break;
+	}
 	}
 	job_free(j);
 }
@@ -1034,7 +1112,7 @@ st_sandbox *st_rt_sandbox(st_rt *r, const char *dir, const st_sandbox_opts *o, i
 	char tree[PATH_MAX], env_id[65];
 	if (!so.tree) {
 		so.tree = so.env_id = NULL;
-		k = current(r, &so, tree, env_id);
+		k = current(r, &so, tree, env_id, NULL);
 		if (k) {
 			*kind = k;
 			return NULL;
@@ -1443,7 +1521,7 @@ static int commit_core(st_rt *r, const struct walk_in *in, bool is_env, const ch
 		st_seterr("/commit: %s does not run in an environment (sandbox.root = \"host\")", agent);
 		return -1;
 	}
-	if (current(r, NULL, NULL, NULL))
+	if (current(r, NULL, NULL, NULL, NULL))
 		return -1;
 	if (!name || !*name)
 		name = r->ref ? r->ref : ST_DEFAULT_REF;
@@ -1673,9 +1751,9 @@ void st_rt_status(st_rt *r, st_buf *out)
 		return;
 	}
 	if (started && !err_kind && r->env) {
-		current(r, NULL, NULL, NULL); /* the line shows the current head (8.4) */
+		current(r, NULL, NULL, NULL, NULL); /* the line shows the current head (8.4) */
 		struct key k;
-		if (pool_key(r, &k, NULL)) {
+		if (pool_key(r, &k, NULL, NULL)) {
 			purge(r, &k);
 			free(k.dir);
 		}
@@ -1692,7 +1770,7 @@ void st_rt_status(st_rt *r, st_buf *out)
 	else
 		st_buf_printf(out, "env: %s %.12s (%s)\n", r->ref ? r->ref : "-", env_id, state);
 	struct key k;
-	if (pool_key(r, &k, NULL)) {
+	if (pool_key(r, &k, NULL, NULL)) {
 		st_buf_printf(out, "pool: %d of %d parked for %s\n", count_key(r, &k), (int)r->conf.sandbox.pool,
 			      k.dir);
 		free(k.dir);

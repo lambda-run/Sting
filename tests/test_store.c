@@ -18,6 +18,7 @@
 #include <string.h>
 #include <sys/file.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include "sting/http.h"
@@ -568,6 +569,120 @@ static void batch_tests(void)
 	CHECK(st_store_close(s) == 0);
 }
 
+/* Object head growth, spill boundaries and failed disk publication. */
+static void pipeline_tests(void)
+{
+	char *cache = strdup(getenv("XDG_CACHE_HOME"));
+	char isolated[128];
+	snprintf(isolated, sizeof isolated, "%s/pipeline", tmp_home);
+	setenv("XDG_CACHE_HOME", isolated, 1);
+	st_store *s = open_store("ram");
+	CHECK(s != NULL);
+	if (!s) {
+		setenv("XDG_CACHE_HOME", cache, 1);
+		free(cache);
+		return;
+	}
+	const size_t sizes[] = {0, 65535, 65536, 65537, 196625};
+	const size_t chunks[] = {1, 1024, 65535, 65536};
+	char *data = malloc(sizes[4]);
+	for (size_t i = 0; i < sizes[4]; i++)
+		data[i] = (char)(i * 29 ^ (i >> 8));
+	for (int tier = 0; tier < 2; tier++) {
+		for (size_t i = 0; i < sizeof sizes / sizeof sizes[0]; i++) {
+			uint8_t sum[32];
+			CHECK(st_sha256(data, sizes[i], sum) == 0);
+			for (size_t j = 0; j < sizeof chunks / sizeof chunks[0]; j++) {
+				st_objw *w = st_objw_begin(s, (st_tier)tier, 0755);
+				CHECK(w != NULL);
+				if (!w)
+					continue;
+				for (size_t off = 0; off < sizes[i];) {
+					size_t n = sizes[i] - off;
+					if (n > chunks[j])
+						n = chunks[j];
+					CHECK(st_objw_write(w, data + off, n) == 0);
+					off += n;
+				}
+				st_object o;
+				CHECK(st_objw_commit(w, &o) == 0);
+				CHECK(o.size == (int64_t)sizes[i] && !memcmp(o.sum, sum, 32));
+				CHECK(st_store_flush(s, NULL, NULL) == 0);
+				char *path = st_store_object_path(s, (st_tier)tier, sum, 0755);
+				size_t got_n;
+				char *got = slurp(path, &got_n);
+				struct stat st;
+				CHECK(got && got_n == sizes[i] && !memcmp(got, data, got_n));
+				CHECK(stat(path, &st) == 0 && (st.st_mode & 07777) == 0755);
+				free(got);
+				free(path);
+			}
+		}
+	}
+	free(data);
+	/* A recovered empty RAM object still persists from memory, not fd -1. */
+	uint8_t empty_sum[32];
+	CHECK(st_sha256("", 0, empty_sum) == 0);
+	char *empty_path = st_store_object_path(s, ST_TIER_DISK, empty_sum, 0755);
+	CHECK(unlink(empty_path) == 0);
+	st_object empty;
+	CHECK(st_store_put_object(s, ST_TIER_RAM, NULL, 0, 0755, &empty) == 0);
+	CHECK(!empty.created && empty.size == 0 && !memcmp(empty.sum, empty_sum, 32));
+	struct stat empty_st;
+	CHECK(stat(empty_path, &empty_st) == 0 && empty_st.st_size == 0 && (empty_st.st_mode & 07777) == 0755);
+	free(empty_path);
+	CHECK(st_store_close(s) == 0);
+	for (int fail_sync = 0; fail_sync < 2; fail_sync++) {
+		snprintf(isolated, sizeof isolated, "%s/pipeline-failure-%d", tmp_home, fail_sync);
+		setenv("XDG_CACHE_HOME", isolated, 1);
+		s = open_store("disk");
+		CHECK(s != NULL);
+		if (!s)
+			continue;
+		int bad_source = open(st_store_root(s, ST_TIER_DISK), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+		CHECK(bad_source >= 0);
+		CHECK(st_store_put_object_fd(s, ST_TIER_DISK, bad_source, 0644, NULL) < 0);
+		CHECK(tmp_entries(s, ST_TIER_DISK) == 0);
+		close(bad_source);
+		st_batch *b = st_store_batch(s, ST_TIER_DISK);
+		CHECK(b != NULL);
+		const char *content = fail_sync ? "pipeline sync failure" : "pipeline rename failure";
+		st_object o;
+		CHECK(st_batch_put(b, content, strlen(content), 0644, &o) == 0);
+		CHECK(!st_store_has_object(s, o.sum, o.mode, NULL));
+		int objfd = st_store_objects_fd(s, ST_TIER_DISK), saved = -1;
+		char shard[512];
+		if (fail_sync) {
+			saved = dup(objfd);
+			int pathfd = open(st_store_root(s, ST_TIER_DISK), O_PATH | O_CLOEXEC);
+			CHECK(saved >= 0 && pathfd >= 0);
+			CHECK(dup2(pathfd, objfd) == objfd);
+			close(pathfd);
+		} else {
+			char hex[65];
+			st_hex(o.sum, 32, hex);
+			snprintf(shard, sizeof shard, "%s/objects/%.2s", st_store_root(s, ST_TIER_DISK), hex);
+			int fd = open(shard, O_WRONLY | O_CREAT | O_EXCL, 0600);
+			CHECK(fd >= 0);
+			if (fd >= 0)
+				close(fd);
+		}
+		CHECK(st_batch_commit(b, NULL, NULL) < 0);
+		CHECK(strstr(st_errmsg(), fail_sync ? "syncfs " : "rename ") != NULL);
+		if (fail_sync) {
+			CHECK(dup2(saved, objfd) == objfd);
+			close(saved);
+		} else {
+			unlink(shard);
+		}
+		CHECK(!st_store_has_object(s, o.sum, o.mode, NULL));
+		CHECK(tmp_entries(s, ST_TIER_DISK) == 0);
+		CHECK(st_store_close(s) == 0);
+	}
+	setenv("XDG_CACHE_HOME", cache, 1);
+	free(cache);
+}
+
 static void put_file(const char *path, const char *content)
 {
 	FILE *f = fopen(path, "w");
@@ -839,6 +954,257 @@ static void gc_failsafe_tests(void)
 	CHECK(st_store_close(s) == 0);
 }
 
+struct usage_inode {
+	dev_t dev;
+	ino_t ino;
+	int64_t blocks;
+};
+
+struct usage_reference {
+	struct usage_inode *v;
+	size_t n, cap;
+};
+
+/* Deliberately serial: stat every path, then sort and deduplicate. This
+ * does not share the production scan's inode hints, hashes or phases. */
+static void reference_usage_at(struct usage_reference *r, int dirfd, const char *name)
+{
+	struct stat st;
+	int rc = fstatat(dirfd, name, &st, AT_SYMLINK_NOFOLLOW);
+	CHECK(rc == 0);
+	if (rc < 0)
+		return;
+	if (r->n == r->cap)
+		r->v = st_xrealloc(r->v, (r->cap = r->cap ? r->cap * 2 : 128) * sizeof *r->v);
+	r->v[r->n++] = (struct usage_inode){st.st_dev, st.st_ino, (int64_t)st.st_blocks * 512};
+	if (!S_ISDIR(st.st_mode))
+		return;
+	int fd = openat(dirfd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+	CHECK(fd >= 0);
+	if (fd < 0)
+		return;
+	DIR *d = fdopendir(fd);
+	CHECK(d != NULL);
+	if (!d) {
+		close(fd);
+		return;
+	}
+	struct dirent *de;
+	while ((de = readdir(d)))
+		if (strcmp(de->d_name, ".") && strcmp(de->d_name, ".."))
+			reference_usage_at(r, fd, de->d_name);
+	closedir(d);
+}
+
+static int usage_inode_cmp(const void *a, const void *b)
+{
+	const struct usage_inode *x = a, *y = b;
+	if (x->dev != y->dev)
+		return x->dev < y->dev ? -1 : 1;
+	return x->ino < y->ino ? -1 : x->ino > y->ino;
+}
+
+static int64_t reference_usage(const char *root)
+{
+	struct usage_reference r = {0};
+	reference_usage_at(&r, AT_FDCWD, root);
+	qsort(r.v, r.n, sizeof *r.v, usage_inode_cmp);
+	int64_t total = 0;
+	for (size_t i = 0; i < r.n; i++)
+		if (!i || usage_inode_cmp(&r.v[i - 1], &r.v[i]))
+			total += r.v[i].blocks;
+	free(r.v);
+	return total;
+}
+
+static void check_usage(st_store *s)
+{
+	int64_t used, cap;
+	CHECK(st_store_disk_usage(s) == reference_usage(st_store_root(s, ST_TIER_DISK)));
+	st_store_ram_usage(s, &used, &cap);
+	CHECK(used == reference_usage(st_store_root(s, ST_TIER_RAM)));
+	CHECK(cap >= 0);
+}
+
+/* Also used after fork: only descriptor/path syscalls, no store locks
+ * or allocator state inherited from the write-behind thread. */
+static int accounting_write(const char *path, size_t n)
+{
+	int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+	if (fd < 0)
+		return -1;
+	char b[4096] = {1};
+	while (n) {
+		size_t want = n < sizeof b ? n : sizeof b;
+		ssize_t written = write(fd, b, want);
+		if (written < 0 && errno == EINTR)
+			continue;
+		if (written <= 0) {
+			close(fd);
+			return -1;
+		}
+		n -= (size_t)written;
+	}
+	return close(fd);
+}
+
+static void accounting_mutate(const char *path, const char *alias, const char *replacement, int op)
+{
+	pid_t pid = fork();
+	CHECK(pid >= 0);
+	if (pid == 0) {
+		int rc;
+		if (op == 0)
+			rc = accounting_write(path, 8192) || link(path, alias);
+		else if (op == 1)
+			rc = accounting_write(replacement, 16384) || rename(replacement, path);
+		else if (op == 2)
+			rc = truncate(path, 0) || unlink(alias);
+		else
+			rc = unlink(path);
+		_exit(rc ? 1 : 0);
+	}
+	if (pid > 0) {
+		int status = 0;
+		pid_t waited;
+		do {
+			waited = waitpid(pid, &status, 0);
+		} while (waited < 0 && errno == EINTR);
+		CHECK(waited == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	}
+}
+
+/* Accounting includes metadata/tmp/roots and uses allocated blocks,
+ * not logical length. Object aliases and tree-only aliases are counted
+ * once; independent copies with identical bytes are counted separately. */
+static void accounting_tests(void)
+{
+	char cache[256], p[1024], q[1024], source[1024];
+	snprintf(cache, sizeof cache, "%s/cache-accounting", tmp_home);
+	setenv("XDG_CACHE_HOME", cache, 1);
+	st_store *s = open_store("ram");
+	CHECK(s && st_store_has_ram(s));
+	if (!s)
+		return;
+	if (!st_store_has_ram(s)) {
+		CHECK(st_store_close(s) == 0);
+		return;
+	}
+	for (int t = 0; t < 2; t++) {
+		const char *root = st_store_root(s, (st_tier)t);
+		for (int i = 0; i < 8; i++) {
+			snprintf(p, sizeof p, "%s/objects/%02x", root, i);
+			CHECK(mkdir(p, 0700) == 0);
+			snprintf(p, sizeof p, "%s/trees/scan-%d", root, i);
+			CHECK(mkdir(p, 0700) == 0);
+			snprintf(p, sizeof p, "%s/trees/scan-%d/copy", root, i);
+			CHECK(accounting_write(p, 1) == 0);
+		}
+		/* Enough distinct inodes to grow the accounting hash tables. */
+		for (int i = 0; i < 2560; i++) {
+			snprintf(source, sizeof source, "%s/objects/%02x/object-%d", root, i % 8, i);
+			CHECK(accounting_write(source, 1) == 0);
+			snprintf(p, sizeof p, "%s/trees/scan-%d/object-%d", root, i % 8, i);
+			CHECK(link(source, p) == 0);
+			if (i < 8)
+				for (int j = 0; j < 8; j++) {
+					snprintf(p, sizeof p, "%s/trees/scan-%d/shared-object-%d", root, j, i);
+					CHECK(link(source, p) == 0);
+				}
+		}
+		snprintf(source, sizeof source, "%s/trees/scan-0/tree-only", root);
+		CHECK(accounting_write(source, 4096) == 0);
+		for (int i = 1; i < 8; i++) {
+			snprintf(p, sizeof p, "%s/trees/scan-%d/tree-only", root, i);
+			CHECK(link(source, p) == 0);
+		}
+		snprintf(source, sizeof source, "%s/tmp/pending", root);
+		CHECK(accounting_write(source, 12288) == 0);
+		snprintf(p, sizeof p, "%s/roots/pending-alias", root);
+		CHECK(link(source, p) == 0);
+		snprintf(p, sizeof p, "%s/tmp/empty", root);
+		CHECK(accounting_write(p, 0) == 0);
+		snprintf(p, sizeof p, "%s/tmp/sparse", root);
+		CHECK(accounting_write(p, 0) == 0);
+		int fd = open(p, O_WRONLY | O_CLOEXEC);
+		CHECK(fd >= 0);
+		if (fd >= 0) {
+			CHECK(ftruncate(fd, 1 << 20) == 0);
+			CHECK(pwrite(fd, "x", 1, (1 << 20) - 1) == 1);
+			CHECK(close(fd) == 0);
+		}
+		snprintf(p, sizeof p, "%s/tmp/not-followed", root);
+		CHECK(symlink(tmp_home, p) == 0);
+		char target[600];
+		memset(target, 'x', sizeof target - 1);
+		target[sizeof target - 1] = 0;
+		snprintf(p, sizeof p, "%s/tmp/long-symlink", root);
+		CHECK(symlink(target, p) == 0);
+	}
+	check_usage(s);
+	/* A different process publishes/replaces files, retains an old inode
+	 * through a tree alias, truncates it and removes the last links. */
+	for (int t = 0; t < 2; t++) {
+		const char *root = st_store_root(s, (st_tier)t);
+		snprintf(p, sizeof p, "%s/tmp/external", root);
+		snprintf(q, sizeof q, "%s/trees/scan-0/external-alias", root);
+		snprintf(source, sizeof source, "%s/tmp/replacement", root);
+		for (int op = 0; op < 4; op++) {
+			accounting_mutate(p, q, source, op);
+			check_usage(s);
+		}
+	}
+	int64_t used, cap;
+	st_store_ram_usage(s, &used, &cap);
+	st_store_opts opts = {.store = "ram", .ram_store_max_bytes = used + 4096, .keep = 1, .index_ttl = 3600};
+	CHECK(st_store_close(s) == 0);
+	s = st_store_open(&opts, stderr);
+	CHECK(s != NULL);
+	if (!s)
+		return;
+	bool fits = false;
+	CHECK(st_store_make_room(s, 4096, &fits) == 0 && fits);
+	const char *root = st_store_root(s, ST_TIER_RAM);
+	snprintf(p, sizeof p, "%s/tmp/external", root);
+	snprintf(q, sizeof q, "%s/trees/scan-0/external-alias", root);
+	snprintf(source, sizeof source, "%s/tmp/replacement", root);
+	accounting_mutate(p, q, source, 0);
+	CHECK(st_store_make_room(s, 4096, &fits) == 0 && !fits);
+	check_usage(s);
+	accounting_mutate(p, q, source, 1);
+	CHECK(st_store_make_room(s, 4096, &fits) == 0 && !fits);
+	check_usage(s);
+	accounting_mutate(p, q, source, 2);
+	CHECK(st_store_make_room(s, 4096, &fits) == 0 && fits);
+	accounting_mutate(p, q, source, 3);
+	check_usage(s);
+
+	/* Eviction frees a copy plus an object's last RAM links. The next
+	 * admission must scan again; the durable disk object is retained. */
+	st_object object;
+	CHECK(st_store_put_object(s, ST_TIER_RAM, "accounting-eviction", 19, 0644, &object) == 0);
+	CHECK(st_store_flush(s, NULL, NULL) == 0);
+	char id[65];
+	memset(id, 'a', sizeof id - 1);
+	id[sizeof id - 1] = 0;
+	char *tree = st_store_tree_path(s, ST_TIER_RAM, id);
+	CHECK(mkdir(tree, 0700) == 0);
+	char *op = st_store_object_path(s, ST_TIER_RAM, object.sum, object.mode);
+	snprintf(p, sizeof p, "%s/object", tree);
+	CHECK(link(op, p) == 0);
+	snprintf(p, sizeof p, "%s/copy", tree);
+	CHECK(accounting_write(p, 8192) == 0);
+	CHECK(st_store_make_room(s, 4096, &fits) == 0 && fits);
+	CHECK(!exists(tree) && !exists(op));
+	free(tree);
+	free(op);
+	op = st_store_object_path(s, ST_TIER_DISK, object.sum, object.mode);
+	CHECK(exists(op));
+	free(op);
+	check_usage(s);
+	CHECK(st_store_close(s) == 0);
+}
+
 static void store_tests(void)
 {
 	snprintf(tmp_home, sizeof tmp_home, "/tmp/sting-store-test-XXXXXX");
@@ -1066,8 +1432,10 @@ static void store_tests(void)
 	snprintf(cache, sizeof cache, "%s/cache2", tmp_home);
 	setenv("XDG_CACHE_HOME", cache, 1);
 	batch_tests();
+	pipeline_tests();
 	sweep_tests();
 	gc_failsafe_tests();
+	accounting_tests();
 	rm_rf(tmp_home);
 	rm_rf(tmp_run);
 }

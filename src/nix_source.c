@@ -407,16 +407,19 @@ static char *hydra_out(const char *data, size_t n)
 
 typedef struct {
 	const char *missing;
+	char *base; /* output of the successful validation */
 } hydra_ctx;
 
 static int valid_hydra(st_nix_source *s, const char *data, size_t n, void *ud)
 {
+	hydra_ctx *ctx = ud;
 	char *b = hydra_out(data, n);
 	if (!b) {
-		st_seterr("%s", ((hydra_ctx *)ud)->missing);
+		st_seterr("%s", ctx->missing);
 		return -1;
 	}
-	free(b);
+	free(ctx->base);
+	ctx->base = b;
 	return 0;
 }
 
@@ -428,10 +431,14 @@ static char *lookup_attr(st_nix_source *s, const char *attr)
 	char *rel = xasprintf("hydra/%s.json", job);
 	char *meta = xasprintf("%s.meta", rel);
 	char *url = xasprintf("%s%s/latest-finished", s->hydra_url, job);
-	hydra_ctx hc = {missing};
+	hydra_ctx hc = {.missing = missing};
 	size_t n;
 	char *doc = cached(s, url, rel, meta, "application/json", missing, valid_hydra, &hc, &n);
-	char *base = doc ? hydra_out(doc, n) : NULL;
+	char *base = hc.base;
+	if (!doc) {
+		free(base);
+		base = NULL;
+	}
 	free(doc);
 	free(url);
 	free(meta);

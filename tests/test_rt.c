@@ -242,7 +242,26 @@ struct areq {
 	char *msg;
 	bool done;
 	int64_t t1;
+	st_rt *r;
+	int live;
 };
+
+struct live_want {
+	st_rt *r;
+	int n;
+};
+
+static bool live_is(void *ud)
+{
+	struct live_want *w = ud;
+	return st_rt_live(w->r) == w->n;
+}
+
+static void wait_live(st_rt *r, int n)
+{
+	struct live_want w = {r, n};
+	CHECK(wait_for(live_is, &w, 20000));
+}
 
 static void on_agent(void *ud, st_sandbox *sb, st_shell *s, int kind, const char *msg)
 {
@@ -252,6 +271,8 @@ static void on_agent(void *ud, st_sandbox *sb, st_shell *s, int kind, const char
 	q->sh = s;
 	q->kind = kind;
 	q->msg = msg ? st_xstrndup(msg, strlen(msg)) : NULL;
+	if (q->r)
+		q->live = st_rt_live(q->r);
 	q->done = true;
 }
 
@@ -329,6 +350,159 @@ static void close_agent(st_sandbox *sb, st_shell *s)
 	st_sandbox_free(sb);
 }
 
+
+struct burst_req {
+	struct areq a;
+	int64_t t0, ready_ns;
+	bool ready, exited;
+};
+
+struct burst {
+	struct burst_req *q;
+	int n;
+};
+
+static void burst_shell_done(void *ud, const st_shell_state *st)
+{
+	struct burst_req *q = ud;
+	q->ready_ns = st_mono_ns();
+	q->ready = true;
+}
+
+static void burst_shell_exit(void *ud, int status)
+{
+	struct burst_req *q = ud;
+	q->exited = q->ready = true;
+	q->ready_ns = st_mono_ns();
+}
+
+/* Use the same public acquisition and shell-start APIs as an agent.
+ * Cold starts run concurrently, not sequentially after the burst. */
+static void on_burst_agent(void *ud, st_sandbox *sb, st_shell *s, int kind, const char *msg)
+{
+	struct burst_req *q = ud;
+	on_agent(&q->a, sb, s, kind, msg);
+	if (!sb || s) {
+		q->ready = true;
+		q->ready_ns = q->a.t1;
+		return;
+	}
+	st_shell_opts o;
+	char **env;
+	st_agent_shell_opts(sb, &o, &env);
+	o.ud = q;
+	o.on_output = NULL;
+	o.on_done = burst_shell_done;
+	o.on_exit = burst_shell_exit;
+	q->a.sh = st_shell_start(L, &o);
+	st_rt_strv_free(env);
+	if (!q->a.sh) {
+		q->a.kind = ST_RT_SANDBOX;
+		q->a.msg = st_xstrndup(st_errmsg(), strlen(st_errmsg()));
+		q->ready = true;
+		q->ready_ns = st_mono_ns();
+	}
+}
+
+static bool burst_done(void *ud)
+{
+	struct burst *b = ud;
+	for (int i = 0; i < b->n; i++)
+		if (!b->q[i].a.done || !b->q[i].ready)
+			return false;
+	return true;
+}
+
+static void pool_bursts(st_rt *r, const char *dir, const st_sandbox_opts *o)
+{
+	for (int n = 1; n <= 8; n *= 2) {
+		wait_parked(r, 2);
+		struct burst_req q[8] = {0};
+		struct burst b = {q, n};
+		for (int i = 0; i < n; i++) {
+			q[i].t0 = st_mono_ns();
+			st_rt_agent(r, dir, o, on_burst_agent, &q[i]);
+		}
+		if (!wait_for(burst_done, &b, 60000)) {
+			fprintf(stderr, "burst of %d timed out\n", n);
+			exit(1);
+		}
+		for (int i = 0; i < n; i++) {
+			CHECK(!q[i].a.kind && q[i].a.sb && q[i].a.sh && !q[i].exited);
+			if (q[i].a.sh) {
+				CHECK(!st_shell_busy(q[i].a.sh));
+				st_shell_set_callbacks(q[i].a.sh, NULL, NULL, NULL, NULL);
+				char *out = run(q[i].a.sh, "cat f.txt");
+				CHECK(!strcmp(out, "project\n"));
+				free(out);
+			}
+			printf("test_rt_burst,%s,%d,%d,%lld,%lld\n", env_mode ? "env" : "host",
+			       n, i, (long long)((q[i].a.t1 - q[i].t0) / 1000),
+			       (long long)((q[i].ready_ns - q[i].t0) / 1000));
+			close_agent(q[i].a.sb, q[i].a.sh);
+			free(q[i].a.msg);
+		}
+		wait_parked(r, 2);
+		wait_live(r, 2);
+	}
+}
+
+struct cancel_take {
+	struct areq *take;
+	st_rt_req *cancel;
+};
+
+static void on_cancel_take(void *ud, st_sandbox *sb, st_shell *s, int kind, const char *msg)
+{
+	struct cancel_take *c = ud;
+	on_agent(c->take, sb, s, kind, msg);
+	st_rt_cancel(c->cancel);
+}
+
+/* Cancellation suppresses the callback, preserves parked shells, and
+ * reclaims queued or already-running cold work before the next result. */
+static void pool_cancel(st_rt *r, const char *dir, const st_sandbox_opts *o)
+{
+	wait_parked(r, 2);
+	struct areq cancelled[8] = {0}, cold = {0}, good = {0}, bad = {0};
+	st_sandbox_opts other = *o;
+	other.no_net = !other.no_net;
+	int64_t t0 = st_mono_ns();
+	for (int i = 0; i < 8; i++) {
+		st_rt_req *q = st_rt_agent(r, dir, &other, on_agent, &cancelled[i]);
+		st_rt_cancel(q);
+	}
+	/* Its prep precedes the parked take, so the take callback cancels
+	 * either queued or already-dequeued J_NEW work, before delivery. */
+	st_rt_req *cq = st_rt_agent(r, dir, &other, on_agent, &cold);
+	struct cancel_take take = {&good, cq};
+	st_rt_agent(r, dir, o, on_cancel_take, &take);
+	char file[700];
+	snprintf(file, sizeof file, "%s/f.txt", dir);
+	st_rt_agent(r, file, o, on_agent, &bad);
+	CHECK(wait_for(areq_done, &good, 60000));
+	printf("test_rt_transition,%s,cancel_survivor,%lld\n", env_mode ? "env" : "host",
+	       (long long)((good.t1 - t0) / 1000));
+	CHECK(wait_for(areq_done, &bad, 60000));
+	CHECK(good.kind == ST_RT_OK && good.sb && good.sh && !st_shell_busy(good.sh));
+	CHECK(bad.kind == ST_RT_SANDBOX && !bad.sb && !bad.sh && bad.msg &&
+	      strstr(bad.msg, "is not a directory"));
+	wait_parked(r, 2);
+	wait_live(r, 3);
+	for (int i = 0; i < 8; i++) {
+		CHECK(!cancelled[i].done);
+		close_agent(cancelled[i].sb, cancelled[i].sh);
+		free(cancelled[i].msg);
+	}
+	close_agent(good.sb, good.sh);
+	CHECK(!cold.done);
+	close_agent(cold.sb, cold.sh);
+	free(cold.msg);
+	close_agent(bad.sb, bad.sh);
+	free(good.msg);
+	free(bad.msg);
+	wait_live(r, 2);
+}
 /* The pool parks sandbox.pool sandboxes with their shell running; taking
  * one hands over the running shell and the pool refills (8.4). */
 static void test_pool(void)
@@ -391,6 +565,8 @@ static void test_pool(void)
 		}
 	printf("test_rt: taking a parked sandbox (%s mode): first %lld us, median of 7 %lld us\n",
 	       env_mode ? "env" : "host", (long long)took, (long long)v[3]);
+	pool_bursts(r, dir, &o);
+	pool_cancel(r, dir, &o);
 	st_rt_free(r);
 	free(dir);
 	st_config_free(conf);
@@ -708,25 +884,94 @@ static void test_commit_swap(void)
 	st_config_free(conf);
 }
 
-/* The session follows its ref (8.4): another process moving it is seen by
- * /env, new agents and the pool. */
+/* Ref changes must discard old parked shells before delivering the new
+ * agent, preserve existing agents, and fence refill across an A-B-A move. */
 static void test_follows_ref(void)
 {
 	char old[65];
 	st_config *conf = new_conf(old);
-	conf->sandbox.pool = 1;
+	conf->sandbox.pool = 2;
+	conf->sandbox.size = "64M";
+	conf->sandbox.size_bytes = 64 << 20;
+	conf->sandbox.size_percent = 0;
 	char *dir = project();
 	st_rt *r = start(conf, dir);
-	wait_parked(r, 1);
+	wait_parked(r, 2);
+	st_sandbox_opts o = {.size_bytes = 64 << 20, .no_net = !conf->sandbox.network};
+	int kind;
+	st_sandbox *source = st_rt_sandbox(r, dir, &o, &kind);
+	CHECK(source && kind == ST_RT_OK);
+	if (!source)
+		exit(1);
+	st_shell *ss = start_shell(source);
+	free(run(ss, "printf 'child tree\\n' > /etc/env-marker"));
+	char *notice = NULL, child[65] = "";
+	CHECK(st_rt_commit_sync(r, source, "other", "other", &notice) == 0);
+	if (!notice || strlen(notice) < 64)
+		exit(1);
+	snprintf(child, sizeof child, "%s", notice + strlen(notice) - 64);
+	free(notice);
+	char *out = run(ss, "cat /etc/env-marker");
+	CHECK(!strcmp(out, "child tree\n"));
+	free(out);
+	wait_parked(r, 2);
+	wait_live(r, 3);
+
 	st_store *st = store();
-	st_env *pe = st_store_env(st, old);
-	char child[65] = "";
-	st_env e = {.parent = old, .layer = pe->layer, .tree = pe->tree};
-	CHECK(st_store_put_env(st, &e, child) == 0);
 	int gen;
 	bool changed;
 	CHECK(st_store_update_ref(st, "default", child, "commit other", &gen, &changed) == 0);
-	st_env_free(pe);
+	CHECK(gen == 2 && changed);
+	st_store_close(st);
+	/* No /env call ahead of this acquisition: the agent request itself
+	 * must invalidate the two old parked shells. */
+	struct areq first = {.r = r};
+	int64_t t0 = st_mono_ns();
+	st_rt_agent(r, dir, &o, on_agent, &first);
+	CHECK(wait_for(areq_done, &first, 60000));
+	printf("test_rt_transition,env,ref_child,%lld\n", (long long)((first.t1 - t0) / 1000));
+	CHECK(first.sb && first.kind == ST_RT_OK && first.live <= 3);
+	if (!first.sb)
+		exit(1);
+	CHECK(!strcmp(st_sandbox_env_id(first.sb), child));
+	first.sh = first.sh ? first.sh : start_shell(first.sb);
+	out = run(first.sh, "cat /etc/env-marker; readlink /proc/$$/exe");
+	CHECK(!strcmp(out, "child tree\n/bin/bash\n") || !strncmp(out, "child tree\n/usr/bin/bash", 24));
+	free(out);
+	wait_parked(r, 2);
+	wait_live(r, 4);
+	CHECK(!strcmp(st_sandbox_env_id(source), old));
+
+	st = store();
+	char rolled[65] = "";
+	CHECK(st_store_rollback(st, "default", &gen, rolled) == 0);
+	CHECK(gen == 1 && !strcmp(rolled, old));
+	st_store_close(st);
+	struct areq back = {.r = r};
+	t0 = st_mono_ns();
+	st_rt_agent(r, dir, &o, on_agent, &back);
+	CHECK(wait_for(areq_done, &back, 60000));
+	printf("test_rt_transition,env,ref_rollback,%lld\n", (long long)((back.t1 - t0) / 1000));
+	CHECK(back.sb && back.kind == ST_RT_OK && back.live <= 4);
+	if (!back.sb)
+		exit(1);
+	CHECK(!strcmp(st_sandbox_env_id(back.sb), old));
+	back.sh = back.sh ? back.sh : start_shell(back.sb);
+	out = run(back.sh, "cat /etc/env-marker");
+	CHECK(!strcmp(out, "from the env tree\n"));
+	free(out);
+	out = run(first.sh, "cat /etc/env-marker");
+	CHECK(!strcmp(out, "child tree\n"));
+	free(out);
+
+	/* Move again while the old-key refill can still be in flight.
+	 * Cancellation must not publish a shell or keep stale sandboxes. */
+	struct areq cancelled = {0};
+	st_rt_req *q = st_rt_agent(r, dir, &o, on_agent, &cancelled);
+	st_rt_cancel(q);
+	st = store();
+	CHECK(st_store_update_ref(st, "default", child, "commit other", &gen, &changed) == 0);
+	CHECK(gen == 3 && changed);
 	st_store_close(st);
 	st_buf b = {0};
 	st_rt_status(r, &b);
@@ -734,16 +979,33 @@ static void test_follows_ref(void)
 	snprintf(want, sizeof want, "env: default %.12s ", child);
 	CHECK(!strncmp(b.p, want, strlen(want)));
 	st_buf_free(&b);
-	st_sandbox_opts o = {.size_bytes = 64 << 20, .no_net = !conf->sandbox.network};
-	st_shell *s;
-	st_sandbox *sb = agent(r, dir, &o, &s, NULL, NULL);
-	CHECK(!strcmp(st_sandbox_env_id(sb), child));
-	/* /bin/bash from the env runs the agent shell. */
-	char *out = run(s, "readlink /proc/$$/exe");
-	CHECK(!strcmp(out, "/bin/bash\n") || !strncmp(out, "/usr/bin/bash", 13));
+	st_shell *last_sh;
+	int64_t us;
+	st_sandbox *last = agent(r, dir, &o, &last_sh, NULL, &us);
+	printf("test_rt_transition,env,ref_cancel,%lld\n", (long long)us);
+	CHECK(!strcmp(st_sandbox_env_id(last), child));
+	out = run(last_sh, "cat /etc/env-marker");
+	CHECK(!strcmp(out, "child tree\n"));
 	free(out);
-	wait_parked(r, 1);
-	close_agent(sb, s);
+	wait_parked(r, 2);
+	wait_live(r, 6);
+	CHECK(!cancelled.done);
+	st = store();
+	st_generation *gs = NULL;
+	size_t ng = 0;
+	CHECK(st_store_generations(st, "default", &gs, &ng) == 0 && ng == 4 && gs[2].n == 1 &&
+	      !strcmp(gs[2].reason, "rollback") && gs[3].n == 3 && !strcmp(gs[3].env_id, child));
+	free(gs);
+	st_store_close(st);
+	close_agent(cancelled.sb, cancelled.sh);
+	free(cancelled.msg);
+	close_agent(last, last_sh);
+	close_agent(back.sb, back.sh);
+	close_agent(first.sb, first.sh);
+	close_agent(source, ss);
+	free(back.msg);
+	free(first.msg);
+	wait_live(r, 2);
 	st_rt_free(r);
 	free(dir);
 	st_config_free(conf);

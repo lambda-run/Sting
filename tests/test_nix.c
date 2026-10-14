@@ -1095,6 +1095,64 @@ static void test_source(void)
 	CHECK_STR(srv.last_accept, "application/json");
 	st_nix_closure_free(c);
 	st_nix_source_free(s);
+	/* A fresh cached answer wins; a zero-TTL refresh must use its new
+	 * validated output, not the old output validated for fallback. */
+	static const char changed_json[] = "{\"buildoutputs\":{\"out\":{\"path\":\"/nix/store/" HELLO "\"}}}";
+	route_set("/hydra/libgcc.x86_64-linux/latest-finished", 200, NULL, changed_json, sizeof changed_json - 1);
+	before = atomic_load(&srv.requests);
+	s = new_source(st, 3600, NULL);
+	c = st_nix_resolve(s, w1, 1);
+	CHECK(c && st_nix_closure_paths(c) == 1 && atomic_load(&srv.requests) == before);
+	st_nix_closure_free(c);
+	st_nix_source_free(s);
+	const char *hashes[] = {"5z2yp3ysx8476c8g5w25b0smlgkjvaq3", "h4wfwic161kxrr74jlzla5lsm28hgary",
+				"g60m3aky9f59wgy1gi0y06xwmbw19d6m", "q0lbdx5yv93a3md74kjhm0v2kljjii89",
+				"jp8ql2fnd61xhvb4vsfp0bqwrzf16qrp"};
+	for (size_t i = 0; i < ST_ARRAY_LEN(hashes); i++) {
+		char path[256], rel[64];
+		snprintf(path, sizeof path, VEC "narinfo/%s.narinfo", hashes[i]);
+		size_t n;
+		char *text = slurp(path, &n);
+		CHECK(text);
+		if (text) {
+			snprintf(rel, sizeof rel, "narinfo/%s.narinfo", hashes[i]);
+			CHECK(st_store_write_cache(st, rel, text, n) == 0);
+			free(text);
+		}
+	}
+	s = new_source(st, 0, NULL);
+	c = st_nix_resolve(s, w1, 1);
+	CHECK(c && st_nix_closure_paths(c) == 5);
+	CHECK(!st_nix_fresh_hydra(s, "libgcc"));
+	st_nix_closure_free(c);
+	st_nix_source_free(s);
+	s = new_source(st, 3600, NULL);
+	fresh = st_nix_fresh_hydra(s, "libgcc");
+	CHECK_STR(fresh, "/nix/store/" HELLO);
+	free(fresh);
+	st_nix_source_free(s);
+	st_nix_config untrusted = {.cache = cache_url, .arch = "x86_64", .ttl = 3600};
+	s = st_nix_source_new(st, &untrusted, NULL);
+	CHECK(s);
+	snprintf(loc, sizeof loc, "http://127.0.0.1:%d/hydra/", srv.port);
+	st_nix_source_set_hydra(s, loc);
+	before = atomic_load(&srv.requests);
+	c = st_nix_resolve(s, w1, 1);
+	CHECK(!c && atomic_load(&srv.requests) == before);
+	st_nix_closure_free(c);
+	st_nix_source_free(s);
+	s = new_source(st, 0, NULL);
+	st_nix_cancel(s);
+	c = st_nix_resolve(s, w1, 1);
+	CHECK(!c);
+	st_nix_closure_free(c);
+	st_nix_source_free(s);
+	route_set("/hydra/libgcc.x86_64-linux/latest-finished", 200, NULL, json2, sizeof json2 - 1);
+	s = new_source(st, 0, NULL);
+	c = st_nix_resolve(s, w1, 1);
+	CHECK(c && st_nix_closure_paths(c) == 1);
+	st_nix_closure_free(c);
+	st_nix_source_free(s);
 	/* redirect loop, HTTP errors, the first failing lookup in world order */
 	snprintf(loc, sizeof loc, "Location: /hydra/loop.x86_64-linux/latest-finished\r\n");
 	route_set("/hydra/loop.x86_64-linux/latest-finished", 301, loc, "", 0);

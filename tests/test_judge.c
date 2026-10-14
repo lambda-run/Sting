@@ -471,6 +471,48 @@ static void test_collect(void)
 	free(xs);
 }
 
+static void check_numbered_edge(const st_buf *data, const st_buf *want)
+{
+	mem[0] = (struct memfile){"edge", data->p, data->n, data->p, data->n};
+	n_mem = 1;
+	st_change ch = {{"edge", 4}, {"modify", 6}, 0, false};
+	st_judge_files f = {0};
+	CHECK(st_judge_collect(&f, &ch, 1, mem_read, NULL) == 0);
+	CHECK(f.contents.n == want->n && !memcmp(f.contents.p, want->p, want->n));
+	st_judge_files_free(&f);
+}
+
+static void test_numbered_whole_line_caps(void)
+{
+	st_buf data = {0}, want = {0};
+	for (size_t i = 0; i < ST_JUDGE_FILE_CAP - 8; i++)
+		st_buf_putc(&data, 'x');
+	st_buf_puts(&want, "=== edge (1 lines)\n     1\t");
+	st_buf_put(&want, data.p, data.n);
+	st_buf_puts(&want, "\n\n");
+	check_numbered_edge(&data, &want);
+
+	st_buf_putc(&data, 'x');
+	st_buf_reset(&want);
+	st_buf_puts(&want, "=== edge (1 lines)\n[… lines 1-1 elided: file exceeds the 32 KiB per-file budget …]\n\n");
+	check_numbered_edge(&data, &want);
+
+	st_buf_reset(&data);
+	st_buf_reset(&want);
+	for (size_t i = 0; i < (ST_JUDGE_FILE_CAP / 2 - 8) / 2; i++)
+		st_buf_puts(&data, "λ");
+	st_buf_puts(&want, "=== edge (3 lines)\n     1\t");
+	st_buf_put(&want, data.p, data.n);
+	st_buf_putc(&data, '\n');
+	for (size_t i = 0; i < ST_JUDGE_FILE_CAP; i++)
+		st_buf_putc(&data, 'x');
+	st_buf_puts(&data, "\nβ");
+	st_buf_puts(&want, "\n[… lines 2-2 elided: file exceeds the 32 KiB per-file budget …]\n     3\tβ\n\n");
+	check_numbered_edge(&data, &want);
+	st_buf_free(&data);
+	st_buf_free(&want);
+}
+
 /* ---- specification checks ---- */
 
 static char *sdup(const char *s)
@@ -862,6 +904,7 @@ int main(void)
 	test_decide();
 	test_unified();
 	test_collect();
+	test_numbered_whole_line_caps();
 	test_bound_checks();
 	test_compare();
 	test_classify();

@@ -471,6 +471,10 @@ static void collect_event(conn *c, const char *t, const st_json *ev)
 static int usage_event(void *ud, const char *event, const char *data, size_t n)
 {
 	conn *c = ud;
+	/* Ordinary text deltas cannot contribute usage. Keep escaped JSON
+	 * keys eligible, and parse every event needed for Codex assembly. */
+	if (!c->collecting && !memchr(data, '\\', n) && !memmem(data, n, "\"usage\"", 7))
+		return 0;
 	st_arena *a = st_arena_new(n + 512);
 	st_json *ev = st_json_parse(a, data, n);
 	const char *t = st_json_get_str(ev, "type");

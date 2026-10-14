@@ -254,10 +254,16 @@ void st_editor_free(st_editor *e)
 
 void st_editor_set_prompt(st_editor *e, const char *style, const char *text)
 {
-	free(e->prompt);
-	free(e->style);
-	e->prompt = st_xstrndup(text, strlen(text));
-	e->style = st_xstrndup(style, strlen(style));
+	if (strcmp(e->prompt, text)) {
+		char *prompt = st_xstrndup(text, strlen(text));
+		free(e->prompt);
+		e->prompt = prompt;
+	}
+	if (strcmp(e->style, style)) {
+		char *new_style = st_xstrndup(style, strlen(style));
+		free(e->style);
+		e->style = new_style;
+	}
 }
 
 const char *st_editor_buffer(const st_editor *e, size_t *n)

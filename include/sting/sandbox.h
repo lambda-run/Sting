@@ -139,8 +139,9 @@ int st_sandbox_supported(void);
 /* Same signature as st_spawn_fn (shell.h): starts a process inside the
  * sandbox; ud is the st_sandbox. fds[i] becomes fd i (-1 = closed);
  * argv[0] without a slash is looked up in envp's PATH inside the sandbox;
- * dir NULL or "" = the project; envp NULL = Sting's environment. The
- * process is a child of the caller. -1 with st_err. */
+ * dir NULL or "" = the project; envp NULL = Sting's environment. The init
+ * owns the process; obtain its status with st_wait_child or
+ * st_loop_watch_child, not waitpid. -1 with st_err. */
 pid_t st_sandbox_spawn(void *ud, char *const argv[], char *const envp[], const char *dir,
 		       const int *fds, int n_fds, bool setsid, bool setctty);
 
@@ -166,9 +167,9 @@ void st_mark_ignored(const char *dir, st_change *c, size_t n, const bool *dirs);
 long st_sandbox_apply(st_sandbox *sb, const char *const *paths, size_t n_paths, const char *dest);
 /* Kills every process in the sandbox (the init's PID namespace ends; its
  * cgroup leaf is killed and removed), releases its layers and, for
- * st_sandbox_new, its template. Does not wait for the init: processes the
- * caller started in the sandbox are the caller's to reap. NULL is a
- * no-op. */
+ * st_sandbox_new, its template. Does not wait for the init or consume the
+ * registered command statuses; callers obtain them with st_wait_child.
+ * NULL is a no-op. */
 void st_sandbox_free(st_sandbox *sb);
 
 #endif

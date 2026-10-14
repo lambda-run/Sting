@@ -1034,6 +1034,8 @@ static void test_evidence_bounded(void)
 		snprintf(id, sizeof id, "toolu_%d", i);
 		snprintf(args, sizeof args,
 			 "{\"cmd\":\"head -c 65536 /dev/zero | tr '\\\\\\\\0' o; (exit %d)\"}", i % 2);
+		if (i == 1)
+			snprintf(args, sizeof args, "{\"cmd\":\"printf older-small\"}");
 		turn_tool(&t, id, "bash", args);
 	}
 	/* an odd prefix byte puts every clip point inside a 2-byte character */
@@ -1066,6 +1068,9 @@ static void test_evidence_bounded(void)
 	CHECK(strstr(jr, "#59 $ ") && strstr(jr, " -> exit 1\\n"));
 	CHECK(strstr(jr, "#61 $ printf x;") != NULL);
 	CHECK(strstr(jr, "bytes elided") != NULL);
+	/* A tiny older entry must not fill the gap left by the first large
+	 * excluded entry: both evidence sections remain contiguous suffixes. */
+	CHECK(!strstr(jr, "#1 $") && !strstr(jr, "#1 bash "));
 	CHECK(!strstr(jr, "\\ufffd")); /* every cut on a character boundary */
 	harness_free(&h);
 }

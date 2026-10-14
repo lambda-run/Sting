@@ -777,18 +777,24 @@ typedef struct {
 	strv lines;
 } build_error;
 
-static int finish(st_store *st, report *rep, const char *name, const char *env_id, int64_t t0, bool persist,
-		  char out_id[65])
+/* e, when present, is already read by this build; load still validates
+ * the published env. The caller retains ownership of e. */
+static int finish(st_store *st, report *rep, const char *name, const char *env_id, const st_env *e, int64_t t0,
+		  bool persist, char out_id[65])
 {
 	int gen;
 	bool changed;
 	if (st_store_update_ref(st, name, env_id, "build", &gen, &changed) < 0)
 		return -1;
-	st_env *e = st_store_env(st, env_id);
-	if (!e)
-		return -1;
+	st_env *owned = NULL;
+	if (!e) {
+		owned = st_store_env(st, env_id);
+		if (!owned)
+			return -1;
+		e = owned;
+	}
 	bool resident = st_store_resident(st, ST_TIER_RAM, e->tree) || st_store_resident(st, ST_TIER_DISK, e->tree);
-	st_env_free(e);
+	st_env_free(owned);
 	int64_t tm = st_mono_ns();
 	st_use *u = st_store_load(st, env_id);
 	if (!u)
@@ -960,10 +966,10 @@ static int build(st_store *st, const options *o, const char *name, const char *c
 					goto out;
 				st_buf d = {0};
 				resolve_detail(&d, e, has_nix);
-				st_env_free(e);
 				rep_line(&rep, "resolve", (st_mono_ns() - t_index) / 1000, d.p);
 				st_buf_free(&d);
-				ret = finish(st, &rep, name, env_id, t0, false, out_id);
+				ret = finish(st, &rep, name, env_id, e, t0, false, out_id);
+				st_env_free(e);
 				goto out;
 			}
 		}
@@ -1128,7 +1134,7 @@ static int build(st_store *st, const options *o, const char *name, const char *c
 					if (r < 0)
 						goto out;
 				}
-				ret = finish(st, &rep, name, env_id, t0, false, out_id);
+				ret = finish(st, &rep, name, env_id, NULL, t0, false, out_id);
 				goto out;
 			}
 		}
@@ -1245,7 +1251,7 @@ static int build(st_store *st, const options *o, const char *name, const char *c
 		rep_line(&rep, "tree", a.tree_us, d.p);
 		st_buf_free(&d);
 	}
-	ret = finish(st, &rep, name, a.env_id, t0, cmd, out_id);
+	ret = finish(st, &rep, name, a.env_id, NULL, t0, cmd, out_id);
 out:
 	if (nj.started) {
 		st_nix_cancel(src);
