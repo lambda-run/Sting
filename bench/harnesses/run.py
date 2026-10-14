@@ -22,6 +22,7 @@ import os
 import random
 import re
 import shutil
+import select
 import signal
 import socket
 import statistics
@@ -51,6 +52,7 @@ TIMEOUT_S = 900
 SAMPLE_S = 0.05
 LOG_CAP = 4 << 20  # bytes kept per captured stream
 INFRA_STOP = 3  # consecutive infrastructure failures that stop a harness
+RESOURCE_PROFILE = "delegated"  # Sting: require real RAM/swap cgroup enforcement
 
 PROMPT = ("Repository at {repo}. {task} Run `python3 -m unittest -q` from the repo root until it passes. "
           "Do not modify tests/. Stop when done.")
@@ -146,12 +148,7 @@ class Sampler(threading.Thread):
         return out
 
     def tree(self):
-        seen, stack = [], [self.root]
-        while stack:
-            pid = stack.pop()
-            seen.append(pid)
-            stack += self.children(pid)
-        return seen
+        return proc_tree(self.root)
 
     def run(self):
         while not self.stop_ev.is_set():
@@ -185,12 +182,223 @@ class Sampler(threading.Thread):
         self.join(5)
 
 
+def proc_tree(root):
+    """The root pid and every descendant, by /proc/<pid>/task/*/children."""
+    seen, stack = [], [root]
+    while stack:
+        pid = stack.pop()
+        seen.append(pid)
+        stack += Sampler.children(pid)
+    return seen
+
+
+class StateLineWatch(threading.Thread):
+    """Watches a captured stdout log for `sting ask`'s final `state: ` line —
+    printed once, at the start of the result block — and records when it first
+    became visible: the harness's own completion event."""
+
+    TAIL_RE = re.compile(rb"\nstate: ")
+    HEAD_RE = re.compile(rb"\Astate: |\nstate: ")
+
+    def __init__(self, path):
+        super().__init__(daemon=True)
+        self.path, self.stop_ev = path, threading.Event()
+        self.seen_at = None
+
+    def _drain(self):
+        try:
+            with open(self.path, "rb") as f:
+                size = f.seek(0, os.SEEK_END)
+                off = max(0, size - (1 << 16))
+                f.seek(off)
+                data = f.read()
+        except OSError:
+            return False
+        if (self.HEAD_RE if off == 0 else self.TAIL_RE).search(data):
+            self.seen_at = time.time()
+            return True
+        return False
+
+    def run(self):
+        while not self.stop_ev.is_set():
+            if self._drain():
+                return
+            self.stop_ev.wait(SAMPLE_S)
+        deadline = time.monotonic() + 0.5  # the pump threads may still be flushing the result block
+        while time.monotonic() < deadline:
+            if self._drain():
+                return
+            time.sleep(0.02)
+
+    def stop(self):
+        self.stop_ev.set()
+        self.join(5)
+
+
+# Full-deployment cgroup fields: the kernel's own accounting for Sting's delegated
+# scope and its leaves, labeled separately from the sampled process-tree PSS.
+CGROUP_FIELDS = ("cgroup_scope_memory_current_bytes", "cgroup_scope_memory_peak_bytes",
+                 "cgroup_scope_memory_current_peak_observed_bytes", "cgroup_scope_memory_swap_current_bytes",
+                 "cgroup_scope_memory_events_oom", "cgroup_scope_memory_events_oom_kill",
+                 "cgroup_scope_cpu_usage_usec", "cgroup_leaf_count", "cgroup_leaf_memory_peak_bytes",
+                 "cgroup_leaf_cpu_usage_usec_total", "cgroup_leaf_memory_events_oom_kill_total")
+
+
+class CgroupAccountant(threading.Thread):
+    """Every 50 ms: read the cgroup's own memory, swap, events and CPU accounting
+    for Sting's delegated scope (sting-<pid>.scope, held by the sandbox template)
+    and its leaves (the template leaf plus one transient a<N> per sandbox).
+
+    The scope and its live leaves are located through the /proc/<pid>/cgroup lines
+    of the harness process tree; a leaf goes away when its sandbox exits, so a
+    leaf's numbers are the last ones read. These kernel totals (every charged
+    page: tmpfs and kernel memory included) are full-deployment numbers, kept
+    separate from the Sampler's process-tree PSS."""
+
+    LEAF_RE = re.compile(r"a\d+|template")
+
+    def __init__(self, root):
+        super().__init__(daemon=True)
+        self.root, self.stop_ev = root, threading.Event()
+        self.scopes = {}  # scope cgroup path -> {"final": {}, "peak_cur_bytes": int, "leaves": {name: {...}}}
+        self.samples = 0
+        self.notes = []
+
+    def discover(self):
+        """Map scope cgroup path -> leaf names, from the tree's /proc/<pid>/cgroup lines."""
+        found = {}
+        for pid in proc_tree(self.root):
+            try:
+                with open(f"/proc/{pid}/cgroup") as f:
+                    line = next(l for l in f if l.startswith("0::"))
+            except (OSError, StopIteration):
+                continue
+            parts = Path(line[3:].strip().lstrip("/")).parts
+            hit = next((i for i, p in enumerate(parts) if p.startswith("sting-") and p.endswith(".scope")), None)
+            if hit is None or ".." in parts:
+                continue
+            leaves = found.setdefault("/".join(parts[:hit + 1]), set())
+            if hit + 1 < len(parts):
+                leaves.add(parts[hit + 1])
+        return found
+
+    @staticmethod
+    def read_int(path):
+        with open(path) as f:
+            return int(f.read().strip())
+
+    @staticmethod
+    def read_keyed(path, key):
+        with open(path) as f:
+            for line in f:
+                if line.startswith(key + " "):
+                    return int(line.split()[1])
+        return None
+
+    def sample_group(self, gdir, st):
+        """Refresh one cgroup's accounting; returns False once its files are gone."""
+        try:
+            cur = self.read_int(gdir / "memory.current")
+        except (OSError, ValueError):
+            return False
+        final = st["final"]
+        final["memory_current_bytes"] = cur
+        st["peak_cur_bytes"] = max(st["peak_cur_bytes"], cur)
+        # memory.peak (where the kernel has it) and memory.swap.current are
+        # re-read every sample: the peak is monotone, and a first-read-only
+        # value would freeze at the scope's birth size.
+        for fname, key, note in (("memory.peak", "memory_peak_bytes",
+                                  "memory.peak is absent on this kernel; the observed sampling peak of memory.current stands in"),
+                                 ("memory.swap.current", "memory_swap_current_bytes", None)):
+            try:
+                final[key] = self.read_int(gdir / fname)
+            except (OSError, ValueError):
+                final.setdefault(key, None)
+                if note and final[key] is None and note not in self.notes:
+                    self.notes.append(note)
+        try:
+            for key, ck in (("memory_events_oom", "oom"), ("memory_events_oom_kill", "oom_kill")):
+                v = self.read_keyed(gdir / "memory.events", ck)
+                if v is not None:
+                    final[key] = v
+        except OSError:
+            pass
+        try:
+            v = self.read_keyed(gdir / "cpu.stat", "usage_usec")
+            if v is not None:
+                final["cpu_usage_usec"] = v
+        except OSError:
+            pass
+        return True
+
+    def run(self):
+        while not self.stop_ev.is_set():
+            for scope, proc_leaves in self.discover().items():
+                st = self.scopes.get(scope)
+                if st is None:
+                    st = self.scopes[scope] = {"final": {}, "peak_cur_bytes": 0, "leaves": {}}
+                sdir = Path("/sys/fs/cgroup") / scope
+                self.sample_group(sdir, st)
+                try:
+                    names = {n for n in os.listdir(sdir) if self.LEAF_RE.fullmatch(n)}
+                except OSError:
+                    names = set()
+                for name in sorted(names | proc_leaves):
+                    leaf = st["leaves"].get(name)
+                    if leaf is None:
+                        leaf = st["leaves"][name] = {"final": {}, "peak_cur_bytes": 0}
+                    self.sample_group(sdir / name, leaf)
+            self.samples += 1
+            self.stop_ev.wait(SAMPLE_S)
+
+    def stop(self):
+        self.stop_ev.set()
+        self.join(5)
+
+    def result(self):
+        """Flat JSON-ready fields; null (with a reason) when no scope was seen."""
+        if not self.scopes:
+            return dict.fromkeys(CGROUP_FIELDS) | {
+                "cgroup_scope_count": 0, "cgroup_scope_paths": None, "cgroup_scope_notes": [],
+                "cgroup_accounting_reason": f"no sting-*.scope under pid {self.root} in {self.samples} samples"}
+        scopes = list(self.scopes.values())
+        finals = [st["final"] for st in scopes]
+        leaves = [l for st in scopes for l in st["leaves"].values()]
+
+        def total(key):
+            vals = [f.get(key) for f in finals]
+            return sum(v for v in vals if v is not None) if any(v is not None for v in vals) else None
+
+        def leaf_peak(l):
+            v = l["final"].get("memory_peak_bytes")
+            return v if v is not None else l["peak_cur_bytes"]
+
+        return {"cgroup_accounting_reason": None,
+                "cgroup_scope_count": len(scopes),
+                "cgroup_scope_paths": sorted(self.scopes),
+                "cgroup_scope_notes": self.notes,
+                "cgroup_scope_memory_current_bytes": total("memory_current_bytes"),
+                "cgroup_scope_memory_peak_bytes": total("memory_peak_bytes"),
+                "cgroup_scope_memory_current_peak_observed_bytes":
+                    max((st["peak_cur_bytes"] for st in scopes), default=None) or None,
+                "cgroup_scope_memory_swap_current_bytes": total("memory_swap_current_bytes"),
+                "cgroup_scope_memory_events_oom": total("memory_events_oom"),
+                "cgroup_scope_memory_events_oom_kill": total("memory_events_oom_kill"),
+                "cgroup_scope_cpu_usage_usec": total("cpu_usage_usec"),
+                "cgroup_leaf_count": len(leaves),
+                "cgroup_leaf_memory_peak_bytes": max(map(leaf_peak, leaves), default=None),
+                "cgroup_leaf_cpu_usage_usec_total":
+                    sum(l["final"].get("cpu_usage_usec") or 0 for l in leaves) if leaves else None,
+                "cgroup_leaf_memory_events_oom_kill_total":
+                    sum(l["final"].get("memory_events_oom_kill") or 0 for l in leaves) if leaves else None}
+
+
 def base_env(rd):
     """A from-scratch environment: no inherited provider keys or base URLs."""
     (rd / "home").mkdir(exist_ok=True)
     (rd / "tmp").mkdir(exist_ok=True)
     (rd / "home" / ".gitconfig").write_text("[user]\n\tname = bench\n\temail = bench@localhost\n")
-    return {
+    env = {
         "PATH": f"{BENCH / 'bin'}:/usr/local/bin:/usr/bin:/bin",
         "HOME": str(rd / "home"),
         "TMPDIR": str(rd / "tmp"),
@@ -202,6 +410,12 @@ def base_env(rd):
         "NO_COLOR": "1",
         "BROWSER": "none",
     }
+    # Routing to the user's manager is not a provider credential. Never copy
+    # the host environment: keys and provider/proxy overrides stay excluded.
+    for name in ("XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"):
+        if os.environ.get(name):
+            env[name] = os.environ[name]
+    return env
 
 
 # ---------------------------------------------------------------- harnesses
@@ -216,33 +430,108 @@ def launch(cmd, env, cwd, rd, stdin=subprocess.DEVNULL):
     return p, pumps
 
 
-def run_process(cmd, env, cwd, rd):
-    """Run a one-shot harness under the timeout with the tree sampler."""
+def run_process(cmd, env, cwd, rd, cg_accounting=False, completion_state_line=False):
+    """Run a one-shot harness under the timeout with the tree sampler; optionally
+    also the cgroup accountant and a watcher for ask's final `state:` line."""
     t0 = time.time()
     p, pumps = launch(cmd, env, cwd, rd)
     sampler = Sampler(p.pid)
     sampler.start()
+    cgacct = CgroupAccountant(p.pid) if cg_accounting else None
+    if cgacct:
+        cgacct.start()
+    watch = StateLineWatch(rd / "stdout.log") if completion_state_line else None
+    if watch:
+        watch.start()
     timed_out = False
     try:
         p.wait(TIMEOUT_S)
     except subprocess.TimeoutExpired:
         timed_out = True
     t1 = time.time()
+    for m in (watch, cgacct):
+        if m:
+            m.stop()
     sampler.stop()
     kill_tree(p.pid)
     p.wait()
     for t in pumps:
         t.join(10)
-    return {"t0": t0, "t1": t1, "wall_s": t1 - t0, "exit_code": p.returncode, "timed_out": timed_out,
-            "sampler": sampler}
+    r = {"t0": t0, "t1": t1, "wall_s": t1 - t0, "exit_code": p.returncode, "timed_out": timed_out,
+         "sampler": sampler}
+    if cgacct:
+        r["cgroup_accounting"] = cgacct.result()
+    if watch:
+        r["completion_event_source"] = "sting-final-state-line" if watch.seen_at else None
+        r["completion_event_s"] = watch.seen_at - t0 if watch.seen_at else None
+        r["completion_event_missing_reason"] = None if watch.seen_at else "ask printed no final `state:` line"
+    return r
+
+
+def verify_sting_delegation(binary, env, repo, rd):
+    """Exercise the real template/leaf path before any paid model request.
+
+    Host-root calibration avoids an unrelated environment build. It verifies
+    the common cgroup path, not full-deployment RAM or the later ask's peak.
+    """
+    cmd = [str(binary), "--set", "sandbox.root=host", "sandbox", "--dir", str(repo),
+           "--", "/bin/sh", "-c", "cat /proc/self/cgroup; read -r reply"]
+    with open(rd / "resource-preflight.log", "w") as errors:
+        p = subprocess.Popen(cmd, env=env, cwd=repo, stdin=subprocess.PIPE,
+                             stdout=subprocess.PIPE, stderr=errors, text=True,
+                             start_new_session=True)
+        try:
+            ready, _, _ = select.select([p.stdout], [], [], 30)
+            if not ready:
+                raise RuntimeError("resource preflight timed out")
+            line = p.stdout.readline().strip()
+            if not line.startswith("0::/"):
+                raise RuntimeError("resource preflight did not expose a cgroup v2 leaf")
+            relative = Path(line[4:])
+            if ".." in relative.parts:
+                raise RuntimeError("resource preflight cgroup is outside the visible hierarchy")
+            leaf = Path("/sys/fs/cgroup") / relative
+            scope = leaf.parent
+            if not (scope.name.startswith("sting-") and scope.name.endswith(".scope")):
+                raise RuntimeError("resource preflight is not in Sting's delegated scope")
+            limits = {}
+            for label, group in (("scope", scope), ("sandbox", leaf)):
+                maximum = (group / "memory.max").read_text().strip()
+                swap = (group / "memory.swap.max").read_text().strip()
+                if not maximum.isdecimal() or int(maximum) <= 0 or swap != "0":
+                    raise RuntimeError(f"{label} lacks a finite RAM limit and zero-swap limit")
+                limits[f"{label}_memory_max_bytes"] = int(maximum)
+                limits[f"{label}_memory_swap_max_bytes"] = int(swap)
+            if (leaf / "memory.oom.group").read_text().strip() != "1":
+                raise RuntimeError("sandbox does not kill its whole cgroup on OOM")
+            if "memory" not in (scope / "cgroup.subtree_control").read_text().split():
+                raise RuntimeError("scope does not delegate the memory controller")
+            return limits
+        finally:
+            try:
+                p.communicate("\n", timeout=10)
+            except (subprocess.TimeoutExpired, BrokenPipeError):
+                kill_tree(p.pid)
+                p.wait()
 
 
 def harness_sting(flavor):
     def run(rd, repo, prompt, proxy_url):
         binary = STING_GO if flavor == "go" else STING_C  # read at call time: `run --sting-go` rebinds it
         env = base_env(rd) | {"STING_ANTHROPIC_BASE_URL": proxy_url, "STING_ANTHROPIC_API_KEY": "placeholder"}
+        preflight_t0 = time.monotonic()
+        limits = verify_sting_delegation(binary, env, repo, rd) if RESOURCE_PROFILE == "delegated" else None
+        preflight_s = time.monotonic() - preflight_t0
         r = run_process([str(binary), "ask", "--model", f"anthropic/{MODEL}", "--dir", str(repo), "--apply", prompt],
-                        env, repo, rd)
+                        env, repo, rd, cg_accounting=True, completion_state_line=True)
+        r["resource_profile"] = "delegated-sandbox" if limits else "observational"
+        r["resource_preflight_s"] = preflight_s
+        r["resource_preflight_limits"] = limits
+        r["resource_verified"] = bool(limits)
+        errors = (rd / "stderr.log").read_text("utf-8", "replace")
+        r["resource_failure"] = bool(limits and "per-sandbox memory limits are unavailable" in errors)
+        if r["resource_failure"]:
+            r["resource_verified"] = False
         out = (rd / "stdout.log").read_text("utf-8", "replace")
         self_rep = {}
         m = re.search(r"tokens: agent in (\d+), out (\d+), cache read (\d+), cache write (\d+); "
@@ -300,6 +589,9 @@ security:
                      "-t", "terminal,file", "--usage-file", str(usage), "--ignore-rules"], env, repo, rd)
     r["self"] = {}
     r["outcome"] = "no-usage-file"
+    r["completion_event_source"] = "usage-file-mtime" if usage.exists() else None
+    r["completion_event_s"] = usage.stat().st_mtime - r["t0"] if usage.exists() else None
+    r["completion_event_missing_reason"] = None if usage.exists() else "hermes wrote no usage file"
     if usage.exists():
         try:
             u = json.loads(usage.read_text())
@@ -323,6 +615,9 @@ def harness_rlm(rd, repo, prompt, proxy_url):
                     env, repo, rd)
     r["self"] = {}
     r["outcome"] = "no-report"
+    r["completion_event_source"] = "report-file-mtime" if out.exists() else None
+    r["completion_event_s"] = out.stat().st_mtime - r["t0"] if out.exists() else None
+    r["completion_event_missing_reason"] = None if out.exists() else "rlm wrote no report file"
     if out.exists():
         try:
             j = json.loads(out.read_text())
@@ -417,6 +712,11 @@ def harness_nac(behavior):
                 r["timed_out"] = True
                 http("POST", f"{api}/sessions/{sid}/cancel-active-run", {})
             r["run_t1"] = final.get("t", time.time())
+            if final.get("t") is not None:
+                r["completion_event_source"] = "sse-" + str(final.get("type"))
+                r["completion_event_s"] = final["t"] - t0
+            else:
+                r["completion_event_missing_reason"] = "no final SSE event (run_completed/run_failed/run_cancelled)"
             st, body = http("GET", f"{api}/sessions/{sid}")
             if st == 200:
                 s = json.loads(body)
@@ -509,6 +809,15 @@ def status_fields(reqs):
             "rate_limited": counts.get("429", 0) > 0, "proxy_502": counts.get("502", 0)}
 
 
+def proxy_memory_fields(smp):
+    """The per-run `sting proxy` process tree's PSS/RSS — sampled by the same
+    Sampler as the harness tree, but labeled separately: the proxy serves every
+    harness and was previously outside measurement."""
+    return {"proxy_peak_tree_pss_kb": smp.peak_pss_kb, "proxy_peak_root_rss_kb": smp.peak_root_rss_kb,
+            "proxy_root_vmhwm_kb": smp.root_hwm_kb, "proxy_peak_tree_procs": smp.peak_procs,
+            "proxy_mem_samples": smp.samples}
+
+
 def run_one(harness, task, rep, day, attempt=1):
     stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%H%M%S")
     rd = BENCH / "runs" / day / f"{harness}-{task}-r{rep}-{stamp}"
@@ -526,9 +835,13 @@ def run_one(harness, task, rep, day, attempt=1):
     proxy = subprocess.Popen([str(PROXY), "proxy", "--listen", f"127.0.0.1:{port}"],
                              env={"HOME": os.environ["HOME"], "PATH": "/usr/bin:/bin"},
                              stdout=open(rd / "proxy.log", "wb"), stderr=subprocess.STDOUT, start_new_session=True)
+    proxy_sampler = Sampler(proxy.pid)
+    proxy_sampler.start()
     rec = {"harness": harness, "task": task, "rep": rep, "attempt": attempt, "model": MODEL,
            "started_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
            "loadavg_1m": round(os.getloadavg()[0], 2), "notes": [], "binaries": binary_ids(harness)}
+    rec["resource_profile"] = "delegated-sandbox" if harness.startswith("sting-") and RESOURCE_PROFILE == "delegated" else "observational"
+    rec["resource_verified"] = False
     try:
         if not wait_port(port, 10):
             raise RuntimeError("sting proxy did not listen")
@@ -539,9 +852,13 @@ def run_one(harness, task, rep, day, attempt=1):
         rec.update(outcome=f"driver-error: {e}"[:400], infra_failure=True)
         kill_tree(proxy.pid)
         proxy.wait()
+        proxy_sampler.stop()
+        rec.update(proxy_memory_fields(proxy_sampler))
         return rec
     kill_tree(proxy.pid)
     proxy.wait()
+    proxy_sampler.stop()
+    rec.update(proxy_memory_fields(proxy_sampler))
     (rd / "proxy_requests.json").write_text(json.dumps(reqs))
 
     smp = r["sampler"]
@@ -555,7 +872,13 @@ def run_one(harness, task, rep, day, attempt=1):
     rec.update({
         "wall_s": round(wall, 3),
         "process_wall_s": round(r["t1"] - r["t0"], 3),
-        "cold_start_s": round(r["cold_start_s"], 3) if "cold_start_s" in r else None,
+        # Cold start, aligned for every harness: NAC reports its own health check
+        # (r["cold_start_s"]); for the one-shot harnesses it is harness launch ->
+        # first proxied request, i.e. the same instants first_request_s measures.
+        "cold_start_s": round(r["cold_start_s"], 3) if "cold_start_s" in r
+                        else (round(min(starts) / 1e9 - r["t0"], 3) if starts else None),
+        "completion_event_s": round(r["completion_event_s"], 3) if r.get("completion_event_s") is not None else None,
+        "completion_event_source": r.get("completion_event_source"),
         "first_request_s": round(min(starts) / 1e9 - r["t0"], 3) if starts else None,
         "first_request_after_prompt_s": round(min(starts) / 1e9 - win0, 3) if starts else None,
         "model_time_s": round(model_time, 3),
@@ -572,11 +895,25 @@ def run_one(harness, task, rep, day, attempt=1):
         "exit_code": r.get("exit_code"), "timed_out": r.get("timed_out", False), "outcome": r.get("outcome"),
     })
     rec.update(r.get("self", {}))
+    for key in ("resource_profile", "resource_verified", "resource_preflight_s", "resource_preflight_limits", "resource_failure"):
+        if key in r:
+            rec[key] = r[key]
+    cg = r.get("cgroup_accounting") or dict.fromkeys(CGROUP_FIELDS) | {
+        "cgroup_scope_count": 0, "cgroup_scope_paths": None, "cgroup_scope_notes": [],
+        "cgroup_accounting_reason": "harness does not run inside a Sting delegated cgroup scope"}
+    rec.update(cg)
+    if cg["cgroup_scope_notes"]:
+        rec["notes"].append("cgroup: " + "; ".join(cg["cgroup_scope_notes"]))
+    if r.get("completion_event_s") is None:
+        rec["notes"].append("no completion event: " + r.get("completion_event_missing_reason",
+                                                            "none observed before the run ended"))
     for k in ("nac_threads", "nac_tool_calls", "applied"):
         if k in r:
             rec[k] = r[k]
     if smp.unreadable:
         rec["notes"].append(f"{smp.unreadable} smaps_rollup reads failed (exited or foreign processes)")
+    if proxy_sampler.unreadable:
+        rec["notes"].append(f"proxy sampler: {proxy_sampler.unreadable} smaps_rollup reads failed")
 
     # Score: tampering against the base commit, then visible (restored) + hidden tests.
     changed_tests = test_files_changed(repo)
@@ -602,9 +939,11 @@ def run_one(harness, task, rep, day, attempt=1):
 
     # Infrastructure failure: the harness never got a successful model response.
     ok_reqs = sum(1 for q in reqs if q.get("status") == 200)
-    rec["infra_failure"] = ok_reqs == 0
-    if rec["infra_failure"]:
+    rec["infra_failure"] = ok_reqs == 0 or r.get("resource_failure", False)
+    if ok_reqs == 0:
         rec["notes"].append("no successful proxied model request")
+    if r.get("resource_failure"):
+        rec["notes"].append("RAM/swap delegation was lost during the run; resource profile failed")
     rec.update(status_fields(reqs))
     if "self_calls" in rec and rec["self_calls"] is not None and rec["self_calls"] != rec["requests"]:
         rec["notes"].append(f"self-reported calls {rec['self_calls']} != proxy requests {rec['requests']}")
@@ -675,7 +1014,8 @@ class AccountGate:
 
 
 def cmd_run(a):
-    global PROXY, STING_GO, STING_C
+    global PROXY, STING_GO, STING_C, RESOURCE_PROFILE
+    RESOURCE_PROFILE = a.resource_profile
     if a.sting_go:
         STING_GO = Path(a.sting_go).resolve()
     if a.sting_c:
@@ -789,6 +1129,13 @@ def med_range(vals, nd=1):
     return f"{fmt(statistics.median(vals), nd)} ({fmt(min(vals), nd)}–{fmt(max(vals), nd)})"
 
 
+def scope_peak(r):
+    """A run's peak Sting-scope RAM in bytes: the kernel's memory.peak when the
+    kernel has it (Linux 6.9+), else the observed sampling peak of memory.current."""
+    v = r.get("cgroup_scope_memory_peak_bytes")
+    return v if v is not None else r.get("cgroup_scope_memory_current_peak_observed_bytes")
+
+
 def effective(rows):
     """One row per (harness, task, rep): the last attempt that was not rate limited.
     Returns (kept, excluded) where excluded pairs each dropped row with the reason."""
@@ -814,8 +1161,9 @@ def cmd_report(a):
     out.append("### Headline\n")
     out.append("| harness | runs | passed | success | tampered | proxy tokens / passed task | uncached input / passed task "
                "| output tokens / passed task | cache-read share of input | requests / run (median) "
-               "| wall s / passed task | median wall s | peak tree PSS MiB (median / max) |")
-    out.append("|---|---|---|---|---|---|---|---|---|---|---|---|---|")
+               "| wall s / passed task | median wall s | peak tree PSS MiB (median / max) "
+               "| peak proxy PSS MiB (median / max) | peak cgroup scope RAM MiB (median / max) |")
+    out.append("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")
     for h in hs:
         rs = [r for r in rows if r["harness"] == h]
         ok = [r for r in rs if r.get("tests_pass")]
@@ -824,15 +1172,20 @@ def cmd_report(a):
         unc = sum(r.get("input_tokens", 0) for r in rs)
         outt = sum(r.get("output_tokens", 0) for r in rs)
         wall = sum(r.get("wall_s") or 0 for r in rs)
+        cache_share = f"{100 * sum(r.get('cache_read_tokens', 0) for r in rs) / inp:.0f}%" if inp else "–"
         pss = [r["peak_tree_pss_kb"] / 1024 for r in rs if r.get("peak_tree_pss_kb")]
+        ppss = [r["proxy_peak_tree_pss_kb"] / 1024 for r in rs if r.get("proxy_peak_tree_pss_kb")]
+        cram = [scope_peak(r) / 2**20 for r in rs if scope_peak(r)]
         out.append(f"| {h} | {len(rs)} | {len(ok)} | {100 * len(ok) / len(rs):.0f}% "
                    f"| {sum(1 for r in rs if r.get('tests_tampered'))} "
                    f"| {fmt(round(tok / len(ok))) if ok else '–'} | {fmt(round(unc / len(ok))) if ok else '–'} "
                    f"| {fmt(round(outt / len(ok))) if ok else '–'} "
-                   f"| {100 * sum(r.get('cache_read_tokens', 0) for r in rs) / inp:.0f}% "
+                   f"| {cache_share} "
                    f"| {fmt(statistics.median([r.get('requests', 0) for r in rs]), 0)} "
                    f"| {fmt(wall / len(ok)) if ok else '–'} | {fmt(statistics.median([r.get('wall_s') or 0 for r in rs]))} "
-                   f"| {fmt(statistics.median(pss)) if pss else '–'} / {fmt(max(pss)) if pss else '–'} |")
+                   f"| {fmt(statistics.median(pss)) if pss else '–'} / {fmt(max(pss)) if pss else '–'} "
+                   f"| {fmt(statistics.median(ppss)) if ppss else '–'} / {fmt(max(ppss)) if ppss else '–'} "
+                   f"| {fmt(statistics.median(cram)) if cram else '–'} / {fmt(max(cram)) if cram else '–'} |")
     out.append("\nproxy tokens = input + cache read + cache write + output, summed over all runs of the harness "
                "(failed runs included) and divided by passed runs; wall s / passed task likewise.\n")
 
@@ -890,13 +1243,21 @@ def cmd_report(a):
         fp = sum(1 for r in rs if "verdict PASS" in str(r.get("outcome")) and not r.get("tests_pass"))
         out.append(f"| {h} | {100 * (t_in - a_in) / t_in:.1f}% | {100 * (t_out - a_out) / t_out:.1f}% | {fp} of {len(rs)} |")
 
-    out.append("\n### Startup\n")
-    out.append("| harness | first proxied request after launch, s: median (min–max) | NAC cold start s |")
-    out.append("|---|---|---|")
+    out.append("\n### Startup and completion\n")
+    out.append("| harness | cold start s: median (min–max) | first proxied request after launch, s "
+               "| completion event after launch, s | completion sources |")
+    out.append("|---|---|---|---|---|")
     for h in hs:
         rs = [r for r in rows if r["harness"] == h]
-        out.append(f"| {h} | {med_range([r.get('first_request_s') for r in rs], 2)} "
-                   f"| {med_range([r.get('cold_start_s') for r in rs], 2)} |")
+        srcs = sorted({r.get("completion_event_source") for r in rs} - {None})
+        out.append(f"| {h} | {med_range([r.get('cold_start_s') for r in rs], 2)} "
+                   f"| {med_range([r.get('first_request_s') for r in rs], 2)} "
+                   f"| {med_range([r.get('completion_event_s') for r in rs], 2)} "
+                   f"| {'; '.join(srcs) if srcs else '–'} |")
+    out.append("\nCold start: NAC = server launch → health check; the one-shot harnesses = harness launch → first "
+               "proxied request. Completion event: the harness's own signal — ask's final `state:` line (sting), "
+               "the final SSE event (NAC: run_completed/run_failed/run_cancelled), the usage/report file's "
+               "completion (hermes/rlm).\n")
 
     out.append("\n### Outcomes\n")
     for h in hs:
@@ -1055,6 +1416,9 @@ def main():
     r.add_argument("--proxy", help="sting binary serving `sting proxy` (default: the Sting Go build in use)")
     r.add_argument("--sting-go", help="Sting Go binary for the sting-go rows (default: .bench/sting-go/bin/sting)")
     r.add_argument("--sting-c", help="Sting C binary for the sting-c rows (default: .bench/sting-c/bin/sting)")
+    r.add_argument("--resource-profile", choices=("delegated", "observational"), default="delegated",
+                   help="require Sting's finite RAM/zero-swap cgroup limits before model calls (default); "
+                        "observational explicitly permits missing delegation; neither measures full deployment RAM")
     rp = sub.add_parser("report")
     rp.add_argument("files", nargs="+")
     bf = sub.add_parser("backfill")
