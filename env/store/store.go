@@ -48,18 +48,19 @@ type Options struct {
 // Store is an open store: the disk tier and, with env.store = "ram" and a
 // usable tmpfs, the RAM tier.
 type Store struct {
-	opts    Options
-	root    [2]string // "" for an absent RAM tier
-	objfd   [2]int    // objects/ directory fds (-1 when absent)
-	lockf   [2]*os.File
-	lockMu  sync.Mutex
-	lockN   int
-	ramMax  int64 // env.ram_store_max resolved against MemTotal
-	wb      writeBehind
-	rootsMu sync.Mutex
-	roots   map[string]int // temp root path -> users in this process
-	fitMu   sync.Mutex
-	group   groupCommit // shared syncfs of disk-tier object writes
+	opts     Options
+	root     [2]string // "" for an absent RAM tier
+	objfd    [2]int    // objects/ directory fds (-1 when absent)
+	lockf    [2]*os.File
+	lockMu   sync.Mutex
+	lockN    int
+	ramMax   int64 // env.ram_store_max resolved against MemTotal
+	wb       writeBehind
+	rootsMu  sync.Mutex
+	roots    map[string]int // temp root path -> users in this process
+	fitMu    sync.Mutex
+	group    groupCommit // shared syncfs of disk-tier object writes
+	crossDev bool        // tier objects live on different devices
 }
 
 var diskDirs = []string{"objects", "pkgs", "trees", "envs", "refs", "keys", "cache", "logs", "roots", "tmp"}
@@ -198,6 +199,10 @@ func Open(o Options, warn io.Writer) (*Store, error) {
 		}
 	}
 	if s.root[RAM] != "" {
+		var disk, ram syscall.Stat_t
+		if syscall.Fstat(s.objfd[Disk], &disk) == nil && syscall.Fstat(s.objfd[RAM], &ram) == nil {
+			s.crossDev = disk.Dev != ram.Dev
+		}
 		err := s.writeDiskFile()
 		if err != nil {
 			s.closeFds()
@@ -411,6 +416,19 @@ const smallObject = 64 << 10
 
 var bufPool = sync.Pool{New: func() any { b := make([]byte, smallObject); return &b }}
 
+// copyTier copies an object between tiers. Keep os.File's kernel-copy
+// paths on one device; across devices copy_file_range cannot apply, and
+// its generic fallback would allocate a fresh buffer for every object.
+func (s *Store) copyTier(dst *os.File, src io.Reader) (int64, error) {
+	_, file := src.(*os.File)
+	if !s.crossDev || !file {
+		return io.Copy(dst, src)
+	}
+	bp := bufPool.Get().(*[]byte)
+	defer bufPool.Put(bp)
+	return io.CopyBuffer(struct{ io.Writer }{dst}, struct{ io.Reader }{src}, *bp)
+}
+
 // PutObject stores r's content as object (sha256, mode) in tier t,
 // hashing while it streams. An object already present is kept (the new
 // copy is discarded); a new RAM object is queued for write-behind. In the
@@ -525,7 +543,10 @@ func writeContent(f *os.File, head []byte, r io.Reader, h hash.Hash, o *Object) 
 	}
 	if h != nil {
 		h.Write(head)
-		n, err := io.Copy(io.MultiWriter(f, h), r)
+		// The pooled head is no longer needed after writing and hashing it.
+		// Reuse it for readers without WriterTo instead of allocating a
+		// second streaming buffer (tar and NAR file readers take this path).
+		n, err := io.CopyBuffer(io.MultiWriter(f, h), r, head)
 		if err != nil {
 			return err
 		}
@@ -540,6 +561,7 @@ func writeContent(f *os.File, head []byte, r io.Reader, h hash.Hash, o *Object) 
 func finishObject(f *os.File, mode uint32) error {
 	err := f.Chmod(fs.FileMode(mode&0777) | modeBits(mode))
 	if err != nil {
+		f.Close()
 		return err
 	}
 	return f.Close()
@@ -602,14 +624,15 @@ func (s *Store) copyObject(from, to Tier, sum [32]byte, mode uint32) (bool, int6
 }
 
 // copyInto writes src's content as object (sum, mode) of tier to; in the
-// disk tier it is durable when copyInto returns.
+// disk tier it is durable when copyInto returns. File sources belong to
+// the other tier; in-memory readers are also accepted.
 func (s *Store) copyInto(to Tier, src io.Reader, sum [32]byte, mode uint32) (bool, int64, error) {
 	tmp := s.TempPath(to, "")
 	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 	if err != nil {
 		return false, 0, err
 	}
-	n, err := io.Copy(f, src)
+	n, err := s.copyTier(f, src)
 	if err == nil {
 		err = finishObject(f, mode)
 	} else {

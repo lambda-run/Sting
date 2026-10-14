@@ -651,3 +651,34 @@ func TestClientDisconnectCancelsUpstream(t *testing.T) {
 		t.Fatal("upstream request still open after the client disconnected")
 	}
 }
+
+func TestUsageLineBoundAndFragmentRecovery(t *testing.T) {
+	prefix := `data: {"type":"message_delta","usage":{"output_tokens":999},"padding":"`
+	suffix := `"}`
+	atLimit := prefix + strings.Repeat("x", maxUsageLine-len(prefix)-len(suffix)) + suffix
+	m := usageMeter{provider: auth.Anthropic, sse: true}
+	m.Write([]byte(atLimit + "\n"))
+	if m.out != 999 {
+		t.Fatalf("line at bound rejected: output=%d", m.out)
+	}
+
+	oversized := []byte(atLimit + " \n")
+	for _, cut := range []int{0, 1, maxUsageLine - 1, len(oversized) - 1} {
+		t.Run(fmt.Sprintf("cut-%d", cut), func(t *testing.T) {
+			m := usageMeter{provider: auth.Anthropic, sse: true}
+			m.Write(oversized[:cut])
+			m.Write(oversized[cut:])
+			if m.out != 0 {
+				t.Fatalf("oversized line counted: output=%d", m.out)
+			}
+			// Recover through a partial usage line, a split CRLF, then
+			// another complete line in the same caller buffer.
+			m.Write([]byte(`data: {"type":"message_delta","usage":{"output_`))
+			m.Write([]byte("tokens\":7}}\r"))
+			m.Write([]byte("\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":9}}\r\n"))
+			if m.out != 9 {
+				t.Fatalf("usage did not recover after overflow: output=%d", m.out)
+			}
+		})
+	}
+}

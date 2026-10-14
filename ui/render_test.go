@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/lambda-run/Sting/classify"
 	"github.com/lambda-run/Sting/term"
 	"github.com/lambda-run/Sting/types"
 )
@@ -78,6 +79,77 @@ func TestEditorStepsAroundStreamLine(t *testing.T) {
 	// style) so the terminal places the cursor, continue.
 	if !strings.HasPrefix(got, term.SyncBegin) || !strings.Contains(got, "\x1b[A\r\x1b[K"+sgrDim+"hello"+sgrReset+" world") {
 		t.Fatalf("stream did not resume on its row: %q", got)
+	}
+}
+
+// Session state can change the cwd/route while an unchanged editor is shown.
+// Settling must refresh that prompt, including style-only route changes.
+func TestShownEditorPromptRefresh(t *testing.T) {
+	v := newVT(t, 24, 30, truthWcwidth)
+	out := &sink{}
+	w := term.NewWriter(out)
+	ed := term.NewEditor(nil)
+	ed.SetText("世界 e\u0301")
+	style, prompt := sgrGreen, "a $ "
+	scr := newScreen(w, 24, 30, ed, func() (string, string) { return style, prompt })
+	frame := func() string {
+		t.Helper()
+		flush(scr)
+		raw := out.b.String()
+		out.b.Reset()
+		v.Write([]byte(raw))
+		if strings.Count(raw, term.SyncBegin) != strings.Count(raw, term.SyncEnd) {
+			t.Fatalf("unbalanced prompt update: %q", raw)
+		}
+		return raw
+	}
+	scr.redraw()
+	frame()
+	prompt = "new ? "
+	frame()
+	got := strings.TrimRight(v.rowText(0), " ")
+	if got != prompt+ed.Text() {
+		t.Fatalf("shown prompt did not follow session state: %q", got)
+	}
+	x, y := v.x, v.y
+	style = sgrYellow
+	raw := frame()
+	if !strings.Contains(raw, style) {
+		t.Fatalf("style-only route change was not painted: %q", raw)
+	}
+	if v.x != x || v.y != y {
+		t.Fatal("style-only prompt change moved the editing cursor")
+	}
+}
+
+func TestShownAttachEditorSessionState(t *testing.T) {
+	v := newVT(t, 24, 40, truthWcwidth)
+	a := &attach{
+		ed:    term.NewEditor(nil),
+		env:   classify.NewHostEnv(classify.State{Cwd: "/before"}),
+		track: newTracker("s", "m", "/before"),
+	}
+	a.ed.SetText("gg 世界")
+	a.w = term.NewWriter(v)
+	a.scr = newScreen(a.w, 24, 40, a.ed, a.prompt)
+	a.view = &view{scr: a.scr, track: a.track}
+	a.scr.redraw()
+	flush(a.scr)
+	got := v.rowText(0)
+	if got != "before ? gg 世界" {
+		t.Fatalf("unexpected initial route: %q", got)
+	}
+	cursor := a.ed.Cursor()
+	a.event(types.New(types.Address{}, types.Address{}, "", types.SessionState{
+		Model: "m", Cwd: "/after", Aliases: []string{"gg"},
+	}), -1)
+	flush(a.scr)
+	got = v.rowText(0)
+	if got != "after $ gg 世界" {
+		t.Fatalf("shown editor did not follow shell state: %q", got)
+	}
+	if a.ed.Cursor() != cursor || a.ed.Text() != "gg 世界" {
+		t.Fatal("session state changed the editing buffer or cursor")
 	}
 }
 

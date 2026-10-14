@@ -219,7 +219,9 @@ func (a *app) loop() {
 			}
 			a.input(b)
 		case <-escC:
-			a.dec.Timeout(a.key)
+			if a.dec.EscPending() {
+				a.dec.Timeout(a.key)
+			}
 		case b, ok := <-out:
 			if !ok {
 				out = nil
@@ -291,8 +293,10 @@ func (a *app) input(b []byte) {
 		return
 	}
 	a.dec.Feed(b, a.key)
-	if a.dec.Pending() {
+	if a.dec.EscPending() {
 		a.esc.Reset(term.EscTimeout)
+	} else {
+		a.esc.Stop()
 	}
 }
 

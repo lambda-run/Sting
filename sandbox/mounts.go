@@ -125,7 +125,13 @@ func mountLayers(lower, home, sizeArg string) ([]int, error) {
 		// The plan's directories are disjoint, and most of an overlay
 		// mount's cost is superblock setup outside the namespace lock, so
 		// a few threads mount concurrently, without idle workers.
-		workers := min(4, len(plan))
+		limit := 4
+		if len(plan) >= 128 {
+			limit = 16
+		} else if len(plan) >= 64 {
+			limit = 8
+		}
+		workers := min(limit, len(plan))
 		prev := runtime.GOMAXPROCS(workers)
 		defer runtime.GOMAXPROCS(prev)
 		errs := make([]error, workers)

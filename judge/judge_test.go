@@ -430,6 +430,27 @@ func TestCollectBounds(t *testing.T) {
 	}
 }
 
+func TestNumberedWholeLineCapEdges(t *testing.T) {
+	exact := strings.Repeat("x", FileCap-8) // six-column number, tab, newline
+	head := strings.Repeat("λ", (FileCap/2-8)/2)
+	cases := []struct {
+		name, data, want string
+	}{
+		{"exact", exact, "=== edge (1 lines)\n     1\t" + exact + "\n"},
+		{"over", exact + "x", "=== edge (1 lines)\n[… lines 1-1 elided: file exceeds the 32 KiB per-file budget …]\n"},
+		{"head-tail", head + "\n" + strings.Repeat("x", FileCap) + "\nβ",
+			"=== edge (3 lines)\n     1\t" + head + "\n[… lines 2-2 elided: file exceeds the 32 KiB per-file budget …]\n     3\tβ\n"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := numbered("edge", []byte(tc.data))
+			if got != tc.want {
+				t.Fatalf("whole-line selection changed: %d bytes, want %d", len(got), len(tc.want))
+			}
+		})
+	}
+}
+
 func strp(s string) *string { return &s }
 
 func TestBoundChecks(t *testing.T) {

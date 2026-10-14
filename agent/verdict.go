@@ -89,8 +89,16 @@ func evidence(r *run, d doneArgs, changes []types.Change, files judge.Files, che
 		fmt.Fprintf(&b, "## Commands run after the last file edit (#%d), with exit status\n\n", lastEdit)
 	}
 	b.WriteString("Files changed through bash are not tracked separately; the transcript has the full order.\n\n")
-	var cmds []string
+	commands := 0
 	for _, e := range r.log {
+		if e.name == toolBash && e.seq > lastEdit && e.status != types.ToolDenied {
+			commands++
+		}
+	}
+	var cmds []string // newest first, only entries that will be shown
+	size := 0
+	for i := len(r.log) - 1; i >= 0; i-- {
+		e := r.log[i]
 		if e.name != toolBash || e.seq <= lastEdit || e.status == types.ToolDenied {
 			continue
 		}
@@ -98,12 +106,17 @@ func evidence(r *run, d doneArgs, changes []types.Change, files judge.Files, che
 		if e.exit < 0 {
 			status = "did not complete (" + string(e.status) + ")"
 		}
-		cmds = append(cmds, fmt.Sprintf("#%d $ %s -> %s\n%s\n\n", e.seq, clip(e.cmd, 1024), status, clip(e.output, evidenceCommand)))
+		text := fmt.Sprintf("#%d $ %s -> %s\n%s\n\n", e.seq, clip(e.cmd, 1024), status, clip(e.output, evidenceCommand))
+		if size+len(text) > evidencePostEdit {
+			break
+		}
+		size += len(text)
+		cmds = append(cmds, text)
 	}
-	if len(cmds) == 0 {
+	if commands == 0 {
 		b.WriteString("(none)\n\n")
 	}
-	writeNewest(&b, cmds, evidencePostEdit, "commands")
+	writeNewest(&b, cmds, commands-len(cmds), "commands")
 
 	fmt.Fprintf(&b, "## Changes in the project (%d)\n\n", len(changes))
 	for i, c := range changes {
@@ -130,33 +143,39 @@ func evidence(r *run, d doneArgs, changes []types.Change, files judge.Files, che
 	b.WriteString(files.Contents)
 
 	b.WriteString("\n## Transcript of tool calls, in order (#n numbering; later entries happened later)\n\n")
-	entries := make([]string, 0, len(r.log))
-	for _, e := range r.log {
-		out := clip(e.output, evidenceEntry)
+	var entries []string // newest first
+	size = 0
+	for i := len(r.log) - 1; i >= 0; i-- {
+		e := r.log[i]
+		var out string
 		if e.name == toolDone && e.status != types.ToolDenied {
 			// Earlier claims: only the fact of rejection, not the previous
 			// judge's reasoning, so this evaluation stays independent.
 			out = "(earlier claim, rejected)"
+		} else {
+			out = clip(e.output, evidenceEntry)
 		}
-		entries = append(entries, fmt.Sprintf("#%d %s %s -> %s\n%s\n\n", e.seq, e.name, clip(e.args, 1024), e.status, out))
+		text := fmt.Sprintf("#%d %s %s -> %s\n%s\n\n", e.seq, e.name, clip(e.args, 1024), e.status, out)
+		if size+len(text) > evidenceTranscript {
+			break
+		}
+		size += len(text)
+		entries = append(entries, text)
 	}
-	writeNewest(&b, entries, evidenceTranscript, "entries")
+	writeNewest(&b, entries, len(r.log)-len(entries), "entries")
 	return b.String()
 }
 
-// writeNewest writes the newest entries that fit budget, in order,
-// preceded by a marker counting the omitted older ones.
-func writeNewest(b *strings.Builder, entries []string, budget int, what string) {
-	first, size := len(entries), 0
-	for first > 0 && size+len(entries[first-1]) <= budget {
-		first--
-		size += len(entries[first])
+// writeNewest writes the selected newest-first entries in transcript
+// order, preceded by a marker counting the omitted older ones. Selection
+// stops at the first entry that does not fit; older smaller entries must
+// not be substituted for it.
+func writeNewest(b *strings.Builder, entries []string, omitted int, what string) {
+	if omitted > 0 {
+		fmt.Fprintf(b, "[%d older %s omitted for length]\n\n", omitted, what)
 	}
-	if first > 0 {
-		fmt.Fprintf(b, "[%d older %s omitted for length]\n\n", first, what)
-	}
-	for _, e := range entries[first:] {
-		b.WriteString(e)
+	for i := len(entries) - 1; i >= 0; i-- {
+		b.WriteString(entries[i])
 	}
 }
 

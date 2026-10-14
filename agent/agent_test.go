@@ -927,6 +927,32 @@ func TestEvidenceBounded(t *testing.T) {
 	}
 }
 
+func TestEvidenceNewestCommandsStayContiguous(t *testing.T) {
+	r := &run{}
+	for i := range 20 {
+		e := logEntry{seq: i + 1, name: toolBash, cmd: "x", exit: 0, status: types.ToolOK, output: "small"}
+		if i == 12 {
+			e.cmd, e.output = strings.Repeat("x", 1024), strings.Repeat("λ", 1024)
+		} else if i > 12 {
+			e.output = strings.Repeat("λ", 1000)
+		}
+		r.log = append(r.log, e)
+	}
+	ev := evidence(r, doneArgs{}, nil, judge.Files{}, "")
+	commands, _, ok := strings.Cut(ev, "## Changes in the project")
+	if !ok {
+		t.Fatal("missing change section")
+	}
+	if !strings.Contains(commands, "[13 older commands omitted for length]") ||
+		!strings.Contains(commands, "#14 $") || !strings.Contains(commands, "#20 $") ||
+		strings.Contains(commands, "#13 $") || strings.Contains(commands, "#1 $") {
+		t.Fatal("an older small command replaced the first excluded command")
+	}
+	if !utf8.ValidString(ev) {
+		t.Fatal("evidence cut split UTF-8")
+	}
+}
+
 func TestClipKeepsUTF8(t *testing.T) {
 	s := strings.Repeat("é", 100) // 200 bytes
 	for n := 10; n < 60; n++ {

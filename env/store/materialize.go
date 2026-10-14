@@ -136,11 +136,23 @@ func Farm(m *Manifest, objfd int, root string) error {
 		}
 	}
 	f.kids = make([][]int32, len(f.dirs))
+	counts := make([]int, len(f.dirs))
 	for i := range m.Entries {
 		d, ok := index[parent(m.Entries[i].Path)]
 		if !ok {
 			return errors.New("tree manifest lacks the parent directory of " + m.Entries[i].Path)
 		}
+		counts[d]++
+	}
+	// Give every directory an exact slice of one backing array. Appending
+	// its children then neither allocates nor copies earlier indexes.
+	kids := make([]int32, len(m.Entries))
+	for d, n := range counts {
+		f.kids[d] = kids[:0:n]
+		kids = kids[n:]
+	}
+	for i := range m.Entries {
+		d := index[parent(m.Entries[i].Path)]
 		f.kids[d] = append(f.kids[d], int32(i))
 	}
 	f.fds = make([]int, len(f.dirs))

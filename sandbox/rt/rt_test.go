@@ -343,3 +343,59 @@ func TestFollowsRef(t *testing.T) {
 		t.Fatalf("agent shell %q", out)
 	}
 }
+
+// Concurrent acquisition crosses the parked/cold boundary without changing
+// project identity, and demand while a refill is finishing must not be lost.
+func TestPoolConcurrentBursts(t *testing.T) {
+	conf := poolConf(t)
+	dir := t.TempDir()
+	err := os.WriteFile(dir+"/f.txt", []byte("project\n"), 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := start(t, conf, dir)
+	opts := sandbox.Options{SizeBytes: 64 << 20, NoNet: !conf.Sandbox.Network}
+	type result struct {
+		sb   *sandbox.Sandbox
+		sh   *shell.Shell
+		err  error
+		took time.Duration
+	}
+	for _, n := range []int{1, 2, 4, 8} {
+		waitParked(t, r, 2)
+		results := make(chan result, n)
+		gate := make(chan struct{})
+		for i := 0; i < n; i++ {
+			go func() {
+				<-gate
+				t0 := time.Now()
+				sb, sh, err := r.Agent(dir, opts)
+				results <- result{sb, sh, err, time.Since(t0)}
+			}()
+		}
+		close(gate)
+		for i := 0; i < n; i++ {
+			var got result
+			select {
+			case got = <-results:
+			case <-time.After(60 * time.Second):
+				t.Fatal("concurrent acquisition did not complete")
+			}
+			if got.err != nil {
+				t.Fatal(got.err)
+			}
+			t.Logf("burst,%s,%d,%d,%d", rttest.Mode(), n, i, got.took.Microseconds())
+			if got.sh == nil {
+				got.sb.Close()
+				t.Fatal("agent did not receive a running shell")
+			}
+			out := run(t, got.sh, "cat f.txt")
+			got.sh.Close()
+			got.sb.Close()
+			if out != "project\n" {
+				t.Fatalf("burst of %d returned project contents %q", n, out)
+			}
+		}
+		waitParked(t, r, 2)
+	}
+}

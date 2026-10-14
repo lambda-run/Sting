@@ -312,6 +312,14 @@ func TestHostEnv(t *testing.T) {
 	if h.Command("run.sh") != CmdFile {
 		t.Error("empty PATH entry is not the cwd")
 	}
+	h.Update(State{Cwd: work + "/sub", Path: bin + ":"})
+	if h.Command("run.sh") != CmdNone || h.Command("tool") != CmdFile {
+		t.Error("cwd change did not invalidate relative PATH lookup")
+	}
+	h.Update(State{Cwd: work, Path: bin + ":"})
+	if h.Command("run.sh") != CmdFile {
+		t.Error("returning cwd did not resolve relative PATH")
+	}
 
 	if !h.Executable("./run.sh") || !h.Executable(work+"/run.sh") || h.Executable("notes.txt") || h.Executable("sub") || h.Executable("nope") {
 		t.Error("Executable")

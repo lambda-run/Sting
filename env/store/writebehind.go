@@ -2,7 +2,6 @@ package store
 
 import (
 	"errors"
-	"io"
 	"os"
 	"sync"
 	"syscall"
@@ -154,7 +153,7 @@ func (s *Store) stage(sum [32]byte, mode uint32) (staged, error) {
 	if err != nil {
 		return staged{}, err
 	}
-	n, err := io.Copy(f, src)
+	n, err := s.copyTier(f, src)
 	if err == nil {
 		err = finishObject(f, mode) // syncfs follows in persistBatch
 	} else {

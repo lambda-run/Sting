@@ -58,16 +58,17 @@ type Runtime struct {
 	tmpl *sandbox.Template
 	ref  string // the ref the env came from ("" = an env id was given)
 
-	mu      sync.Mutex
-	state   string // env line state: building, ram, disk, not built
-	envID   string
-	use     *store.Use
-	uses    []*store.Use // every env loaded, held until Close
-	pool    []*parked
-	agents  map[string]*sandbox.Sandbox // the sandbox of each agent, for /commit
-	filling bool
-	closed  bool
-	warned  bool
+	mu        sync.Mutex
+	state     string // env line state: building, ram, disk, not built
+	envID     string
+	use       *store.Use
+	uses      []*store.Use // every env loaded, held until Close
+	pool      []*parked
+	agents    map[string]*sandbox.Sandbox // the sandbox of each agent, for /commit
+	filling   bool
+	fillAgain bool
+	closed    bool
+	warned    bool
 }
 
 type parked struct {
@@ -419,7 +420,12 @@ func (r *Runtime) kick() {
 		return
 	}
 	r.mu.Lock()
-	if r.filling || r.closed {
+	if r.closed {
+		r.mu.Unlock()
+		return
+	}
+	if r.filling {
+		r.fillAgain = true
 		r.mu.Unlock()
 		return
 	}
@@ -433,11 +439,15 @@ func (r *Runtime) kick() {
 func (r *Runtime) fill() {
 	defer func() {
 		r.mu.Lock()
-		r.filling = false
+		again := r.fillAgain && !r.closed
+		r.fillAgain, r.filling = false, false
 		r.mu.Unlock()
+		if again {
+			r.kick()
+		}
 	}()
 	for {
-		u, err := r.current()
+		_, err := r.current()
 		if err != nil {
 			return
 		}
@@ -446,6 +456,13 @@ func (r *Runtime) fill() {
 			return
 		}
 		r.mu.Lock()
+		// Capture the tree and validate its key in the same critical section.
+		// current/poolKey can observe different ref generations.
+		u := r.use
+		if keyOf(k.dir, o, u) != k {
+			r.mu.Unlock()
+			continue
+		}
 		var stale []*parked
 		keep := r.pool[:0]
 		for _, p := range r.pool {
@@ -475,10 +492,14 @@ func (r *Runtime) fill() {
 		}
 		p := &parked{sb: sb, sh: sh, key: k}
 		r.mu.Lock()
-		if r.closed {
+		if r.closed || r.use != u {
+			closed := r.closed
 			r.mu.Unlock()
 			p.close()
-			return
+			if closed {
+				return
+			}
+			continue
 		}
 		r.pool = append(r.pool, p)
 		r.mu.Unlock()

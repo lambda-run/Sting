@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -1411,5 +1412,125 @@ func TestGCFailSafe(t *testing.T) {
 	_, err = s.Env(kept)
 	if err != nil {
 		t.Fatal(err)
+	}
+}
+
+// Usage remains a fresh physical-inode count: tree aliases do not consume
+// another allocation, copies do, and outside writers change the next fit.
+func TestUsageHardlinksAndExternalMutation(t *testing.T) {
+	s := newTestStore(t, true)
+	reference := func(root string) int64 {
+		seen := make(map[[2]uint64]bool)
+		var total int64
+		err := filepath.WalkDir(root, func(path string, _ fs.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			var st syscall.Stat_t
+			err = syscall.Lstat(path, &st)
+			if err != nil {
+				return err
+			}
+			key := [2]uint64{uint64(st.Dev), st.Ino}
+			if !seen[key] {
+				seen[key] = true
+				total += st.Blocks * 512
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return total
+	}
+	for _, tier := range []Tier{Disk, RAM} {
+		root := s.Root(tier)
+		for i := 0; i < 8; i++ {
+			err := os.MkdirAll(filepath.Join(root, "trees", "scan-"+strconv.Itoa(i)), 0700)
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		for i := 0; i < 512; i++ {
+			dir := filepath.Join(root, "objects", strconv.Itoa(i%32))
+			err := os.MkdirAll(dir, 0700)
+			if err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(dir, strconv.Itoa(i))
+			err = os.WriteFile(path, bytes.Repeat([]byte{'x'}, 4096), 0600)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for j := 0; j < 2; j++ {
+				alias := filepath.Join(root, "trees", "scan-"+strconv.Itoa((i+j)%8), strconv.Itoa(i))
+				err = os.Link(path, alias)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		copyPath := filepath.Join(root, "trees", "scan-0", "copy")
+		err := os.WriteFile(copyPath, bytes.Repeat([]byte{'x'}, 4096), 0600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i := 1; i < 8; i++ {
+			err = os.Link(copyPath, filepath.Join(root, "trees", "scan-"+strconv.Itoa(i), "tree-only-alias"))
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		sparse := filepath.Join(root, "tmp", "sparse")
+		err = os.WriteFile(sparse, nil, 0600)
+		if err == nil {
+			err = os.Truncate(sparse, 64<<20)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = os.Symlink(strings.Repeat("x", 512), filepath.Join(root, "roots", "unfollowed"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var used int64
+		if tier == RAM {
+			used, _ = s.RAMUsage()
+		} else {
+			used = s.DiskUsage()
+		}
+		want := reference(root)
+		if used != want {
+			t.Fatalf("%s usage %d, independent inode sum %d", tier, used, want)
+		}
+	}
+	base, _ := s.RAMUsage()
+	s.ramMax = base + 4096
+	fits, err := s.MakeRoom(4096)
+	if err != nil || !fits {
+		t.Fatalf("exact boundary: fits %v, error %v", fits, err)
+	}
+	external := filepath.Join(s.Root(RAM), "tmp", "outside")
+	cmd := exec.Command("/bin/sh", "-c", "dd if=/dev/zero of=\"$1\" bs=4096 count=2 2>/dev/null", "writer", external)
+	err = cmd.Run()
+	if err != nil {
+		t.Fatal(err)
+	}
+	fits, err = s.MakeRoom(4096)
+	if err != nil || fits {
+		t.Fatalf("external growth ignored: fits %v, error %v", fits, err)
+	}
+	cmd = exec.Command("/bin/sh", "-c", "rm \"$1\"", "writer", external)
+	err = cmd.Run()
+	if err != nil {
+		t.Fatal(err)
+	}
+	fits, err = s.MakeRoom(4096)
+	if err != nil || !fits {
+		t.Fatalf("external removal ignored: fits %v, error %v", fits, err)
+	}
+	used, _ := s.RAMUsage()
+	if used != reference(s.Root(RAM)) {
+		t.Fatalf("post-mutation usage %d differs from fresh inode sum", used)
 	}
 }

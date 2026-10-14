@@ -113,7 +113,8 @@ type HostEnv struct {
 
 	dirs    []string        // PATH entries resolved against Cwd
 	stamps  []stamp         // mtime of each dirs entry when lookup was filled
-	key     string          // PATH + cwd that dirs were resolved for
+	keyPath string          // PATH that dirs were resolved for
+	keyCwd  string          // cwd that dirs were resolved for
 	lookup  map[string]bool // name -> found as an executable file in PATH
 	checked time.Time       // last stamp check; zero forces one
 }
@@ -171,10 +172,10 @@ func (h *HostEnv) Command(name string) CmdKind {
 // validate drops the lookup cache when PATH, cwd or a PATH directory's
 // mtime changed since it was filled. Called with h.mu held.
 func (h *HostEnv) validate() {
-	key := h.st.Path + "\x00" + h.st.Cwd
 	now := time.Now()
-	if key != h.key || h.lookup == nil {
-		h.key = key
+	if h.st.Path != h.keyPath || h.st.Cwd != h.keyCwd || h.lookup == nil {
+		h.keyPath = h.st.Path
+		h.keyCwd = h.st.Cwd
 		h.dirs = h.dirs[:0]
 		h.stamps = h.stamps[:0]
 		for _, d := range filepath.SplitList(h.st.Path) {

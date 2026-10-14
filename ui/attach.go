@@ -72,8 +72,10 @@ type attach struct {
 	dec     term.Decoder
 	env     *classify.HostEnv
 	track   *tracker
-	pending string // submitted text waiting for its route
-	busy    bool   // a shell command is running in the session
+	pending string     // submitted text waiting for its route
+	held    []term.Key // remainder of one bounded input read, until its route arrives
+	heldAt  int
+	busy    bool // a shell command is running in the session
 }
 
 // Attach runs the remote terminal until detach or session end.
@@ -181,18 +183,26 @@ func (t *attach) loop() int {
 	esc.Stop()
 	code := -1
 	for code < 0 {
+		input := in
+		if t.pending != "" {
+			input = nil // backpressure until the session decides submit versus continuation
+		}
 		select {
-		case b, ok := <-in:
+		case b, ok := <-input:
 			if !ok {
 				code = 0
 				break
 			}
 			t.dec.Feed(b, func(k term.Key) { code = t.key(k, code) })
-			if t.dec.Pending() {
+			if t.dec.EscPending() {
 				esc.Reset(term.EscTimeout)
+			} else {
+				esc.Stop()
 			}
 		case <-esc.C:
-			t.dec.Timeout(func(k term.Key) { code = t.key(k, code) })
+			if t.dec.EscPending() {
+				t.dec.Timeout(func(k term.Key) { code = t.key(k, code) })
+			}
 		case env := <-events:
 			code = t.event(env, code)
 		case err := <-recvErr:
@@ -210,7 +220,7 @@ func (t *attach) loop() int {
 			}
 		case <-t.w.Due():
 		}
-		if len(in) == 0 && len(events) == 0 || code >= 0 {
+		if (input == nil || len(in) == 0) && len(events) == 0 || code >= 0 {
 			if code >= 0 {
 				t.scr.wantEd = false
 				t.scr.end()
@@ -222,15 +232,21 @@ func (t *attach) loop() int {
 	return code
 }
 
-func (t *attach) send(body types.Body) {
+func (t *attach) send(body types.Body) bool {
 	err := t.cl.Send(types.New(types.Address{Actor: t.self}, types.Address{}, "", body))
 	if err != nil {
 		t.scr.line("send: "+err.Error(), sgrRed)
+		return false
 	}
+	return true
 }
 
 func (t *attach) key(k term.Key, code int) int {
 	if code >= 0 {
+		return code
+	}
+	if t.pending != "" {
+		t.held = append(t.held, k)
 		return code
 	}
 	if k.Code == term.KeyRune && k.Mod == term.ModCtrl && k.Rune == 'c' && t.ed.Text() == "" {
@@ -261,7 +277,9 @@ func (t *attach) key(k term.Key, code int) int {
 			t.scr.redraw()
 			return code
 		}
-		t.send(types.Input{Text: ev.Text, Force: force})
+		if !t.send(types.Input{Text: ev.Text, Force: force}) {
+			return code
+		}
 		if meta {
 			t.scr.submitted()
 			t.ed.Accept(ev.Text)
@@ -283,6 +301,19 @@ func (t *attach) key(k term.Key, code int) int {
 	return code
 }
 
+func (t *attach) resumeKeys(code int) int {
+	for t.heldAt < len(t.held) && t.pending == "" && code < 0 {
+		k := t.held[t.heldAt]
+		t.held[t.heldAt] = term.Key{}
+		t.heldAt++
+		code = t.key(k, code)
+	}
+	if t.heldAt == len(t.held) {
+		t.held, t.heldAt = t.held[:0], 0
+	}
+	return code
+}
+
 func (t *attach) event(env types.Envelope, code int) int {
 	if t.track.observe(env) {
 		t.scr.setStatus(t.track.segments())
@@ -293,11 +324,17 @@ func (t *attach) event(env types.Envelope, code int) int {
 			t.pending = ""
 			if b.Route == types.RouteMore {
 				t.ed.Newline()
-				t.scr.redraw()
-				return code
+			} else {
+				// Earlier events in the same batch may have hidden the editor.
+				// Restore the pending line before recording and clearing it.
+				if !t.scr.edShown {
+					t.scr.showEditor(t.prompt())
+				}
+				t.scr.submitted()
+				t.ed.Accept(b.Text)
 			}
-			t.scr.submitted()
-			t.ed.Accept(b.Text)
+			t.scr.redraw()
+			code = t.resumeKeys(code)
 		}
 	case types.ShellStart:
 		t.busy = true

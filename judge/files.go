@@ -2,6 +2,7 @@ package judge
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/lambda-run/Sting/types"
@@ -91,36 +92,60 @@ func appendBounded(b *strings.Builder, s string, budget int, path, what string) 
 // from the head and the tail within FileCap and marking the cut.
 func numbered(path string, data []byte) string {
 	lines := splitLines(data)
-	rendered := make([]string, len(lines))
+	// Count encoded line lengths without rendering the middle that will
+	// be elided. Once the cap is crossed only the head/tail lengths matter.
 	total := 0
 	for i, l := range lines {
-		rendered[i] = fmt.Sprintf("%6d\t%s\n", i+1, l)
-		total += len(rendered[i])
+		total += numberedLineSize(i+1, l)
+		if total > FileCap {
+			break
+		}
 	}
 	var b strings.Builder
+	b.Grow(min(total, FileCap) + len(path) + 128)
 	fmt.Fprintf(&b, "=== %s (%d lines)\n", path, len(lines))
 	if total <= FileCap {
-		for _, r := range rendered {
-			b.WriteString(r)
+		for i, l := range lines {
+			writeNumberedLine(&b, i+1, l)
 		}
 		return b.String()
 	}
-	head, tail := 0, len(rendered)
+	head, tail := 0, len(lines)
 	size := 0
-	for head < tail && size+len(rendered[head]) <= FileCap/2 {
-		size += len(rendered[head])
+	for head < tail && size+numberedLineSize(head+1, lines[head]) <= FileCap/2 {
+		size += numberedLineSize(head+1, lines[head])
 		head++
 	}
-	for tail > head && size+len(rendered[tail-1]) <= FileCap {
-		size += len(rendered[tail-1])
+	for tail > head && size+numberedLineSize(tail, lines[tail-1]) <= FileCap {
+		size += numberedLineSize(tail, lines[tail-1])
 		tail--
 	}
-	for _, r := range rendered[:head] {
-		b.WriteString(r)
+	for i, l := range lines[:head] {
+		writeNumberedLine(&b, i+1, l)
 	}
 	fmt.Fprintf(&b, "[… lines %d-%d elided: file exceeds the %d KiB per-file budget …]\n", head+1, tail, FileCap>>10)
-	for _, r := range rendered[tail:] {
-		b.WriteString(r)
+	for i := tail; i < len(lines); i++ {
+		writeNumberedLine(&b, i+1, lines[i])
 	}
 	return b.String()
+}
+
+func numberedLineSize(number int, text []byte) int {
+	digits := 1
+	for n := number; n >= 10; n /= 10 {
+		digits++
+	}
+	return max(6, digits) + len(text) + 2 // tab and newline
+}
+
+func writeNumberedLine(b *strings.Builder, number int, text []byte) {
+	var buf [20]byte
+	digits := strconv.AppendInt(buf[:0], int64(number), 10)
+	if len(digits) < 6 {
+		b.WriteString("      "[:6-len(digits)])
+	}
+	b.Write(digits)
+	b.WriteByte('\t')
+	b.Write(text)
+	b.WriteByte('\n')
 }

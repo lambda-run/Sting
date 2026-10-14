@@ -45,8 +45,9 @@ func runAsk(args []string) int {
 	apply := fs.Bool("apply", false, "dump the sandbox to disk when the task passes")
 	noSandbox := fs.Bool("no-sandbox", false, "run directly on --dir (writes hit the disk immediately; sandbox.enabled = false)")
 	noNet := fs.Bool("no-net", false, "no network for the agent: own network namespace, which also cuts off the host's abstract Unix sockets (sandbox.network = false)")
+	trajDir := fs.String("trajectory", "", "write the run's ATIF-v1.7 trajectory (full tool arguments, observations, token metrics) to DIR/trajectory.json")
 	fs.Usage = func() {
-		fmt.Fprintln(fs.Output(), `usage: sting ask [--model provider/model] [--dir D] [--no-judge] [--apply] [--no-sandbox] [--no-net] "task"`)
+		fmt.Fprintln(fs.Output(), `usage: sting ask [--model provider/model] [--dir D] [--no-judge] [--apply] [--no-sandbox] [--no-net] [--trajectory DIR] "task"`)
 		fs.PrintDefaults()
 	}
 	err := fs.Parse(args)
@@ -103,6 +104,12 @@ func runAsk(args []string) int {
 	defer signal.Stop(interrupts)
 
 	out := &askPrinter{w: os.Stdout}
+	var rec *trajRecorder
+	if *trajDir != "" {
+		rec = newTrajRecorder(*model)
+		rec.User(task)
+	}
+	var trajPath string
 	var final types.AgentState
 	var verdict *types.Verdict
 	var changes *types.Changes
@@ -126,10 +133,19 @@ func runAsk(args []string) int {
 			switch b := env.Body.(type) {
 			case types.Delta:
 				out.delta(b)
+				if rec != nil {
+					rec.Delta(b)
+				}
 			case types.ToolCall:
 				out.toolCall(b)
+				if rec != nil {
+					rec.ToolCall(b)
+				}
 			case types.ToolResult:
 				out.toolResult(b)
+				if rec != nil {
+					rec.ToolResult(b)
+				}
 			case types.TokenRate:
 				rate = b
 			case types.Done:
@@ -137,6 +153,9 @@ func runAsk(args []string) int {
 				usage.OutputTokens += b.Usage.OutputTokens
 				usage.CacheReadTokens += b.Usage.CacheReadTokens
 				usage.CacheWriteTokens += b.Usage.CacheWriteTokens
+				if rec != nil {
+					rec.Done(b)
+				}
 			case types.Verdict:
 				v := b
 				verdict = &v
@@ -148,6 +167,9 @@ func runAsk(args []string) int {
 				}
 			case types.Error:
 				out.line(fmt.Sprintf("! %s: %s", b.Code, b.Message))
+				if rec != nil {
+					rec.Error(b)
+				}
 			case types.Changes:
 				if env.Op != op || final.State == "" {
 					continue
@@ -165,6 +187,14 @@ func runAsk(args []string) int {
 		}
 	}
 	out.flushLine()
+	if rec != nil {
+		p, err := rec.WriteTo(*trajDir)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "sting ask: trajectory: %v\n", err)
+		} else {
+			trajPath = p
+		}
+	}
 
 	fmt.Printf("\n%s── result ──%s\n", bold, reset)
 	fmt.Printf("state: %s", final.State)
@@ -212,6 +242,9 @@ func runAsk(args []string) int {
 	fmt.Printf("tokens: agent in %d, out %d, cache read %d, cache write %d; agent+judge total in %d, out %d\n",
 		usage.InputTokens, usage.OutputTokens, usage.CacheReadTokens, usage.CacheWriteTokens, rate.TotalIn, rate.TotalOut)
 	fmt.Printf("wall: %s\n", time.Since(began).Round(time.Millisecond))
+	if trajPath != "" {
+		fmt.Printf("trajectory: %s\n", trajPath)
+	}
 	if final.State == types.AgentDone && verdict != nil && verdict.Pass {
 		return 0
 	}

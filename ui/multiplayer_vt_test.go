@@ -176,6 +176,40 @@ func TestHostAndGuestTranscript(t *testing.T) {
 		t.Fatal("a terminal labelled its own line with its principal")
 	}
 
+	// Multiple Enter keys can arrive in one read before any route reply.
+	// They must remain separate shell inputs, even while the first runs.
+	guest.Write([]byte("$ printf 'fifo-A\\n'; sleep 0.2\r$ printf 'fifo-B\\n'\r$ printf 'fifo-C\\n'\r"))
+	for _, lg := range []*ttyLog{hlog, glog} {
+		lines := waitScreen(t, lg, rows, cols, "the routed FIFO burst", func(l []string) bool {
+			return followedBy(l, "fifo-A", "fifo-B") && followedBy(l, "fifo-B", "fifo-C")
+		})
+		for _, output := range []string{"fifo-A", "fifo-B", "fifo-C"} {
+			count := 0
+			for _, line := range lines {
+				if line == output {
+					count++
+				}
+			}
+			if count != 1 {
+				t.Fatalf("routed output %q appeared %d times:\n%s", output, count, strings.Join(lines, "\n"))
+			}
+		}
+		for _, command := range []string{"printf 'fifo-A\\n'; sleep 0.2", "printf 'fifo-B\\n'", "printf 'fifo-C\\n'"} {
+			n := countContaining(lines, command)
+			if n != 1 {
+				t.Fatalf("submitted command %q appeared %d times:\n%s", command, n, strings.Join(lines, "\n"))
+			}
+		}
+	}
+	// Do not pre-classify queued keystrokes: a server RouteMore reply
+	// must restore continuation before the rest of the same read is edited.
+	guest.Write([]byte("echo 'continued\rworld'\r"))
+	for _, lg := range []*ttyLog{hlog, glog} {
+		waitScreen(t, lg, rows, cols, "a routed continuation burst", func(l []string) bool {
+			return followedBy(l, "continued", "world")
+		})
+	}
+
 	// P3: an alias defined on the host makes the guest's indicator say $.
 	host.Write([]byte("alias gg='echo gg-out'\r"))
 	waitScreen(t, glog, rows, cols, "the alias line on the guest", func(l []string) bool {

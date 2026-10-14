@@ -325,8 +325,10 @@ func (s *Source) lookupAttr(ctx context.Context, attr string) (string, error) {
 	job := attr + "." + s.system
 	missing := errors.New("nix:" + attr + ": no finished Hydra build of nixpkgs/trunk/" + job)
 	rel := hydraRel(job)
-	data, err := s.cached(ctx, s.hydraURL+job+"/latest-finished", rel, rel+".meta", "application/json", missing, func(b []byte) error {
-		_, ok := hydraOut(b)
+	var base string
+	_, err := s.cached(ctx, s.hydraURL+job+"/latest-finished", rel, rel+".meta", "application/json", missing, func(b []byte) error {
+		var ok bool
+		base, ok = hydraOut(b)
 		if !ok {
 			return missing
 		}
@@ -335,7 +337,6 @@ func (s *Source) lookupAttr(ctx context.Context, attr string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	base, _ := hydraOut(data)
 	return base, nil
 }
 

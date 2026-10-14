@@ -363,7 +363,7 @@ func build(st *store.Store, opts Options, name string, args []string, out, warnW
 						return "", err
 					}
 					rep.line("resolve", time.Since(tIndex).Microseconds(), resolveDetail(e, hasNix))
-					return finish(st, rep, name, envID, t0, false)
+					return finish(st, rep, name, envID, e, t0, false)
 				}
 			}
 		}
@@ -486,7 +486,7 @@ func build(st *store.Store, opts Options, name string, args []string, out, warnW
 				if err != nil {
 					return "", err
 				}
-				return finish(st, rep, name, envID, t0, false)
+				return finish(st, rep, name, envID, nil, t0, false)
 			}
 		}
 	}
@@ -642,7 +642,7 @@ func build(st *store.Store, opts Options, name string, args []string, out, warnW
 		rep.line("scripts", a.scriptsUs, "off")
 	}
 	rep.line("tree", a.treeUs, fmt.Sprintf("%d entries, %s", a.entries, store.FmtSize(a.size)))
-	return finish(st, rep, name, a.envID, t0, cmd)
+	return finish(st, rep, name, a.envID, a.env, t0, cmd)
 }
 
 // assembled is what assemble produced.
@@ -771,14 +771,18 @@ func assemble(st *store.Store, tier store.Tier, db *Database, opts Options, res 
 
 // finish runs ref and materialize and, when persist is set (sting env
 // build after a real build, not a build-key hit), waits for the write-behind.
-func finish(st *store.Store, rep *report, name, envID string, t0 time.Time, persist bool) (string, error) {
+// e may be the env already read or assembled by this build; Load still
+// reads the published env and performs its normal validation.
+func finish(st *store.Store, rep *report, name, envID string, e *store.Env, t0 time.Time, persist bool) (string, error) {
 	_, changed, err := st.UpdateRef(name, envID, "build")
 	if err != nil {
 		return "", err
 	}
-	e, err := st.Env(envID)
-	if err != nil {
-		return "", err
+	if e == nil {
+		e, err = st.Env(envID)
+		if err != nil {
+			return "", err
+		}
 	}
 	resident := st.Resident(store.RAM, e.Tree) || st.Resident(store.Disk, e.Tree)
 	tm := time.Now()

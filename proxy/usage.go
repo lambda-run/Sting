@@ -42,6 +42,15 @@ func (m *usageMeter) Write(p []byte) {
 		chunk := p
 		if i >= 0 {
 			chunk = p[:i]
+			// Complete lines can be inspected in the caller's buffer;
+			// only a line split across writes needs owned storage.
+			if len(m.line) == 0 && !m.overflow {
+				if len(chunk) <= maxUsageLine {
+					m.onLine(bytes.TrimRight(chunk, "\r"))
+				}
+				p = p[i+1:]
+				continue
+			}
 		}
 		if !m.overflow {
 			if len(m.line)+len(chunk) > maxUsageLine {

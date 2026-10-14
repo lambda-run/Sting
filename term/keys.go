@@ -76,8 +76,8 @@ var (
 )
 
 // Decoder turns terminal input bytes into keys. Sequences split across
-// reads are held until complete; Pending reports held bytes, which the
-// caller resolves with Timeout after EscTimeout of silence.
+// reads are held until complete; EscPending identifies only the ambiguities
+// resolved by an EscTimeout timer.
 type Decoder struct {
 	buf    []byte
 	paste  bool
@@ -90,8 +90,19 @@ func (d *Decoder) Feed(p []byte, emit func(Key)) {
 	d.run(emit, false)
 }
 
-// Pending reports whether an incomplete sequence is held.
-func (d *Decoder) Pending() bool { return len(d.buf) > 0 && !d.paste }
+// EscPending reports whether held input needs the escape-key timeout.
+// A partial UTF-8 rune, including an Alt-prefixed rune, must wait for its
+// remaining bytes regardless of inter-byte delay.
+func (d *Decoder) EscPending() bool {
+	if len(d.buf) == 0 || d.paste || d.buf[0] != 0x1b {
+		return false
+	}
+	b := d.buf
+	for len(b) > 0 && b[0] == 0x1b {
+		b = b[1:]
+	}
+	return len(b) == 0 || b[0] < utf8.RuneSelf || utf8.FullRune(b)
+}
 
 // Timeout resolves held bytes as if no more input will complete them:
 // ESC alone is Esc, ESC [ is Alt-[, ESC O is Alt-O, a truncated UTF-8

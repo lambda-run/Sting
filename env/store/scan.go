@@ -50,30 +50,66 @@ func parallel(n int, f func(i int)) {
 	wg.Wait()
 }
 
-// usageScan sums st_blocks × 512 over directory trees, each inode once;
-// entries whose inode was already counted (tree files are hardlinks of
-// objects) are recognized from the directory listing without a stat.
-type usageScan struct {
+// Each scan counts every inode once. The objects/metadata phase is frozen
+// before trees are walked, making their normal hardlink hits lock-free.
+// Newly discovered inodes use separate shards; nothing survives the scan.
+const usageShards = 32
+
+type usageShard struct {
 	mu    sync.Mutex
 	seen  map[uint64]struct{}
 	total int64
+	_     [104]byte // keep the mutable fields on separate cache lines
 }
 
-// first reports whether ino is new (and marks it).
-func (u *usageScan) first(ino uint64) bool {
-	u.mu.Lock()
-	defer u.mu.Unlock()
-	_, ok := u.seen[ino]
+type usageScan struct {
+	frozen [usageShards]map[uint64]struct{}
+	shards [usageShards]usageShard
+}
+
+func usageShardOf(ino uint64) uint64 {
+	return (ino ^ ino>>32) & (usageShards - 1)
+}
+
+func (u *usageScan) known(ino uint64) bool {
+	_, ok := u.frozen[usageShardOf(ino)][ino]
+	return ok
+}
+
+// count inserts and charges together, after a successful stat. Failed
+// stats never suppress another path to the inode.
+func (u *usageScan) count(ino uint64, blocks int64) bool {
+	if u.known(ino) {
+		return false
+	}
+	s := &u.shards[usageShardOf(ino)]
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.seen == nil {
+		s.seen = make(map[uint64]struct{})
+	}
+	_, ok := s.seen[ino]
 	if !ok {
-		u.seen[ino] = struct{}{}
+		s.seen[ino] = struct{}{}
+		s.total += blocks * 512
 	}
 	return !ok
 }
 
-func (u *usageScan) add(n int64) {
-	u.mu.Lock()
-	u.total += n
-	u.mu.Unlock()
+// freeze is called only after the initial phase's workers have joined.
+func (u *usageScan) freeze() {
+	for i := range u.shards {
+		u.frozen[i] = u.shards[i].seen
+		u.shards[i].seen = nil
+	}
+}
+
+func (u *usageScan) bytes() int64 {
+	var total int64
+	for i := range u.shards {
+		total += u.shards[i].total
+	}
+	return total
 }
 
 var direntPool = sync.Pool{New: func() any { b := make([]byte, 16<<10); return &b }}
@@ -90,24 +126,24 @@ func (u *usageScan) dir(fd int, buf []byte) {
 			// struct linux_dirent64: d_ino, d_off, d_reclen, d_type, d_name.
 			ino := *(*uint64)(unsafe.Pointer(&buf[off]))
 			reclen := int(*(*uint16)(unsafe.Pointer(&buf[off+16])))
-			typ := buf[off+18]
+			// The kernel's name is NUL-terminated inside this owned buffer.
 			name := buf[off+19 : off+reclen]
-			for i, c := range name {
-				if c == 0 {
-					name = name[:i]
-					break
-				}
-			}
 			off += reclen
-			if ino == 0 || string(name) == "." || string(name) == ".." || !u.first(ino) {
+			if ino == 0 || name[0] == 0 || (name[0] == '.' && (name[1] == 0 || (name[1] == '.' && name[2] == 0))) || u.known(ino) {
 				continue
 			}
 			var st syscall.Stat_t
-			if fstatat(fd, string(name), &st) != nil {
+			_, _, e := syscall.Syscall6(syscall.SYS_NEWFSTATAT, uintptr(fd), uintptr(unsafe.Pointer(&name[0])), uintptr(unsafe.Pointer(&st)), atSymlinkNofollw, 0, 0)
+			if e != 0 || !u.count(st.Ino, st.Blocks) {
 				continue
 			}
-			u.add(st.Blocks * 512)
-			if typ == syscall.DT_DIR || (typ == syscall.DT_UNKNOWN && st.Mode&syscall.S_IFMT == syscall.S_IFDIR) {
+			if st.Mode&syscall.S_IFMT == syscall.S_IFDIR {
+				for i, c := range name {
+					if c == 0 {
+						name = name[:i]
+						break
+					}
+				}
 				cfd, err := syscall.Openat(fd, string(name), syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
 				if err == nil {
 					cb := direntPool.Get().(*[]byte)
@@ -133,14 +169,13 @@ func tierUsage(r string) int64 {
 	if r == "" {
 		return 0
 	}
-	u := &usageScan{seen: map[uint64]struct{}{}}
+	u := &usageScan{}
 	// stat counts one path; with recurse, a directory's contents too.
 	stat := func(p string, recurse bool) {
 		var st syscall.Stat_t
-		if syscall.Lstat(p, &st) != nil || !u.first(st.Ino) {
+		if syscall.Lstat(p, &st) != nil || !u.count(st.Ino, st.Blocks) {
 			return
 		}
-		u.add(st.Blocks * 512)
 		if !recurse || st.Mode&syscall.S_IFMT != syscall.S_IFDIR {
 			return
 		}
@@ -164,8 +199,9 @@ func tierUsage(r string) int64 {
 			stat(filepath.Join(r, n), true)
 		}
 	}
+	u.freeze()
 	scan(filepath.Join(r, "trees"))
-	return u.total
+	return u.bytes()
 }
 
 // materializeManifest is Materialize for a caller holding the manifest.

@@ -80,15 +80,15 @@ func TestDecodeSingleKeys(t *testing.T) {
 	}
 	for in, want := range cases {
 		keys, d := decode(in)
-		if len(keys) != 1 || keys[0] != want || d.Pending() {
-			t.Errorf("%q: got %+v pending=%v, want %+v", in, keys, d.Pending(), want)
+		if len(keys) != 1 || keys[0] != want || len(d.buf) != 0 {
+			t.Errorf("%q: got %+v held=%q, want %+v", in, keys, d.buf, want)
 		}
 	}
 }
 
 func TestDecodeIgnoresUnknownSequences(t *testing.T) {
 	keys, d := decode("\x1b[<0;10;5M", "\x1b[I", "\x1b[?1;2c", "x")
-	if len(keys) != 1 || keys[0].Rune != 'x' || d.Pending() {
+	if len(keys) != 1 || keys[0].Rune != 'x' || len(d.buf) != 0 {
 		t.Fatalf("%+v", keys)
 	}
 }
@@ -102,7 +102,7 @@ func TestDecodeSplitSequences(t *testing.T) {
 	b := []byte(stream)
 	for split := range len(b) + 1 {
 		got, d := decode(string(b[:split]), string(b[split:]))
-		if !slices.Equal(got, whole) || d.Pending() {
+		if !slices.Equal(got, whole) || len(d.buf) != 0 {
 			t.Fatalf("split at %d: %+v", split, got)
 		}
 	}
@@ -124,11 +124,11 @@ func TestDecodeEscTimeout(t *testing.T) {
 		"\xe4\xb8": {Code: KeyRune, Rune: '\uFFFD'},
 	} {
 		keys, d := decode(in)
-		if len(keys) != 0 || !d.Pending() {
+		if len(keys) != 0 || len(d.buf) == 0 {
 			t.Fatalf("%q decoded before timeout: %+v", in, keys)
 		}
 		d.Timeout(func(k Key) { keys = append(keys, k) })
-		if len(keys) == 0 || keys[0] != want || d.Pending() {
+		if len(keys) == 0 || keys[0] != want || len(d.buf) != 0 {
 			t.Fatalf("%q after timeout: %+v", in, keys)
 		}
 	}
@@ -140,6 +140,62 @@ func TestDecodeEscTimeout(t *testing.T) {
 	}
 }
 
+func TestEscapeTimerDoesNotSplitUTF8(t *testing.T) {
+	for _, prefix := range []string{"", "\x1b", "\x1b\x1b"} {
+		for _, r := range "世界e\u0301❤️👨\u200d👩" {
+			var d Decoder
+			var keys []Key
+			emit := func(k Key) { keys = append(keys, k) }
+			b := []byte(string(r))
+			// Alt's ESC and the leading rune byte arrive together; every
+			// later byte may arrive after an escape-timer deadline.
+			d.Feed(append([]byte(prefix), b[0]), emit)
+			for _, c := range b[1:] {
+				if d.EscPending() {
+					d.Timeout(emit)
+				}
+				d.Feed([]byte{c}, emit)
+			}
+			mod := Mod(0)
+			if prefix != "" {
+				mod = ModAlt
+			}
+			want := []Key{{Code: KeyRune, Rune: r, Mod: mod}}
+			if !slices.Equal(keys, want) || len(d.buf) != 0 {
+				t.Fatalf("delayed %q prefix %q: got %+v held=%q", r, prefix, keys, d.buf)
+			}
+		}
+	}
+}
+
+func TestEscapeTimerAfterUTF8Transition(t *testing.T) {
+	var d Decoder
+	var keys []Key
+	emit := func(k Key) { keys = append(keys, k) }
+	d.Feed([]byte("\x1b"), emit)
+	if !d.EscPending() {
+		t.Fatal("lone escape did not request a timeout")
+	}
+	// A timer armed for ESC must not truncate the non-ESC UTF-8 prefix
+	// left behind when the next read completes the Alt key.
+	d.Feed([]byte("x\xe4"), emit)
+	if len(d.buf) == 0 || d.EscPending() {
+		t.Fatal("UTF-8 continuation incorrectly requested an escape timeout")
+	}
+	if d.EscPending() {
+		d.Timeout(emit)
+	}
+	d.Feed([]byte("\xb8"), emit)
+	if d.EscPending() {
+		d.Timeout(emit)
+	}
+	d.Feed([]byte("\x96"), emit)
+	want := []Key{{Code: KeyRune, Rune: 'x', Mod: ModAlt}, {Code: KeyRune, Rune: '世'}}
+	if !slices.Equal(keys, want) || len(d.buf) != 0 {
+		t.Fatalf("timer transition: got %+v held=%q", keys, d.buf)
+	}
+}
+
 func TestDecodePaste(t *testing.T) {
 	keys, _ := decode("x\x1b[200~line1\r\nline2\x1b[A\x03\x1b[201~y")
 	if len(keys) != 3 || keys[1].Code != KeyPaste || keys[1].Text != "line1\r\nline2\x1b[A\x03" || keys[2].Rune != 'y' {
@@ -147,7 +203,7 @@ func TestDecodePaste(t *testing.T) {
 	}
 	// End marker split across reads, with a lookalike prefix inside.
 	keys, d := decode("\x1b[200~a\x1b[20", "1x\x1b[2", "01~")
-	if len(keys) != 1 || keys[0].Text != "a\x1b[201x" || d.Pending() {
+	if len(keys) != 1 || keys[0].Text != "a\x1b[201x" || len(d.buf) != 0 {
 		t.Fatalf("split end: %+v", keys)
 	}
 	big := strings.Repeat("z", maxPaste+100)
@@ -159,7 +215,7 @@ func TestDecodePaste(t *testing.T) {
 
 func TestDecoderTake(t *testing.T) {
 	_, d := decode("\x1b[1;")
-	if string(d.Take()) != "\x1b[1;" || d.Pending() {
+	if string(d.Take()) != "\x1b[1;" || d.EscPending() {
 		t.Fatal("take")
 	}
 	_, d = decode("\x1b[200~abc")

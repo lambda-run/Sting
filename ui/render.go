@@ -44,6 +44,8 @@ type screen struct {
 	edShown  bool
 	edBelow  bool   // editor drawn on the row below a partial output line
 	wantEd   bool   // editor should be visible when the frame settles
+	edStyle  string // prompt style and text from the last render
+	edPrompt string
 	col      int    // cells used on the current output row (term.Width), colUnknown after raw bytes
 	row      []byte // bytes of the current output row from its start, for reprinting
 	rowOK    bool   // row is complete (false after raw bytes or a resize)
@@ -165,7 +167,7 @@ func (s *screen) newRow(style string) {
 	s.row = append(s.row[:0], style...)
 }
 
-func (s *screen) showEditor() {
+func (s *screen) showEditor(style, text string) {
 	s.openSync()
 	if !s.edShown {
 		s.edBelow = s.col != 0
@@ -173,16 +175,21 @@ func (s *screen) showEditor() {
 			s.put("\r\n")
 		}
 	}
-	style, text := s.prompt()
 	s.w.Set(s.ed.Render(s.w.Bytes(), style, text, s.cols))
 	s.edShown = true
+	s.edStyle, s.edPrompt = style, text
 }
 
 // settle finishes a frame before the writer flushes: the editor comes back
 // if it should be visible, and a synchronized update is closed.
 func (s *screen) settle() {
 	if s.wantEd {
-		s.showEditor()
+		// The route/cwd can change on an event without an editing key.
+		// Preserve prompt refreshes, but do not lay out an unchanged editor twice.
+		style, text := s.prompt()
+		if !s.edShown || style != s.edStyle || text != s.edPrompt {
+			s.showEditor(style, text)
+		}
 	}
 	if s.syncOpen {
 		s.put(term.SyncEnd)
@@ -193,7 +200,7 @@ func (s *screen) settle() {
 // redraw re-renders the editor in place (after a key).
 func (s *screen) redraw() {
 	s.wantEd = true
-	s.showEditor()
+	s.showEditor(s.prompt())
 }
 
 // submitted moves below the edited buffer: its text stays on screen as

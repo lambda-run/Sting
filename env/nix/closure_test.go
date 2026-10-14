@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/base64"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -309,6 +310,68 @@ func TestHydraStale(t *testing.T) {
 	want := f.srv.URL + "/job/nixpkgs/trunk/gcc.x86_64-linux/latest-finished: HTTP 502; using the answer fetched 3h ago"
 	if len(warned) != 1 || warned[0] != want {
 		t.Errorf("%q", warned)
+	}
+}
+
+func TestHydraRefreshOutputAndConfig(t *testing.T) {
+	f := newFakeCache(t)
+	f.addPath(baseC, binNAR("libgcc"), nil, nil)
+	f.addPath(baseA, binNAR("hello"), []string{baseB}, nil)
+	f.addPath(baseB, binNAR("libc"), nil, nil)
+	f.setHydra("hello", baseC)
+	st := openStore(t, f.srv.URL, []string{f.pub}, 3600)
+	source := func(ttl time.Duration, keys []string) *Source {
+		t.Helper()
+		s, err := NewSource(st, Config{Cache: f.srv.URL, Keys: keys, Arch: "x86_64", TTL: ttl}, nil, func(msg string) {
+			t.Errorf("unexpected fallback: %s", msg)
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.hydraURL = f.srv.URL + "/job/nixpkgs/trunk/"
+		return s
+	}
+	ctx := context.Background()
+	world := []string{"nix:hello"}
+	s := source(time.Hour, []string{f.pub})
+	cl, err := s.Resolve(ctx, world)
+	if err != nil || cl.Paths() != 1 {
+		t.Fatalf("initial resolve: %v", err)
+	}
+
+	f.setHydra("hello", baseA)
+	before := f.requests()
+	cl, err = source(time.Hour, []string{f.pub}).Resolve(ctx, world)
+	if err != nil || cl.Paths() != 1 || f.requests() != before {
+		t.Fatalf("fresh answer was not reused: %v", err)
+	}
+	s = source(0, []string{f.pub})
+	cl, err = s.Resolve(ctx, world)
+	if err != nil || cl.Paths() != 2 {
+		t.Fatalf("expired answer did not switch to the new closure: %v", err)
+	}
+	_, fresh := s.FreshHydra("hello")
+	if fresh {
+		t.Fatal("zero TTL reported a fresh answer")
+	}
+	s = source(time.Hour, []string{f.pub})
+	path, fresh := s.FreshHydra("hello")
+	if !fresh || path != "/nix/store/"+baseA {
+		t.Fatalf("refreshed answer: %q, fresh=%v", path, fresh)
+	}
+	before = f.requests()
+	_, err = source(time.Hour, nil).Resolve(ctx, world)
+	if err == nil {
+		t.Fatal("cached narinfo ignored the changed trusted keys")
+	}
+	if f.requests() != before {
+		t.Fatal("checking cached signatures made a request")
+	}
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	_, err = source(0, []string{f.pub}).Resolve(canceled, world)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled refresh used its old answer: %v", err)
 	}
 }
 
