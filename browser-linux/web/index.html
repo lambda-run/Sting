@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width">
+  <title>Sting Linux VM</title>
+  <link rel="stylesheet" href="style.css">
+  <link rel="stylesheet" href="xterm.css">
+</head>
+<body><main>
+  <h1>Sting · Linux in your browser</h1>
+  <p>QEMU-WASM JIT · Linux 6.6 · real Go/C ELF · Bash · writable ext4 overlay</p>
+  <label>Network
+    <select id="transport">
+      <option value="relay">Authenticated host relay (general TCP/UDP)</option>
+      <option value="browser">Browser Fetch (CORS applies)</option>
+    </select>
+  </label>
+  <label>Authentication location
+    <select id="auth-mode">
+      <option value="guest">Bundled guest AuthEngine (guest-owned store)</option>
+      <option value="host">Explicit host AuthEngine bridge (requires relay)</option>
+    </select>
+  </label>
+  <label>Guest OAuth callback
+    <select id="callback-port"><option value="">No localhost port forwarding</option></select>
+  </label>
+  <p>Guest-local device/manual-code authorization uses the selected network transport. Fixed localhost callbacks need the matching registry-listed loopback port forwarded by the host relay; host SSO can instead use the explicitly selected host credential bridge. Load the provider registry below to list callback ports. Guest credential files are ordinary files in this origin's VM disk: browser-origin code can inspect VM memory/disk; never treat it as a trusted host credential vault.</p>
+  <button id="start">Boot / restore VM</button>
+  <button id="cancel" disabled>Ctrl-C</button>
+  <button id="save" disabled>Freeze + save disk</button>
+  <button id="stop" disabled>Stop VM</button>
+  <button id="discard">Discard saved disk</button>
+  <p id="status" role="status">Not started. A valid committed disk restores on boot. Save only at an idle top-level Bash prompt; running/background changes after a snapshot remain unsaved.</p>
+  <p id="save-status" role="status" data-state="stopped">Save requires an observed idle top-level Bash prompt; finish or Ctrl-C any foreground command/login first.</p>
+  <button id="recovery-open">Inspect saved disk / recovery</button>
+  <section id="recovery" hidden aria-label="Saved disk recovery">
+    <h2>Saved disk recovery</h2>
+    <p id="recovery-note"></p>
+    <label>Preserved disk images <select id="recovery-images"><option value="">Inspect storage first</option></select></label>
+    <button id="recovery-use">Use selected image explicitly</button>
+    <button id="recovery-refresh">Retry inspection (delete nothing)</button>
+    <p>Images without valid committed metadata are never restored automatically. Header/length checks do not repair a damaged filesystem. Discard saved disk above requires confirmation and permanently removes every image, including guest credentials.</p>
+  </section>
+  <p id="metrics"></p>
+  <div id="vm"></div>
+  <details><summary>Real guest proof commands</summary><pre>sting-browser-smoke
+sleep 60                 # Ctrl-C cancels the foreground child
+printf 'reload proof\n' &gt; /workspace/persisted
+# Return to the top-level Bash prompt, then click Freeze + save disk.
+cat /workspace/persisted
+curl --fail https://example.com/  # host relay; Fetch requires destination CORS
+cat /sys/fs/cgroup/sting-browser/{memory.max,memory.swap.max,memory.events}
+</pre></details>
+  <details><summary>Host authentication bridge</summary>
+    <p>The server runs the packaged sting-auth AuthEngine. Credentials and refresh tokens stay on the host. Select the host relay for guest CLI login and authenticated model routing. The terminal below runs the same real helper on the host, including API-key prompts, PKCE callback listeners and device authorization. Open its displayed authorization URL in a new tab, then return here.</p>
+    <button id="check-auth">Check host credentials</button>
+    <pre id="auth-status">No credential check requested.</pre>
+    <button id="auth-registry">Load provider registry</button>
+    <select id="auth-provider" aria-label="Authentication provider"></select>
+    <select id="auth-command" aria-label="Authentication command">
+      <option value="login">Login</option><option value="logout">Logout all provider accounts</option>
+      <option value="accounts">Accounts</option><option value="usage">Usage</option><option value="check">Check</option>
+    </select>
+    <button id="auth-run">Run host AuthEngine</button>
+    <button id="auth-cancel" disabled>Cancel auth</button>
+    <div id="auth-terminal"></div>
+  </details>
+  <p>Browser Fetch and the selected loopback relay are distinct transports. No model requests are made by the proof commands.</p>
+</main><script src="xterm.js"></script><script type="module" src="app.mjs"></script><script type="module" src="auth.mjs"></script></body>
+</html>

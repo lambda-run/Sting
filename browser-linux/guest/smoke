@@ -1,0 +1,80 @@
+#!/bin/bash
+set -euo pipefail
+started=$EPOCHREALTIME
+uname -a
+grep -m1 '^flags' /proc/cpuinfo
+/bin/bash -lc 'printf "real Bash: %s UTF8: λ 日本語\n" "$BASH_VERSION"'
+file /usr/local/bin/sting-go /usr/local/bin/sting-c
+sting-go --version
+sting-c --version
+cat /proc/meminfo
+cat /proc/self/cgroup
+for f in memory.max memory.swap.max pids.max memory.events; do printf '%s=' "$f"; cat "$STING_BROWSER_CGROUP/$f"; done
+zcat /proc/config.gz | grep -E '^CONFIG_(USER_NS|OVERLAY_FS|MEMCG|CGROUPS|SWAP|SECCOMP|SECURITY_LANDLOCK)='
+unshare --user --map-root-user --mount --pid --fork /bin/bash -lc 'test "$$" = 1; printf "namespace isolation verified\n"'
+cat > /tmp/elf.c <<'C'
+#include <stdio.h>
+int main(void) { puts("native ELF toolchain executed"); return 0; }
+C
+cc -O2 /tmp/elf.c -o /tmp/elf && /tmp/elf
+cc -O2 -march=x86-64 -mno-popcnt /hot/popcnt.c -o /tmp/sting-popcnt
+/tmp/sting-popcnt
+cc -O2 -march=x86-64 /hot/memory.c -o /tmp/sting-memory
+/tmp/sting-memory
+cc -O2 -march=x86-64 /hot/strings.c -o /tmp/sting-strings
+/tmp/sting-strings
+cc -O2 -march=x86-64 /hot/code-cache.c -o /tmp/sting-code-cache
+/tmp/sting-code-cache
+mkdir -p /workspace/proof
+run_bounded() {
+  local log status=0
+  log=$(mktemp)
+  "$@" 2>"$log" || status=$?
+  cat "$log" >&2
+  if grep -Fq 'per-sandbox memory limits are unavailable' "$log"; then
+    rm "$log"
+    return 1
+  fi
+  rm "$log"
+  return "$status"
+}
+for binary in sting-go sting-c; do
+  dir=$(mktemp -d /workspace/proof/"$binary".XXXXXX)
+  printf 'lower\n' > "$dir/original"
+  run_bounded "$binary" sandbox --dir "$dir" --size 32M --no-net -- /bin/bash -lc 'cat original; cat /proc/self/cgroup; printf "isolated\n" > original; printf "created\n" > new'
+  test "$(cat "$dir/original")" = lower && test ! -e "$dir/new"
+  run_bounded "$binary" sandbox --dir "$dir" --size 32M --apply --no-net -- /bin/bash -lc 'printf "committed\n" > original; printf "created\n" > new'
+  test "$(cat "$dir/original")" = committed && test "$(cat "$dir/new")" = created
+done
+# A real cgroup OOM kill: keep the interactive shell in the parent leaf.
+printf '+memory\n' > "$STING_BROWSER_CGROUP/cgroup.subtree_control"
+mkdir -p "$STING_BROWSER_CGROUP/probe"
+printf '16777216\n' > "$STING_BROWSER_CGROUP/probe/memory.max"
+printf '0\n' > "$STING_BROWSER_CGROUP/probe/memory.swap.max"
+set +e
+/bin/bash -c 'echo $$ > "$STING_BROWSER_CGROUP/probe/cgroup.procs"; exec python3 -c "a=bytearray(64*1024*1024); print(len(a))"'
+oom_status=$?
+set -e
+test "$oom_status" = 137
+grep -Eq '^oom_kill [1-9]' "$STING_BROWSER_CGROUP/probe/memory.events"
+cat "$STING_BROWSER_CGROUP/probe/memory.events"
+rmdir "$STING_BROWSER_CGROUP/probe"
+# The guest has real swap. A separate control cgroup permits swapping under the
+# same 16 MiB RAM cap, proving the earlier OOM was not just absent swap media.
+swap_probe=/sys/fs/cgroup/sting-browser-swap-control
+mkdir "$swap_probe"
+printf '16777216\n' > "$swap_probe/memory.max"
+printf '67108864\n' > "$swap_probe/memory.swap.max"
+export STING_SWAP_PROBE="$swap_probe"
+cat > /tmp/sting-swap-probe.py <<'PY'
+import os, time
+allocation = bytearray(32 * 1024 * 1024)
+time.sleep(1)
+used = int(open(os.environ["STING_SWAP_PROBE"] + "/memory.swap.current").read())
+print("SWAP_CONTROL_BYTES=" + str(used))
+assert used > 0
+PY
+/bin/bash -c 'echo $$ > "$STING_SWAP_PROBE/cgroup.procs"; exec python3 /tmp/sting-swap-probe.py'
+rmdir "$swap_probe"
+printf 'persistent %s\n' "$EPOCHREALTIME" > /workspace/reload-proof
+printf 'STING_SMOKE_OK start=%s end=%s\n' "$started" "$EPOCHREALTIME"

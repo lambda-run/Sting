@@ -1,0 +1,55 @@
+#!/bin/bash
+set -euo pipefail
+# /hot is a read-only 9p mapping of separately hashed final artifacts. Kernel
+# and JIT builds need not be repeated when the native implementations change.
+ln -sfn /hot/sting-go /hot/sting-c /hot/sting-auth /usr/local/bin/
+ln -sfn /hot/boot /hot/smoke /hot/save /hot/callback-forwarder /usr/local/lib/sting-browser/
+ln -sfn /hot/sting-console.service /hot/sting-callback.service /etc/systemd/system/
+mkdir -p /etc/systemd/system/multi-user.target.wants
+ln -sfn /etc/systemd/system/sting-callback.service /etc/systemd/system/multi-user.target.wants/sting-callback.service
+proxy_certificate=/usr/local/share/ca-certificates/sting-browser-fetch.crt
+if [[ -f $proxy_certificate ]]; then
+  # The root overlay persists. Remove only this runtime's prior transport CA
+  # before selecting a fresh Fetch CA or returning to ordinary relay trust.
+  proxy_hash=$(openssl x509 -in "$proxy_certificate" -subject_hash -noout)
+  [[ $proxy_hash =~ ^[0-9a-f]{8}$ ]] || { printf 'Invalid previous transport CA subject hash\n' >&2; exit 1; }
+  for proxy_link in /etc/ssl/certs/"$proxy_hash".* /etc/ssl/certs/sting-browser-fetch.pem; do
+    if [[ -L $proxy_link && $(readlink -f -- "$proxy_link") == "$proxy_certificate" ]]; then
+      rm -- "$proxy_link"
+    fi
+  done
+  python3 - "$proxy_certificate" <<'PY'
+import os
+import sys
+with open(sys.argv[1], "rb") as stream:
+    certificate = stream.read().strip()
+bundle = "/etc/ssl/certs/ca-certificates.crt"
+with open(bundle, "rb") as stream:
+    previous = stream.read()
+current = previous.replace(certificate, b"")
+if current != previous:
+    temporary = bundle + ".sting-transport-tmp"
+    with open(temporary, "wb") as stream:
+        stream.write(current)
+        os.fchmod(stream.fileno(), os.stat(bundle).st_mode & 0o777)
+    os.replace(temporary, bundle)
+PY
+  rm -- "$proxy_certificate"
+fi
+if [[ ${STING_BROWSER_TRANSPORT:-} == browser ]]; then
+  install -m 644 /.wasmenv/proxy.crt "$proxy_certificate"
+  # The immutable image already supplies the complete Debian trust directory.
+  # Register only this boot's transport CA instead of rehashing every root.
+  proxy_hash=$(openssl x509 -in "$proxy_certificate" -subject_hash -noout)
+  [[ $proxy_hash =~ ^[0-9a-f]{8}$ ]] || { printf 'Invalid Browser Fetch CA subject hash\n' >&2; exit 1; }
+  proxy_slot=0
+  while [[ -e /etc/ssl/certs/$proxy_hash.$proxy_slot || -L /etc/ssl/certs/$proxy_hash.$proxy_slot ]]; do
+    (( proxy_slot += 1 ))
+  done
+  ln -s "$proxy_certificate" "/etc/ssl/certs/$proxy_hash.$proxy_slot"
+fi
+IFS=: read -r autofs_major autofs_minor < /sys/class/misc/autofs/dev
+if [[ ! -c /dev/autofs ]]; then
+  mknod -m 600 /dev/autofs c "$autofs_major" "$autofs_minor"
+fi
+exec /sbin/init

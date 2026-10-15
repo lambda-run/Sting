@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><title>Runtime poll integration probe</title>
+<link rel="stylesheet" href="xterm.css">
+<h1>Emscripten host-poll integration probe</h1>
+<p>This exercises the real browser runtime's descriptors and threads. It is not Linux VM acceptance evidence.</p>
+<pre id="status">Running real C poll consumer…</pre><div id="terminal"></div>
+<script src="xterm.js"></script><script src="xterm-pty.js"></script>
+<script type="module">
+import initialize from './poll-probe.js';
+const terminal = new Terminal({cols: 110, rows: 20});
+terminal.open(document.getElementById('terminal'));
+const {master, slave} = openpty();
+const decoder = new TextDecoder();
+const original = terminal.write.bind(terminal);
+window.pollProbe = {exitCode: null, transcript: '', error: null};
+let runtime;
+const deadline = setTimeout(() => {
+  if (pollProbe.exitCode !== null || pollProbe.error) return;
+  pollProbe.error = 'Real poll consumer exceeded its 15-second probe deadline';
+  document.getElementById('status').textContent = 'FAIL: ' + pollProbe.error;
+  runtime?.stingPollClose?.();
+  runtime?.PThread?.terminateAllThreads?.();
+}, 15000);
+terminal.write = (data, callback) => {
+  pollProbe.transcript += typeof data === 'string' ? data : decoder.decode(Uint8Array.from(data), {stream: true});
+  original(data, callback);
+};
+terminal.loadAddon(master);
+try {
+  runtime = await initialize({
+    pty: slave,
+    mainScriptUrlOrBlob: new URL('poll-probe.js', location.href).href,
+    onExit(code) {
+      clearTimeout(deadline);
+      pollProbe.exitCode = code;
+      document.getElementById('status').textContent = code === 0 && !pollProbe.error
+        ? 'PASS: real C poll consumer exited 0'
+        : 'FAIL: real C poll consumer exited ' + code;
+    },
+    onAbort(reason) {
+      clearTimeout(deadline);
+      pollProbe.error = String(reason);
+      document.getElementById('status').textContent = 'ABORT: ' + reason;
+    },
+  });
+} catch (error) {
+  clearTimeout(deadline);
+  pollProbe.error = String(error.stack || error);
+  document.getElementById('status').textContent = 'FAIL: ' + pollProbe.error;
+}
+</script></html>

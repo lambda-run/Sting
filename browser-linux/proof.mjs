@@ -1,0 +1,138 @@
+#!/usr/bin/env bun
+// Run by the integration owner after build + serve; no provider/model calls.
+// Uses Chromium's actual VM terminal, and saves screenshot + serial evidence.
+import {chromium} from 'playwright-core';
+import {mkdir} from 'node:fs/promises';
+import path from 'node:path';
+const origin = process.env.STING_BROWSER_URL || 'http://127.0.0.1:8788';
+const executablePath = process.env.CHROMIUM || '/usr/bin/chromium';
+const output = path.join(import.meta.dir, '.deps/proof');
+await mkdir(output, {recursive: true});
+const browser = await chromium.launch({executablePath, headless: true, args: ['--no-sandbox']});
+const context = await browser.newContext({viewport: {width: 1280, height: 1000}});
+const page = await context.newPage();
+page.on('dialog', dialog => dialog.accept());
+const errors = [];
+page.on('pageerror', error => errors.push(String(error)));
+const bootStarted = performance.now();
+try {
+  const response = await page.goto(origin);
+  if (response.headers()['cross-origin-opener-policy'] !== 'same-origin' ||
+      response.headers()['cross-origin-embedder-policy'] !== 'require-corp') {
+    throw Error('Server did not provide COOP/COEP isolation');
+  }
+  await page.evaluate(async () => {
+    const session = await fetch('/session').then(response => response.json());
+    for (const path of ['/auth/v1/sting/resolve', '/auth/v1/sting/%72esolve', '/auth/v1/sting/private/resolve']) {
+      const response = await fetch(path, {method: 'POST', headers: {Authorization: 'Bearer ' + session.capability, 'Content-Type': 'application/json'}, body: '{}'});
+      if (response.status !== 403 || !(await response.text()).includes('not exposed')) {
+        throw Error('Host credential RPC escaped the browser bridge allowlist: ' + path);
+      }
+    }
+  });
+  await page.selectOption('#transport', 'relay');
+  await page.click('#start');
+  async function vm() {
+    await page.waitForFunction(() => document.querySelector('iframe')?.contentWindow?.stingVM?.ready()
+      || !document.querySelector('#start').disabled, null, {timeout: 300000});
+    const state = await page.evaluate(() => ({ready:document.querySelector('iframe')?.contentWindow?.stingVM?.ready(), status:document.querySelector('#status').textContent}));
+    if (!state.ready) throw Error('Linux boot failed: ' + state.status);
+    return page.frames().find(frame => frame.url().endsWith('/vm.html'));
+  }
+  let frame = await vm();
+  const bootMs = performance.now() - bootStarted;
+  const rejectedPrivateRelay = await page.evaluate(() => new Promise(resolve => {
+    const socket = new WebSocket('ws://127.0.0.1:18889');
+    const deadline = setTimeout(() => { socket.close(); resolve(false); }, 10000);
+    socket.onopen = () => { clearTimeout(deadline); socket.close(); resolve(false); };
+    socket.onerror = () => { clearTimeout(deadline); resolve(true); };
+  }));
+  if (!rejectedPrivateRelay) throw Error('Private raw relay accepted an unauthenticated browser connection');
+  async function input(command) {
+    await frame.evaluate(command => stingVM.input(command), command);
+  }
+  async function wait(marker, timeout = 180000) {
+    await frame.waitForFunction(marker => stingVM.transcript().replaceAll('\r', '').includes(marker), marker.replaceAll('\r', ''), {timeout});
+  }
+  const commandStarted = performance.now();
+  await input('sting-browser-smoke\r');
+  // Exhaustive guest MMU/REP/SMC probes do not change the 300-second boot deadline.
+  await wait('STING_SMOKE_OK start=', 600000);
+  const smokeMs = performance.now() - commandStarted;
+  await input("sting-go sandbox --dir /workspace/proof --size 32M --no-net -- /bin/bash -lc 'printf \"SANDBOX_CHILD_RUNNING\\n\"; exec sleep 60'\r");
+  await wait('SANDBOX_CHILD_RUNNING\r\n');
+  await page.click('#cancel');
+  await input("if pgrep -f '^sleep 60$' >/dev/null; then printf 'CANCEL_FAILED\\n'; else printf 'CANCEL_RECOVERED\\n'; fi\r");
+  await wait('CANCEL_RECOVERED\r\n');
+  // Real relay egress, not a host fetch substituted for the guest curl command.
+  await input('network=$(curl --fail --max-time 30 --output /workspace/fetched --write-out "%{http_code} %{http_version} %{ssl_verify_result}" https://example.com/) && printf "RELAY_FETCH_DETAILS %s\\n" "$network" && test "$network" = "200 2 0" && sha256sum /workspace/fetched /workspace/reload-proof > /workspace/save-proof.sha256 && sha256sum /etc/ssl/certs/ca-certificates.crt > /workspace/trust-bundle.sha256 && printf "RELAY_FETCH_OK\\n"\r');
+  await wait('RELAY_FETCH_OK\r\n', 60000);
+  await page.click('#save');
+  await page.waitForFunction(() => document.getElementById('status').textContent.includes('saved atomically'), null, {timeout: 120000});
+  await Bun.write(path.join(output, 'first-boot-serial.txt'), await frame.evaluate(() => stingVM.transcript()));
+  await page.screenshot({path: path.join(output, 'linux-running.png'), fullPage: true});
+  await page.click('#stop');
+  await page.reload();
+  await page.selectOption('#transport', 'relay');
+  await page.click('#start');
+  frame = await vm();
+  await input('sha256sum -c /workspace/save-proof.sha256 && printf "RESTORE_OK\\n"\r');
+  await wait('RESTORE_OK\r\n');
+  await Bun.write(path.join(output, 'restored-serial.txt'), await frame.evaluate(() => stingVM.transcript()));
+  await page.screenshot({path: path.join(output, 'linux-restored.png'), fullPage: true});
+  await page.click('#stop');
+  // Fetch transport is independently exercised against an explicitly CORS-enabled
+  // endpoint served by this same proof server, not silently treated as a relay.
+  await page.selectOption('#transport', 'browser');
+  await page.click('#start');
+  frame = await vm();
+  await input('curl --fail --max-time 30 '+origin+'/network-proof | grep STING_FETCH_ENDPOINT && printf "BROWSER_FETCH_OK\\n"\r');
+  await wait('BROWSER_FETCH_OK\r\n', 60000);
+  await input('env -u CURL_CA_BUNDLE -u SSL_CERT_FILE curl --fail --max-time 30 https://httpbingo.org/get > /workspace/fetch-https.json && jq -e \'.url == "https://httpbingo.org/get"\' /workspace/fetch-https.json && cp /.wasmenv/proxy.crt /workspace/prior-fetch-ca.pem && printf "BROWSER_FETCH_TLS_DIRECTORY_OK\\n"\r');
+  await wait('BROWSER_FETCH_TLS_DIRECTORY_OK\r\n', 60000);
+  await page.click('#save');
+  await page.waitForFunction(() => document.getElementById('status').textContent.includes('saved atomically'), null, {timeout: 120000});
+  await Bun.write(path.join(output, 'browser-fetch-serial.txt'), await frame.evaluate(() => stingVM.transcript()));
+  await page.screenshot({path: path.join(output, 'linux-browser-fetch.png'), fullPage: true});
+  await page.click('#stop');
+  await page.selectOption('#transport', 'relay');
+  await page.selectOption('#auth-mode', 'host');
+  await page.click('#start');
+  frame = await vm();
+  await input('sha256sum -c /workspace/trust-bundle.sha256 && openssl x509 -in /workspace/prior-fetch-ca.pem -noout && { openssl verify -no-CAfile -no-CAstore -CApath /etc/ssl/certs /workspace/prior-fetch-ca.pem >/tmp/prior-fetch-trust 2>&1; trust_status=$?; test "$trust_status" = 2; } && printf "PRIOR_FETCH_CA_REJECTED\\n"\r');
+  await wait('PRIOR_FETCH_CA_REJECTED\r\n', 60000);
+  await input("bridge_denied=1; for binary in sting-go sting-c; do if STING_AUTH_BRIDGE_TOKEN=proof-rejected-capability-00000000 \"$binary\" providers --json >/tmp/bridge-rejection 2>&1; then bridge_denied=0; fi; done; test \"$bridge_denied\" = 1 && printf 'HOST_AUTH_CAPABILITY_REJECTED\\n'\r");
+  await wait('HOST_AUTH_CAPABILITY_REJECTED\r\n', 120000);
+  const registry = await page.evaluate(async () => {
+    const response = await fetch('/api/auth/providers');
+    if (!response.ok) throw Error('Host provider registry unavailable');
+    return response.json();
+  });
+  const canonicalRegistry = registry.map(row => Object.fromEntries(Object.keys(row).sort().map(key => [key, row[key]])));
+  const hostRegistrySha256 = new Bun.CryptoHasher('sha256').update(JSON.stringify(canonicalRegistry) + '\n').digest('hex');
+  // Each frontend invocation is an independent CLI operation, not one shared startup budget.
+  const hostAuthCliMs = {};
+  for (const [role, binary] of [['go', 'sting-go'], ['c', 'sting-c']]) {
+    const started = performance.now();
+    await input(`${binary} providers --json > /workspace/${role}-host-providers.json && jq -S -c . /workspace/${role}-host-providers.json > /workspace/${role}-host-registry.canonical && printf '%s  %s\\n' ${hostRegistrySha256} /workspace/${role}-host-registry.canonical | sha256sum -c && printf 'HOST_AUTH_BRIDGE_OK_${role}\\n'\r`);
+    await wait(`HOST_AUTH_BRIDGE_OK_${role}\r\n`, 120000);
+    hostAuthCliMs[role] = performance.now() - started;
+  }
+  await Bun.write(path.join(output, 'host-auth-bridge-serial.txt'), await frame.evaluate(() => stingVM.transcript()));
+  await page.screenshot({path: path.join(output, 'linux-host-auth-bridge.png'), fullPage: true});
+  const evidence = {bootMs, smokeMs, hostRegistrySha256, hostAuthCliMs, browserErrors: errors, origin, output};
+  await Bun.write(path.join(output, 'measurements.json'), JSON.stringify(evidence, null, 2));
+  console.log(JSON.stringify(evidence, null, 2));
+  if (errors.length) throw Error('Browser reported errors; inspect captured evidence');
+} catch (error) {
+  const frames = page.frames().filter(frame => frame.url().endsWith('/vm.html'));
+  const serial = await Promise.all(frames.map(frame => frame.evaluate(() => globalThis.stingVM?.transcript()
+    || document.querySelector('.xterm-rows')?.innerText || '').catch(() => 'Frame detached before capture')));
+  const status = await page.locator('#status').textContent().catch(() => 'Page unavailable');
+  const stoppedSerial = await page.locator('#vm').textContent().catch(() => '');
+  await Bun.write(path.join(output, 'failure.json'), JSON.stringify({error:String(error.stack || error),status,browserErrors:errors,serial,stoppedSerial}, null, 2));
+  await page.screenshot({path:path.join(output,'failure.png'),fullPage:true}).catch(() => {});
+  throw error;
+} finally {
+  await browser.close();
+}

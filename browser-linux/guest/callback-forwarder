@@ -1,0 +1,14 @@
+#!/bin/bash
+set -euo pipefail
+port=${STING_BROWSER_CALLBACK_PORT:-}
+[[ -n $port ]] || exit 0
+if [[ ! $port =~ ^[1-9][0-9]{3,4}$ ]] || (( port < 1024 || port > 65535 )); then
+  printf 'callback forwarder: STING_BROWSER_CALLBACK_PORT must be 1024..65535\n' >&2
+  exit 2
+fi
+# Bind only the selected NIC address; the real OAuth listener owns loopback.
+# Forked connections share the service's hard memory/PID bounds and are reaped
+# together. Preserve the reverse direction after half-close; never log payloads.
+exec /usr/bin/socat -T60 -t300 \
+  "TCP4-LISTEN:$port,bind=192.168.127.3,reuseaddr,fork,max-children=32" \
+  "TCP4:127.0.0.1:$port,connect-timeout=5"

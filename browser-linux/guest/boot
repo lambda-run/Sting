@@ -1,0 +1,53 @@
+#!/bin/bash
+set -euo pipefail
+# The UART carries bytes, not window-size ioctls; use the actual xterm geometry.
+if [[ ! ${STING_BROWSER_TERM_COLS:-} =~ ^[1-9][0-9]{0,3}$ || ! ${STING_BROWSER_TERM_ROWS:-} =~ ^[1-9][0-9]{0,3}$ ]]; then
+  printf 'Invalid browser terminal geometry\n' >&2
+  exit 1
+fi
+stty cols "$STING_BROWSER_TERM_COLS" rows "$STING_BROWSER_TERM_ROWS"
+mountpoint -q /sys/fs/cgroup || mount -t cgroup2 none /sys/fs/cgroup
+if [[ ! -f /vmstate/swapfile ]]; then
+  fallocate -l 64M /vmstate/swapfile
+  chmod 600 /vmstate/swapfile
+  mkswap /vmstate/swapfile >/dev/null
+fi
+swapon /vmstate/swapfile
+# OCI delegates a private cgroup namespace rooted at /sting-container.
+# Systemd owns init.scope; bound an empty child for interactive delegation.
+printf '+memory +pids\n' > /sys/fs/cgroup/cgroup.subtree_control
+mkdir -p /sys/fs/cgroup/sting-browser
+printf '536870912\n' > /sys/fs/cgroup/sting-browser/memory.max
+printf '0\n' > /sys/fs/cgroup/sting-browser/memory.swap.max
+printf '256\n' > /sys/fs/cgroup/sting-browser/pids.max
+printf '+memory +pids\n' > /sys/fs/cgroup/sting-browser/cgroup.subtree_control
+mkdir -p /sys/fs/cgroup/sting-browser/session
+printf '%s\n' "$$" > /sys/fs/cgroup/sting-browser/session/cgroup.procs
+export STING_BROWSER_CGROUP=/sys/fs/cgroup/sting-browser
+export STING_BROWSER_SHELL_PID=$$
+cat > /root/.bashrc <<'RC'
+export PS1='sting-linux:\w\$ '
+export TERM=xterm-256color
+export -n STING_BROWSER_PROMPT_NONCE STING_BROWSER_SHELL_PID
+__sting_prompt_sequence=0
+__sting_prompt() {
+  local previous=$?
+  if [[ $BASHPID == "${STING_BROWSER_SHELL_PID:-}" && ${STING_BROWSER_PROMPT_NONCE:-} =~ ^[a-f0-9]{64}$ ]]; then
+    (( __sting_prompt_sequence += 1 ))
+    if (( __sting_prompt_sequence == 1 )); then
+      local kernel ram swap
+      IFS= read -r kernel < /proc/sys/kernel/osrelease
+      IFS= read -r ram < "$STING_BROWSER_CGROUP/memory.max"
+      IFS= read -r swap < "$STING_BROWSER_CGROUP/memory.swap.max"
+      printf '\nSTING_LINUX_READY kernel=%s ram=%s swap=%s\n' "$kernel" "$ram" "$swap"
+    fi
+    printf '\033]777;sting-shell-idle;%s;%s\007' "$STING_BROWSER_PROMPT_NONCE" "$__sting_prompt_sequence"
+  fi
+  return "$previous"
+}
+if [[ $BASHPID == "${STING_BROWSER_SHELL_PID:-}" ]]; then
+  PROMPT_COMMAND=__sting_prompt
+  trap 'printf "\033]777;sting-shell-busy;%s\007" "$STING_BROWSER_PROMPT_NONCE"' DEBUG
+fi
+RC
+exec /bin/bash --noprofile --rcfile /root/.bashrc -i
