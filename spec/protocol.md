@@ -61,22 +61,22 @@ Config: the `[hooks]` table of the configuration (`spec/config.md`): `f1`…`f10
 
 ## 6. Models
 
-One normalized stream per model call: `llm.delta*`, `llm.tool*`, then exactly one of `llm.done` or `error`. Adapters speak HTTP/1.1 + SSE directly (no vendor SDKs).
+One normalized stream per model call: `llm.delta*`, `llm.tool*`, then exactly one of `llm.done` or `error`. Native Anthropic/OpenAI adapters speak HTTP/1.1 + SSE directly. Other provider transports use the shipped, pinned auth engine gateway, which runs the reference provider implementation and translates its stream without inventing usage or dropping failures.
 
-- **Anthropic** Messages API, streaming. **OpenAI** Responses API, streaming. Model ids are `anthropic/<model>` and `openai/<model>`.
+- **Anthropic** Messages API and **OpenAI** Responses API have native streaming adapters. Model ids are `<provider>/<model>`, with both parts non-empty. Provider names, models, supported login kinds and custom transports come from the pinned oh-my-pi registry; other providers are not rejected merely because they are not Anthropic/OpenAI.
 - **Tool-call gating**: argument fragments accumulate inside the adapter (bounded at 1 MiB per call); a `llm.tool` envelope is produced only after the provider marks that content block / output item complete and the arguments parse as a JSON object. Fragments are never executable and never shown as calls.
 - **Retries**: the agent loop is the single retry owner. Adapters never retry. Connect failures before any byte was sent may be retried (max 3, exponential backoff from 500 ms); HTTP 429/529/5xx before streaming started may be retried honoring `retry-after`; anything after the response started streaming is reported as `error{retryable:false}` with the partial turn recorded.
 - **Usage**: the provider-reported usage is copied into `llm.done.usage`; nothing is estimated in its place.
 
 ## 7. Credentials and token routing
 
-Credential sources, first match wins per provider:
+The native executables ship `sting-auth`, a pinned bundle of the actual oh-my-pi credential engine, registry, custom OAuth hooks and authenticated gateway. The Go and C frontends use the same helper contract; an unavailable helper is an explicit packaging error for a feature that needs it, never a fabricated successful login.
 
-1. `STING_ANTHROPIC_API_KEY` / `ANTHROPIC_API_KEY`, `STING_OPENAI_API_KEY` / `OPENAI_API_KEY`.
-2. Sting's own store `~/.config/sting/auth.json` (0600), written by `sting login claude|codex`.
-3. Existing subscription logins created by Claude Code and the Codex CLI on this machine.
+`sting providers` lists real provider capabilities. `sting login [provider]` uses the provider's registered API-key, PKCE, device-code or custom flow; `claude`, `codex` and `chatgpt` retain their documented provider aliases. `sting accounts`, `sting usage`, `sting check` and `sting logout <provider> [--all|--account ID]` expose account identity, quota/health and removal without displaying refresh tokens. The interactive terminal routes the corresponding commands through the same implementation.
 
-Subscription (OAuth) requests must reproduce exactly what the reference clients send: endpoints, client ids, scopes, PKCE flow, refresh flow, required headers and any required system-prompt preamble. Take them from the cloned sources (`reference/todo/repos/` on `main`, rebuilt with `reference/todo/fetch.sh`: oh-my-pi, openai/codex, anthropics/claude-code), cite file and line in code comments, never from memory. Tokens are refreshed before expiry and on 401, and the refreshed token is written back to the store it came from.
+Runtime overrides and the pinned engine's credential cascade, `.env` sources, durable account store, provider identity, selection/affinity/rotation, rate-limit blocks, usage-cache rules and cross-process refresh leases are used rather than parallel hand-copied provider logic. Existing `STING_ANTHROPIC_API_KEY` / `ANTHROPIC_API_KEY` and `STING_OPENAI_API_KEY` / `OPENAI_API_KEY` overrides remain supported. Trusted legacy import preserves Sting's existing accounts and Claude Code/Codex subscription sources; subsequent refresh synchronizes the originating foreign store conditionally and atomically, retaining unrelated fields and mode and never overwriting a newer source value.
+
+Subscription requests reproduce the pinned reference client's endpoints, ids, scopes, headers, prompt shaping and transport. Constants and imported implementation provenance cite the reference checkout and commit, not memory. Tokens refresh with the reference safety window and absolute-grant metadata, with single-use rotations fenced across Sting processes. Account listing, gateway capabilities and browser assets must never expose refresh tokens. Browser routing uses an authenticated same-origin bridge or the guest's own credential service; no unrestricted credential-injecting CORS proxy is exposed.
 
 `sting proxy [--listen 127.0.0.1:8787]` exposes the same routing to other programs: `POST /v1/messages` (Anthropic-compatible) and `POST /v1/responses` (OpenAI-compatible) forward with injected credentials, streaming bodies through unbuffered; `GET /v1/usage` returns running token totals per account; it binds loopback only unless `--listen` says otherwise and then requires `Authorization: Bearer <proxy token>`. Multiple accounts per provider are used round-robin with per-account concurrency limits and 429 backoff.
 

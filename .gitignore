@@ -11,6 +11,7 @@
 !/reference/ram-env/sandbox-metadata-results.json
 !/reference/ram-env/store-scan-results.json
 !/reference/ram-env/runtime-profile-results.json
+!/reference/ram-env/map-tombstone-results.json
 
 # Build outputs (go and c branches)
 /bin/

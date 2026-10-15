@@ -5,7 +5,7 @@ max_tokens = 0
 bash_timeout = 1801
 
 [judge]
-model = "mistral/large"
+model = "mistral/"
 max_failures = 101
 
 [sandbox]

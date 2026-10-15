@@ -1,0 +1,35 @@
+{
+  "schema": 1,
+  "problem": "A read-only zero-filled pointer-identity tombstone can be pooled with the empty root-key string literal by clang.",
+  "public_reproducer": {
+    "api": "st_farm",
+    "manifest": ["d 0755 - - nix", "d 0755 - - nix/store"],
+    "compiler": "Ubuntu clang 14.0.0",
+    "flags": "-O2 -g -std=c17 -D_GNU_SOURCE -Wall -Wextra -Wshadow -Wno-unused-parameter -ffunction-sections -fdata-sections; -Wl,--gc-sections -ldl -pthread",
+    "before_exit": 1,
+    "before_stderr": "farm failed: tree manifest lacks the parent directory of nix",
+    "after_exit": 0,
+    "after_stdout": "public Farm materialized top-level and nested directory modes correctly"
+  },
+  "identity_reproducer": {
+    "declaration_before": "static const char tomb[1];",
+    "root": "empty string literal",
+    "clang_O2_same_address_before": true,
+    "declaration_after": "static char tomb[1];",
+    "clang_O2_same_address_after": false
+  },
+  "fix": {
+    "file": "worktrees/c/src/store.c",
+    "symbol": "smap_tomb",
+    "change": "Use distinct writable storage for the pointer-identity tombstone, rather than a mergeable read-only zero byte.",
+    "allocation_added": false
+  },
+  "smokes_observed": [
+    "clang -O2 public Farm consumer succeeds after fix",
+    "gcc -O2 public Farm consumer succeeds after fix",
+    "clang -O3 -flto=thin public Farm consumer succeeds after fix",
+    "gcc -O3 -flto=auto store.c compilation has no warning after using the already-validated sixth-field count in the parser"
+  ],
+  "regression": "tests/test_store.c farm_top_level_directories checks top-level/nested directory modes and a relative symlink through the public Farm API.",
+  "limits": ["Full optimized gcc/clang suites and performance selection run after the auth/browser integration wave; this file records only the smokes already exercised."]
+}
