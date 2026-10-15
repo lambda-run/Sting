@@ -207,7 +207,7 @@ func delegate(login bool, args []string) int {
 }
 
 // checkModel validates a --model value; the error is llm's message
-// without its code (`model "x" is not anthropic/<id> or openai/<id>`).
+// without its code (`model "x" is not provider/<id>`).
 func checkModel(m string) error {
 	_, _, err := llm.SplitModel(m)
 	var le *llm.Error

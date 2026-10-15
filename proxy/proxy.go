@@ -17,6 +17,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -109,6 +110,7 @@ func New(r *auth.Resolver, opt Options) *Server {
 		opt.NonStreamTimeout = DefaultNonStreamTimeout
 	}
 	lc := llm.NewClient(r, opt.Bases)
+	r.SetGatewayPerAccount(opt.PerAccount)
 	s := &Server{auth: r, bases: lc.BaseURL, opt: opt,
 		accounts: map[string]*account{}, order: map[string][]*account{}, next: map[string]int{}, changed: make(chan struct{}),
 		log: ring{max: MaxLogEntries}}
@@ -123,6 +125,10 @@ func New(r *auth.Resolver, opt Options) *Server {
 
 // ServeHTTP routes the four endpoints.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.Header.Get("Origin") != "" {
+		writeErr(w, http.StatusForbidden, "permission_error", "browser origins are not allowed on the native proxy")
+		return
+	}
 	if s.opt.Token != "" && !s.authorized(r) {
 		writeErr(w, http.StatusUnauthorized, "authentication_error", "missing or wrong proxy token")
 		return
@@ -132,6 +138,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.logged(w, r, auth.Anthropic)
 	case r.URL.Path == "/v1/responses" && r.Method == http.MethodPost:
 		s.logged(w, r, auth.OpenAI)
+	case (r.URL.Path == "/v1/chat/completions" || r.URL.Path == "/v1/sting/stream") && r.Method == http.MethodPost:
+		s.loggedGateway(w, r)
 	case r.URL.Path == "/v1/usage" && r.Method == http.MethodGet:
 		s.usage(w)
 	case r.URL.Path == "/v1/requests" && r.Method == http.MethodGet:
@@ -177,13 +185,25 @@ func (s *Server) refresh(ctx context.Context, provider string) error {
 	defer s.mu.Unlock()
 	var order []*account
 	for _, c := range creds {
-		key := provider + "\x00" + c.Source
+		credentialProvider := c.Provider
+		if !auth.ValidProvider(credentialProvider) {
+			credentialProvider = provider
+		}
+		identity := string(c.CredentialID)
+		if identity == "" || identity == "0" || identity == "null" || identity == `""` {
+			identity = "source:" + c.Source
+		} else {
+			identity = "id:" + identity
+		}
+		key := credentialProvider + "\x00" + identity
 		a := s.accounts[key]
 		if a == nil {
-			a = &account{provider: provider, source: c.Source}
+			a = &account{source: c.Source}
 			s.accounts[key] = a
 		}
 		a.cred = c
+		a.provider = credentialProvider
+		a.source = c.Source
 		a.id = c.AccountID
 		order = append(order, a)
 	}
@@ -266,6 +286,23 @@ func (s *Server) forward(w http.ResponseWriter, r *http.Request, provider string
 	}
 	json.Unmarshal(obj["model"], &rec.Model)
 	json.Unmarshal(obj["stream"], &rec.Stream)
+	useGateway := s.auth.GatewayConfigured()
+	if strings.Contains(rec.Model, "/") {
+		requestProvider, _, splitErr := llm.SplitModel(rec.Model)
+		if splitErr != nil {
+			writeErr(w, http.StatusBadRequest, "invalid_request_error", splitErr.Error())
+			return
+		}
+		useGateway = useGateway || requestProvider != provider
+	}
+	if useGateway {
+		s.gatewayForward(w, r, obj, provider, rec)
+		return
+	}
+	if strings.Contains(rec.Model, "/") {
+		_, model, _ := strings.Cut(rec.Model, "/")
+		obj["model"], _ = json.Marshal(model)
+	}
 	ctx := r.Context()
 	err = s.refresh(ctx, provider)
 	if err != nil {
@@ -316,22 +353,26 @@ type retryKind int
 
 const (
 	retryNone    retryKind = iota
-	retryRefresh           // 401 from upstream: refresh this account once
+	retryRefresh           // 401: engine refreshes the exact rejected credential
 	retryOther             // 429: try another account
 )
 
 // try sends one upstream request with a's credentials. done reports that a
 // response (success or final error) was written to w.
 func (s *Server) try(w http.ResponseWriter, r *http.Request, provider string, a *account, cred *auth.Credential, obj map[string]json.RawMessage, rec *RequestLog) (bool, retryKind) {
-	rec.Account = a.source
+	rec.Account = cred.Source
+	rec.Provider = cred.Provider
+	if !auth.ValidProvider(rec.Provider) {
+		rec.Provider = provider
+	}
 	ureq, assemble, err := s.upstreamRequest(r, provider, cred, obj)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return true, retryNone
 	}
 	// Deadlines: connect+TLS is bounded by the client's DialTimeout. A
-	// streamed upstream request (including a Codex request we stream to
-	// assemble) must deliver headers within StreamHeaderTimeout; the body
+	// streamed upstream request (including Codex assembly) must deliver headers
+	// within StreamHeaderTimeout; the body
 	// then runs as long as the client stays connected. A non-streamed one
 	// gets headers only after the whole completion, so the entire request
 	// is bounded by NonStreamTimeout instead. Client disconnect cancels
@@ -397,7 +438,12 @@ func (s *Server) try(w http.ResponseWriter, r *http.Request, provider string, a 
 			}
 		}
 	}
-	h.Set("X-Sting-Account", a.source)
+	h.Set("X-Sting-Account", cred.Source)
+	actualProvider := cred.Provider
+	if !auth.ValidProvider(actualProvider) {
+		actualProvider = provider
+	}
+	h.Set("X-Sting-Provider", actualProvider)
 	meter := &usageMeter{provider: provider, sse: strings.Contains(resp.Header.Get("content-type"), "text/event-stream")}
 	if assemble && resp.Status == 200 {
 		h.Set("Content-Type", "application/json")
@@ -413,6 +459,7 @@ func (s *Server) try(w http.ResponseWriter, r *http.Request, provider string, a 
 		a.CacheWrite += meter.cacheWrite
 	})
 	rec.InputTokens, rec.OutputTokens, rec.CacheRead, rec.CacheWrite = meter.in, meter.out, meter.cacheRead, meter.cacheWrite
+	rec.UpstreamAttempts = meter.upstreamAttempts
 	return true, retryNone
 }
 
@@ -446,12 +493,8 @@ func (s *Server) pipe(w http.ResponseWriter, body io.Reader, m *usageMeter) {
 	}
 }
 
-// upstreamRequest rewrites the client's request for the provider and
-// credential: client auth headers are dropped and replaced, Anthropic
-// subscription requests get the Claude Code identity system block, Codex
-// requests get the backend's body constraints. assemble reports a
-// non-streaming client request that is sent upstream as a stream (Codex)
-// and must be answered with the assembled final response object.
+// upstreamRequest uses the existing two native wire adapters. Credential
+// lifecycle is access-only through sting-auth; no OAuth exchange lives here.
 func (s *Server) upstreamRequest(r *http.Request, provider string, cred *auth.Credential, obj map[string]json.RawMessage) (req *h1.Request, assemble bool, err error) {
 	hdr := h1.Header{{"Content-Type", "application/json"}}
 	accept := r.Header.Get("Accept")
@@ -481,20 +524,14 @@ func (s *Server) upstreamRequest(r *http.Request, provider string, cred *auth.Cr
 			json.Unmarshal(obj["stream"], &stream)
 			assemble = !stream
 			accept = "text/event-stream"
-			// Body constraints of the Codex backend: store false, no output
-			// cap or sampling parameters, instructions present (OMP
-			// ai/src/providers/openai-codex/request-transformer.ts:416-417,
-			// :546-547; openai-codex-responses.ts:1560-1567; PIM
-			// api/openai-codex-responses.ts:553-564, :1519).
+			// Codex constraints match the native adapter and pinned reference
+			// request-transformer.ts:416-417,546-547; responses.ts:1560-1567.
 			body = clone(obj)
 			body["stream"] = json.RawMessage("true")
 			body["store"] = json.RawMessage("false")
 			delete(body, "max_output_tokens")
 			delete(body, "temperature")
 			delete(body, "top_p")
-			// The backend answers {"detail":"Input must be a list"} to the
-			// string shorthand the public API accepts (observed live); wrap
-			// it as one user message.
 			var text string
 			if json.Unmarshal(obj["input"], &text) == nil {
 				msg, _ := json.Marshal([]map[string]string{{"role": "user", "content": text}})
@@ -525,8 +562,8 @@ func clone(m map[string]json.RawMessage) map[string]json.RawMessage {
 	return out
 }
 
-// withIdentity prepends the Claude Code identity block to a Messages API
-// "system" value (string or block array), unless it is already first.
+// withIdentity preserves the native Anthropic wire identity preamble while
+// retaining the caller's system blocks. The helper owns OAuth lifecycle.
 func withIdentity(raw json.RawMessage) (json.RawMessage, error) {
 	id := map[string]string{"type": "text", "text": llm.ClaudeCodeIdentity}
 	var blocks []json.RawMessage
@@ -536,14 +573,14 @@ func withIdentity(raw json.RawMessage) (json.RawMessage, error) {
 	switch {
 	case len(trimmed) == 0 || string(trimmed) == "null":
 	case trimmed[0] == '"':
-		var s string
-		err := json.Unmarshal(trimmed, &s)
+		var text string
+		err := json.Unmarshal(trimmed, &text)
 		if err != nil {
 			return nil, err
 		}
-		if s != "" {
-			b, _ := json.Marshal(map[string]string{"type": "text", "text": s})
-			blocks = append(blocks, b)
+		if text != "" {
+			block, _ := json.Marshal(map[string]string{"type": "text", "text": text})
+			blocks = append(blocks, block)
 		}
 	case trimmed[0] == '[':
 		var in []json.RawMessage
@@ -600,7 +637,12 @@ func (s *Server) Usage() []AccountUsage {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	out := []AccountUsage{}
-	for _, p := range []string{auth.Anthropic, auth.OpenAI} {
+	providers := make([]string, 0, len(s.order))
+	for provider := range s.order {
+		providers = append(providers, provider)
+	}
+	sort.Strings(providers)
+	for _, p := range providers {
 		for _, a := range s.order[p] {
 			out = append(out, AccountUsage{Provider: a.provider, Account: a.source, AccountID: a.id,
 				Requests: a.Requests, Errors: a.Errors,
@@ -608,15 +650,6 @@ func (s *Server) Usage() []AccountUsage {
 		}
 	}
 	return out
-}
-
-// backoff reports how long the account at index i of provider is still
-// backing off after a 429 (0 when it is usable).
-func (s *Server) backoff(provider string, i int) time.Duration {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	d := time.Until(s.order[provider][i].until)
-	return max(d, 0)
 }
 
 func (s *Server) usage(w http.ResponseWriter) {
@@ -653,6 +686,7 @@ func Serve(ctx context.Context, addr string, s *Server) error {
 
 // ServeListener serves on ln until ctx is done.
 func ServeListener(ctx context.Context, ln net.Listener, s *Server) error {
+	defer s.auth.Close()
 	hs := &http.Server{Handler: s, ReadHeaderTimeout: 30 * time.Second}
 	go func() {
 		<-ctx.Done()

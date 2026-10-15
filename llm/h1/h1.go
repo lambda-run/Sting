@@ -61,8 +61,8 @@ type Response struct {
 	Body   io.ReadCloser
 }
 
-// ConnectError wraps failures that happened before any request byte was
-// written; callers may retry those.
+// ConnectError wraps failures that happened before any origin request byte
+// was written; callers may retry those.
 type ConnectError struct{ Err error }
 
 func (e *ConnectError) Error() string { return "connect: " + e.Err.Error() }
@@ -75,7 +75,7 @@ type Client struct {
 	TLS *tls.Config
 	// AllowHTTP permits http:// URLs (base-URL overrides and tests only).
 	AllowHTTP bool
-	// DialTimeout bounds TCP connect plus TLS handshake (default 30s).
+	// DialTimeout bounds TCP connect, proxy CONNECT and TLS (default 30s).
 	DialTimeout time.Duration
 }
 
@@ -103,6 +103,15 @@ func (c *Client) Do(ctx context.Context, req *Request) (*Response, error) {
 		return nil, &ConnectError{fmt.Errorf("h1: unsupported scheme %q", u.Scheme)}
 	}
 	host := u.Hostname()
+	proxy, err := proxyForURL(u)
+	if err != nil {
+		return nil, &ConnectError{err}
+	}
+	addr := net.JoinHostPort(host, port)
+	dialAddr := addr
+	if proxy != nil {
+		dialAddr = proxy.address()
+	}
 	timeout := c.DialTimeout
 	if timeout == 0 {
 		timeout = 30 * time.Second
@@ -110,11 +119,26 @@ func (c *Client) Do(ctx context.Context, req *Request) (*Response, error) {
 	dctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	d := net.Dialer{KeepAlive: 30 * time.Second}
-	raw, err := d.DialContext(dctx, "tcp", net.JoinHostPort(host, port))
+	raw, err := d.DialContext(dctx, "tcp", dialAddr)
 	if err != nil {
 		return nil, &ConnectError{err}
 	}
+	stopDial := context.AfterFunc(dctx, func() { raw.Close() })
+	defer stopDial()
+	deadline, _ := dctx.Deadline()
+	err = raw.SetDeadline(deadline)
+	if err != nil {
+		raw.Close()
+		return nil, &ConnectError{err}
+	}
 	conn := raw
+	if proxy != nil && u.Scheme == "https" {
+		conn, err = proxy.connect(raw, addr)
+		if err != nil {
+			raw.Close()
+			return nil, &ConnectError{ctxErr(dctx, err)}
+		}
+	}
 	if u.Scheme == "https" {
 		cfg := &tls.Config{}
 		if c.TLS != nil {
@@ -122,16 +146,27 @@ func (c *Client) Do(ctx context.Context, req *Request) (*Response, error) {
 		}
 		cfg.ServerName = host
 		cfg.NextProtos = []string{"http/1.1"}
-		tc := tls.Client(raw, cfg)
+		tc := tls.Client(conn, cfg)
 		err = tc.HandshakeContext(dctx)
 		if err != nil {
 			raw.Close()
-			return nil, &ConnectError{err}
+			return nil, &ConnectError{ctxErr(dctx, err)}
 		}
 		conn = tc
 	}
+	stopDial()
+	err = conn.SetDeadline(time.Time{})
+	if err != nil {
+		conn.Close()
+		return nil, &ConnectError{err}
+	}
 	stop := context.AfterFunc(ctx, func() { conn.Close() })
 	path := u.RequestURI()
+	if proxy != nil && u.Scheme == "http" {
+		// Absolute-form is sent only to a plain HTTP proxy. Never serialize
+		// URL userinfo or fragments into the request target.
+		path = u.Scheme + "://" + u.Host + path
+	}
 	var b bytes.Buffer
 	b.Grow(256 + len(req.Body))
 	b.WriteString(req.Method)
@@ -141,9 +176,17 @@ func (c *Client) Do(ctx context.Context, req *Request) (*Response, error) {
 	b.WriteString(u.Host)
 	b.WriteString("\r\n")
 	for _, kv := range req.Header {
+		if strings.EqualFold(kv[0], "Proxy-Authorization") {
+			continue
+		}
 		b.WriteString(kv[0])
 		b.WriteString(": ")
 		b.WriteString(kv[1])
+		b.WriteString("\r\n")
+	}
+	if proxy != nil && u.Scheme == "http" && proxy.authorization != "" {
+		b.WriteString("Proxy-Authorization: ")
+		b.WriteString(proxy.authorization)
 		b.WriteString("\r\n")
 	}
 	if req.Body != nil || req.Method == "POST" {
@@ -179,6 +222,11 @@ func (c *Client) Do(ctx context.Context, req *Request) (*Response, error) {
 func ctxErr(ctx context.Context, err error) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
+	}
+	// A socket deadline can fire just before the context's timer callback.
+	deadline, ok := ctx.Deadline()
+	if ok && !time.Now().Before(deadline) {
+		return context.DeadlineExceeded
 	}
 	return err
 }

@@ -37,7 +37,7 @@ Sting runs on Linux.
 
 ```sh
 git clone https://github.com/lambda-run/Sting && cd Sting
-git checkout go && make build      # builds ./bin/sting; the C build is on branch c
+git checkout go && make build      # builds Sting and its bundled auth helper; C is on branch c
 ./bin/sting login claude           # or set ANTHROPIC_API_KEY
 ./bin/sting                        # start typing
 ```
@@ -48,6 +48,10 @@ Using ChatGPT/Codex or an OpenAI key instead? Sting uses a Claude model by defau
 ./bin/sting login codex            # or set OPENAI_API_KEY
 ./bin/sting --model openai/gpt-5.5
 ```
+
+Both native builds ship `sting`, `sting-auth` and `sting-auth.provenance.json` together. Building the helper requires pinned Bun 1.4.0; the produced helper embeds its runtime, so installed users do not need Bun or a separate oh-my-pi installation. Use `make install` rather than copying only the main executable.
+
+`sting providers` lists the pinned registry's provider and login capabilities. Use `sting login [provider]`, `sting accounts`, `sting usage`, `sting check` and `sting logout provider`; `claude`, `codex` and `chatgpt` remain supported provider aliases. Credential refresh, account selection, usage and trusted Claude-Code/Codex imports use the actual [oh-my-pi credential-engine contract](spec/protocol.md#7-credentials-and-token-routing). Native environment-key overrides keep their direct fast path.
 
 ### Handy commands
 
@@ -84,7 +88,7 @@ Both implementations follow [spec/](spec/README.md) and are checked against the 
 - **Inverted terminal.** Bash-AST classifier ([spec/classify.md](spec/classify.md)): lines that parse and whose commands all resolve run in a long-lived interactive bash on a PTY (job control, full-screen programs, `cd`, aliases, functions and `$?` persist); prose, questions, contractions and unresolved words go to the agent; open constructs continue on `> `. Live route indicator while typing, `$ ` forces the shell, Alt-Enter forces the agent.
 - **Your shell.** `sting` can be the login shell (`chsh`), `$SHELL`, tmux's `default-shell` or a terminal's command ([spec/shell.md](spec/shell.md)): on an interactive terminal it starts the inverted terminal, reading the startup files bash would (`/etc/profile` and `~/.bash_profile` for a login shell, `~/.bashrc` otherwise, `--norc`, `--noprofile`, `--rcfile`; `~/.bash_logout` on exit); everything else (`-c`, scripts, `ssh host cmd`, `scp`, no terminal) is handed to bash unchanged. If the terminal cannot start, it says why and runs bash.
 - **Rendering.** Direct TTY writes, no TUI framework: one `write(2)` per flush (≤ 8 ms or 16 KiB), synchronized output, Unicode 14 cell widths, explicit row breaks. The status line shows session, model, agents, the token burn rate (only while a call is active), token totals, sandbox change count and cwd; when the terminal is too narrow it drops whole segments in a fixed order instead of cutting text.
-- **Agents.** Tool loop (`bash`, `read`, `write`, `edit`, `done`) over Anthropic Messages, OpenAI Responses and the ChatGPT/Codex backend, using API keys or existing Claude/Codex subscription logins. `/spawn N task` runs agents in parallel.
+- **Agents.** Tool loop (`bash`, `read`, `write`, `edit`, `done`) with native Anthropic Messages/OpenAI Responses adapters and the pinned oh-my-pi provider transports. API keys and registered provider login flows use one packaged credential engine shared by both ports. `/spawn N task` runs agents in parallel.
 - **RAM sandboxes.** Rootless user + mount + PID namespaces. By default (`sandbox.root = "env"`) every sandbox's root is an Alpine environment kept in RAM ([spec/env.md](spec/env.md)): an overlay of the session's identity layer and a content-addressed tree, with the agent's writes in its tmpfs, `apk add` working inside, only the project (at its real path) and `env.host_paths` coming from the host, and no host `$HOME`, runtime dir or environment variables; `/commit AGENT` turns an agent's root changes into a new environment, `/env` shows the environment, pool, store and memory. With `sandbox.root = "host"` the host root stays visible read-only and `$HOME`, `/tmp`, `/var/tmp`, `/dev/shm` writes stay in RAM. Either way the project is an overlay with a tmpfs upper layer; sandboxes are cloned from one template process per session (`sting __env-template`, its init `sting __sandbox-init`), `sandbox.pool` of them wait parked with the agent shell running, each gets its own cgroup leaf under a systemd user scope (`memory.max`, no swap); no capabilities, `no_new_privs`, optional `--no-net`. `/diff` lists changes, `/apply` dumps them to disk. Changes the project ignores (`git check-ignore`) and tool caches (`__pycache__`, `.pytest_cache`, …) are listed dimmed but not applied or judged unless named explicitly.
 - **Completion is judged, not claimed.** `done` triggers: a mechanical placeholder scan of the added lines; a verifier model call that writes checks from the task and the original docstrings only, which the harness runs against the code before and after the change in throwaway sandboxes (fixed / regressed / still-failing / stable); and a separate rubric call whose criteria are compiled into a strict JSON Schema (typed constraints) and that sees the changed files, the diff, the post-edit commands and the check results. Unknown counts as fail; five failed verdicts (`judge.max_failures`) stop the agent.
 - **Actors and multiplayer.** Bounded mailboxes (count and bytes), a control lane that stop/cancel always get through, incarnation fencing, bounded restarts. `sting serve` / `sting attach` share one session over a Unix socket; peers from other uids or user namespaces are refused. Every terminal shows the same transcript, including each line another member types as `<principal> <dir> $ <command>`; a second terminal of the same user gets its own principal (`human:you#2`), and attached terminals take the model and the shell's aliases/functions from the session.
@@ -99,7 +103,7 @@ git checkout go && make build && ./bin/sting      # Go
 git checkout c  && make && ./bin/sting            # C
 ```
 
-Subcommands: `classify`, `ast`, `ask` (headless agent task), `llm` (one model turn), `proxy`, `login claude|codex`, `serve`, `attach`, `sandbox`, `bench`, `config path|show|check|init`, `toml` (TOML → tagged JSON), `env build|ls|show|diff|run|shell|commit|rollback|gc|verify` (environments), `shell` (always the terminal), `help`, `version`. Global options `--config FILE` and `--set KEY=VALUE` go before the subcommand or the terminal options (`--session NAME`, `--model M`, `--no-sandbox`, `--no-net`, `-l`/`--login`, `-i`, `--noprofile`, `--norc`, `--rcfile FILE`). Linux only for now (user namespaces, overlayfs).
+Subcommands: `classify`, `ast`, `ask` (headless agent task), `llm` (one model turn), `proxy`, `providers`, `login [provider]`, `logout`, `accounts`, `usage`, `check`, `serve`, `attach`, `sandbox`, `bench`, `config path|show|check|init`, `toml` (TOML → tagged JSON), `env build|ls|show|diff|run|shell|commit|rollback|gc|verify` (environments), `shell` (always the terminal), `help`, `version`. Global options `--config FILE` and `--set KEY=VALUE` go before the subcommand or the terminal options (`--session NAME`, `--model M`, `--no-sandbox`, `--no-net`, `-l`/`--login`, `-i`, `--noprofile`, `--norc`, `--rcfile FILE`). Native executables require Linux user namespaces and overlayfs.
 
 ## Measured on this host
 
@@ -152,4 +156,6 @@ Judge v1 passed 3 (Go) and 5 (C) runs that failed the hidden tests; v3's differe
 
 ## Not done yet
 
-macOS/Metal front end, Wasm/browser build, ZFS-in-RAM backend (not needed: environments are content-addressed trees on tmpfs, see [reference/ram-env/README.md](reference/ram-env/README.md)), and the full-fidelity language layer for languages other than Bash described in the prior designs. "TMC's MetalX" from todo.md could not be identified (candidates in [reference/todo/README.md](reference/todo/README.md)); "NAC" is taken to be `arcee-ai/nac`.
+macOS/Metal front end, ZFS-in-RAM backend (not needed: environments are content-addressed trees on tmpfs, see [reference/ram-env/README.md](reference/ram-env/README.md)), and the full-fidelity language layer for languages other than Bash described in the prior designs. "TMC's MetalX" from todo.md could not be identified (candidates in [reference/todo/README.md](reference/todo/README.md)); "NAC" is taken to be `arcee-ai/nac`.
+
+The `browser` branch contains the Linux-on-WebAssembly runtime, including both native binaries. Its complete guest boot, tool, sandbox, persistence, network and browser-auth acceptance is still being verified; kernel execution alone is not declared full browser support.

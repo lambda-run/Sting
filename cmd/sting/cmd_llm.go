@@ -84,7 +84,9 @@ func runLLM(args []string) int {
 		}
 		out.Flush()
 	}
-	turn, err := llm.NewClient(auth.NewResolver(), llm.Bases(conf.Bases())).Stream(ctx, req, emit)
+	client := llm.NewClient(auth.NewResolver(), llm.Bases(conf.Bases()))
+	defer client.Close()
+	turn, err := client.Stream(ctx, req, emit)
 	if inThinking {
 		out.WriteString("\x1b[0m")
 	}
@@ -92,7 +94,7 @@ func runLLM(args []string) int {
 		var le *llm.Error
 		e := types.Error{Code: "llm", Message: err.Error()}
 		if errors.As(err, &le) {
-			e = types.Error{Code: le.Code, Message: le.Message, Retryable: le.Retryable}
+			e = types.Error{Code: le.Code, Message: le.Message, Retryable: le.Retryable, UpstreamAttempts: le.UpstreamAttempts}
 		}
 		if *asJSON {
 			write(e)

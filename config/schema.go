@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/lambda-run/Sting/hooks"
+	"github.com/lambda-run/Sting/llm"
 )
 
 // Config is the effective configuration: every key of spec/config.md.
@@ -267,12 +268,11 @@ func buildKeys() []*key {
 }
 
 func checkModel(v string) string {
-	for _, p := range []string{"anthropic/", "openai/"} {
-		if len(v) > len(p) && strings.HasPrefix(v, p) {
-			return ""
-		}
+	_, _, err := llm.SplitModel(v)
+	if err == nil {
+		return ""
 	}
-	return quote(v) + " is not anthropic/<id> or openai/<id>"
+	return quote(v) + " is not provider/<id>"
 }
 
 func checkJudgeModel(v string) string {

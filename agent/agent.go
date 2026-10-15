@@ -190,7 +190,9 @@ func (a *agent) judgeOnDemand(op types.ID, req types.JudgeRequest) {
 		}
 		v, _, err := a.verdict(a.life, nil, last, ws, last.claim, changes, files, req)
 		if err != nil {
-			a.emit(op, types.Error{Code: "judge", Message: err.Error()})
+			reported := errorBody(err)
+			reported.Code, reported.Message, reported.Retryable = "judge", err.Error(), false
+			a.emit(op, reported)
 			return
 		}
 		a.emit(op, v)
@@ -498,7 +500,7 @@ func (a *agent) injectPending(r *run) {
 func errorBody(err error) types.Error {
 	var le *llm.Error
 	if errors.As(err, &le) {
-		return types.Error{Code: le.Code, Message: le.Message, Retryable: le.Retryable}
+		return types.Error{Code: le.Code, Message: le.Message, Retryable: le.Retryable, UpstreamAttempts: le.UpstreamAttempts}
 	}
 	return types.Error{Code: "model", Message: err.Error()}
 }
@@ -529,7 +531,7 @@ func (a *agent) call(ctx context.Context, r *run, ws *workspace) (llm.Turn, erro
 			return turn, err
 		}
 		delay := max(retryBase<<attempt, le.RetryAfter)
-		a.emit(r.op, types.Error{Code: "retry", Message: fmt.Sprintf("%v; retry %d/%d in %s", err, attempt+1, maxRetries, delay), Retryable: true})
+		a.emit(r.op, types.Error{Code: "retry", Message: fmt.Sprintf("%v; retry %d/%d in %s", err, attempt+1, maxRetries, delay), Retryable: true, UpstreamAttempts: le.UpstreamAttempts})
 		select {
 		case <-time.After(delay):
 		case <-ctx.Done():
@@ -634,7 +636,9 @@ func (a *agent) done(ctx context.Context, r *run, ws *workspace, args doneArgs) 
 	r.failures++
 	if err != nil {
 		out := fmt.Sprintf("the judge could not evaluate the claim (%v); this counts as failed verdict %d of %d. Call done again once the work is complete.", err, r.failures, a.cfg.MaxFailures)
-		a.emit(r.op, types.Error{Code: "judge", Message: err.Error()})
+		reported := errorBody(err)
+		reported.Code, reported.Message, reported.Retryable = "judge", err.Error(), false
+		a.emit(r.op, reported)
 		if r.failures >= a.cfg.MaxFailures {
 			return types.ToolResult{Status: types.ToolError, Output: out}, types.AgentFailed, "judge errors"
 		}

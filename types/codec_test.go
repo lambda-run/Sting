@@ -14,8 +14,8 @@ var update = flag.Bool("update", false, "rewrite spec/vectors/envelopes.jsonl")
 
 const golden = "../spec/vectors/envelopes.jsonl"
 
-// samples has one envelope per Kind, exercising omitempty, base64 bytes,
-// raw JSON, non-ASCII and characters that HTML escaping would mangle.
+// samples covers every Kind and canonical optional-field states, exercising
+// omitempty, base64 bytes, raw JSON, non-ASCII and HTML-sensitive characters.
 func samples() []Envelope {
 	from := Address{Actor: "ui", Inc: 1}
 	to := Address{Actor: "shell", Inc: 2}
@@ -56,6 +56,8 @@ func samples() []Envelope {
 		Error{Code: "rate_limited", Message: "429 from provider", Retryable: true},
 		Notice{Text: "main  idle  0 change(s)\na1  done  3 change(s)\n"},
 		Routed{Text: "/diff a1", Route: RouteNone, Reason: ReasonMeta},
+		Done{Model: "provider/model", Stop: "end_turn", UpstreamAttempts: &UpstreamAttempts{}},
+		Error{Code: "upstream_error", Message: "provider failed before a completion", Retryable: true, UpstreamAttempts: &UpstreamAttempts{Generation: 2, Transport: 1, Control: 3, Failed: 1}},
 	}
 	out := make([]Envelope, 0, len(bodies))
 	for i, b := range bodies {

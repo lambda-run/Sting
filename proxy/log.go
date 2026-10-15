@@ -7,6 +7,8 @@ import (
 	"strconv"
 	"sync"
 	"time"
+
+	"github.com/lambda-run/Sting/types"
 )
 
 // MaxLogEntries bounds the per-request log (a ring of the latest entries).
@@ -16,20 +18,21 @@ const MaxLogEntries = 100_000
 // (spec/protocol.md section 7). Times are Unix nanoseconds; FirstByteNS is
 // when the first response body byte was written to the client (0 if none).
 type RequestLog struct {
-	Seq          uint64 `json:"seq"`
-	StartNS      int64  `json:"start_ns"`
-	EndNS        int64  `json:"end_ns"`
-	FirstByteNS  int64  `json:"first_byte_ns"`
-	Provider     string `json:"provider"`
-	Account      string `json:"account"`
-	Model        string `json:"model"`
-	Path         string `json:"path"`
-	Stream       bool   `json:"stream"`
-	Status       int    `json:"status"`
-	InputTokens  int64  `json:"input_tokens"`
-	OutputTokens int64  `json:"output_tokens"`
-	CacheRead    int64  `json:"cache_read_tokens"`
-	CacheWrite   int64  `json:"cache_write_tokens"`
+	Seq              uint64                  `json:"seq"`
+	StartNS          int64                   `json:"start_ns"`
+	EndNS            int64                   `json:"end_ns"`
+	FirstByteNS      int64                   `json:"first_byte_ns"`
+	Provider         string                  `json:"provider"`
+	Account          string                  `json:"account"`
+	Model            string                  `json:"model"`
+	Path             string                  `json:"path"`
+	Stream           bool                    `json:"stream"`
+	Status           int                     `json:"status"`
+	InputTokens      int64                   `json:"input_tokens"`
+	OutputTokens     int64                   `json:"output_tokens"`
+	CacheRead        int64                   `json:"cache_read_tokens"`
+	CacheWrite       int64                   `json:"cache_write_tokens"`
+	UpstreamAttempts *types.UpstreamAttempts `json:"upstream_attempts,omitempty"`
 }
 
 // ring keeps the last MaxLogEntries entries; seq starts at 1.

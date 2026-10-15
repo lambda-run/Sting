@@ -212,6 +212,9 @@ func (h *Host) Close() {
 	if h.sys != nil {
 		h.sys.Close()
 	}
+	if h.llm != nil {
+		h.llm.Close()
+	}
 	if h.rt != nil {
 		h.rt.Close()
 	}

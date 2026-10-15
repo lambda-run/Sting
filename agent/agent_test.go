@@ -489,8 +489,9 @@ func TestRetryableModelErrorRetried(t *testing.T) {
 	old := retryBase
 	retryBase = time.Millisecond
 	defer func() { retryBase = old }()
+	reportedAttempts := &types.UpstreamAttempts{Generation: 2, Transport: 1, Failed: 2}
 	fail := func(ctx context.Context, req types.ModelRequest, emit func(types.Body)) (llm.Turn, error) {
-		return llm.Turn{}, &llm.Error{Code: "overloaded", Message: "529", Status: 529, Retryable: true}
+		return llm.Turn{}, &llm.Error{Code: "overloaded", Message: "529", Status: 529, Retryable: true, UpstreamAttempts: reportedAttempts}
 	}
 	model := &script{steps: []func(context.Context, types.ModelRequest, func(types.Body)) (llm.Turn, error){
 		fail, fail, tools("", call{"done", `{"summary":"s","evidence":"e"}`}),
@@ -501,9 +502,22 @@ func TestRetryableModelErrorRetried(t *testing.T) {
 	if finalState(evs).State != types.AgentDone || model.calls() != 3 {
 		t.Fatalf("final %+v after %d calls", finalState(evs), model.calls())
 	}
+	retryEvents := 0
+	for _, event := range evs {
+		reported, ok := event.Body.(types.Error)
+		if ok && reported.Code == "retry" {
+			retryEvents++
+			if reported.UpstreamAttempts == nil || *reported.UpstreamAttempts != *reportedAttempts {
+				t.Fatalf("intermediate retry lost actual attempt metadata: %+v", reported)
+			}
+		}
+	}
+	if retryEvents != 2 {
+		t.Fatalf("retry event count %d", retryEvents)
+	}
 	hard := &script{steps: []func(context.Context, types.ModelRequest, func(types.Body)) (llm.Turn, error){
 		func(ctx context.Context, req types.ModelRequest, emit func(types.Body)) (llm.Turn, error) {
-			return llm.Turn{}, &llm.Error{Code: "invalid_request", Message: "bad", Status: 400}
+			return llm.Turn{}, &llm.Error{Code: "invalid_request", Message: "bad", Status: 400, UpstreamAttempts: &types.UpstreamAttempts{Generation: 1, Failed: 1}}
 		},
 	}}
 	h2 := start(t, hard, nil, true)
@@ -511,6 +525,19 @@ func TestRetryableModelErrorRetried(t *testing.T) {
 	evs = h2.until(terminal)
 	if finalState(evs).State != types.AgentFailed || hard.calls() != 1 {
 		t.Fatalf("non-retryable: %+v after %d calls", finalState(evs), hard.calls())
+	}
+	terminalErrorObserved := false
+	for _, event := range evs {
+		reported, ok := event.Body.(types.Error)
+		if ok && reported.Code == "invalid_request" {
+			terminalErrorObserved = true
+			if reported.UpstreamAttempts == nil || reported.UpstreamAttempts.Generation != 1 || reported.UpstreamAttempts.Failed != 1 {
+				t.Fatalf("terminal error lost actual attempt metadata: %+v", reported)
+			}
+		}
+	}
+	if !terminalErrorObserved {
+		t.Fatal("terminal model error was not published")
 	}
 }
 

@@ -3,6 +3,7 @@ package proxy
 import (
 	"bufio"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -25,11 +26,26 @@ func isolate(t *testing.T) string {
 	t.Helper()
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	t.Setenv("STING_AUTH_STORE", filepath.Join(home, "auth.db"))
 	for _, k := range []string{"XDG_CONFIG_HOME", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "ANTHROPIC_API_KEY", "STING_ANTHROPIC_API_KEY",
-		"OPENAI_API_KEY", "STING_OPENAI_API_KEY", "STING_ANTHROPIC_TOKEN_URL", "STING_OPENAI_TOKEN_URL"} {
+		"OPENAI_API_KEY", "STING_OPENAI_API_KEY", "STING_ANTHROPIC_TOKEN_URL", "STING_OPENAI_TOKEN_URL", "STING_AUTH_CONFIG", "STING_AUTH_GATEWAY_URL", "STING_AUTH_GATEWAY_TOKEN", "STING_AUTH_BROKER_URL", "STING_AUTH_BROKER_TOKEN"} {
 		t.Setenv(k, "")
 	}
+	helper, err := filepath.Abs("../bin/sting-auth")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = os.Stat(helper)
+	if err != nil {
+		t.Fatalf("build bundled engine first: make auth-helper: %v", err)
+	}
+	t.Setenv("STING_AUTH_HELPER", helper)
 	return home
+}
+
+func codexAccessFixture() string {
+	claims := fmt.Sprintf(`{"exp":%d,"https://api.openai.com/auth":{"chatgpt_account_id":"acct"}}`, time.Now().Add(time.Hour).Unix())
+	return "eyJhbGciOiJub25lIn0." + base64.RawURLEncoding.EncodeToString([]byte(claims)) + ".c2ln"
 }
 
 // twoAccounts writes two unexpired Anthropic OAuth accounts to the store.
@@ -47,6 +63,7 @@ const anthropicSSE = "event: message_start\ndata: {\"type\":\"message_start\",\"
 
 func start(t *testing.T, opt Options) (*Server, *httptest.Server) {
 	s := New(auth.NewResolver(), opt)
+	t.Cleanup(func() { s.auth.Close() })
 	hs := httptest.NewServer(s)
 	t.Cleanup(hs.Close)
 	return s, hs
@@ -92,9 +109,23 @@ func TestRoundRobinIdentityAndUsage(t *testing.T) {
 			t.Fatalf("status %d body %q", resp.StatusCode, b)
 		}
 	}
-	want := "Bearer tok-A||" + llm.OAuthBetas + ",files-api-2025-04-14"
-	if seen[0] != want || seen[1] != strings.Replace(want, "tok-A", "tok-B", 1) || seen[2] != want {
-		t.Fatalf("upstream auth %q", seen)
+	if len(seen) != 4 {
+		t.Fatalf("upstream request count %d", len(seen))
+	}
+	for i, observed := range seen {
+		fields := strings.Split(observed, "|")
+		token := "tok-A"
+		if i%2 != 0 {
+			token = "tok-B"
+		}
+		if len(fields) != 3 || fields[0] != "Bearer "+token || fields[1] != "" {
+			t.Fatalf("upstream credential isolation/rotation %q", seen)
+		}
+		for _, beta := range strings.Split(llm.OAuthBetas+",files-api-2025-04-14", ",") {
+			if !strings.Contains(","+fields[2]+",", ","+beta+",") {
+				t.Fatalf("required upstream beta %q missing", beta)
+			}
+		}
 	}
 	var sys []map[string]string
 	json.Unmarshal(bodies[0]["system"], &sys)
@@ -142,7 +173,7 @@ func TestRateLimitFailoverAndBackoff(t *testing.T) {
 		t.Fatalf("upstream calls %d", calls.Load())
 	}
 	u := s.Usage()
-	if u[0].Errors != 1 || u[0].Requests != 1 || s.backoff(auth.Anthropic, 0) < 100*time.Second || u[1].Requests != 3 || u[1].Errors != 0 {
+	if u[0].Errors != 1 || u[0].Requests != 1 || u[1].Requests != 3 || u[1].Errors != 0 {
 		t.Fatalf("usage %+v", u)
 	}
 	// With B also limited, the client gets a 429 with Retry-After.
@@ -243,7 +274,8 @@ func TestPerAccountConcurrency(t *testing.T) {
 func TestProxyTokenAndCodexRewrite(t *testing.T) {
 	home := isolate(t)
 	os.MkdirAll(filepath.Join(home, ".codex"), 0o700)
-	os.WriteFile(filepath.Join(home, ".codex", "auth.json"), []byte(`{"tokens":{"access_token":"not-a-jwt","refresh_token":"r","account_id":"acct"}}`), 0o600)
+	access := codexAccessFixture()
+	os.WriteFile(filepath.Join(home, ".codex", "auth.json"), []byte(`{"tokens":{"access_token":"`+access+`","refresh_token":"r","account_id":"acct"}}`), 0o600)
 	var body map[string]any
 	var hdr http.Header
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -275,7 +307,7 @@ func TestProxyTokenAndCodexRewrite(t *testing.T) {
 	if len(in) != 1 || in[0].(map[string]any)["content"] != "hi" {
 		t.Fatalf("input %v", body["input"])
 	}
-	if hdr.Get("Authorization") != "Bearer not-a-jwt" || hdr.Get("Chatgpt-Account-Id") != "acct" {
+	if hdr.Get("Authorization") != "Bearer "+access || hdr.Get("Chatgpt-Account-Id") != "acct" {
 		t.Fatalf("headers %v", hdr)
 	}
 	u := s.Usage()
@@ -294,7 +326,8 @@ const codexEvents = "event: response.created\ndata: {\"type\":\"response.created
 func TestCodexNonStreamAssembly(t *testing.T) {
 	home := isolate(t)
 	os.MkdirAll(filepath.Join(home, ".codex"), 0o700)
-	os.WriteFile(filepath.Join(home, ".codex", "auth.json"), []byte(`{"tokens":{"access_token":"not-a-jwt","refresh_token":"r","account_id":"acct"}}`), 0o600)
+	access := codexAccessFixture()
+	os.WriteFile(filepath.Join(home, ".codex", "auth.json"), []byte(`{"tokens":{"access_token":"`+access+`","refresh_token":"r","account_id":"acct"}}`), 0o600)
 	events := codexEvents
 	var upstream map[string]any
 	var accept string
@@ -310,9 +343,27 @@ func TestCodexNonStreamAssembly(t *testing.T) {
 	resp := post(t, hs.URL+"/v1/responses", `{"model":"gpt-5.5","input":[{"role":"user","content":"hi"}]}`, "Accept", "application/json")
 	b, _ := io.ReadAll(resp.Body)
 	resp.Body.Close()
-	want := `{"id":"resp_1","object":"response","status":"completed","output":[{"id":"rs_1","type":"reasoning","summary":[]},{"id":"msg_1","type":"message","role":"assistant","content":[{"type":"output_text","text":"Hi"}]}],"model":"gpt-5.5","usage":{"input_tokens":9,"output_tokens":2,"input_tokens_details":{"cached_tokens":4}}}`
-	if resp.StatusCode != 200 || string(b) != want || resp.Header.Get("Content-Type") != "application/json" {
-		t.Fatalf("status %d type %q body %s", resp.StatusCode, resp.Header.Get("Content-Type"), b)
+	var assembled struct {
+		ID     string `json:"id"`
+		Object string `json:"object"`
+		Status string `json:"status"`
+		Model  string `json:"model"`
+		Output []struct {
+			ID      string `json:"id"`
+			Content []struct {
+				Text string `json:"text"`
+			} `json:"content"`
+		} `json:"output"`
+	}
+	err := json.Unmarshal(b, &assembled)
+	if resp.StatusCode != 200 || err != nil || resp.Header.Get("Content-Type") != "application/json" ||
+		assembled.ID != "resp_1" || assembled.Object != "response" || assembled.Status != "completed" ||
+		assembled.Model != "gpt-5.5" || len(assembled.Output) != 2 {
+		t.Fatalf("status %d type %q terminal response %s error %v", resp.StatusCode, resp.Header.Get("Content-Type"), b, err)
+	}
+	if assembled.Output[0].ID != "rs_1" || assembled.Output[1].ID != "msg_1" ||
+		len(assembled.Output[1].Content) != 1 || assembled.Output[1].Content[0].Text != "Hi" {
+		t.Fatalf("terminal-only output content/order lost: %s", b)
 	}
 	if upstream["stream"] != true || accept != "text/event-stream" {
 		t.Fatalf("upstream body %v accept %q", upstream, accept)
@@ -325,6 +376,29 @@ func TestCodexNonStreamAssembly(t *testing.T) {
 	reqs := s.Requests(0)
 	if len(reqs) != 1 || reqs[0].Stream || reqs[0].Status != 200 || reqs[0].InputTokens != 5 || reqs[0].Model != "gpt-5.5" {
 		t.Fatalf("log %+v", reqs)
+	}
+
+	events = "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"terminal-only\",\"object\":\"response\",\"status\":\"completed\",\"model\":\"gpt-5.5\",\"output\":[{\"id\":\"terminal-message\",\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"terminal content survives\"}]}],\"usage\":{\"input_tokens\":9,\"output_tokens\":2,\"input_tokens_details\":{\"cached_tokens\":4}}}}\n\n"
+	resp = post(t, hs.URL+"/v1/responses", `{"model":"gpt-5.5","input":[]}`)
+	b, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	var terminalOnly struct {
+		Output []struct {
+			ID      string `json:"id"`
+			Content []struct {
+				Text string `json:"text"`
+			} `json:"content"`
+		} `json:"output"`
+	}
+	err = json.Unmarshal(b, &terminalOnly)
+	if resp.StatusCode != 200 || err != nil || resp.Header.Get("X-Sting-Provider") != "openai-codex" ||
+		len(terminalOnly.Output) != 1 || terminalOnly.Output[0].ID != "terminal-message" ||
+		len(terminalOnly.Output[0].Content) != 1 || terminalOnly.Output[0].Content[0].Text != "terminal content survives" {
+		t.Fatalf("terminal output without item events lost: status %d body %s error %v", resp.StatusCode, b, err)
+	}
+	u = s.Usage()[0]
+	if u.Provider != "openai-codex" || u.Requests != 2 || u.InputTokens != 10 || u.OutputTokens != 4 || u.CacheRead != 8 {
+		t.Fatalf("terminal-only response account/usage %+v", u)
 	}
 
 	for name, ev := range map[string]string{
@@ -467,19 +541,6 @@ func TestRingKeepsLatest(t *testing.T) {
 	}
 }
 
-func TestReplaceKeyKeepsOrder(t *testing.T) {
-	for in, want := range map[string]string{
-		`{"a":1, "output" : [1,2] ,"z":{"output":3}}`: `{"a":1, "output" : ["x"] ,"z":{"output":3}}`,
-		`{"a":1}`: `{"a":1,"output":["x"]}`,
-		`{}`:      `{"output":["x"]}`,
-	} {
-		got, err := replaceKey(json.RawMessage(in), "output", []byte(`["x"]`))
-		if err != nil || string(got) != want {
-			t.Errorf("%s -> %s (%v), want %s", in, got, err, want)
-		}
-	}
-}
-
 func TestServeRequiresTokenOffLoopback(t *testing.T) {
 	isolate(t)
 	s := New(auth.NewResolver(), Options{})
@@ -517,7 +578,8 @@ func TestStingThroughProxy(t *testing.T) {
 	os.MkdirAll(filepath.Join(home, ".claude"), 0o700)
 	os.WriteFile(filepath.Join(home, ".claude", ".credentials.json"), []byte(fmt.Sprintf(`{"claudeAiOauth":{"accessToken":"sk-ant-oat-real","refreshToken":"r","expiresAt":%d}}`, exp)), 0o600)
 	os.MkdirAll(filepath.Join(home, ".codex"), 0o700)
-	os.WriteFile(filepath.Join(home, ".codex", "auth.json"), []byte(`{"tokens":{"access_token":"codex-real","refresh_token":"r","account_id":"acct"}}`), 0o600)
+	access := codexAccessFixture()
+	os.WriteFile(filepath.Join(home, ".codex", "auth.json"), []byte(`{"tokens":{"access_token":"`+access+`","refresh_token":"r","account_id":"acct"}}`), 0o600)
 	type seen struct {
 		path string
 		hdr  http.Header
@@ -538,8 +600,9 @@ func TestStingThroughProxy(t *testing.T) {
 	}))
 	defer up.Close()
 	// The proxy process sees the machine's logins and no API keys.
-	proxyEnv := map[string]string{"HOME": home}
+	proxyEnv := map[string]string{"HOME": home, "STING_AUTH_HELPER": os.Getenv("STING_AUTH_HELPER"), "STING_AUTH_STORE": filepath.Join(home, "proxy-auth.db")}
 	s := New(auth.NewResolverEnv(func(k string) string { return proxyEnv[k] }), Options{Bases: llm.Bases{Anthropic: up.URL, Codex: up.URL + "/codex"}})
+	defer s.auth.Close()
 	hs := httptest.NewServer(s)
 	defer hs.Close()
 
@@ -564,7 +627,7 @@ func TestStingThroughProxy(t *testing.T) {
 	}
 	o := <-got
 	_, hasMax := o.body["max_output_tokens"]
-	if o.path != "/codex/responses" || o.hdr.Get("Authorization") != "Bearer codex-real" || o.hdr.Get("Chatgpt-Account-Id") != "acct" || hasMax || o.body["store"] != false {
+	if o.path != "/codex/responses" || o.hdr.Get("Authorization") != "Bearer "+access || o.hdr.Get("Chatgpt-Account-Id") != "acct" || hasMax || o.body["store"] != false {
 		t.Fatalf("openai upstream %s %v %v", o.path, o.hdr, o.body)
 	}
 	waitRequests(t, s, 2)

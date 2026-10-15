@@ -16,7 +16,7 @@ import (
 var metaNames = map[string]bool{
 	"help": true, "quit": true, "agents": true, "spawn": true, "stop": true, "diff": true,
 	"apply": true, "judge": true, "model": true, "login": true, "hook": true,
-	"env": true, "commit": true,
+	"env": true, "commit": true, "logout": true, "providers": true, "accounts": true, "usage": true, "check": true,
 }
 
 // ParseMeta recognizes a line whose exact first word is a meta-command.
@@ -103,17 +103,17 @@ func (h *Host) meta(name string, args []string, principal string, op types.ID) {
 		h.model = args[0]
 		h.publishState(false)
 		h.say("model: " + h.model)
-	case "login":
-		if len(args) != 1 || (args[0] != "claude" && args[0] != "codex") {
-			h.fail("usage", "/login claude|codex")
-			return
-		}
+	case "login", "logout", "providers", "accounts", "usage", "check":
 		exe, err := os.Executable()
 		if err != nil {
-			h.fail("login", err.Error())
+			h.fail(name, err.Error())
 			return
 		}
-		h.runShell(shellQuote(exe)+" login "+args[0], principal, true)
+		command := shellQuote(exe) + " " + name
+		for _, arg := range args {
+			command += " " + shellQuote(arg)
+		}
+		h.runShell(command, principal, true)
 	case "hook":
 		h.hookCmd(args, principal)
 	case "env":

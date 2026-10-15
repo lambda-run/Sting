@@ -3,13 +3,23 @@ VERSION ?= $(shell git describe --always --dirty 2>/dev/null || echo dev)
 LDFLAGS := -s -w -X main.Version=$(VERSION)
 PKGS := $(shell $(GO) list ./... )
 
-.PHONY: build test check fmt vet style clean
+PREFIX ?= /usr/local
 
-build:
+.PHONY: build auth-helper install test check fmt vet style clean
+
+build: auth-helper
 	CGO_ENABLED=0 $(GO) build -trimpath -ldflags '$(LDFLAGS)' -o bin/sting ./cmd/sting
 
-test:
-	$(GO) test -count=1 $(PKGS)
+auth-helper:
+	./authengine/build.sh --output bin/sting-auth
+
+install: build
+	install -d "$(DESTDIR)$(PREFIX)/bin"
+	install -m 755 bin/sting bin/sting-auth "$(DESTDIR)$(PREFIX)/bin/"
+	install -m 644 bin/sting-auth.provenance.json "$(DESTDIR)$(PREFIX)/bin/"
+
+test: auth-helper
+	STING_AUTH_HELPER="$(CURDIR)/bin/sting-auth" $(GO) test -count=1 $(PKGS)
 
 # check = everything CI runs: formatting, vet, the no-inline-if rule, tests.
 check: fmt vet style test

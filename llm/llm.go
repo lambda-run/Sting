@@ -62,7 +62,8 @@ type Error struct {
 	Status    int  // HTTP status when one was received
 	Retryable bool // the agent loop may retry the whole call
 	// RetryAfter is the provider's requested wait, when it sent one.
-	RetryAfter time.Duration
+	RetryAfter       time.Duration
+	UpstreamAttempts *types.UpstreamAttempts `json:"upstream_attempts,omitempty"`
 }
 
 func (e *Error) Error() string {
@@ -91,6 +92,7 @@ type Client struct {
 // NewClient returns a client for the given base URLs (trailing slashes
 // dropped); plain http:// is allowed only when a base URL asks for it.
 func NewClient(r *auth.Resolver, b Bases) *Client {
+	r.SetProviderBases(b.Anthropic, b.OpenAI, b.Codex)
 	c := &Client{auth: r, bases: map[string]string{}, sleep: sleepCtx}
 	for k, v := range map[string]string{"anthropic": b.Anthropic, "openai": b.OpenAI, "codex": b.Codex} {
 		v = strings.TrimRight(v, "/")
@@ -100,6 +102,11 @@ func NewClient(r *auth.Resolver, b Bases) *Client {
 		}
 	}
 	return c
+}
+
+// Close stops the private helper gateway, if this client started one.
+func (c *Client) Close() error {
+	return c.auth.Close()
 }
 
 func sleepCtx(ctx context.Context, d time.Duration) error {
@@ -116,8 +123,8 @@ func sleepCtx(ctx context.Context, d time.Duration) error {
 // SplitModel splits "provider/model".
 func SplitModel(m string) (provider, model string, err error) {
 	provider, model, ok := strings.Cut(m, "/")
-	if !ok || model == "" || (provider != auth.Anthropic && provider != auth.OpenAI) {
-		return "", "", &Error{Code: CodeBadModel, Message: fmt.Sprintf("model %q is not anthropic/<id> or openai/<id>", m)}
+	if !ok || provider == "" || model == "" {
+		return "", "", &Error{Code: CodeBadModel, Message: fmt.Sprintf("model %q is not provider/<id>", m)}
 	}
 	return provider, model, nil
 }
@@ -137,6 +144,9 @@ func (c *Client) Stream(ctx context.Context, req types.ModelRequest, emit func(t
 	}
 	if emit == nil {
 		emit = func(types.Body) {}
+	}
+	if provider != auth.Anthropic && provider != auth.OpenAI || c.auth.GatewayConfigured() {
+		return c.gatewayStream(ctx, req, emit)
 	}
 	refreshed := false
 	for attempt := 0; ; attempt++ {
@@ -185,7 +195,7 @@ func (c *Client) Stream(ctx context.Context, req types.ModelRequest, emit func(t
 			if resp.Status == 401 && !refreshed && cred.Kind == auth.KindOAuth {
 				// spec section 7: refresh on 401, once.
 				refreshed = true
-				c.auth.Invalidate(provider)
+				c.auth.InvalidateToken(provider, cred.Token)
 				continue
 			}
 			if e.Retryable && attempt < maxRetries && e.RetryAfter <= maxRetryWait {
@@ -203,6 +213,17 @@ func (c *Client) Stream(ctx context.Context, req types.ModelRequest, emit func(t
 		}
 		turn, err := ad.parse(ctx, resp.Body, emit)
 		resp.Body.Close()
+		actualProvider := cred.Provider
+		reportedProvider := resp.Header.Get("x-sting-provider")
+		if auth.ValidProvider(reportedProvider) {
+			actualProvider = reportedProvider
+		}
+		if actualProvider != provider && actualProvider != "" {
+			_, actualModel, valid := strings.Cut(turn.Done.Model, "/")
+			if valid {
+				turn.Done.Model = actualProvider + "/" + actualModel
+			}
+		}
 		if err != nil && ctx.Err() != nil {
 			return turn, cancelled(ctx)
 		}

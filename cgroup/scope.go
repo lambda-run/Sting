@@ -10,6 +10,7 @@ import (
 	"errors"
 	"net"
 	"os"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -62,7 +63,17 @@ type scopeRequest struct {
 // MemoryMax=budget and MemorySwapMax=0, and waits until its job is done.
 // Every failure is an *Unavailable.
 func StartScope(pid int, budget uint64) error {
-	return scopeRequest{
+	slice, err := benchmarkSlice()
+	if err != nil {
+		return err
+	}
+	if slice != "" {
+		err = benchmarkAncestry(pid, slice, false)
+		if err != nil {
+			return err
+		}
+	}
+	err = scopeRequest{
 		cgroupRoot: Root,
 		runtimeDir: os.Getenv("XDG_RUNTIME_DIR"),
 		busAddress: os.Getenv("DBUS_SESSION_BUS_ADDRESS"),
@@ -70,6 +81,53 @@ func StartScope(pid int, budget uint64) error {
 		pid:        pid,
 		budget:     budget,
 	}.start()
+	if err == nil && slice != "" {
+		err = benchmarkAncestry(pid, slice, true)
+	}
+	return err
+}
+
+// The benchmark driver creates an exclusive slice and starts its case worker
+// inside it. This private routing hook keeps new delegated scopes beneath that
+// same accounting ancestor; it cannot move a process out of its existing slice.
+func benchmarkSlice() (string, error) {
+	slice := os.Getenv("STING_BENCH_SLICE")
+	if slice == "" {
+		return "", nil
+	}
+	const prefix = "stingbench"
+	const suffix = ".slice"
+	if len(slice) != len(prefix)+32+len(suffix) || !strings.HasPrefix(slice, prefix) || !strings.HasSuffix(slice, suffix) {
+		return "", unavailable("invalid STING_BENCH_SLICE")
+	}
+	for _, c := range slice[len(prefix) : len(prefix)+32] {
+		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
+			return "", unavailable("invalid STING_BENCH_SLICE")
+		}
+	}
+	return slice, nil
+}
+
+func benchmarkAncestry(pid int, slice string, scoped bool) error {
+	data, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/cgroup")
+	if err != nil {
+		return unavailable("cannot verify benchmark cgroup ancestry: " + err.Error())
+	}
+	want := "/" + slice + "/"
+	if scoped {
+		want += scopeName(pid)
+	}
+	for line := range strings.SplitSeq(string(data), "\n") {
+		if !strings.HasPrefix(line, "0::/") {
+			continue
+		}
+		path := line[3:]
+		at := strings.Index(path, want)
+		if at >= 0 && (!scoped || at+len(want) == len(path) || path[at+len(want)] == '/') {
+			return nil
+		}
+	}
+	return unavailable("benchmark scope is outside its dedicated accounting slice")
 }
 
 func (q scopeRequest) start() error {

@@ -33,7 +33,7 @@ const (
 	maxIgnoredShown = 10
 )
 
-func runAsk(args []string) int {
+func runAsk(args []string) (exit int) {
 	conf, ok := loadConfig()
 	if !ok {
 		return 2
@@ -79,8 +79,31 @@ func runAsk(args []string) int {
 		return 2
 	}
 
+	var rec *trajRecorder
+	if *trajDir != "" {
+		rec = newTrajRecorder(*model)
+		rec.User(task)
+		err = prepareTrajectoryDir(*trajDir)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "sting ask: trajectory: %v\n", err)
+			return 1
+		}
+		// Persist even when startup or event delivery fails before a terminal
+		// agent state. Normal completion writes before the result summary.
+		defer func() {
+			if rec.written != "" {
+				return
+			}
+			_, writeErr := rec.WriteTo(*trajDir)
+			if writeErr != nil {
+				fmt.Fprintf(os.Stderr, "sting ask: trajectory: %v\n", writeErr)
+				exit = 1
+			}
+		}()
+	}
 	began := time.Now()
 	client := llm.NewClient(auth.NewResolver(), llm.Bases(conf.Bases()))
+	defer client.Close()
 	cfg := agent.NewConfig(conf, "ask", *dir, client)
 	sys := actor.NewSystem()
 	defer sys.Close()
@@ -90,6 +113,9 @@ func runAsk(args []string) int {
 	addr, err := sys.Spawn("ask", func() actor.Handler { return agent.New(cfg) }, actor.Options{})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "sting ask:", err)
+		if rec != nil {
+			rec.Error(types.Error{Code: "startup", Message: err.Error()})
+		}
 		return 1
 	}
 	op := types.NewID()
@@ -97,6 +123,9 @@ func runAsk(args []string) int {
 	err = sys.Send(types.New(self, addr, op, types.Ask{Text: task, Model: *model}))
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "sting ask:", err)
+		if rec != nil {
+			rec.Error(types.Error{Code: "startup", Message: err.Error()})
+		}
 		return 1
 	}
 	interrupts := make(chan os.Signal, 1)
@@ -104,11 +133,6 @@ func runAsk(args []string) int {
 	defer signal.Stop(interrupts)
 
 	out := &askPrinter{w: os.Stdout}
-	var rec *trajRecorder
-	if *trajDir != "" {
-		rec = newTrajRecorder(*model)
-		rec.User(task)
-	}
 	var trajPath string
 	var final types.AgentState
 	var verdict *types.Verdict
@@ -121,10 +145,16 @@ func runAsk(args []string) int {
 		select {
 		case <-interrupts:
 			fmt.Fprintln(os.Stderr, "\nsting ask: cancelling…")
+			if rec != nil {
+				rec.Cancel()
+			}
 			sys.Send(types.New(self, addr, "", types.Control{Action: types.ControlCancel, Target: string(op)}))
 			continue
 		case <-overflowed:
 			fmt.Fprintln(os.Stderr, "sting ask: event stream overflowed; transcript incomplete")
+			if rec != nil {
+				rec.Error(types.Error{Code: "overflow", Message: "event stream overflowed; trajectory incomplete"})
+			}
 			return 1
 		case env := <-events:
 			if env.From.Actor != "ask" && env.From.Actor != agent.MeterAddress.Actor {
@@ -148,6 +178,9 @@ func runAsk(args []string) int {
 				}
 			case types.TokenRate:
 				rate = b
+				if rec != nil {
+					rec.Rate(b)
+				}
 			case types.Done:
 				usage.InputTokens += b.Usage.InputTokens
 				usage.OutputTokens += b.Usage.OutputTokens
@@ -160,8 +193,14 @@ func runAsk(args []string) int {
 				v := b
 				verdict = &v
 				out.verdict(b)
+				if rec != nil {
+					rec.Verdict(b)
+				}
 			case types.AgentState:
 				final = b
+				if rec != nil {
+					rec.State(b)
+				}
 				if b.State == types.AgentDone || b.State == types.AgentFailed || b.State == types.AgentCancelled {
 					out.line(fmt.Sprintf("%s● agent %s%s %s", bold, b.State, reset, b.Detail))
 				}
@@ -187,10 +226,12 @@ func runAsk(args []string) int {
 		}
 	}
 	out.flushLine()
+	trajectoryFailed := false
 	if rec != nil {
 		p, err := rec.WriteTo(*trajDir)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "sting ask: trajectory: %v\n", err)
+			trajectoryFailed = true
 		} else {
 			trajPath = p
 		}
@@ -245,7 +286,7 @@ func runAsk(args []string) int {
 	if trajPath != "" {
 		fmt.Printf("trajectory: %s\n", trajPath)
 	}
-	if final.State == types.AgentDone && verdict != nil && verdict.Pass {
+	if !trajectoryFailed && final.State == types.AgentDone && verdict != nil && verdict.Pass {
 		return 0
 	}
 	return 1

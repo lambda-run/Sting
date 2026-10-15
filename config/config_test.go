@@ -168,7 +168,7 @@ func TestDiagnostics(t *testing.T) {
 		user + ":2:1: error: judge.max_failures: must be between 1 and 100, got 0",
 		user + ":3:1: warning: unknown key \"judge.enable\" (did you mean \"judge.enabled\"?)",
 		user + ":6:1: error: agent.max_tokens: expected integer, got string",
-		"$STING_MODEL: error: model: \"x\" is not anthropic/<id> or openai/<id>",
+		"$STING_MODEL: error: model: \"x\" is not provider/<id>",
 	}
 	if !slices.Equal(got, want) {
 		t.Fatalf("diags\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))

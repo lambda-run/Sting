@@ -133,6 +133,77 @@ Verification:
 - Shared env/config runners passed 120/120 and 43/43 for each executable; the C suite matched all 303 core and 2700 generated Bash AST records byte for byte.
 - The C CLI suite initially failed an exact startup-error sentence assertion while its fallback behavior checks passed. That wording assertion and two adjacent usage-error sentence assertions were removed, not re-pinned; login fallback, exit status and profile execution remain checked.
 
+### Fresh store scans and refill lifecycle
+
+RAM fit and `/env` retain a fresh physical-inode walk; no total is cached across calls. Both ports shard insertion/block charging across 32 locks, then freeze the completed object/metadata phase before scanning trees. Normal tree hardlinks use immutable lookups without a stat or mutex; tree-only copies and aliases remain counted once. Go also passes the kernel's NUL-terminated getdents name directly to fstatat, removing one temporary pathname allocation per stat.
+
+Same machine as above. Go `08381c2` and C `c190b7d` are the baselines. Public RAM-usage APIs, one scan per opened process, 31 interleaved before/after pairs per port/size; opening and closing the store are outside the timer. Fixtures contain 4-KiB objects in 256 buckets, hardlinks in eight trees and another alias every hundred objects. The two fixtures together allocate 450,568,192 bytes, below 512 MiB. [Raw samples, binary hashes and independent inode sums](store-scan-results.json).
+
+| Entries / port | Before median, ms | After median, ms | Median paired change |
+| --- | ---: | ---: | ---: |
+| 10k / Go | 20.08 | 9.03 | −54.0% |
+| 10k / C | 16.63 | 9.17 | −44.9% |
+| 100k / Go | 216.58 | 73.72 | −66.1% |
+| 100k / C | 164.04 | 66.93 | −57.1% |
+
+Every timed total matches an independent serial `(dev, ino)` allocated-block sum. Both ports also match after a separate process creates a file, hardlinks it into a tree, atomically replaces the original, truncates the still-linked old inode and removes the final links. Consumer regressions cover physical copies, sparse files, symlinks, exact fit boundaries, external growth/removal and retained-tree eviction. The full Go store suite and C store suite passed.
+
+For 20 profiled 100k scans, Go allocations fell 2,034,748→43,900 and allocated bytes 130,367,168→99,005,896; sampled mutex delay fell approximately 18.11→0.511 seconds. Those diagnostic profiles are separate from the unprofiled paired timings. These are hardlink-heavy synthetic store results, not an end-to-end agent-quality or universal latency claim. A persistent incremental total would need complete cross-process create/replace/truncate/unlink, hardlink, eviction and GC accounting; this pass does not invent such a journal.
+
+The pool fix keeps its configured slot bound and full env/project/network/size key. Go validates the tree/key snapshot, discards a clone after its observed env changes, and preserves a kick racing with filler exit. C captures identity/tree/incarnation together, invalidates parked/starting old incarnations before acquisition, fences publication and removes cancelled queued jobs without cloning them. Observed A→B→A transitions cannot resurrect an old parked shell. Both real runtime suites passed host/env bursts of 1/2/4/8 starts; C also passed real changed-root ref movement, rollback and cancellation. Linking the new C regressions against the pre-change runtime reproduced two live-sandbox-bound failures; the changed runtime passed. Cold timings from the ports' different test HOME fixtures are not a matched cross-port comparison.
+
+The benchmark environment now allowlists only `XDG_RUNTIME_DIR` and `DBUS_SESSION_BUS_ADDRESS` for manager routing, without inheriting provider keys or base URLs. Its default delegated profile verifies actual finite scope/leaf RAM limits, zero swap, OOM-group behavior and memory-controller delegation before a model call; missing routing fails. This is per-sandbox calibration, not full-deployment accounting, and it warms the host-root setup separately. No paid model evaluation was run.
+
+### Startup, worker failures and NUMA placement
+
+[Raw runtime profiles](runtime-profile-results.json) retain 300 successful Go command observations, 22 C overlay fault cases, 400 diagnostic overlay timings and the Go/C materialization placement runs. These are local runtime measurements, not model evaluations.
+
+Go's public template/sandbox APIs were exercised with a 1-GiB scope budget and 64-MiB sandbox limit: 30 one-shot lifecycles, 30 template-reused lifecycles with three commands each, and 30 commands in one reused sandbox, for each host/env root. One-shot host medians were 43.60 ms template creation, 176.17 ms sandbox creation, 1.08 ms spawn, 1.16 ms wait, 226.68 ms sandbox close and 4.00 ms template close. Env-root medians were 48.77, 22.49, 1.02, 0.87, 5.14 and 3.73 ms respectively. Reusing an already-created sandbox reduced spawn/wait medians to 0.63/0.81 ms host and 0.49/0.47 ms env. Ptrace phase observations are diagnostic only; overlapping intervals must not be added. No safe redundant operation was established in template/init re-exec, PID-1 ownership or teardown.
+
+The C fault probe mounted real private fixtures and injected pthread creation and caller/worker mount failures, including simultaneous distinct errors. All 22 cases proved joined workers before success/error handoff, no late mounts or live mount workers, expected error context, no command execution after setup failure and unchanged original fixture bytes. Successful PID 1 had one task. The probe initially used `waitpid` incorrectly for init-owned commands; it was corrected to `st_wait_child`, and the public header now states that ownership contract.
+
+The diagnostic four-core overlay run varied effective concurrency 1/2/3/4, with 25 samples per HOME size and concurrency. At 256 directories, medians were 55.54/48.46/39.94/30.76 ms; at four directories they were 3.02/3.44/3.54/3.59 ms. Rejected pthread creation attempts do not include a real failed-create cost, so this is not an exact alternative-worker-count comparison. Keep four HOME workers; these results do not justify 64.
+
+Materialization used the same existing 33-package Alpine Python closure, 15 timed farms per placement and worker count. Imports and removals were outside the timer. C's one-worker variant changes only the private compile-time count; neither production count was changed.
+
+| Placement | Go: 8 / 1 workers, median ms | C: 8 / 1 workers, median ms |
+| --- | ---: | ---: |
+| Node 0, CPUs 0–7 | 5.29 / 18.07 | 4.25 / 12.20 |
+| Four nodes, CPUs 0,8,16,24,1,9,17,25 | 7.14 / 16.76 | 9.35 / 11.93 |
+| Unrestricted, CPUs 0–63 | 4.46 / 17.58 | 4.39 / 12.00 |
+
+Retain eight materialization workers and unrestricted placement. Forced cross-node spreading worsened this closure's median; node-local pinning did not establish a portable improvement. Object-copy partitioning/allocation/descriptor profiling remains separate work.
+
+### Final optimization pass: workers, pipelines, streaming, terminal
+
+All raw samples live in [runtime-profile-results.json](runtime-profile-results.json). Machine and load caveats are the same as above; every number is a local runtime measurement, not a model-quality claim.
+
+**Adaptive HOME overlay workers.** Exact compile-time worker-count variants (1–64) of the real `mount_home_plan`/Go `mountHome` ran against private 4/12/64/256-directory host HOME fixtures, 25 timed startups each, with a real command verifying every overlay is writable copy-up and original host bytes unchanged. Paired interleaved runs (31 pairs per port and size) picked the retained limits: 4 workers below 64 entries, 8 at 64, 16 from 128. Paired medians: C 64-entry 12.29→9.09 ms (−22.0%) and 256-entry 29.87→18.02 ms (−37.0%); Go 17.35→15.59 ms (−9.6%) and 41.01→30.25 ms (−27.7%). 64 workers always lost (namespace-lock contention); the earlier rejected-create diagnostic is superseded by these exact variants. An expanded 33-case fault matrix (caller/worker mount failures, pthread-creation rejection at stripes 7/15 and 1–15, simultaneous distinct errors, delayed late mounts) passed with joined workers, distinct error handoff, no command execution after setup failure and unchanged host bytes.
+
+**Object pipeline.** Streaming object writes reuse pooled 64 KiB buffers instead of one `io.Copy` scratch per object; Go's generic-reader disk batch of 32×2 MiB fell 1,168,536→119,960 allocated bytes with identical checksums and modes. C object writers grow a bounded head lazily and skip it for large first writes: the small-object 256×1 KiB disk case fell 16,855,040→342,016 allocation-request bytes (1,024→1,024 calls, i.e. per-object head allocations eliminated), large-object disk 526,784→2,560. Farm partitions one exact child-index array (Go); eight materialization workers stay unpinned (NUMA placement measured earlier). A real descriptor bug was fixed: Go `finishObject` now closes the file when chmod fails, so an unlinked staging inode can no longer stay descriptor-pinned. New regressions cover real fd failure, blocked non-directory shards, reader errors after 64 KiB, and C write-length boundaries (0/65535/65536/65537/196625 bytes in 1/1024/65535/65536-byte pieces).
+
+**Warm resolve/build and Nix.** Both ports reuse the env parsed within the same warm build when checking tree residency, and reuse Hydra's validated successful JSON instead of parsing it twice. Before/after frozen probes over the signed Alpine index pair (bash 5.3.9 + python3 closure, 25 packages) show the sole build id `e5895ed6…` and signed selection sets unchanged, with zero warm requests; cold `nix:hello` took one real Hydra lookup (Go 1.26 s/9 round trips, C 1.26 s/7 logical fetches) and the cached path then ran with zero requests. No persistent parsed cache, key-format change or Hydra concurrency change was added: the resolve/build keys keep their normative definition (spec/env.md 2.6), and TTL-zero refresh, changed trusted keys and canceled resolution have new regressions.
+
+**Classifier cache key.** `HostEnv.validate` compared `PATH + "\0" + Cwd` strings, allocating a concatenated key on every check; it now compares PATH and cwd separately. Vector-suite allocation fell 372.9k→332.7k B/op with identical verdicts; a concurrent relative-PATH invalidation regression (empty PATH entry = cwd, cwd move invalidates, return re-resolves) was added.
+
+**Terminal.** Idle settle frames fell 57→0 bytes (Go) by not re-rendering an unchanged shown editor; C reuses unchanged owned prompt/style strings instead of freeing and re-duplicating them per redraw (small-object edit path 2→0 allocations/frame). Two real bugs the tmux surface found were fixed with failing-before captures retained under `.bench/terminal-{go,c}-surface*`: (1) partial UTF-8 was truncated by escape timers (both UI loops armed a 25 ms timeout for any held bytes; `Decoder.Pending` became `EscPending`, and stale escape timers can no longer truncate a later rune); (2) rapid attached submissions concatenated because Enter leaves the buffer pending a server `RouteMore`; attach now holds only the remainder of the current bounded read, replays it after the matching acknowledgement, and explicitly redraws after Accept/reset. Both ports pass byte-split UTF-8, wide/combining/VS16/ZWJ text, independent editors, balanced synchronized frames and routed FIFO_A/B/C once in order through real tmux host+attach runs.
+
+**Evidence rendering.** Transcript evidence materializes only the newest contiguous suffix that fits each existing budget and numbered evidence computes lengths without formatting omitted middle lines. Byte-identical outputs (Go SHA-256 `00184f74…`/`5de2668b…`, C FNV `d2ef0b0d…`/`469fbafc…`): Go evidence render 39.8 ms/36.8 MB→0.53 ms/267 kB and numbered 7.24 ms/1.61 MB→4.38 ms/338 kB (8 allocs); C transcript **per ten renders** 74.13 ms/1.55 GB→1.91 ms/2.55 MB and collect 245.9 ms/34.5 MB→218.1 ms/32.5 MB requested. The earlier C figure mixed a per-render time with ten-render allocation totals. Mailbox bounds, control-lane cancellation, coalescing and incarnation fencing are unchanged (re-probed under parallel load).
+
+**SSE usage metering.** Complete SSE lines are borrowed directly (Go: 1016→888 B, 26→25 allocs per 389 KiB request; fragment path unchanged) and C skips JSON arena parsing only for non-collecting events containing neither a literal quoted `usage` nor a backslash (escaped keys and Codex assembly still parse): 128×4096-event CPU 543→132 ms and 1,573,760→896 allocations, terminal usage 10/73/4 exact. Real proxy binaries verified exact forwarded bytes, whole/17-byte-fragment delivery, fast-before-slow completion-log order, log observation latency and upstream cancellation after downstream close.
+
+**Compiler variants and corrected root cause.** The clang-only Nix failure was a pointer-identity bug: read-only `smap_tomb[1]` could share storage with the empty root-key literal. Distinct writable sentinel storage fixes the real public Farm reproducer without adding allocation; the sixth-field parser now uses its validated field count. [Before/after evidence](map-tombstone-results.json). Full native suites now pass under gcc `-O2`, gcc `-O3 -flto=2` and clang `-O3 -flto=thin`: all 30 test programs per profile, including store/Nix, shell/sandbox and auth. Added canonical absent-versus-zero dispatch fields pass all three encoders.
+
+Thirty-one interleaved rounds compare the same native workloads and record shared-host load, binary hashes, conditions and every sample in [compiler-optimization-results.json](compiler-optimization-results.json). Medians:
+
+| C compiler profile | Classify µs/op | Parse MB/s | Actor kmsgs/s | Local SSE Mtokens/s | Native peak RSS KiB |
+|---|---:|---:|---:|---:|---:|
+| gcc `-O2` | 4.430 | 28.93 | 430.1 | 4.638 | 7,300 |
+| gcc `-O3` + LTO | 4.184 | 33.33 | 493.0 | 4.859 | 7,816 |
+| clang `-O3` + ThinLTO | 4.351 | 33.50 | 513.4 | 5.307 | 7,292 |
+
+Both optimized profiles win every paired parser/actor comparison; classifier and SSE spreads remain in the raw evidence rather than becoming a universal speedup claim. Retain ThinLTO as the optimized native build: on a fresh C checkout, `CFLAGS='-O3 -g -flto=thin' make CC=clang` sets the optimization flags in the environment while preserving the Makefile's required flags. The portable default keeps its existing compiler requirements. These are native-core fixtures and process RSS, not auth-helper/browser deployment footprint or model inference/quality measurements. The earlier Go v3/PGO samples alone did not establish an application-wide win; no optimization “plateau” is claimed.
+
 
 
 ## Implemented design, compared with Puppy

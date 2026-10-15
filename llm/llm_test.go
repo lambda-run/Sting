@@ -26,10 +26,20 @@ func isolate(t *testing.T) string {
 	t.Helper()
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	t.Setenv("STING_AUTH_STORE", filepath.Join(home, "auth.db"))
 	for _, k := range []string{"XDG_CONFIG_HOME", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "ANTHROPIC_API_KEY", "STING_ANTHROPIC_API_KEY",
-		"OPENAI_API_KEY", "STING_OPENAI_API_KEY", "STING_ANTHROPIC_TOKEN_URL", "STING_OPENAI_TOKEN_URL"} {
+		"OPENAI_API_KEY", "STING_OPENAI_API_KEY", "STING_ANTHROPIC_TOKEN_URL", "STING_OPENAI_TOKEN_URL", "STING_AUTH_CONFIG", "STING_AUTH_GATEWAY_URL", "STING_AUTH_GATEWAY_TOKEN", "STING_AUTH_BROKER_URL", "STING_AUTH_BROKER_TOKEN"} {
 		t.Setenv(k, "")
 	}
+	helper, err := filepath.Abs("../bin/sting-auth")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = os.Stat(helper)
+	if err != nil {
+		t.Fatalf("build bundled engine first: make auth-helper: %v", err)
+	}
+	t.Setenv("STING_AUTH_HELPER", helper)
 	return home
 }
 
@@ -89,6 +99,7 @@ func pieces(args string) string {
 func newClient(t *testing.T, b Bases) *Client {
 	t.Helper()
 	c := NewClient(auth.NewResolver(), b)
+	t.Cleanup(func() { c.Close() })
 	return c
 }
 
@@ -573,7 +584,7 @@ func TestCodexBackendShape(t *testing.T) {
 	if hasMax || req["store"] != false || req["stream"] != true || req["instructions"] == "" || req["include"] == nil {
 		t.Fatalf("body %v", req)
 	}
-	if turn.Done.Usage.InputTokens != 3 {
+	if turn.Done.Usage.InputTokens != 3 || turn.Done.Model != "openai-codex/gpt-5.5" {
 		t.Fatalf("done %+v", turn.Done)
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"io"
+	"os"
 	"strconv"
 )
 
@@ -171,6 +172,13 @@ func startTransientUnitMsg(serial uint32, flags byte, pid int, budget uint64) []
 		e.str("MemorySwapMax")
 		e.sig("t")
 		e.u64(0)
+		slice := os.Getenv("STING_BENCH_SLICE")
+		if slice != "" {
+			e.pad(8)
+			e.str("Slice")
+			e.sig("s")
+			e.str(slice)
+		}
 	})
 	e.array(8, func() {})
 	return message(serial, flags, callFields(systemdPath, managerIface, "StartTransientUnit", systemdName, "ssa(sv)a(sa(sv))"), e.b)

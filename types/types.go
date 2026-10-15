@@ -271,10 +271,21 @@ type Usage struct {
 	CacheWriteTokens int64 `json:"cache_write_tokens,omitempty"`
 }
 
+// UpstreamAttempts is optional backend-reported attempt accounting. Class
+// labels and values come from the backend; failed may overlap the other counts.
+// It is not a cost estimate. An absent object means unreported, never one call.
+type UpstreamAttempts struct {
+	Generation int64 `json:"generation"`
+	Transport  int64 `json:"transport"`
+	Control    int64 `json:"control"`
+	Failed     int64 `json:"failed"`
+}
+
 type Done struct {
-	Model string `json:"model"`
-	Stop  string `json:"stop"` // provider stop reason, verbatim
-	Usage Usage  `json:"usage"`
+	Model            string            `json:"model"`
+	Stop             string            `json:"stop"` // provider stop reason, verbatim
+	Usage            Usage             `json:"usage"`
+	UpstreamAttempts *UpstreamAttempts `json:"upstream_attempts,omitempty"`
 }
 
 // OpState is a milestone of an operation. Received, accepted, running and
@@ -356,7 +367,7 @@ type ToolSpec struct {
 // markers or cache keys: for one-shot calls such as the judge, whose prefix
 // is never reused, a cache write would cost more than it saves.
 type ModelRequest struct {
-	Model     string     `json:"model"` // "anthropic/<id>" or "openai/<id>"
+	Model     string     `json:"model"` // "provider/<id>"; the nonempty ID is preserved literally
 	System    string     `json:"system"`
 	Messages  []Message  `json:"messages"`
 	Tools     []ToolSpec `json:"tools,omitempty"`
@@ -486,9 +497,10 @@ type Control struct {
 }
 
 type Error struct {
-	Code      string `json:"code"`
-	Message   string `json:"message"`
-	Retryable bool   `json:"retryable,omitempty"`
+	Code             string            `json:"code"`
+	Message          string            `json:"message"`
+	Retryable        bool              `json:"retryable,omitempty"`
+	UpstreamAttempts *UpstreamAttempts `json:"upstream_attempts,omitempty"`
 }
 
 // Notice is informational text a meta-command printed (`/agents`,

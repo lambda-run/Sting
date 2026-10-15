@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 
 	"github.com/lambda-run/Sting/auth"
+	"github.com/lambda-run/Sting/types"
 )
 
 // usageMeter watches a response body as it streams past and records the
@@ -18,16 +19,18 @@ import (
 type usageMeter struct {
 	provider string
 	sse      bool
+	ndjson   bool
 	line     []byte
 	overflow bool   // current line exceeded maxUsageLine; skip it
 	whole    []byte // JSON body, bounded by maxUsageLine
 	tooBig   bool
 
 	in, out, cacheRead, cacheWrite int64
+	upstreamAttempts               *types.UpstreamAttempts
 }
 
 func (m *usageMeter) Write(p []byte) {
-	if !m.sse {
+	if !m.sse && !m.ndjson {
 		if len(m.whole)+len(p) > maxUsageLine {
 			m.tooBig = true
 			m.whole = nil
@@ -73,18 +76,24 @@ func (m *usageMeter) Write(p []byte) {
 }
 
 func (m *usageMeter) finish() {
-	if !m.sse && len(m.whole) > 0 {
+	if !m.sse && !m.ndjson && len(m.whole) > 0 {
 		m.onJSON(m.whole, true)
 	}
 	m.whole = nil
 }
 
 func (m *usageMeter) onLine(line []byte) {
-	data, ok := bytes.CutPrefix(line, []byte("data:"))
-	if !ok || !bytes.Contains(data, []byte(`"usage"`)) {
-		return
+	data := line
+	if !m.ndjson {
+		var ok bool
+		data, ok = bytes.CutPrefix(line, []byte("data:"))
+		if !ok {
+			return
+		}
 	}
-	m.onJSON(bytes.TrimSpace(data), false)
+	if bytes.Contains(data, []byte(`"usage"`)) || bytes.Contains(data, []byte(`"upstream_attempts"`)) {
+		m.onJSON(bytes.TrimSpace(data), false)
+	}
 }
 
 type wireUsage struct {
@@ -96,9 +105,37 @@ type wireUsage struct {
 		Cached     int64 `json:"cached_tokens"`
 		CacheWrite int64 `json:"cache_write_tokens"`
 	} `json:"input_tokens_details"`
+	PromptTokens     *int64 `json:"prompt_tokens"`
+	CompletionTokens *int64 `json:"completion_tokens"`
+	PromptDetails    *struct {
+		Cached     int64 `json:"cached_tokens"`
+		CacheWrite int64 `json:"cache_write_tokens"`
+	} `json:"prompt_tokens_details"`
 }
 
 func (m *usageMeter) onJSON(data []byte, whole bool) {
+	if m.ndjson {
+		var ev struct {
+			Type string `json:"type"`
+			Done *struct {
+				Usage            types.Usage             `json:"usage"`
+				UpstreamAttempts *types.UpstreamAttempts `json:"upstream_attempts"`
+			} `json:"done"`
+			UpstreamAttempts *types.UpstreamAttempts `json:"upstream_attempts"`
+		}
+		if json.Unmarshal(data, &ev) != nil {
+			return
+		}
+		switch {
+		case ev.Type == "done" && ev.Done != nil:
+			m.upstreamAttempts = ev.Done.UpstreamAttempts
+			u := ev.Done.Usage
+			m.in, m.out, m.cacheRead, m.cacheWrite = u.InputTokens, u.OutputTokens, u.CacheReadTokens, u.CacheWriteTokens
+		case ev.Type == "error":
+			m.upstreamAttempts = ev.UpstreamAttempts
+		}
+		return
+	}
 	var ev struct {
 		Type    string     `json:"type"`
 		Usage   *wireUsage `json:"usage"`
@@ -127,6 +164,8 @@ func (m *usageMeter) onJSON(data []byte, whole bool) {
 		m.applyOpenAI(ev.Usage)
 	case (ev.Type == "response.completed" || ev.Type == "response.incomplete" || ev.Type == "response.failed") && ev.Response != nil:
 		m.applyOpenAI(ev.Response.Usage)
+	case ev.Usage != nil:
+		m.applyOpenAI(ev.Usage)
 	}
 }
 
@@ -154,13 +193,22 @@ func (m *usageMeter) applyOpenAI(u *wireUsage) {
 	}
 	if u.InputTokens != nil {
 		m.in = *u.InputTokens
+	} else if u.PromptTokens != nil {
+		m.in = *u.PromptTokens
 	}
 	if u.OutputTokens != nil {
 		m.out = *u.OutputTokens
+	} else if u.CompletionTokens != nil {
+		m.out = *u.CompletionTokens
 	}
 	if u.InputDetails != nil {
 		m.cacheRead = u.InputDetails.Cached
 		m.cacheWrite = u.InputDetails.CacheWrite
+		m.in -= m.cacheRead
+	}
+	if u.InputDetails == nil && u.PromptDetails != nil {
+		m.cacheRead = u.PromptDetails.Cached
+		m.cacheWrite = u.PromptDetails.CacheWrite
 		m.in -= m.cacheRead
 	}
 }

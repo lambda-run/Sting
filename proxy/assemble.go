@@ -55,20 +55,32 @@ func (s *Server) assemble(w http.ResponseWriter, body io.Reader, m *usageMeter) 
 				items = append(items, item{ev.OutputIndex, append(json.RawMessage(nil), ev.Item...)})
 			}
 		case "response.completed", "response.incomplete":
-			sort.SliceStable(items, func(i, j int) bool { return items[i].index < items[j].index })
-			var out bytes.Buffer
-			out.WriteByte('[')
-			for i, it := range items {
-				if i > 0 {
-					out.WriteByte(',')
-				}
-				out.Write(it.raw)
-			}
-			out.WriteByte(']')
-			final, err := replaceKey(ev.Response, "output", out.Bytes())
-			if err != nil {
-				writeOpenAIErr(w, json.RawMessage(mustJSON(map[string]string{"type": "server_error", "message": "upstream response object: " + err.Error()})))
+			final := ev.Response
+			trimmed := bytes.TrimSpace(final)
+			if len(trimmed) == 0 || trimmed[0] != '{' {
+				writeOpenAIErr(w, json.RawMessage(`{"type":"server_error","message":"upstream terminal response is not an object"}`))
 				return
+			}
+			// A terminal response may already contain its entire output when
+			// no item events preceded it. Never replace that content with [].
+			if len(items) > 0 {
+				if len(items) > 1 {
+					sort.SliceStable(items, func(i, j int) bool { return items[i].index < items[j].index })
+				}
+				var out bytes.Buffer
+				out.WriteByte('[')
+				for i, it := range items {
+					if i > 0 {
+						out.WriteByte(',')
+					}
+					out.Write(it.raw)
+				}
+				out.WriteByte(']')
+				final, err = replaceKey(ev.Response, "output", out.Bytes())
+				if err != nil {
+					writeOpenAIErr(w, json.RawMessage(mustJSON(map[string]string{"type": "server_error", "message": "upstream response object: " + err.Error()})))
+					return
+				}
 			}
 			m.onJSON(final, true)
 			w.WriteHeader(http.StatusOK)

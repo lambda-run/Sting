@@ -74,10 +74,18 @@ func TestStripTerminalOnly(t *testing.T) {
 
 func TestCheckModel(t *testing.T) {
 	err := checkModel("x")
-	if err == nil || err.Error() != `model "x" is not anthropic/<id> or openai/<id>` {
+	if err == nil || err.Error() != `model "x" is not provider/<id>` {
 		t.Fatalf("got %v", err)
 	}
 	err = checkModel("openai/gpt-5")
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = checkModel("amazon-bedrock-custom-provider/organization/model")
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = checkModel("openai/gpt-5.5 # not a comment")
 	if err != nil {
 		t.Fatal(err)
 	}
