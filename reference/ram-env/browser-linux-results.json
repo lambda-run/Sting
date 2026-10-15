@@ -674,5 +674,304 @@
       "invalid_capability_rejected": true
     }
   },
-  "browser_implementation_commit": "eafeb34"
+  "browser_implementation_commit": "eafeb34",
+  "source_pin_scope": "Measured feature-branch source before the later unified impl/go and impl/c path migration. Those exact artifact cohorts are not relabeled as unified-layout builds.",
+  "complete_isolated_browser_replay": {
+    "scope": "Full retained proof.mjs run in isolated Chromium against the measured feature-branch runtime/package cohort, before unified-layout source integration.",
+    "process_exit": 0,
+    "proof_sha256": "35cfc0a8c57a4d20b32b2aa34f1acd285bcc39119f1721e44e9293209676b95f",
+    "artifact_directory": "worktrees/browser/browser-linux/.deps/proof-final-per-cli",
+    "measurements_sha256": "64ea737129281efc71e4b24f317587b5cd045c02d7f51f527eafdbfe8f1b7d97",
+    "boot_ms": 182829.237948,
+    "runtime_smoke_ms": 458638.89986899996,
+    "host_registry_sha256": "e685c45eec237aa1c84537779a0ac40c834e9501f733897d72debe766dbc3021",
+    "host_auth_cli_ms": {
+      "go": 69401.84074999997,
+      "c": 66247.26021099999
+    },
+    "browser_errors": [],
+    "completed_scenarios": [
+      "Cold Linux boot within the unchanged 300-second observer",
+      "Exhaustive runtime, real native sandbox, OOM and swap consumers",
+      "Actual UI cancellation of a running sandbox child",
+      "Guest relay HTTPS with HTTP/2 and successful certificate verification",
+      "Atomic OPFS save and exact-byte file reload after a fresh Linux boot",
+      "Explicit browser Fetch HTTP and HTTPS through the normal hashed CA directory",
+      "Saved Fetch root reloaded in relay mode; original trust bundle unchanged and prior generated CA rejected",
+      "Invalid host bridge capability rejected by both native frontends",
+      "Both native host-auth provider inventories matched the full canonical host registry hash"
+    ],
+    "retained_serial_sha256": {
+      "first-boot-serial.txt": "5fc13a9c1867e03234c828a4133731198ca7efeff27c3aa3814db7dfc5d71f4c",
+      "restored-serial.txt": "e2d4e8af6f2c90dbce3a137c21157bdaf8208b80cd7644e22648e83d369b814f",
+      "browser-fetch-serial.txt": "f6dc12e30285a243864eaf1c71792d6a169170cbc44a214396c6123a94411f03",
+      "host-auth-bridge-serial.txt": "cfb5d295a8b6c0a72381839f35f8826927d2749a939103d5c893aeb4f1cbbb5a"
+    }
+  },
+  "unified_layout_source_build": {
+    "scope": "Normal source build from unified impl/go, impl/c and canonical spec, using the newly built root shared AuthEngine package. Separate from the earlier feature-branch package cohorts.",
+    "source_trees": {
+      "go": "20f1ab679b0f8ef3d93f0cff8bad0b756db3d3a55296b838379212791cb44a45",
+      "c": "d667c3ccfcf0127985a3b6492bddfe93d14dd27a02dcc1203ac3eb575597c8a3",
+      "spec": "04e796722e150e3fbcc029da02eb38ad7a388bbfcd93397aec06d25f8319126e"
+    },
+    "commands": [
+      "STING_AUTH_HELPER_SOURCE=<root>/bin/sting-auth bun browser-linux/build.mjs",
+      "STING_AUTH_HELPER_SOURCE=<root>/bin/sting-auth bun browser-linux/build.mjs --refresh-native",
+      "bun browser-linux/check-artifacts.mjs"
+    ],
+    "artifact_integrity": "passed",
+    "artifact_count": 62,
+    "artifacts": {
+      "app.mjs": {
+        "bytes": 23850,
+        "sha256": "3adfa5142741efa2cdc346aa2af0dae89f3a6d7888d00695230ab8e98e2518c1"
+      },
+      "arg-module.js": {
+        "bytes": 1027,
+        "sha256": "703439afaa18816967b7113015eee6547fba810e0270050416d7dd57a5706c52"
+      },
+      "auth.mjs": {
+        "bytes": 11208,
+        "sha256": "a4f29fbcb579ad1b6927b54bc76fc87b728115cf48fa56c33f67436119c5c21e"
+      },
+      "blank-disk.img": {
+        "bytes": 268435456,
+        "sha256": "0537ca442111f1ff21491f642a655a1588363261a89ee868d912c2d6293944fd"
+      },
+      "blank-disk.img.gzip": {
+        "bytes": 261633,
+        "sha256": "3242ee70d5f998674349d04ee4876029b52724af55e9574347ca5b2d73ee3ecc"
+      },
+      "boot-initconfig.json": {
+        "bytes": 1643,
+        "sha256": "35f50b5027cda3a115a274356b3d56bd3991a87a2f28ac461e292d1d77b41def"
+      },
+      "boot-spec.json": {
+        "bytes": 3516,
+        "sha256": "dbb4288028d34119cc2e4b30d35c329cd78f16f8fa654baad2d0a1132481ec59"
+      },
+      "c2w-net-proxy.wasm.gzip": {
+        "bytes": 4948457,
+        "sha256": "fc94bbd9a26cd1eb6f3c752ebeb2103802bb5f210d53698c0a18af42a9839464"
+      },
+      "dist/stack-worker.js": {
+        "bytes": 95502,
+        "sha256": "c44450c09e33e97e6bbbafe8be930a53817785f5f3b59996e8deaf5c9cbf6453"
+      },
+      "dist/stack.js": {
+        "bytes": 26492,
+        "sha256": "3b7fe78b6f8cc9654a2af9b53597bd6bdeb47fd694cd7d4f01af23bc560aa1f3"
+      },
+      "guest-packages.tsv": {
+        "bytes": 5056,
+        "sha256": "244b21bf9a6eb742ce89577d4b4ef091b907bcd8f9218c984b3ba4ecdd24694f"
+      },
+      "hot/boot": {
+        "bytes": 2404,
+        "sha256": "7069845c48b12f679fd0fe4942790e1548618240106df2661a95cf7a4c1d3532"
+      },
+      "hot/callback-forwarder": {
+        "bytes": 658,
+        "sha256": "22b89deef6a8a569479d7acd98fc1c9dabfc8267b5844c09fe1de220bdb5f108"
+      },
+      "hot/code-cache.c": {
+        "bytes": 13550,
+        "sha256": "23ffe6615664e71d4fa02888cc5ac4c5cc8376a9c7e75fc06947f92456e9482e"
+      },
+      "hot/entry": {
+        "bytes": 2711,
+        "sha256": "337409ec7b29f5aba847ae96cf08cd585c523c17fb6f4260c62777c08445cd9d"
+      },
+      "hot/memory.c": {
+        "bytes": 4286,
+        "sha256": "73588acd09657399afc33c7873eac0a3fab27d6c14414eb18db99f6904f817be"
+      },
+      "hot/pi_natives.linux-x64-baseline.node": {
+        "bytes": 190979376,
+        "sha256": "df58f7138e32d06cae0f7ab6db0cb8fe7858542db9844493c4540e77b573a0c9"
+      },
+      "hot/pi_natives.linux-x64-baseline.node.gzip": {
+        "bytes": 49423179,
+        "sha256": "9fcd90c9076a896a3fed18ce63d82af9bf05981792ae924085c44655d0beef06"
+      },
+      "hot/popcnt.c": {
+        "bytes": 3164,
+        "sha256": "496c66f3d5c824a9ef840864e8ef529ebdc6c53ebca876fcd3ef4817a9d1420c"
+      },
+      "hot/save": {
+        "bytes": 1604,
+        "sha256": "c8c41d8a0549ec8354cd7acefcf8a6c6b37149e39ed214c555fd677447b0745b"
+      },
+      "hot/smoke": {
+        "bytes": 3505,
+        "sha256": "b4aa1294b390bfde6a9dc5e0d3191e77b0a222ed863bcd35a3a9a25929adfd75"
+      },
+      "hot/sting-auth": {
+        "bytes": 127743176,
+        "sha256": "789a2e7986ee9594e72c345782cb8839d890231b37a16d45f1de130a5fd180ca"
+      },
+      "hot/sting-auth.gzip": {
+        "bytes": 44968130,
+        "sha256": "40e8f8a7a0b60439ee2537ced058a89b549bf69bd86ec0972edbadfa3569a7fd"
+      },
+      "hot/sting-auth.provenance.json": {
+        "bytes": 10088,
+        "sha256": "c9f0ac39fb7d2115458c9cdb8e8c3e930aaa8045e95be00cb03707edb7ed6998"
+      },
+      "hot/sting-c": {
+        "bytes": 1227584,
+        "sha256": "b58394db07b8e84903cac12de7429cb9cc85ebfafaaca2267b165565ed1a4c9e"
+      },
+      "hot/sting-c.gzip": {
+        "bytes": 604642,
+        "sha256": "512d459c522bebd55671e6cbf56036743a807d5b1bbcc2a8cbccdc15e67537b9"
+      },
+      "hot/sting-callback.service": {
+        "bytes": 473,
+        "sha256": "b526a4b32990f1d9c6cbe212ef20533ec0a6bc98392918c43b0736cb3b8377c8"
+      },
+      "hot/sting-console.service": {
+        "bytes": 846,
+        "sha256": "740e232c1b27c06d34ab105b842cf1a6b91ed26100d684a758f6cd65dba5f01d"
+      },
+      "hot/sting-go": {
+        "bytes": 10625186,
+        "sha256": "078fc8e87b1bcc73aebce2e09a81079ec1f139e281891511ea2818aaa9c5b7e3"
+      },
+      "hot/sting-go.gzip": {
+        "bytes": 4452965,
+        "sha256": "ca9f29ca1963f211d6d8e509a8fcc046f36fcace3a4389354bbfdfd8b4166ca1"
+      },
+      "hot/strings.c": {
+        "bytes": 25016,
+        "sha256": "cf1233d655334c1c60a75bcd5390869a3cd34149f90a2c9e7a717cea598faaaa"
+      },
+      "index.html": {
+        "bytes": 4794,
+        "sha256": "c7a934f380f59c1eb40dbb3fad8d2cf0f533da33ed883f50de2d9cdd86dbd9d1"
+      },
+      "kernel.bzImage": {
+        "bytes": 6273680,
+        "sha256": "f259f39cdf3a17ac5f8afa569ee7d2b7922c17f1abf4d73077f2614ccdc4edd1"
+      },
+      "kernel.config": {
+        "bytes": 77828,
+        "sha256": "c922b4530fe7d19deee1e30d2933217b664ec10b6d51a120ab135b5886ab09c6"
+      },
+      "licenses/container2wasm.txt": {
+        "bytes": 11358,
+        "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+      },
+      "licenses/guest-debian-docs.tar.gz": {
+        "bytes": 647536,
+        "sha256": "29d1925b12da9dba507bafd9648173ae161af482c74384d4242eccca33b7957c"
+      },
+      "licenses/linux-GPL-2.0.txt": {
+        "bytes": 18729,
+        "sha256": "f6b78c087c3ebdf0f3c13415070dd480a3f35d8fc76f3d02180a407c1c812f79"
+      },
+      "licenses/linux-syscall-note.txt": {
+        "bytes": 1258,
+        "sha256": "8e378ab93586eb55135d3bc119cce787f7324f48394777d00c34fa3d0be3303f"
+      },
+      "licenses/oh-my-pi.txt": {
+        "bytes": 1144,
+        "sha256": "16c45f9d667442781f03fa198914cc39abcaa48ec5ed8f644643e554ca2fbf63"
+      },
+      "licenses/qemu-COPYING.LIB.txt": {
+        "bytes": 26530,
+        "sha256": "dc626520dcd53a22f727af3ee42c770e56c97a64fe3adb063799d8ab032fe551"
+      },
+      "licenses/qemu-COPYING.txt": {
+        "bytes": 17992,
+        "sha256": "6f04ae8364d0079a192b14635f4b1da294ce18724c034c39a6a41d1b09df6100"
+      },
+      "licenses/xterm-pty.txt": {
+        "bytes": 1052,
+        "sha256": "45c32f09070ea64647927a671b0c150467e25319d31b9d38fb68e0b149d82268"
+      },
+      "licenses/xterm.txt": {
+        "bytes": 1261,
+        "sha256": "b569f629d00f2626a8100df2a1798210535621e42164dfd426a6fe5aac7b0ccd"
+      },
+      "load.js": {
+        "bytes": 7565,
+        "sha256": "836817f5635e58d46203ca214bebbe74b3f96de3c9a67dae7f98ee1f1760f4e9"
+      },
+      "out.js": {
+        "bytes": 273095,
+        "sha256": "9a0fa5244563c9c2a3701e5343f833139ea441d518de5a478fb967e762c6f7eb"
+      },
+      "poll-probe.js": {
+        "bytes": 194120,
+        "sha256": "45ddedbe413a653ec159c92a3337e951296b6bad1e863255e0e6d45d6925dd06"
+      },
+      "poll-probe.wasm": {
+        "bytes": 52265,
+        "sha256": "8799ec65ae81769f3be74fed0c9b8de879fc35a9daf1fca327cb0d9a1b58c500"
+      },
+      "poll-proof.html": {
+        "bytes": 2147,
+        "sha256": "ab1d1968014fb40b1a6ad9bc950ca033b93ba058bc24f18f82958ae8f445e54b"
+      },
+      "qemu-runtime.patch": {
+        "bytes": 29088,
+        "sha256": "0ee12a5682ae5ed70eb3bc8fa4359c9d0a00dd8a037fb6730b3cd4c77472ba7b"
+      },
+      "qemu-system-x86_64.data": {
+        "bytes": 520452752,
+        "sha256": "1783e3359eb3e93cb57f2cfa507987859021c4ec5a72f2b030ed7df6dd90d952"
+      },
+      "qemu-system-x86_64.data.gzip": {
+        "bytes": 179068657,
+        "sha256": "0db74bace4e932c92fe8d9fd8a0a6f3fb1adbc84f0539bf2e53afc5d6f012d57"
+      },
+      "qemu-system-x86_64.wasm": {
+        "bytes": 11886896,
+        "sha256": "b944e5fd64eb5e100defb4e4b690ac5a6e9b690ed9005d8388cde343b7cf9d43"
+      },
+      "qemu-system-x86_64.wasm.gzip": {
+        "bytes": 3427967,
+        "sha256": "4279dd3f39015c99941ab2c68f631d0dd747b11e03d8b8fb44574a3bb89cd630"
+      },
+      "runtime-poll-probe.c": {
+        "bytes": 3985,
+        "sha256": "9fdca01f50d0ae81d442e869d06691172cacd51c8600fa80217bb09d29d04a94"
+      },
+      "runtime-poll.js": {
+        "bytes": 11042,
+        "sha256": "6f3e0baa15ea55683d02bdffe97c12d22c3ca6c90e482f3fae2b78bb2cac1d44"
+      },
+      "runtime.lock.json": {
+        "bytes": 5246,
+        "sha256": "3dfc7fb96bd68a123cce873ede3facb3887a638312dd0244287a4cd58d66f340"
+      },
+      "style.css": {
+        "bytes": 430,
+        "sha256": "f758e1ae216a5b2562a6bb656cff5fb8ba77e0ea30f59c5a87fcb9dd2e58e6f9"
+      },
+      "vm.html": {
+        "bytes": 416,
+        "sha256": "4353569d2cae9316161cbf7543e87e088ef141332fae3e0d3cb214faf3e8bfa9"
+      },
+      "vm.mjs": {
+        "bytes": 13782,
+        "sha256": "cd8a04db732240880fb20576df65e4b09e8279207806831e7db02b93eef8c113"
+      },
+      "xterm-pty.js": {
+        "bytes": 12422,
+        "sha256": "d242a568a3b1ef487ede00e10108edbc4b9fd93de12db0ef694c9b81e691c649"
+      },
+      "xterm.css": {
+        "bytes": 7112,
+        "sha256": "854a7c0fb70e8b1a083c16797ab827299fb18744f5ad34f227b48337e33293c6"
+      },
+      "xterm.js": {
+        "bytes": 488663,
+        "sha256": "14903579ff54664cd72f8e8699e6961a6272c21863ec1c3b118cdc8af5d4a972"
+      }
+    },
+    "source_manifest_generated_at": "2026-10-15T21:10:16.058Z"
+  }
 }

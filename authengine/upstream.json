@@ -1,0 +1,55 @@
+{
+  "repository": "https://github.com/can1357/oh-my-pi",
+  "commit": "dc37184de9de44a219ddbcb3bf693b1f428d2d45",
+  "source_archive": "vendor/oh-my-pi-dc37184de9de44a219ddbcb3bf693b1f428d2d45.tar.gz",
+  "source_sha256": "c99abbf0bc1344ea7fc3dd0c1d168971c26a9060afdfcdca451bb847588a8a08",
+  "license": "MIT; original LICENSE is included in the source archive",
+  "packages": ["ai", "catalog", "utils", "wire", "omptype", "natives"],
+  "upstream_lock": "bun.lock inside the source archive is unmodified",
+  "helper_lock": "bun.lock pins the released native addon and its registry integrity",
+  "build_time_patches": [
+    {
+      "file": "packages/ai/src/utils/leaked-thinking-stream.ts",
+      "original_sha256": "851916b5aaa3ae92a6379178372ca4196694cd47993f89e06171980813cbf279",
+      "implementation": "upstream-patches.ts",
+      "purpose": "Preserve opaque and complete terminal thinking using existing source anchors; reference and archived source remain unchanged"
+    },
+    {
+      "file": "packages/ai/src/providers/openai-codex-responses.ts",
+      "original_sha256": "63f575c2010893b01f4993ea43abe28f469ce2e2f4e1f9a763746091427bcac7",
+      "implementation": "upstream-patches.ts",
+      "purpose": "Reconcile complete final output items through the actual item initializer and preserve native output-index order"
+    },
+    {
+      "file": "packages/natives/native/loader-state.js",
+      "original_sha256": "9288d96bebda7acc59251e6ebeaddd107b2dcfc2fedd9b7fd1a2e60f70a1d3d9",
+      "implementation": "upstream-patches.ts",
+      "purpose": "Use the full unchanged baseline addon adjacent to the real executable; no embedded payload, extraction, staging or fallback candidates"
+    }
+  ],
+  "native_addon": {
+    "package": "@oh-my-pi/pi-natives-linux-x64",
+    "version": "18.8.3",
+    "filename": "pi_natives.linux-x64-baseline.node",
+    "sha256": "df58f7138e32d06cae0f7ab6db0cb8fe7858542db9844493c4540e77b573a0c9",
+    "packaging": "adjacent",
+    "lookup": "dirname(realpath(process.execPath))",
+    "integrity": "sha512-BuYScTM0C+lxdVqOI1fX8etrXAeddkoSeW6sQrgjOTtLajwJlAA8fQkq3V1aU6sc0O+BHu/BD6HrRTOecJHm8w=="
+  },
+  "build_runtime": "Bun 1.4.0",
+  "compiled_target": "bun-linux-x64-baseline",
+  "helper_entrypoint": "entry.ts: shared CLI parsing and dependency-free redaction; explicit remote PTY dispatch before lazy initialization of the complete local engine",
+  "remote_cli_lifecycle": "bridge.ts owns SIGINT/SIGTERM, terminal restoration and socket closure while connecting or open; no local credential engine or grant export in host-owned mode",
+  "bundled_runtime": ["Bun", "all upstream registry login and custom provider hooks"],
+  "adjacent_runtime": ["full unchanged pi-natives Linux x64 baseline addon"],
+  "aot_flags": {"bytecode": true, "format": "esm", "minify": false, "autoload_dotenv": false, "autoload_bunfig": false},
+  "private_resolver": "resolve-server --stdio; native-owned FIFO/socket descriptors only; bounded semantic NDJSON; no HTTP endpoint or browser bridge",
+  "inference_retry_policy": "retry-policy.ts: inference-only generic retry ownership at the finite API transport boundaries; real auth and protocol/semantic recovery retained",
+  "attempt_accounting": "attempts.ts and attempt-patches.ts: actual request-local generation, transport and control dispatch totals; no credential/URL/body payloads retained; not billing or server-internal model-call counts",
+  "runtime_requirements": {
+    "os": "Linux x64 glibc",
+    "browser_sso": "Chromium executable through STING_AUTH_CHROMIUM or chromium/chromium-browser/google-chrome/google-chrome-stable on PATH, with a graphical session; every browser login uses a new private profile",
+    "oauth_callback": "provider-defined loopback callback ports or the actual upstream manual/device login flow",
+    "trusted_extensions": "explicit filesystem modules selected by STING_AUTH_CONFIG extensions; not static frontend code"
+  }
+}

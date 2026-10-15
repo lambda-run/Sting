@@ -1,0 +1,795 @@
+diff --git a/accel/tcg/cpu-exec.c b/accel/tcg/cpu-exec.c
+index c938eb96f8..569dbb4907 100644
+--- a/accel/tcg/cpu-exec.c
++++ b/accel/tcg/cpu-exec.c
+@@ -268,9 +268,7 @@ static inline TranslationBlock *tb_lookup(CPUState *cpu, vaddr pc,
+         if (tb == NULL) {
+             return NULL;
+         }
+-        jc->array[hash].pc = pc;
+-        /* Ensure pc is written first. */
+-        qatomic_store_release(&jc->array[hash].tb, tb);
++        tb_jmp_cache_set_pcrel(jc, hash, pc, tb);
+     } else {
+         /* Use rcu_read to ensure current load of pc from *tb. */
+         tb = qatomic_rcu_read(&jc->array[hash].tb);
+@@ -286,8 +284,7 @@ static inline TranslationBlock *tb_lookup(CPUState *cpu, vaddr pc,
+         if (tb == NULL) {
+             return NULL;
+         }
+-        /* Use the pc value already stored in tb->pc. */
+-        qatomic_set(&jc->array[hash].tb, tb);
++        tb_jmp_cache_set(jc, hash, tb);
+     }
+ 
+     return tb;
+@@ -1013,12 +1010,9 @@ cpu_exec_loop(CPUState *cpu, SyncClocks *sc)
+                 h = tb_jmp_cache_hash_func(pc);
+                 jc = cpu->tb_jmp_cache;
+                 if (cflags & CF_PCREL) {
+-                    jc->array[h].pc = pc;
+-                    /* Ensure pc is written first. */
+-                    qatomic_store_release(&jc->array[h].tb, tb);
++                    tb_jmp_cache_set_pcrel(jc, h, pc, tb);
+                 } else {
+-                    /* Use the pc value already stored in tb->pc. */
+-                    qatomic_set(&jc->array[h].tb, tb);
++                    tb_jmp_cache_set(jc, h, tb);
+                 }
+             }
+ 
+diff --git a/accel/tcg/tb-jmp-cache.h b/accel/tcg/tb-jmp-cache.h
+index bb424c8a05..177c925f6a 100644
+--- a/accel/tcg/tb-jmp-cache.h
++++ b/accel/tcg/tb-jmp-cache.h
+@@ -9,9 +9,17 @@
+ #ifndef ACCEL_TCG_TB_JMP_CACHE_H
+ #define ACCEL_TCG_TB_JMP_CACHE_H
+ 
++#include "qemu/atomic.h"
++
+ #define TB_JMP_CACHE_BITS 12
+ #define TB_JMP_CACHE_SIZE (1 << TB_JMP_CACHE_BITS)
+ 
++#if defined(EMSCRIPTEN) && !defined(CONFIG_TCG_INTERPRETER)
++/* Bound sparse clearing to at most 1/16 of a full cache scan. */
++#define TB_JMP_CACHE_DIRTY_MAX 256
++G_STATIC_ASSERT(TB_JMP_CACHE_SIZE - 1 <= UINT16_MAX);
++#endif
++
+ /*
+  * Accessed in parallel; all accesses to 'tb' must be atomic.
+  * For CF_PCREL, accesses to 'pc' must be protected by a
+@@ -23,6 +31,50 @@ struct CPUJumpCache {
+         TranslationBlock *tb;
+         vaddr pc;
+     } array[TB_JMP_CACHE_SIZE];
++#if defined(EMSCRIPTEN) && !defined(CONFIG_TCG_INTERPRETER)
++    /*
++     * Publisher-thread private; remote invalidators only clear array[].tb.
++     * Duplicates are intentional. MAX + 1 requires a full atomic scan.
++     */
++    uint16_t dirty_index[TB_JMP_CACHE_DIRTY_MAX];
++    unsigned dirty_count;
++#endif
+ };
+ 
++#if defined(EMSCRIPTEN) && !defined(CONFIG_TCG_INTERPRETER)
++static inline void tb_jmp_cache_record(CPUJumpCache *jc, unsigned index)
++{
++    unsigned n = jc->dirty_count;
++
++    if (n < TB_JMP_CACHE_DIRTY_MAX) {
++        jc->dirty_index[n] = index;
++        jc->dirty_count = n + 1;
++    } else if (n == TB_JMP_CACHE_DIRTY_MAX) {
++        jc->dirty_count = TB_JMP_CACHE_DIRTY_MAX + 1;
++    }
++}
++#endif
++
++/* Only the owning CPU thread publishes non-NULL pointers through these. */
++static inline void tb_jmp_cache_set(CPUJumpCache *jc, unsigned index,
++                                   TranslationBlock *tb)
++{
++#if defined(EMSCRIPTEN) && !defined(CONFIG_TCG_INTERPRETER)
++    tb_jmp_cache_record(jc, index);
++#endif
++    /* Use the pc value already stored in tb->pc. */
++    qatomic_set(&jc->array[index].tb, tb);
++}
++
++static inline void tb_jmp_cache_set_pcrel(CPUJumpCache *jc, unsigned index,
++                                         vaddr pc, TranslationBlock *tb)
++{
++#if defined(EMSCRIPTEN) && !defined(CONFIG_TCG_INTERPRETER)
++    tb_jmp_cache_record(jc, index);
++#endif
++    jc->array[index].pc = pc;
++    /* Ensure pc is written first. */
++    qatomic_store_release(&jc->array[index].tb, tb);
++}
++
+ #endif /* ACCEL_TCG_TB_JMP_CACHE_H */
+diff --git a/accel/tcg/tb-maint.c b/accel/tcg/tb-maint.c
+index 6867d8d47c..cae850e90f 100644
+--- a/accel/tcg/tb-maint.c
++++ b/accel/tcg/tb-maint.c
+@@ -712,7 +712,7 @@ static void tb_record(TranslationBlock *tb)
+     tb_page_addr_t paddr0 = tb_page_addr0(tb);
+     tb_page_addr_t paddr1 = tb_page_addr1(tb);
+     tb_page_addr_t pindex0 = paddr0 >> TARGET_PAGE_BITS;
+-    tb_page_addr_t pindex1 = paddr0 >> TARGET_PAGE_BITS;
++    tb_page_addr_t pindex1 = paddr1 >> TARGET_PAGE_BITS;
+ 
+     assert(paddr0 != -1);
+     if (unlikely(paddr1 != -1) && pindex0 != pindex1) {
+@@ -744,7 +744,7 @@ static void tb_remove(TranslationBlock *tb)
+     tb_page_addr_t paddr0 = tb_page_addr0(tb);
+     tb_page_addr_t paddr1 = tb_page_addr1(tb);
+     tb_page_addr_t pindex0 = paddr0 >> TARGET_PAGE_BITS;
+-    tb_page_addr_t pindex1 = paddr0 >> TARGET_PAGE_BITS;
++    tb_page_addr_t pindex1 = paddr1 >> TARGET_PAGE_BITS;
+ 
+     assert(paddr0 != -1);
+     if (unlikely(paddr1 != -1) && pindex0 != pindex1) {
+diff --git a/accel/tcg/tcg-accel-ops-rr.c b/accel/tcg/tcg-accel-ops-rr.c
+index 611932f3c3..b9af52105b 100644
+--- a/accel/tcg/tcg-accel-ops-rr.c
++++ b/accel/tcg/tcg-accel-ops-rr.c
+@@ -36,6 +36,9 @@
+ #include "tcg-accel-ops.h"
+ #include "tcg-accel-ops-rr.h"
+ #include "tcg-accel-ops-icount.h"
++#if defined(EMSCRIPTEN) && !defined(CONFIG_TCG_INTERPRETER)
++#include "../../tcg/wasm32.h"
++#endif
+ 
+ /* Kick all RR vCPUs */
+ void rr_kick_vcpu_thread(CPUState *unused)
+@@ -182,6 +185,10 @@ static void *rr_cpu_thread_fn(void *arg)
+     Notifier force_rcu;
+     CPUState *cpu = arg;
+ 
++#if defined(EMSCRIPTEN) && !defined(CONFIG_TCG_INTERPRETER)
++    init_wasm32();
++#endif
++
+     assert(tcg_enabled());
+     rcu_register_thread();
+     force_rcu.notify = rr_force_rcu;
+diff --git a/accel/tcg/translate-all.c b/accel/tcg/translate-all.c
+index 79a88f5fb7..ffda74eed5 100644
+--- a/accel/tcg/translate-all.c
++++ b/accel/tcg/translate-all.c
+@@ -669,7 +669,34 @@ void tcg_flush_jmp_cache(CPUState *cpu)
+         return;
+     }
+ 
++#if defined(EMSCRIPTEN) && !defined(CONFIG_TCG_INTERPRETER)
++    /* Publishers run inside cpu_exec. TLS avoids racing shared CPU lifecycle
++     * fields or inspecting a thread handle during early reset. */
++    bool owner = current_cpu == cpu;
++
++    if (owner) {
++        unsigned n = jc->dirty_count;
++
++        if (n <= TB_JMP_CACHE_DIRTY_MAX) {
++            for (unsigned i = 0; i < n; i++) {
++                qatomic_set(&jc->array[jc->dirty_index[i]].tb, NULL);
++            }
++            jc->dirty_count = 0;
++            return;
++        }
++    }
++#endif
++
+     for (int i = 0; i < TB_JMP_CACHE_SIZE; i++) {
+         qatomic_set(&jc->array[i].tb, NULL);
+     }
++#if defined(EMSCRIPTEN) && !defined(CONFIG_TCG_INTERPRETER)
++    /*
++     * A remote full scan can race publications, just as before. Leave its
++     * conservative publication log alone: only the owner may read/reset it.
++     */
++    if (owner) {
++        jc->dirty_count = 0;
++    }
++#endif
+ }
+diff --git a/target/i386/helper.h b/target/i386/helper.h
+index ac2b04abd6..2a3da1852d 100644
+--- a/target/i386/helper.h
++++ b/target/i386/helper.h
+@@ -59,6 +59,12 @@ DEF_HELPER_FLAGS_2(raise_exception, TCG_CALL_NO_WG, noreturn, env, int)
+ DEF_HELPER_3(boundw, void, env, tl, int)
+ DEF_HELPER_3(boundl, void, env, tl, int)
+ 
++#if defined(EMSCRIPTEN) && !defined(CONFIG_TCG_INTERPRETER) && \
++    !defined(CONFIG_USER_ONLY) && defined(TARGET_X86_64) && HOST_LONG_BITS == 32
++DEF_HELPER_5(wasm_rep_movs, i32, env, tl, tl, tl, i32)
++DEF_HELPER_5(wasm_rep_stos, i32, env, tl, tl, tl, i32)
++#endif
++
+ #ifndef CONFIG_USER_ONLY
+ DEF_HELPER_1(rsm, void, env)
+ #endif /* !CONFIG_USER_ONLY */
+diff --git a/target/i386/tcg/mem_helper.c b/target/i386/tcg/mem_helper.c
+index 3ef84e90d9..7f859fbd4a 100644
+--- a/target/i386/tcg/mem_helper.c
++++ b/target/i386/tcg/mem_helper.c
+@@ -55,3 +55,117 @@ void helper_boundl(CPUX86State *env, target_ulong a0, int v)
+         raise_exception_ra(env, EXCP05_BOUND, GETPC());
+     }
+ }
++
++#if defined(EMSCRIPTEN) && !defined(CONFIG_TCG_INTERPRETER) && \
++    !defined(CONFIG_USER_ONLY) && defined(TARGET_X86_64) && HOST_LONG_BITS == 32
++/*
++ * These helpers complete at most one naturally aligned target-page chunk.
++ * Zero means no element completed: the translator must do the original
++ * faultable element, including dirty tracking, SMC and watchpoint handling.
++ */
++static uint32_t wasm_rep_page_elements(target_ulong addr, unsigned shift,
++                                       bool backwards)
++{
++    unsigned offset = addr & (TARGET_PAGE_SIZE - 1);
++
++    return backwards ? (offset >> shift) + 1
++                     : (TARGET_PAGE_SIZE - offset) >> shift;
++}
++
++uint32_t helper_wasm_rep_movs(CPUX86State *env, target_ulong src,
++                             target_ulong dst, target_ulong remaining,
++                             uint32_t oi)
++{
++    unsigned shift = get_memop(oi) & MO_SIZE;
++    unsigned mmu_idx = get_mmuidx(oi);
++    bool backwards = env->df < 0;
++    uint32_t n, bytes, rewind;
++    void *src_host, *dst_host;
++    uintptr_t s, d;
++
++    if (remaining < 2 || shift > MO_64 ||
++        get_memop(oi) != (shift | MO_LE) ||
++        ((src | dst) & ((1u << shift) - 1)) ||
++        cpu_plugin_mem_cbs_enabled(env_cpu(env))) {
++        return 0;
++    }
++    n = MIN(remaining, MIN(wasm_rep_page_elements(src, shift, backwards),
++                           wasm_rep_page_elements(dst, shift, backwards)));
++    if (n < 2) {
++        return 0;
++    }
++
++    /*
++     * Nonfaulting lookups may fill the TLB and set page-table A/D bits.
++     * Only flag-free RAM is eligible; resolve the source first.
++     */
++    src_host = tlb_vaddr_to_host(env, src, MMU_DATA_LOAD, mmu_idx);
++    if (!src_host) {
++        return 0;
++    }
++    dst_host = tlb_vaddr_to_host(env, dst, MMU_DATA_STORE, mmu_idx);
++    if (!dst_host) {
++        return 0;
++    }
++    bytes = n << shift;
++    rewind = backwards ? (n - 1) << shift : 0;
++    s = (uintptr_t)src_host;
++    d = (uintptr_t)dst_host;
++    if (s < rewind || d < rewind) {
++        return 0;
++    }
++    s -= rewind;
++    d -= rewind;
++    if (bytes > UINTPTR_MAX - s || bytes > UINTPTR_MAX - d ||
++        (s < d + bytes && d < s + bytes)) {
++        return 0;
++    }
++
++    /* Host spans, not guest VAs: shared physical aliases may overlap. */
++    memcpy((void *)d, (void *)s, bytes);
++    return n;
++}
++
++uint32_t helper_wasm_rep_stos(CPUX86State *env, target_ulong dst,
++                             target_ulong value, target_ulong remaining,
++                             uint32_t oi)
++{
++    unsigned shift = get_memop(oi) & MO_SIZE;
++    bool backwards = env->df < 0;
++    uint32_t n, bytes, rewind;
++    void *host;
++    uintptr_t d;
++
++    if (remaining < 2 || shift > MO_64 ||
++        get_memop(oi) != (shift | MO_LE) ||
++        (dst & ((1u << shift) - 1)) ||
++        cpu_plugin_mem_cbs_enabled(env_cpu(env))) {
++        return 0;
++    }
++    /* Only STOSB patterns or zero in the complete wider element. */
++    if (shift && (value & (UINT64_MAX >> (64 - (8u << shift))))) {
++        return 0;
++    }
++    n = MIN(remaining, wasm_rep_page_elements(dst, shift, backwards));
++    if (n < 2) {
++        return 0;
++    }
++    host = tlb_vaddr_to_host(env, dst, MMU_DATA_STORE, get_mmuidx(oi));
++    if (!host) {
++        return 0;
++    }
++    bytes = n << shift;
++    rewind = backwards ? (n - 1) << shift : 0;
++    d = (uintptr_t)host;
++    if (d < rewind) {
++        return 0;
++    }
++    d -= rewind;
++    if (bytes > UINTPTR_MAX - d) {
++        return 0;
++    }
++
++    memset((void *)d, shift ? 0 : (uint8_t)value, bytes);
++    return n;
++}
++#endif
+diff --git a/target/i386/tcg/translate.c b/target/i386/tcg/translate.c
+index 037bc47e7c..b43af5d23d 100644
+--- a/target/i386/tcg/translate.c
++++ b/target/i386/tcg/translate.c
+@@ -27,6 +27,9 @@
+ #include "exec/cpu_ldst.h"
+ #include "exec/translator.h"
+ #include "fpu/softfloat.h"
++#if defined(EMSCRIPTEN) && !defined(CONFIG_TCG_INTERPRETER) && !defined(CONFIG_USER_ONLY)
++#include "hw/boards.h"
++#endif
+ 
+ #include "exec/helper-proto.h"
+ #include "exec/helper-gen.h"
+@@ -1319,6 +1322,61 @@ static void gen_outs(DisasContext *s, MemOp ot)
+     gen_bpt_io(s, s->tmp2_i32, ot);
+ }
+ 
++#if defined(EMSCRIPTEN) && !defined(CONFIG_TCG_INTERPRETER) && \
++    !defined(CONFIG_USER_ONLY) && defined(TARGET_X86_64) && HOST_LONG_BITS == 32
++static bool gen_wasm_rep_chunk(DisasContext *s, MemOp ot,
++                              void (*fn)(DisasContext *, MemOp))
++{
++    uint32_t cflags = tb_cflags(s->base.tb);
++    TCGLabel *fallback, *done;
++    TCGv_i32 completed;
++    TCGv count;
++
++    if ((fn != gen_movs && fn != gen_stos) || !CODE64(s) ||
++        s->aflag != MO_64 || s->override >= 0 || !s->jmp_opt ||
++        current_machine->smp.max_cpus != 1 || s->base.plugin_enabled ||
++        (cflags & (CF_USE_ICOUNT | CF_SINGLE_STEP | CF_NOIRQ | CF_PARALLEL |
++                   CF_NO_GOTO_TB | CF_NO_GOTO_PTR)) ||
++        (cflags & CF_COUNT_MASK) == 1 ||
++        (s->flags & (HF_TF_MASK | HF_RF_MASK | HF_INHIBIT_IRQ_MASK |
++                     HF_GUEST_MASK))) {
++        return false;
++    }
++
++    fallback = gen_new_label();
++    done = gen_new_label();
++    completed = tcg_temp_new_i32();
++    count = tcg_temp_new();
++    if (fn == gen_movs) {
++        gen_helper_wasm_rep_movs(completed, tcg_env, cpu_regs[R_ESI],
++                                cpu_regs[R_EDI], cpu_regs[R_ECX],
++                                tcg_constant_i32(make_memop_idx(ot | MO_LE,
++                                                               s->mem_index)));
++    } else {
++        gen_helper_wasm_rep_stos(completed, tcg_env, cpu_regs[R_EDI],
++                                cpu_regs[R_EAX], cpu_regs[R_ECX],
++                                tcg_constant_i32(make_memop_idx(ot | MO_LE,
++                                                               s->mem_index)));
++    }
++    tcg_gen_brcondi_i32(TCG_COND_EQ, completed, 0, fallback);
++    tcg_gen_extu_i32_tl(count, completed);
++    gen_op_movl_T0_Dshift(s, ot);
++    tcg_gen_mul_tl(s->T0, s->T0, count);
++    if (fn == gen_movs) {
++        gen_op_add_reg_T0(s, MO_64, R_ESI);
++    }
++    gen_op_add_reg_T0(s, MO_64, R_EDI);
++    tcg_gen_sub_tl(cpu_regs[R_ECX], cpu_regs[R_ECX], count);
++    tcg_gen_br(done);
++
++    gen_set_label(fallback);
++    fn(s, ot);
++    gen_op_add_reg_im(s, s->aflag, R_ECX, -1);
++    gen_set_label(done);
++    return true;
++}
++#endif
++
+ /* Generate jumps to current or next instruction */
+ static void gen_repz(DisasContext *s, MemOp ot,
+                      void (*fn)(DisasContext *s, MemOp ot))
+@@ -1326,8 +1384,14 @@ static void gen_repz(DisasContext *s, MemOp ot,
+     TCGLabel *l2;
+     gen_update_cc_op(s);
+     l2 = gen_jz_ecx_string(s);
+-    fn(s, ot);
+-    gen_op_add_reg_im(s, s->aflag, R_ECX, -1);
++#if defined(EMSCRIPTEN) && !defined(CONFIG_TCG_INTERPRETER) && \
++    !defined(CONFIG_USER_ONLY) && defined(TARGET_X86_64) && HOST_LONG_BITS == 32
++    if (!gen_wasm_rep_chunk(s, ot, fn))
++#endif
++    {
++        fn(s, ot);
++        gen_op_add_reg_im(s, s->aflag, R_ECX, -1);
++    }
+     /*
+      * A loop would cause two single step exceptions if ECX = 1
+      * before rep string_insn
+@@ -5523,6 +5587,16 @@ static bool disas_insn(DisasContext *s, CPUState *cpu)
+             goto do_xchg_reg_eax;
+         }
+         if (prefixes & PREFIX_REPZ) {
++#if defined(EMSCRIPTEN) && !defined(CONFIG_TCG_INTERPRETER) && !defined(CONFIG_USER_ONLY)
++            /*
++             * PAUSE is an architectural hint. A single vCPU still executes
++             * ordinary TB interrupt checks; retain NOP translation instead
++             * of throwing through JavaScript on every spin-loop hint.
++             */
++            if (current_machine->smp.max_cpus == 1) {
++                break;
++            }
++#endif
+             gen_update_cc_op(s);
+             gen_update_eip_cur(s);
+             gen_helper_pause(tcg_env, cur_insn_len_i32(s));
+diff --git a/tcg/wasm32.c b/tcg/wasm32.c
+index d60ce4b5ee..0237fe42a3 100644
+--- a/tcg/wasm32.c
++++ b/tcg/wasm32.c
+@@ -25,6 +25,9 @@
+ #include "exec/cpu_ldst.h"
+ #include "tcg/tcg-op.h"
+ #include "tcg/tcg-ldst.h"
++#ifndef CONFIG_USER_ONLY
++#include "hw/boards.h"
++#endif
+ #include <string.h>
+ #include <emscripten.h>
+ #include <emscripten/threading.h>
+@@ -57,7 +60,7 @@ EM_JS(int, instantiate_wasm, (), {
+ 
+         // Create a full copy of the bytes instead of a subarray view to fix Firefox compatibility
+         // See: https://bugzilla.mozilla.org/show_bug.cgi?id=1965217
+-        const wasmBytes = new Uint8Array(HEAP8.slice(wasm_begin, wasm_begin + wasm_size));
++        const wasmBytes = HEAPU8.slice(wasm_begin, wasm_begin + wasm_size);
+         
+         var helper = {};
+         for (var i = 0; i < import_vec_size / 4; i++) {
+@@ -71,8 +74,6 @@ EM_JS(int, instantiate_wasm, (), {
+                     "helper": helper,
+                         });
+ 
+-        Module.__wasm32_tb.inst_gc_registry.register(inst, "instance");
+-
+         const fidx = addFunction(inst.exports.start, 'ii');
+ 
+         return fidx;
+@@ -85,94 +86,85 @@ __thread int counter_vec_off = -1;
+ __thread int all_cores_num = -1;
+ int cur_core_num_max = 0;
+ 
+-EM_JS(void, remove_module_js, (), {
+-        const memory_v = new DataView(HEAP8.buffer);
+-        const remove_n = memory_v.getInt32(Module.__wasm32_tb.to_remove_instance_idx_ptr, true);
+-        for (var i = 0; i < remove_n * 4; i += 4) {
+-            removeFunction(memory_v.getInt32(Module.__wasm32_tb.to_remove_instance_ptr + i, true));
+-        }
+-        memory_v.setInt32(Module.__wasm32_tb.to_remove_instance_idx_ptr, 0, true);
++EM_JS(void, remove_module_js, (int fidx), {
++        removeFunction(fidx);
+     });
+ 
+-int instance_alive_global = 0;
+-__thread int instance_alive_local = 0;
++/* Bound retained cache references, never nondeterministic finalizer callbacks. */
++int instance_cached_global = 0;
+ __thread int instance_running_local = 0;
+-__thread uint32_t instance_garbage_collected_local = 0;
+ 
+ struct instance_info {
+     uint8_t *tb;
+     int fidx;
++    bool referenced;
+ };
+ 
+-#define MAX_INSTANCE_ALIVE 15000
+-#define INSTANCE_RUNNING_LEN MAX_INSTANCE_ALIVE
++#define MAX_INSTANCE_CACHED 15000
++#define INSTANCE_RUNNING_LEN MAX_INSTANCE_CACHED
+ __thread struct instance_info instance_running[INSTANCE_RUNNING_LEN];
+-__thread int instance_running_begin = 0;
++__thread int instance_clock_hand = 0;
+ __thread int instance_running_end = 0;
+ 
+-#define TO_REMOVE_INSTANCE_SIZE 50000
+-__thread static int to_remove_instance[TO_REMOVE_INSTANCE_SIZE];
+-__thread static int to_remove_instance_idx = 0;
+-
+-static bool can_add_instance()
+-{
+-    return qatomic_read(&instance_alive_global) < MAX_INSTANCE_ALIVE;
+-}
+-
+-static void inc_instance_local()
+-{
+-    instance_running_local++;
+-    instance_alive_local++;
+-}
+-
+-static int instance_pending_gc_local()
++static bool reserve_instance()
+ {
+-    return (instance_alive_local - instance_running_local);
+-}
+-
+-static void check_instance_garbage_collected()
+-{
+-    if (instance_garbage_collected_local > 0) {
+-        if (instance_garbage_collected_local > instance_pending_gc_local()) {
+-            printf("unexpected number of removed instances %d > %d",
+-                   instance_garbage_collected_local, instance_pending_gc_local()); fflush(stdout);
+-            exit(1);
++    int cached = qatomic_read(&instance_cached_global);
++    while (cached < MAX_INSTANCE_CACHED) {
++        int previous = qatomic_cmpxchg(&instance_cached_global, cached, cached + 1);
++        if (previous == cached) {
++            return true;
+         }
+-        qatomic_sub(&instance_alive_global, instance_garbage_collected_local);
+-        instance_alive_local -= instance_garbage_collected_local;
+-        instance_garbage_collected_local = 0;
++        cached = previous;
+     }
++    return false;
+ }
+ 
+-static void remove_instance_running_local()
++static bool remove_instance_running_local()
+ {
+-    if (instance_pending_gc_local() > 0) {
+-        return;
++    if (instance_running_local == 0) {
++        return false;
+     }
+-    int to_remove = instance_running_local / 2;
+-    for (int i = 0; i < to_remove; i++) {
+-        instance_running[instance_running_begin].tb = NULL;
+-        to_remove_instance[to_remove_instance_idx++] = instance_running[instance_running_begin].fidx;
++    for (;;) {
++        int slot = instance_clock_hand;
++        if (++instance_clock_hand == INSTANCE_RUNNING_LEN) {
++            instance_clock_hand = 0;
++        }
++        struct instance_info *entry = &instance_running[slot];
++        if (entry->tb == NULL) {
++            continue;
++        }
++        if (entry->referenced) {
++            entry->referenced = false;
++            continue;
++        }
++        entry->tb = NULL;
++        remove_module_js(entry->fidx);
++        instance_running_end = slot;
+         instance_running_local--;
+-        instance_running_begin = (instance_running_begin + 1)%INSTANCE_RUNNING_LEN;
+-    }
+-    if (to_remove_instance_idx > 0) {
+-        remove_module_js();
++        qatomic_dec(&instance_cached_global);
++        return true;
+     }
+ }
+ 
+ static void add_instance_running_local(int fidx, void *tb_ptr)
+ {
+-    instance_running[instance_running_end].tb = tb_ptr;
+-    instance_running[instance_running_end].fidx = fidx;
++    while (instance_running[instance_running_end].tb != NULL) {
++        if (++instance_running_end == INSTANCE_RUNNING_LEN) {
++            instance_running_end = 0;
++        }
++    }
++    struct instance_info *entry = &instance_running[instance_running_end];
++    entry->tb = tb_ptr;
++    entry->fidx = fidx;
++    entry->referenced = true;
+ 
+     int tb_export_ptr = (uint32_t)tb_ptr + export_vec_off;
+-    *(uint32_t*)tb_export_ptr = (uint32_t)(&(instance_running[instance_running_end]));
+-
+-    instance_running_end  = (instance_running_end+1)%INSTANCE_RUNNING_LEN;
+-    inc_instance_local();
+-    qatomic_inc(&instance_alive_global);
++    *(uint32_t*)tb_export_ptr = (uint32_t)entry;
+ 
++    if (++instance_running_end == INSTANCE_RUNNING_LEN) {
++        instance_running_end = 0;
++    }
++    instance_running_local++;
+ }
+ 
+ static int get_instance_running_local(void *tb_ptr)
+@@ -188,6 +180,7 @@ static int get_instance_running_local(void *tb_ptr)
+         *(uint32_t*)tb_counter_ptr = INSTANTIATE_NUM; // will be instanciated immediately
+         return 0;
+     }
++    elm->referenced = true;
+     return elm->fidx;
+ }
+ 
+@@ -196,10 +189,7 @@ __thread int exec_cnt = MAX_EXEC_NUM;
+ static inline void trysleep()
+ {
+     if (--exec_cnt == 0) {
+-        if (!can_add_instance()) {
+-            emscripten_sleep(0); // return to the browser main loop
+-            check_instance_garbage_collected();
+-        }
++        emscripten_sleep(0); // return to the worker event loop
+         exec_cnt = MAX_EXEC_NUM;
+     }
+ }
+@@ -227,23 +217,17 @@ typedef uint32_t (*wasm_func_ptr)(struct wasmContext*);
+ 
+ int get_core_nums()
+ {
++#ifdef CONFIG_USER_ONLY
+     return emscripten_num_logical_cores();
++#else
++    return current_machine->smp.max_cpus;
++#endif
+ }
+ 
+-EM_JS(void, init_wasm32_js, (int tb_ptr_ptr, int cur_core_num, int to_remove_instance_ptr, int to_remove_instance_idx_ptr, int instance_garbage_collected_ptr), {
++EM_JS(void, init_wasm32_js, (int tb_ptr_ptr, int cur_core_num), {
+         Module.__wasm32_tb = {
+             tb_ptr_ptr: tb_ptr_ptr,
+             cur_core_num: cur_core_num,
+-            to_remove_instance_ptr: to_remove_instance_ptr,
+-            to_remove_instance_idx_ptr: to_remove_instance_idx_ptr,
+-            instance_garbage_collected_ptr: instance_garbage_collected_ptr,
+-            inst_gc_registry: new FinalizationRegistry((i) => {
+-                    if (i == "instance") {
+-                        const memory_v = new DataView(HEAP8.buffer);
+-                        let v = memory_v.getInt32(Module.__wasm32_tb.instance_garbage_collected_ptr, true);
+-                        memory_v.setInt32(Module.__wasm32_tb.instance_garbage_collected_ptr, v + 1, true);
+-                    }
+-            })
+         };
+ });
+ 
+@@ -257,7 +241,7 @@ void init_wasm32()
+         ctx.stack = (uint64_t*)malloc(TCG_STATIC_CALL_ARGS_SIZE + TCG_STATIC_FRAME_SIZE);
+         ctx.stack128 = (uint64_t*)malloc(TCG_STATIC_CALL_ARGS_SIZE + TCG_STATIC_FRAME_SIZE);
+         ctx.tci_tb_ptr = (uint32_t*)&tci_tb_ptr;
+-        init_wasm32_js((int)&ctx.tb_ptr, cur_core_num, (int)to_remove_instance, (int)&to_remove_instance_idx, (int)&instance_garbage_collected_local);
++        init_wasm32_js((int)&ctx.tb_ptr, cur_core_num);
+         initdone = true;
+     }
+ }
+@@ -522,11 +506,12 @@ static uint64_t tlb_load(CPUArchState *env, uint64_t taddr, MemOp mop, uint64_t*
+     tcg_target_long compare_mask;
+     int add_off = offsetof(CPUTLBEntry, addend);
+ 
+-    uint64_t tmp0 = taddr >> (page_bits - CPU_TLB_ENTRY_BITS);
+-    uint64_t tmp2 = *(uint64_t*)((uint8_t*)env + mask_ofs);
+-    uint64_t tmp2_b = *(uint64_t*)((uint8_t*)env + table_ofs);
+-    uint64_t tmp3 = (tmp0 & tmp2) + tmp2_b;
+-    int off = off = is_ld ? offsetof(CPUTLBEntry, addr_read)
++    /* Only the guest tag is 64-bit; table offsets and pointers are wasm32. */
++    uintptr_t tmp0 = (uintptr_t)(taddr >> (page_bits - CPU_TLB_ENTRY_BITS));
++    uintptr_t mask = *(uintptr_t *)((uint8_t *)env + mask_ofs);
++    CPUTLBEntry *table = *(CPUTLBEntry **)((uint8_t *)env + table_ofs);
++    uintptr_t tmp3 = (tmp0 & mask) + (uintptr_t)table;
++    int off = is_ld ? offsetof(CPUTLBEntry, addr_read)
+         : offsetof(CPUTLBEntry, addr_write);
+     uint64_t target = *(uint64_t*)((uint8_t*)tmp3 + off);
+     uint64_t c_addr = taddr;
+@@ -1333,14 +1318,13 @@ uintptr_t QEMU_DISABLE_CFI tcg_qemu_tb_exec(CPUArchState *env,
+         } else if (*(int32_t*)tb_counter_ptr < INSTANTIATE_NUM) {
+             *(int32_t*)tb_counter_ptr += 1;
+             res = tcg_qemu_tb_exec_tci(env);
+-        } else if (!can_add_instance()) {
+-            remove_instance_running_local();
+-            check_instance_garbage_collected();
+-            res = tcg_qemu_tb_exec_tci(env);
+-        } else {
++        } else if (reserve_instance() ||
++                   (remove_instance_running_local() && reserve_instance())) {
+             int fidx = instantiate_wasm();
+             add_instance_running_local(fidx, ctx.tb_ptr);
+             res = ((wasm_func_ptr)(fidx))(&ctx);
++        } else {
++            res = tcg_qemu_tb_exec_tci(env);
+         }
+         if ((uint32_t)ctx.tb_ptr == 0) {
+             return res;
+diff --git a/tcg/wasm32.h b/tcg/wasm32.h
+index 82ac7e3767..93653217f5 100644
+--- a/tcg/wasm32.h
++++ b/tcg/wasm32.h
+@@ -37,6 +37,8 @@ int get_core_nums();
+ 
+ void init_wasm32();
+ 
++#ifndef INSTANTIATE_NUM
+ #define INSTANTIATE_NUM 1500
++#endif
+ 
+ #endif
+diff --git a/tcg/wasm32/tcg-target.c.inc b/tcg/wasm32/tcg-target.c.inc
+index 3c85588be9..7b81b4600d 100644
+--- a/tcg/wasm32/tcg-target.c.inc
++++ b/tcg/wasm32/tcg-target.c.inc
+@@ -1501,6 +1501,7 @@ static void tcg_wasm_out_ctpop_i32(TCGContext *s, TCGReg dest, TCGReg src)
+     tcg_wasm_out_op_global_get_r(s, src);
+     tcg_wasm_out_op_i32_wrap_i64(s);
+     tcg_wasm_out_op_i32_popcnt(s);
++    tcg_wasm_out_op_i64_extend_i32_u(s);
+     tcg_wasm_out_op_global_set_r(s, dest);
+ }
+ 
+@@ -2168,6 +2169,7 @@ static uint8_t tcg_wasm_out_tlb_load(TCGContext *s, TCGReg addr, MemOpIdx oi, bo
+     tcg_wasm_out_op_global_get_r(s, addr);
+     tcg_wasm_out_op_i64_const(s, s->page_bits - CPU_TLB_ENTRY_BITS);
+     tcg_wasm_out_op_i64_shr_u(s);
++    tcg_wasm_out_op_i32_wrap_i64(s);
+     
+     tcg_wasm_out_op_global_get_r_i32(s, TCG_AREG0);
+     int off = mask_ofs;
+@@ -2176,12 +2178,8 @@ static uint8_t tcg_wasm_out_tlb_load(TCGContext *s, TCGReg addr, MemOpIdx oi, bo
+         tcg_wasm_out_op_i32_add(s);
+         off = 0;
+     }
+-    tcg_wasm_out_op_i64_load(s, 0, (uint64_t)off);
+-    tcg_wasm_out_op_local_set(s, TMP64_2_IDX);
+-
+-    tcg_wasm_out_op_local_get(s, TMP64_2_IDX);
+-
+-    tcg_wasm_out_op_i64_and(s);
++    tcg_wasm_out_op_i32_load(s, 0, (uint64_t)off);
++    tcg_wasm_out_op_i32_and(s);
+ 
+     tcg_wasm_out_op_global_get_r_i32(s, TCG_AREG0);
+     off = table_ofs;
+@@ -2190,10 +2188,8 @@ static uint8_t tcg_wasm_out_tlb_load(TCGContext *s, TCGReg addr, MemOpIdx oi, bo
+         tcg_wasm_out_op_i32_add(s);
+         off = 0;
+     }
+-    tcg_wasm_out_op_i64_load(s, 0, (uint64_t)off);
+-    tcg_wasm_out_op_i64_add(s);
+-    
+-    tcg_wasm_out_op_i32_wrap_i64(s);
++    tcg_wasm_out_op_i32_load(s, 0, (uint64_t)off);
++    tcg_wasm_out_op_i32_add(s);
+     tcg_wasm_out_op_local_tee(s, TMP32_LOCAL_0_IDX);
+ 
+     off = is_ld ? offsetof(CPUTLBEntry, addr_read)
+@@ -3688,10 +3684,10 @@ static void tcg_out_op(TCGContext *s, TCGOpcode opc,
+         tcg_out_not(s, opc, args[0], args[1]);
+         break;
+     case INDEX_op_ctpop_i32:
+-        tcg_out_ctpop_i32(s, opc, args[1], args[2]);
++        tcg_out_ctpop_i32(s, opc, args[0], args[1]);
+         break;
+     case INDEX_op_ctpop_i64:
+-        tcg_out_ctpop_i64(s, opc, args[1], args[2]);
++        tcg_out_ctpop_i64(s, opc, args[0], args[1]);
+         break;
+     case INDEX_op_add2_i32:
+     case INDEX_op_add2_i64:

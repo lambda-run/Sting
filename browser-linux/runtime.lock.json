@@ -1,0 +1,69 @@
+{
+  "container2wasm": {"repository":"https://github.com/container2wasm/container2wasm.git","commit":"ecb4caa499f19f1d5cfcddd43b80aa78f98e5102","license":"Apache-2.0"},
+  "qemuWasm": {"repository":"https://github.com/ktock/qemu-wasm","commit":"8604ed49a3cde392890b014a8d5a959c8a2fe72a","license":"GPL-2.0-or-later"},
+  "linux": {"tag":"v6.6","commit":"ffc253263a1375a65fa6c9f62a893e9767fbebfa","license":"GPL-2.0-only WITH Linux-syscall-note"},
+  "emscripten":"4.0.10",
+  "licenseHashes": {
+    "linux-GPL-2.0.txt":"f6b78c087c3ebdf0f3c13415070dd480a3f35d8fc76f3d02180a407c1c812f79",
+    "linux-syscall-note.txt":"8e378ab93586eb55135d3bc119cce787f7324f48394777d00c34fa3d0be3303f",
+    "qemu-COPYING.txt":"6f04ae8364d0079a192b14635f4b1da294ce18724c034c39a6a41d1b09df6100",
+    "qemu-COPYING.LIB.txt":"dc626520dcd53a22f727af3ee42c770e56c97a64fe3adb063799d8ab032fe551",
+    "oh-my-pi.txt":"16c45f9d667442781f03fa198914cc39abcaa48ec5ed8f644643e554ca2fbf63"
+  },
+  "buildImages": {
+    "ubuntu":"ubuntu:22.04@sha256:5ec03bb3441e8b0bf3b4f9cd4629a1ae763010dc3035bb8da3ae6cf026486401",
+    "emscripten":"emscripten/emsdk:4.0.10@sha256:90b757eb11fa9a0e3ce4d2d9f76d932a56018e4accc37b5a28b2783751e60eb7",
+    "gcc":"gcc:14@sha256:6f37e44a9b41181de5dd97366ec732652f5d895a72b5549c64694efed50a97e8",
+    "go":"golang:1.26.2-bookworm@sha256:47ce5636e9936b2c5cbf708925578ef386b4f8872aec74a67bd13a627d242b19",
+    "debian":"debian:bookworm-20251020-slim@sha256:78d2f66e0fec9e5a39fb2c72ea5e052b548df75602b5215ed01a17171529f706"
+  },
+  "guestCurl": {
+    "version":"7.88.1-10+deb12u15",
+    "sourceRepository":"https://deb.debian.org/debian",
+    "sourceSuites":["bookworm","bookworm-updates"],
+    "securityRepository":"https://deb.debian.org/debian-security",
+    "securitySuite":"bookworm-security",
+    "sourceAuthentication":"APT signed Debian archive InRelease/Sources using debian-archive-keyring; additional SHA-256 pins below",
+    "sourceSha256":{
+      "curl_7.88.1-10+deb12u15.dsc":"2744f12e3aef161c0361743fa1b318296b122e566e47f381e4a63320fbcc23f4",
+      "curl_7.88.1.orig.tar.gz":"cdb38b72e36bc5d33d5b8810f8018ece1baa29a8f215b4495e495ded82bbf3c7",
+      "curl_7.88.1.orig.tar.gz.asc":"7a5a55d7123149a1b357f298cf895bd0a601e3a2807005ef6c95f3752803485f",
+      "curl_7.88.1-10+deb12u15.debian.tar.xz":"961b78bc48492c5693e4decb352ddd176f343260a8956f48b2887874048ef23b"
+    },
+    "opensslConfigureChange":{"from":"--with-ca-bundle=/etc/ssl/certs/ca-certificates.crt","to":"--without-ca-bundle","caPath":"/etc/ssl/certs"}
+  },
+  "runc":{"commit":"4ca628d1d4c974f92d24daccb901aa078aad748e","license":"Apache-2.0"},
+  "tini":{"commit":"de40ad007797e0dcd8b7126f27bb87401d224240","license":"MIT"},
+  "vmtouch":{"commit":"af86e27675843b3c7e4ddfee66ddbaf44eff43c4","license":"BSD-3-Clause"},
+  "buildEpoch":1760918400,
+  "guestCPU":"Westmere",
+  "guestContainerCgroup":"/sting-container",
+  "guestCgroupNamespace":"private",
+  "guestCapabilities":[
+    "CAP_CHOWN","CAP_DAC_OVERRIDE","CAP_DAC_READ_SEARCH","CAP_FOWNER","CAP_FSETID","CAP_KILL","CAP_SETGID","CAP_SETUID","CAP_SETPCAP","CAP_LINUX_IMMUTABLE",
+    "CAP_NET_BIND_SERVICE","CAP_NET_BROADCAST","CAP_NET_ADMIN","CAP_NET_RAW","CAP_IPC_LOCK","CAP_IPC_OWNER","CAP_SYS_MODULE","CAP_SYS_RAWIO","CAP_SYS_CHROOT","CAP_SYS_PTRACE",
+    "CAP_SYS_PACCT","CAP_SYS_ADMIN","CAP_SYS_BOOT","CAP_SYS_NICE","CAP_SYS_RESOURCE","CAP_SYS_TIME","CAP_SYS_TTY_CONFIG","CAP_MKNOD","CAP_LEASE","CAP_AUDIT_WRITE",
+    "CAP_AUDIT_CONTROL","CAP_SETFCAP","CAP_MAC_OVERRIDE","CAP_MAC_ADMIN","CAP_SYSLOG","CAP_WAKE_ALARM","CAP_BLOCK_SUSPEND","CAP_AUDIT_READ","CAP_PERFMON","CAP_BPF","CAP_CHECKPOINT_RESTORE"
+  ],
+  "qemuRuntimePatchSha256":"0ee12a5682ae5ed70eb3bc8fa4359c9d0a00dd8a037fb6730b3cd4c77472ba7b",
+  "wasmJitPromotionEntries":1500,
+  "wasmSimd128":true,
+  "runtimePollLibrarySha256":"6f3e0baa15ea55683d02bdffe97c12d22c3ca6c90e482f3fae2b78bb2cac1d44",
+  "runtimePollProbeSha256":"9fdca01f50d0ae81d442e869d06691172cacd51c8600fa80217bb09d29d04a94",
+  "singleVcpuPauseHint":"normal-nop-with-interrupt-checks",
+  "tcg":{"thread":"single","tbMiB":500,"clock":"realtime"},
+  "guestRTC":{"base":"utc","clock":"host"},
+  "guestMachine":"pc,hpet=on",
+  "guestEntropy":{"device":"virtio-rng-pci","backend":"rng-builtin","source":"platform-crypto"},
+  "immutableArtifactShare":{"tag":"wasi-hot","msize":512000,"cache":"readahead","readOnly":true},
+  "kernelCompression":"lz4",
+  "kernelSlubDebug":false,
+  "kernelDebugPreempt":false,
+  "authEngine":{"commit":"dc37184de9de44a219ddbcb3bf693b1f428d2d45","target":"bun-linux-x64-baseline","bun":"1.4.0","license":"MIT"},
+  "guestMemoryMiB":768,
+  "wasmMemoryMiB":3072,
+  "persistentDiskMiB":256,
+  "guestCgroupMemoryBytes":536870912,
+  "guestCgroupSwapBytes":0,
+  "guestCgroupPids":256
+}

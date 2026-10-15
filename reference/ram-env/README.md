@@ -285,7 +285,7 @@ Registered PKCE/device flows used isolated fake grants; redacted SQLite accounts
 
 ## Implemented design, compared with Puppy
 
-The normative contract is [spec/env.md](../../spec/env.md). Go and C implement it on their own branches; `main` keeps this research and the shared contract.
+The normative contract is [spec/env.md](../../spec/env.md). `impl/go` and `impl/c` implement it together on `main`, alongside this research and the shared contract. Historical measurements above retain the implementation-branch names and commands that actually produced their cohorts.
 
 | Puppy | Sting (`spec/env.md` sections 2 and 8; `spec/protocol.md` section 9) |
 |---|---|

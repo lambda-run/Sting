@@ -1,0 +1,25 @@
+[Unit]
+Description=Sting browser Linux interactive console
+Requires=user@0.service
+After=systemd-user-sessions.service user@0.service
+Conflicts=console-getty.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/lib/sting-browser/boot
+WorkingDirectory=/workspace
+Environment=HOME=/root
+Environment=XDG_RUNTIME_DIR=/run/user/0
+Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/0/bus
+PassEnvironment=STING_BROWSER_PROMPT_NONCE STING_BROWSER_TERM_COLS STING_BROWSER_TERM_ROWS STING_AUTH_GATEWAY_URL STING_AUTH_GATEWAY_TOKEN STING_AUTH_BRIDGE_URL STING_AUTH_BRIDGE_TOKEN SSL_CERT_FILE SSL_CERT_DIR CURL_CA_BUNDLE NODE_EXTRA_CA_CERTS http_proxy https_proxy HTTP_PROXY HTTPS_PROXY
+StandardInput=tty
+StandardOutput=tty
+StandardError=tty
+TTYPath=/dev/console
+TTYReset=yes
+TTYVHangup=yes
+Restart=no
+Delegate=yes
+
+[Install]
+WantedBy=multi-user.target

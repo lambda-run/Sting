@@ -1,0 +1,23 @@
+[Unit]
+Description=Sting browser Linux selected OAuth callback TCP forwarder
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/lib/sting-browser/callback-forwarder
+PassEnvironment=STING_BROWSER_CALLBACK_PORT
+DynamicUser=yes
+NoNewPrivileges=yes
+LimitNOFILE=128
+MemoryMax=64M
+TasksMax=40
+KillMode=control-group
+TimeoutStopSec=5
+SuccessExitStatus=143
+Restart=no
+StandardInput=null
+StandardOutput=null
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

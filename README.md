@@ -37,7 +37,7 @@ Sting runs on Linux.
 
 ```sh
 git clone https://github.com/lambda-run/Sting && cd Sting
-git checkout go && make build      # builds Sting and its bundled auth helper; C is on branch c
+make build                        # Go: ./bin/sting (also ./bin/sting-go)
 ./bin/sting login claude           # or set ANTHROPIC_API_KEY
 ./bin/sting                        # start typing
 ```
@@ -49,7 +49,7 @@ Using ChatGPT/Codex or an OpenAI key instead? Sting uses a Claude model by defau
 ./bin/sting --model openai/gpt-5.5
 ```
 
-Both native builds ship `sting`, `sting-auth`, `pi_natives.linux-x64-baseline.node` and `sting-auth.provenance.json` together. Pinned Bun 1.4.0 builds the helper with embedded runtime and ESM bytecode; the complete unchanged native addon stays adjacent instead of being copied out of a giant embedded payload at startup. Installed users need neither Bun nor a separate oh-my-pi installation. Use `make install`: copying only an executable is not a complete package.
+The root install ships coexisting `sting-go` and `sting-c`, the Go `sting` default, and one complete shared `sting-auth` package with `pi_natives.linux-x64-baseline.node` and `sting-auth.provenance.json`. Pinned Bun 1.4.0 builds the helper with embedded runtime and ESM bytecode; the complete unchanged native addon stays adjacent instead of being copied out of a giant embedded payload at startup. Installed users need neither Bun nor a separate oh-my-pi installation. Use `make install`: copying only an executable is not a complete package.
 
 `sting providers` lists the pinned registry's provider and login capabilities. Use `sting login [provider]`, `sting accounts`, `sting usage`, `sting check` and `sting logout provider`; `claude`, `codex` and `chatgpt` remain supported provider aliases. Credential refresh, account selection, usage and trusted Claude-Code/Codex imports use the actual [oh-my-pi credential-engine contract](spec/protocol.md#7-credentials-and-token-routing). Native environment-key overrides keep their direct fast path.
 
@@ -71,16 +71,26 @@ The diagrams are in [docs/img/](docs/img/). Open any `.excalidraw` file at [exca
 
 The rest of this README is for people working on Sting itself.
 
-## Branches
+## Implementations
 
-| Branch | Contents |
-| --- | --- |
-| `main` | Shared design and contract ([spec/](spec/README.md)), [optimization backlog](todo.md#aggressive-optimization-backlog), prior designs, research, diagrams and documentation; no Go or C implementation |
-| `go` | Primary implementation (Go 1.26, standard library + `mvdan.cc/sh/v3`); Go sources, build files and implementation tests stay here |
-| `c` | Parity implementation (C17, libc; OpenSSL loaded with `dlopen` for TLS, hashes and signatures); C sources, build files and implementation tests stay here |
-| `browser` | Browser terminal and Linux-on-WebAssembly runtime; packages the native Go and C executables from sibling source worktrees |
+Both implementations live on `main` and use one shared contract. Use short-lived
+feature branches for changes to either implementation or the specification.
 
-Three-way parity is `main`'s contract ↔ Go ↔ C. Keep the newer design and onboarding on `main`; synchronize shared files into both implementation branches by path. Never merge an implementation into `main`, or merge `main`'s source-removal commits into an implementation branch. The Go embedding adapter `spec/embed.go` stays only on `go`.
+```text
+impl/go/    Go implementation, module, tests and build tools
+impl/c/     C17 implementation, headers, tests and build tools
+spec/       Shared specification, conformance vectors and embedded assets
+authengine/ Shared complete provider/auth helper source and pinned package
+browser-linux/ Browser terminal, real Linux VM and integration consumers
+docs/       Shared documentation and diagrams
+reference/  Research manifests and fetched reference material
+bench/      Shared benchmark harnesses and recorded results
+```
+
+`spec` is a small Go module so the Go implementation can embed the canonical
+shell bootstrap, configuration defaults and signing keys directly. Its local
+module replacement points at `../../spec`; no generated asset copies or
+implementation branches need synchronization. The C build reads the same files.
 
 Both implementations follow [spec/](spec/README.md) and are checked against the same conformance vectors: [classify.tsv](spec/vectors/classify.tsv) (82 routing cases), [envelopes.jsonl](spec/vectors/envelopes.jsonl) (byte-exact wire format) and [bash/core.jsonl](spec/vectors/bash/core.jsonl) (Bash ASTs; the C parser port reproduces mvdan's AST JSON byte for byte on all 303 core and 2700 corpus inputs).
 
@@ -100,17 +110,18 @@ Both implementations follow [spec/](spec/README.md) and are checked against the 
 ## Run
 
 ```sh
-git checkout go && make build && ./bin/sting      # Go
-git checkout c  && make && ./bin/sting            # C
+make build-go && ./bin/sting-go    # Go (also available as ./bin/sting)
+make build-c && ./bin/sting-c      # C
+make build-all                    # both, without switching branches
 ```
 
 Subcommands: `classify`, `ast`, `ask` (headless agent task), `llm` (one model turn), `proxy`, `providers`, `login [provider]`, `logout`, `accounts`, `usage`, `check`, `serve`, `attach`, `sandbox`, `bench`, `config path|show|check|init`, `toml` (TOML → tagged JSON), `env build|ls|show|diff|run|shell|commit|rollback|gc|verify` (environments), `shell` (always the terminal), `help`, `version`. Global options `--config FILE` and `--set KEY=VALUE` go before the subcommand or the terminal options (`--session NAME`, `--model M`, `--no-sandbox`, `--no-net`, `-l`/`--login`, `-i`, `--noprofile`, `--norc`, `--rcfile FILE`). Native executables require Linux user namespaces and overlayfs.
 
 ### Browser Linux
 
-The [browser runtime sources](https://github.com/lambda-run/Sting/tree/browser/browser-linux) boot a real Linux kernel, systemd user manager and Bash under QEMU compiled to WebAssembly. `sting-go` and `sting-c` inside the guest are native Linux executables, not JavaScript substitutes for the harness or its tools.
+The [browser runtime sources](browser-linux/) boot a real Linux kernel, systemd user manager and Bash under QEMU compiled to WebAssembly. `sting-go` and `sting-c` inside the guest are native Linux executables, not JavaScript substitutes for the harness or its tools.
 
-Keep `go`, `c` and `browser` as sibling worktrees. From the `browser` worktree, with Bun 1.4.0, Go, make, Node/npm, Docker BuildKit and network access:
+From this repository root, with Bun 1.4.0, Go, make, Node/npm, Docker BuildKit and network access:
 
 ```sh
 bun browser-linux/build.mjs
@@ -188,3 +199,24 @@ Judge v1 passed 3 (Go) and 5 (C) runs that failed the hidden tests; v3's differe
 
 macOS/Metal front end, ZFS-in-RAM backend (not needed: environments are content-addressed trees on tmpfs, see [reference/ram-env/README.md](reference/ram-env/README.md)), and the full-fidelity language layer for languages other than Bash described in the prior designs. "TMC's MetalX" from todo.md could not be identified (candidates in [reference/todo/README.md](reference/todo/README.md)); "NAC" is taken to be `arcee-ai/nac`.
 
+## Development checks
+
+Go requires Go 1.26; C requires a C17 compiler and OpenSSL development headers.
+Both require Linux, Make and Bash; source builds of the shared auth package also require pinned Bun 1.4.0. Run from the repository root:
+
+```sh
+make test-go       # Go unit and integration tests
+make test-c        # C unit and integration tests
+make test-auth     # isolated complete-engine and remote lifecycle checks
+make conformance  # shared vectors plus direct binary parity checks
+make check        # Go formatting/vet/style, both suites, auth lifecycle, conformance
+```
+
+For focused Go commands, use `cd impl/go` before `go test ./...`. The original Go
+module/import path is unchanged. `make -C impl/c test` runs C tests with paths to
+shared fixtures resolved from that directory. Namespace, cgroup and optional
+reference-suite tests may skip when their host prerequisites are absent; inspect
+the reported reasons. The CI workflow runs both implementations on every PR.
+See [the migration notes](docs/implementations.md) for source revisions and scope.
+
+The `unified_layout_integration` cohort in [the canonical evidence](reference/ram-env/canonical-adapter-results.json) records the root checks, complete root/focused installs and six fresh official Harbor success/failure/cancellation cases. All six passed independent full-root grading and official ATIF validation. Earlier standalone-layout cohorts remain separately labeled.

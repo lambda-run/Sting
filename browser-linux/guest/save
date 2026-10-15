@@ -1,0 +1,44 @@
+#!/bin/bash
+set -euo pipefail
+if [[ $# != 1 || ! $1 =~ ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$ || ! ${STING_BROWSER_PROMPT_NONCE:-} =~ ^[a-f0-9]{64}$ ]]; then
+  printf 'Usage: sting-browser-save REQUEST_ID (owned by the browser Save control)\n' >&2
+  exit 2
+fi
+request_id=$1
+nonce=$STING_BROWSER_PROMPT_NONCE
+frozen=0
+swap_disabled=0
+accepted=0
+tty_state=
+cleanup() {
+  local result=$? thawed=1
+  trap - EXIT
+  if (( frozen )); then fsfreeze -u /vmstate || thawed=0; fi
+  if (( swap_disabled )); then swapon /vmstate/swapfile || thawed=0; fi
+  if [[ -n $tty_state ]]; then stty "$tty_state" < /dev/tty || thawed=0; fi
+  if (( thawed )); then
+    if (( accepted && result == 0 )); then
+      printf '\033]777;sting-disk-thawed;%s;%s;ok\007Snapshot saved; guest resumed.\n' "$nonce" "$request_id"
+    else
+      printf '\033]777;sting-disk-thawed;%s;%s;failed\007Snapshot not acknowledged; guest resumed.\n' "$nonce" "$request_id"
+    fi
+  else
+    printf '\033]777;sting-disk-thaw-failed;%s;%s\007' "$nonce" "$request_id"
+  fi
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' HUP TERM
+# The browser invokes this only at its positively observed top-level Bash prompt.
+# Stop swap and journal I/O before copying the real ext4 backing device.
+tty_state=$(stty -g < /dev/tty)
+stty -echo < /dev/tty
+swapoff /vmstate/swapfile
+swap_disabled=1
+sync
+fsfreeze -f /vmstate
+frozen=1
+printf '\033]777;sting-disk-frozen;%s;%s\007' "$nonce" "$request_id"
+IFS= read -r -t 110 acknowledgement < /dev/tty
+[[ "$acknowledgement" == "STING_SNAPSHOT_OK $nonce $request_id" ]] || exit 1
+accepted=1

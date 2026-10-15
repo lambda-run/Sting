@@ -1,0 +1,36 @@
+name: Implementations
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: impl/go/go.mod
+          cache-dependency-path: impl/go/go.sum
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.0
+      - name: C build prerequisites
+        run: sudo apt-get update && sudo apt-get install -y build-essential libssl-dev busybox-static
+      - name: Enable user namespaces on the disposable runner
+        run: |
+          if sysctl kernel.apparmor_restrict_unprivileged_userns >/dev/null 2>&1; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+      - name: Fetch pinned external test suites
+        run: python3 tools/fetch-test-references.py
+      - name: Go checks
+        run: make check-go
+      - name: C tests
+        run: make test-c
+      - name: Complete shared authentication lifecycle
+        run: make test-auth
+      - name: Shared conformance and binary parity
+        run: make conformance

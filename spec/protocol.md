@@ -1,6 +1,6 @@
 # Sting protocol and runtime contract (normative)
 
-Message shapes live in exactly one place: `types/types.go` on the `go` branch, mirrored by `include/sting/types.h` on the `c` branch. This file fixes their encoding and the behavior around them. Where it is silent, the implementation must choose the conservative option and record the choice in its README.
+Message shapes live in exactly one place: `impl/go/types/types.go`, mirrored by `impl/c/include/sting/types.h`. This file fixes their encoding and the behavior around them. Where it is silent, the implementation must choose the conservative option and record the choice in its README.
 
 ## 1. Wire encoding
 

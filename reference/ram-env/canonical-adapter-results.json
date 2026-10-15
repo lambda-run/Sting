@@ -9217,5 +9217,1365 @@
       ]
     },
     "inventory_caveat": "94 built-in entries plus one isolated fixture extension; not 95 completed human authorizations."
+  },
+  "unified_layout_integration": {
+    "scope": "New distinct native cohort after integrating both completed implementations into the remote unified main layout. Earlier top-level and historical cohorts remain unchanged; no paid inference or model-quality claim.",
+    "layout_base": "cf30a87",
+    "version_override": "unified-integration",
+    "retained_root": "/home/secemp9/Sting/.bench/harbor/unified-layout-2682f3b4-3615-4aea-96c9-5de39f65e032",
+    "checks": {
+      "root_make_check": "passed: Go formatting/vet/style and all packages, all C programs, full shared AuthEngine lifecycle, then serialized conformance",
+      "bash_ast_vectors": 303,
+      "default_configuration_parity": "passed",
+      "clang_O2_store_and_types": "passed",
+      "gcc_O2_full_suite": "passed",
+      "c_version_rebuild_outputs": [
+        "sting unified-version-a",
+        "sting unified-version-b"
+      ],
+      "restored_local_c_build": "unified-integration"
+    },
+    "package": {
+      "path": ".bench/unified-layout-install/usr/bin",
+      "files": {
+        "sting": {
+          "bytes": 10621090,
+          "mode": "0755",
+          "sha256": "c6394f19b7d2f35263bb4062933f5e80a21cf51f8412aea4e77aa1226101046c"
+        },
+        "sting-go": {
+          "bytes": 10621090,
+          "mode": "0755",
+          "sha256": "c6394f19b7d2f35263bb4062933f5e80a21cf51f8412aea4e77aa1226101046c"
+        },
+        "sting-c": {
+          "bytes": 4763400,
+          "mode": "0755",
+          "sha256": "1766b483d5cef024d13648366db6943ae1836134b9e0746f58e7509cfc27c586"
+        },
+        "sting-auth": {
+          "bytes": 127743176,
+          "mode": "0755",
+          "sha256": "789a2e7986ee9594e72c345782cb8839d890231b37a16d45f1de130a5fd180ca"
+        },
+        "pi_natives.linux-x64-baseline.node": {
+          "bytes": 190979376,
+          "mode": "0644",
+          "sha256": "df58f7138e32d06cae0f7ab6db0cb8fe7858542db9844493c4540e77b573a0c9"
+        },
+        "sting-auth.provenance.json": {
+          "bytes": 10088,
+          "mode": "0644",
+          "sha256": "c9f0ac39fb7d2115458c9cdb8e8c3e930aaa8045e95be00cb03707edb7ed6998"
+        }
+      },
+      "total_regular_file_bytes": 344738220,
+      "scope": "Installed disk file sizes only, including the duplicated Go default/named executable and the complete shared helper/addon/provenance. Not a resident-memory or cgroup measurement."
+    },
+    "native_frontend_auth": {
+      "go": {
+        "providers_with_fixture": 95,
+        "independent_process_refreshes": 1,
+        "fake_model_calls": 2,
+        "lifecycle": "passed"
+      },
+      "c": {
+        "providers_with_fixture": 95,
+        "independent_process_refreshes": 1,
+        "fake_model_calls": 2,
+        "lifecycle": "passed"
+      }
+    },
+    "staged_install_lifecycles": [
+      {
+        "binary": ".bench/unified-layout-install/usr/bin/sting",
+        "providers_with_fixture": 95,
+        "independent_process_refreshes": 1,
+        "fake_model_calls": 2,
+        "lifecycle": "passed"
+      },
+      {
+        "binary": ".bench/unified-layout-install/usr/bin/sting-c",
+        "providers_with_fixture": 95,
+        "independent_process_refreshes": 1,
+        "fake_model_calls": 2,
+        "lifecycle": "passed"
+      },
+      {
+        "binary": ".bench/unified-layout-install/go/usr/bin/sting",
+        "providers_with_fixture": 95,
+        "independent_process_refreshes": 1,
+        "fake_model_calls": 2,
+        "lifecycle": "passed"
+      },
+      {
+        "binary": ".bench/unified-layout-install/c/usr/bin/sting",
+        "providers_with_fixture": 95,
+        "independent_process_refreshes": 1,
+        "fake_model_calls": 2,
+        "lifecycle": "passed"
+      }
+    ],
+    "default_and_named_go_byte_identical": true,
+    "commands": [
+      "make -j4 build-all VERSION=unified-integration",
+      "make check VERSION=unified-integration",
+      "make install VERSION=unified-integration PREFIX=/usr DESTDIR=<owned-stage>",
+      "make -C impl/go install VERSION=unified-integration PREFIX=/usr DESTDIR=<owned-stage>/go",
+      "make -C impl/c install VERSION=unified-integration PREFIX=/usr DESTDIR=<owned-stage>/c",
+      "bun impl/go/auth/native-proof.ts <absolute-go> <absolute-c>"
+    ],
+    "go": [
+      {
+        "outcome": "success",
+        "task": "/home/secemp9/Sting/.bench/harbor/unified-layout-2682f3b4-3615-4aea-96c9-5de39f65e032/go/tasks/heldout-success-a5f23b689d359df61d7cad03",
+        "trial_dir": "/home/secemp9/Sting/.bench/harbor/unified-layout-2682f3b4-3615-4aea-96c9-5de39f65e032/go/runs/heldout-success-a5f23b689d359df61d7cad03",
+        "compose_project": "heldout-success-a5f23b689d359df61d7cad03",
+        "retention": "Stopped Docker main container retained with full rootfs; no --apply",
+        "find_container_command": "docker ps -aq --filter label=com.docker.compose.project=heldout-success-a5f23b689d359df61d7cad03 --filter label=com.docker.compose.service=main",
+        "binary_sha256": "c6394f19b7d2f35263bb4062933f5e80a21cf51f8412aea4e77aa1226101046c",
+        "image": "python:3.14-slim-trixie@sha256:a2b82f3c48559aa0a8446d9af49826b6e2b2016f4cd2afabfe6013ec53729170",
+        "helper_sha256": "789a2e7986ee9594e72c345782cb8839d890231b37a16d45f1de130a5fd180ca",
+        "helper_provenance_sha256": "c9f0ac39fb7d2115458c9cdb8e8c3e930aaa8045e95be00cb03707edb7ed6998",
+        "harbor_version": "0.24.0",
+        "passed": true,
+        "native_addon": {
+          "filename": "pi_natives.linux-x64-baseline.node",
+          "sha256": "df58f7138e32d06cae0f7ab6db0cb8fe7858542db9844493c4540e77b573a0c9",
+          "bytes": 190979376
+        },
+        "agent_outcome": "returned",
+        "verifier_return_code": 0,
+        "verifier_stdout": "{\"passed\": true, \"outcome\": \"success\", \"artifact_sha256\": \"c6a6d318994143bf32e0c75b299d0cf46ed51f4fd47995593969c09aaca41104\", \"artifact_bytes\": 3617, \"native_state\": \"done\", \"retained\": [\"/var/lib/sting-heldout/a5f23b689d359df61d7cad03/artifact.bin\", \"/root/retained-home.txt\", \"/var/tmp/sting-heldout-a5f23b689d359df61d7cad03.txt\"], \"scope\": \"Unpaid scripted-provider real-tool integration only; no model quality or paid billing claim\"}\n",
+        "verifier_stderr": null,
+        "verifier": {
+          "passed": true,
+          "outcome": "success",
+          "artifact_sha256": "c6a6d318994143bf32e0c75b299d0cf46ed51f4fd47995593969c09aaca41104",
+          "artifact_bytes": 3617,
+          "native_state": "done",
+          "retained": [
+            "/var/lib/sting-heldout/a5f23b689d359df61d7cad03/artifact.bin",
+            "/root/retained-home.txt",
+            "/var/tmp/sting-heldout-a5f23b689d359df61d7cad03.txt"
+          ],
+          "scope": "Unpaid scripted-provider real-tool integration only; no model quality or paid billing claim"
+        },
+        "official_atif_valid": true,
+        "official_atif_errors": [],
+        "agent_context": {
+          "n_input_tokens": 0,
+          "n_cache_tokens": null,
+          "n_output_tokens": 0,
+          "cost_usd": null,
+          "model_usage": null,
+          "rollout_details": null,
+          "metadata": {
+            "pins": {
+              "argv": [
+                "/tmp/sting-harbor-6ep_ebjm/sting",
+                "--config",
+                "/tmp/sting-harbor-6ep_ebjm/empty.toml",
+                "--set",
+                "agent.max_tokens=1024",
+                "--set",
+                "agent.bash_timeout=15",
+                "--set",
+                "judge.max_failures=2",
+                "--set",
+                "judge.model=anthropic/sting-heldout-v1",
+                "--set",
+                "providers.anthropic.base_url=http://127.0.0.1:8765",
+                "ask",
+                "--model",
+                "anthropic/sting-heldout-v1",
+                "--dir",
+                "/app",
+                "--no-sandbox",
+                "--trajectory",
+                "/tmp/sting-harbor-6ep_ebjm/trajectory",
+                "Create the exact artifact at /var/lib/sting-heldout/a5f23b689d359df61d7cad03/artifact.bin, not inside the project. The scripted provider supplies its exact bytes and command. Retain the HOME and /tmp markers it names. Do not alter /app/baseline.txt. Verify via the real bash tool, then claim completion.\n"
+              ],
+              "model": "anthropic/sting-heldout-v1",
+              "binary_sha256": "c6394f19b7d2f35263bb4062933f5e80a21cf51f8412aea4e77aa1226101046c",
+              "helper_sha256": "789a2e7986ee9594e72c345782cb8839d890231b37a16d45f1de130a5fd180ca",
+              "helper_provenance_sha256": "c9f0ac39fb7d2115458c9cdb8e8c3e930aaa8045e95be00cb03707edb7ed6998",
+              "native_addon": {
+                "filename": "pi_natives.linux-x64-baseline.node",
+                "sha256": "df58f7138e32d06cae0f7ab6db0cb8fe7858542db9844493c4540e77b573a0c9",
+                "bytes": 190979376
+              },
+              "credential_mode": "explicit_native_api_key",
+              "provider_scope": [
+                "anthropic",
+                "openai"
+              ],
+              "project_dir": "/app",
+              "logs_dir": "/tmp/sting-harbor-6ep_ebjm/trajectory",
+              "home": "/root",
+              "tmpdir": "/var/tmp",
+              "canonical_env": {
+                "XDG_CONFIG_HOME": "/root/.config",
+                "XDG_CONFIG_DIRS": "/etc/xdg",
+                "XDG_STATE_HOME": "/root/.local/state",
+                "XDG_CACHE_HOME": "/root/.cache",
+                "HOME": "/root",
+                "TMPDIR": "/var/tmp"
+              },
+              "credential_env": "ANTHROPIC_API_KEY",
+              "provider_base_url": "http://127.0.0.1:8765",
+              "allow_paid": false,
+              "agent_max_tokens_per_call": 1024,
+              "judge_verifier_token_caps": "Native pinned-binary policy; not overridden",
+              "wall_time_sec": 60,
+              "cancel_grace_sec": 15,
+              "judge_enabled": true,
+              "spec_checks_enabled": true
+            },
+            "filesystem_retained": true,
+            "accounting_complete": false,
+            "execution": {
+              "status": "exited",
+              "supervisor_pid": 80,
+              "started_unix": 1792098453.3065197,
+              "pins": {
+                "argv": [
+                  "/tmp/sting-harbor-6ep_ebjm/sting",
+                  "--config",
+                  "/tmp/sting-harbor-6ep_ebjm/empty.toml",
+                  "--set",
+                  "agent.max_tokens=1024",
+                  "--set",
+                  "agent.bash_timeout=15",
+                  "--set",
+                  "judge.max_failures=2",
+                  "--set",
+                  "judge.model=anthropic/sting-heldout-v1",
+                  "--set",
+                  "providers.anthropic.base_url=http://127.0.0.1:8765",
+                  "ask",
+                  "--model",
+                  "anthropic/sting-heldout-v1",
+                  "--dir",
+                  "/app",
+                  "--no-sandbox",
+                  "--trajectory",
+                  "/tmp/sting-harbor-6ep_ebjm/trajectory",
+                  "Create the exact artifact at /var/lib/sting-heldout/a5f23b689d359df61d7cad03/artifact.bin, not inside the project. The scripted provider supplies its exact bytes and command. Retain the HOME and /tmp markers it names. Do not alter /app/baseline.txt. Verify via the real bash tool, then claim completion.\n"
+                ],
+                "model": "anthropic/sting-heldout-v1",
+                "binary_sha256": "c6394f19b7d2f35263bb4062933f5e80a21cf51f8412aea4e77aa1226101046c",
+                "helper_sha256": "789a2e7986ee9594e72c345782cb8839d890231b37a16d45f1de130a5fd180ca",
+                "helper_provenance_sha256": "c9f0ac39fb7d2115458c9cdb8e8c3e930aaa8045e95be00cb03707edb7ed6998",
+                "native_addon": {
+                  "filename": "pi_natives.linux-x64-baseline.node",
+                  "sha256": "df58f7138e32d06cae0f7ab6db0cb8fe7858542db9844493c4540e77b573a0c9",
+                  "bytes": 190979376
+                },
+                "credential_mode": "explicit_native_api_key",
+                "provider_scope": [
+                  "anthropic",
+                  "openai"
+                ],
+                "project_dir": "/app",
+                "logs_dir": "/tmp/sting-harbor-6ep_ebjm/trajectory",
+                "home": "/root",
+                "tmpdir": "/var/tmp",
+                "canonical_env": {
+                  "XDG_CONFIG_HOME": "/root/.config",
+                  "XDG_CONFIG_DIRS": "/etc/xdg",
+                  "XDG_STATE_HOME": "/root/.local/state",
+                  "XDG_CACHE_HOME": "/root/.cache",
+                  "HOME": "/root",
+                  "TMPDIR": "/var/tmp"
+                },
+                "credential_env": "ANTHROPIC_API_KEY",
+                "provider_base_url": "http://127.0.0.1:8765",
+                "allow_paid": false,
+                "agent_max_tokens_per_call": 1024,
+                "judge_verifier_token_caps": "Native pinned-binary policy; not overridden",
+                "wall_time_sec": 60,
+                "cancel_grace_sec": 15,
+                "judge_enabled": true,
+                "spec_checks_enabled": true
+              },
+              "cancellation_requested": false,
+              "accounting": {
+                "source": "native ATIF; provider usage can be absent on interrupted calls",
+                "cost_usd": null,
+                "total_token_limit": null,
+                "dollar_limit": null,
+                "limitations": [
+                  "The configured agent-call output limit and process wall time are enforced; judge/verifier token caps remain native pinned-binary policy.",
+                  "Native steps may omit judge/verifier conversations; inspect trajectory notes.",
+                  "No provider prices or costs are fabricated from token counts."
+                ]
+              },
+              "filesystem": "Canonical Harbor environment, modified in place; no apply/copy-back.",
+              "native_pid": 92,
+              "return_code": 0,
+              "finished_unix": 1792098453.5733867,
+              "elapsed_sec": 0.26686692237854004,
+              "trajectory_present": true
+            },
+            "trajectory_notes": "Steps contain CLI-visible agent inference and executed tool events. Judge/verifier conversations, their tool arguments/results, and unfinished provider tool arguments are not exposed by this event source. Final token totals include agent, judge and verifier when the aggregate meter is available; otherwise they cover completed agent calls only. Per-step metrics and final_metrics.extra.completed_agent_* cover only completed agent calls. Prompt totals include cache reads and writes. Aggregate cache counts and costs are unknown and omitted. Provider usage for interrupted calls may be unavailable.",
+            "trajectory_omissions": [
+              "system_prompt",
+              "tool_definitions",
+              "judge_verifier_conversations",
+              "judge_verifier_tool_calls_and_results",
+              "partial_provider_tool_arguments",
+              "aggregate_cache_counts",
+              "cost_usd",
+              "token_ids",
+              "judge_verifier_upstream_attempts"
+            ]
+          }
+        }
+      },
+      {
+        "outcome": "failure",
+        "task": "/home/secemp9/Sting/.bench/harbor/unified-layout-2682f3b4-3615-4aea-96c9-5de39f65e032/go/tasks/heldout-failure-7f4a4b70b2e68094e3de4bd5",
+        "trial_dir": "/home/secemp9/Sting/.bench/harbor/unified-layout-2682f3b4-3615-4aea-96c9-5de39f65e032/go/runs/heldout-failure-7f4a4b70b2e68094e3de4bd5",
+        "compose_project": "heldout-failure-7f4a4b70b2e68094e3de4bd5",
+        "retention": "Stopped Docker main container retained with full rootfs; no --apply",
+        "find_container_command": "docker ps -aq --filter label=com.docker.compose.project=heldout-failure-7f4a4b70b2e68094e3de4bd5 --filter label=com.docker.compose.service=main",
+        "binary_sha256": "c6394f19b7d2f35263bb4062933f5e80a21cf51f8412aea4e77aa1226101046c",
+        "image": "python:3.14-slim-trixie@sha256:a2b82f3c48559aa0a8446d9af49826b6e2b2016f4cd2afabfe6013ec53729170",
+        "helper_sha256": "789a2e7986ee9594e72c345782cb8839d890231b37a16d45f1de130a5fd180ca",
+        "helper_provenance_sha256": "c9f0ac39fb7d2115458c9cdb8e8c3e930aaa8045e95be00cb03707edb7ed6998",
+        "harbor_version": "0.24.0",
+        "passed": true,
+        "native_addon": {
+          "filename": "pi_natives.linux-x64-baseline.node",
+          "sha256": "df58f7138e32d06cae0f7ab6db0cb8fe7858542db9844493c4540e77b573a0c9",
+          "bytes": 190979376
+        },
+        "agent_outcome": "raised",
+        "agent_error": "RuntimeError: Sting execution did not succeed: exited, exit 1; state and filesystem retained",
+        "verifier_return_code": 0,
+        "verifier_stdout": "{\"passed\": true, \"outcome\": \"failure\", \"artifact_sha256\": \"444b6de261a8a14b472445640ec27206b8307f7cc6598c5e138352de1f62552d\", \"artifact_bytes\": 3617, \"native_state\": \"failed\", \"retained\": [\"/var/lib/sting-heldout/7f4a4b70b2e68094e3de4bd5/artifact.bin\", \"/root/retained-home.txt\", \"/var/tmp/sting-heldout-7f4a4b70b2e68094e3de4bd5.txt\"], \"scope\": \"Unpaid scripted-provider real-tool integration only; no model quality or paid billing claim\"}\n",
+        "verifier_stderr": null,
+        "verifier": {
+          "passed": true,
+          "outcome": "failure",
+          "artifact_sha256": "444b6de261a8a14b472445640ec27206b8307f7cc6598c5e138352de1f62552d",
+          "artifact_bytes": 3617,
+          "native_state": "failed",
+          "retained": [
+            "/var/lib/sting-heldout/7f4a4b70b2e68094e3de4bd5/artifact.bin",
+            "/root/retained-home.txt",
+            "/var/tmp/sting-heldout-7f4a4b70b2e68094e3de4bd5.txt"
+          ],
+          "scope": "Unpaid scripted-provider real-tool integration only; no model quality or paid billing claim"
+        },
+        "official_atif_valid": true,
+        "official_atif_errors": [],
+        "agent_context": {
+          "n_input_tokens": 0,
+          "n_cache_tokens": null,
+          "n_output_tokens": 0,
+          "cost_usd": null,
+          "model_usage": null,
+          "rollout_details": null,
+          "metadata": {
+            "pins": {
+              "argv": [
+                "/tmp/sting-harbor-cn3f0qd1/sting",
+                "--config",
+                "/tmp/sting-harbor-cn3f0qd1/empty.toml",
+                "--set",
+                "agent.max_tokens=1024",
+                "--set",
+                "agent.bash_timeout=15",
+                "--set",
+                "judge.max_failures=2",
+                "--set",
+                "judge.model=anthropic/sting-heldout-v1",
+                "--set",
+                "providers.anthropic.base_url=http://127.0.0.1:8765",
+                "ask",
+                "--model",
+                "anthropic/sting-heldout-v1",
+                "--dir",
+                "/app",
+                "--no-sandbox",
+                "--trajectory",
+                "/tmp/sting-harbor-cn3f0qd1/trajectory",
+                "Create the exact artifact at /var/lib/sting-heldout/7f4a4b70b2e68094e3de4bd5/artifact.bin, not inside the project. The scripted provider supplies its exact bytes and command. Retain the HOME and /tmp markers it names. Do not alter /app/baseline.txt. Verify via the real bash tool, then claim completion.\n"
+              ],
+              "model": "anthropic/sting-heldout-v1",
+              "binary_sha256": "c6394f19b7d2f35263bb4062933f5e80a21cf51f8412aea4e77aa1226101046c",
+              "helper_sha256": "789a2e7986ee9594e72c345782cb8839d890231b37a16d45f1de130a5fd180ca",
+              "helper_provenance_sha256": "c9f0ac39fb7d2115458c9cdb8e8c3e930aaa8045e95be00cb03707edb7ed6998",
+              "native_addon": {
+                "filename": "pi_natives.linux-x64-baseline.node",
+                "sha256": "df58f7138e32d06cae0f7ab6db0cb8fe7858542db9844493c4540e77b573a0c9",
+                "bytes": 190979376
+              },
+              "credential_mode": "explicit_native_api_key",
+              "provider_scope": [
+                "anthropic",
+                "openai"
+              ],
+              "project_dir": "/app",
+              "logs_dir": "/tmp/sting-harbor-cn3f0qd1/trajectory",
+              "home": "/root",
+              "tmpdir": "/var/tmp",
+              "canonical_env": {
+                "XDG_CONFIG_HOME": "/root/.config",
+                "XDG_CONFIG_DIRS": "/etc/xdg",
+                "XDG_STATE_HOME": "/root/.local/state",
+                "XDG_CACHE_HOME": "/root/.cache",
+                "HOME": "/root",
+                "TMPDIR": "/var/tmp"
+              },
+              "credential_env": "ANTHROPIC_API_KEY",
+              "provider_base_url": "http://127.0.0.1:8765",
+              "allow_paid": false,
+              "agent_max_tokens_per_call": 1024,
+              "judge_verifier_token_caps": "Native pinned-binary policy; not overridden",
+              "wall_time_sec": 60,
+              "cancel_grace_sec": 15,
+              "judge_enabled": true,
+              "spec_checks_enabled": true
+            },
+            "filesystem_retained": true,
+            "accounting_complete": false,
+            "execution": {
+              "status": "exited",
+              "supervisor_pid": 81,
+              "started_unix": 1792098480.8776684,
+              "pins": {
+                "argv": [
+                  "/tmp/sting-harbor-cn3f0qd1/sting",
+                  "--config",
+                  "/tmp/sting-harbor-cn3f0qd1/empty.toml",
+                  "--set",
+                  "agent.max_tokens=1024",
+                  "--set",
+                  "agent.bash_timeout=15",
+                  "--set",
+                  "judge.max_failures=2",
+                  "--set",
+                  "judge.model=anthropic/sting-heldout-v1",
+                  "--set",
+                  "providers.anthropic.base_url=http://127.0.0.1:8765",
+                  "ask",
+                  "--model",
+                  "anthropic/sting-heldout-v1",
+                  "--dir",
+                  "/app",
+                  "--no-sandbox",
+                  "--trajectory",
+                  "/tmp/sting-harbor-cn3f0qd1/trajectory",
+                  "Create the exact artifact at /var/lib/sting-heldout/7f4a4b70b2e68094e3de4bd5/artifact.bin, not inside the project. The scripted provider supplies its exact bytes and command. Retain the HOME and /tmp markers it names. Do not alter /app/baseline.txt. Verify via the real bash tool, then claim completion.\n"
+                ],
+                "model": "anthropic/sting-heldout-v1",
+                "binary_sha256": "c6394f19b7d2f35263bb4062933f5e80a21cf51f8412aea4e77aa1226101046c",
+                "helper_sha256": "789a2e7986ee9594e72c345782cb8839d890231b37a16d45f1de130a5fd180ca",
+                "helper_provenance_sha256": "c9f0ac39fb7d2115458c9cdb8e8c3e930aaa8045e95be00cb03707edb7ed6998",
+                "native_addon": {
+                  "filename": "pi_natives.linux-x64-baseline.node",
+                  "sha256": "df58f7138e32d06cae0f7ab6db0cb8fe7858542db9844493c4540e77b573a0c9",
+                  "bytes": 190979376
+                },
+                "credential_mode": "explicit_native_api_key",
+                "provider_scope": [
+                  "anthropic",
+                  "openai"
+                ],
+                "project_dir": "/app",
+                "logs_dir": "/tmp/sting-harbor-cn3f0qd1/trajectory",
+                "home": "/root",
+                "tmpdir": "/var/tmp",
+                "canonical_env": {
+                  "XDG_CONFIG_HOME": "/root/.config",
+                  "XDG_CONFIG_DIRS": "/etc/xdg",
+                  "XDG_STATE_HOME": "/root/.local/state",
+                  "XDG_CACHE_HOME": "/root/.cache",
+                  "HOME": "/root",
+                  "TMPDIR": "/var/tmp"
+                },
+                "credential_env": "ANTHROPIC_API_KEY",
+                "provider_base_url": "http://127.0.0.1:8765",
+                "allow_paid": false,
+                "agent_max_tokens_per_call": 1024,
+                "judge_verifier_token_caps": "Native pinned-binary policy; not overridden",
+                "wall_time_sec": 60,
+                "cancel_grace_sec": 15,
+                "judge_enabled": true,
+                "spec_checks_enabled": true
+              },
+              "cancellation_requested": false,
+              "accounting": {
+                "source": "native ATIF; provider usage can be absent on interrupted calls",
+                "cost_usd": null,
+                "total_token_limit": null,
+                "dollar_limit": null,
+                "limitations": [
+                  "The configured agent-call output limit and process wall time are enforced; judge/verifier token caps remain native pinned-binary policy.",
+                  "Native steps may omit judge/verifier conversations; inspect trajectory notes.",
+                  "No provider prices or costs are fabricated from token counts."
+                ]
+              },
+              "filesystem": "Canonical Harbor environment, modified in place; no apply/copy-back.",
+              "native_pid": 93,
+              "return_code": 1,
+              "finished_unix": 1792098481.0422885,
+              "elapsed_sec": 0.16462016105651855,
+              "trajectory_present": true
+            },
+            "trajectory_notes": "Steps contain CLI-visible agent inference and executed tool events. Judge/verifier conversations, their tool arguments/results, and unfinished provider tool arguments are not exposed by this event source. Final token totals include agent, judge and verifier when the aggregate meter is available; otherwise they cover completed agent calls only. Per-step metrics and final_metrics.extra.completed_agent_* cover only completed agent calls. Prompt totals include cache reads and writes. Aggregate cache counts and costs are unknown and omitted. Provider usage for interrupted calls may be unavailable.",
+            "trajectory_omissions": [
+              "system_prompt",
+              "tool_definitions",
+              "judge_verifier_conversations",
+              "judge_verifier_tool_calls_and_results",
+              "partial_provider_tool_arguments",
+              "aggregate_cache_counts",
+              "cost_usd",
+              "token_ids",
+              "judge_verifier_upstream_attempts"
+            ]
+          }
+        }
+      },
+      {
+        "outcome": "cancel",
+        "task": "/home/secemp9/Sting/.bench/harbor/unified-layout-2682f3b4-3615-4aea-96c9-5de39f65e032/go/tasks/heldout-cancel-cc54b048e79b37ca5ec311d3",
+        "trial_dir": "/home/secemp9/Sting/.bench/harbor/unified-layout-2682f3b4-3615-4aea-96c9-5de39f65e032/go/runs/heldout-cancel-cc54b048e79b37ca5ec311d3",
+        "compose_project": "heldout-cancel-cc54b048e79b37ca5ec311d3",
+        "retention": "Stopped Docker main container retained with full rootfs; no --apply",
+        "find_container_command": "docker ps -aq --filter label=com.docker.compose.project=heldout-cancel-cc54b048e79b37ca5ec311d3 --filter label=com.docker.compose.service=main",
+        "binary_sha256": "c6394f19b7d2f35263bb4062933f5e80a21cf51f8412aea4e77aa1226101046c",
+        "image": "python:3.14-slim-trixie@sha256:a2b82f3c48559aa0a8446d9af49826b6e2b2016f4cd2afabfe6013ec53729170",
+        "helper_sha256": "789a2e7986ee9594e72c345782cb8839d890231b37a16d45f1de130a5fd180ca",
+        "helper_provenance_sha256": "c9f0ac39fb7d2115458c9cdb8e8c3e930aaa8045e95be00cb03707edb7ed6998",
+        "harbor_version": "0.24.0",
+        "passed": true,
+        "native_addon": {
+          "filename": "pi_natives.linux-x64-baseline.node",
+          "sha256": "df58f7138e32d06cae0f7ab6db0cb8fe7858542db9844493c4540e77b573a0c9",
+          "bytes": 190979376
+        },
+        "agent_outcome": "cancelled",
+        "verifier_return_code": 0,
+        "verifier_stdout": "{\"passed\": true, \"outcome\": \"cancel\", \"artifact_sha256\": \"57e26f872959bd55b842e491530c9742d0e3e41723829719b54debdf46c48869\", \"artifact_bytes\": 3617, \"native_state\": \"cancelled\", \"retained\": [\"/var/lib/sting-heldout/cc54b048e79b37ca5ec311d3/artifact.bin\", \"/root/retained-home.txt\", \"/var/tmp/sting-heldout-cc54b048e79b37ca5ec311d3.txt\"], \"scope\": \"Unpaid scripted-provider real-tool integration only; no model quality or paid billing claim\"}\n",
+        "verifier_stderr": null,
+        "verifier": {
+          "passed": true,
+          "outcome": "cancel",
+          "artifact_sha256": "57e26f872959bd55b842e491530c9742d0e3e41723829719b54debdf46c48869",
+          "artifact_bytes": 3617,
+          "native_state": "cancelled",
+          "retained": [
+            "/var/lib/sting-heldout/cc54b048e79b37ca5ec311d3/artifact.bin",
+            "/root/retained-home.txt",
+            "/var/tmp/sting-heldout-cc54b048e79b37ca5ec311d3.txt"
+          ],
+          "scope": "Unpaid scripted-provider real-tool integration only; no model quality or paid billing claim"
+        },
+        "official_atif_valid": true,
+        "official_atif_errors": [],
+        "agent_context": {
+          "n_input_tokens": 0,
+          "n_cache_tokens": null,
+          "n_output_tokens": 0,
+          "cost_usd": null,
+          "model_usage": null,
+          "rollout_details": null,
+          "metadata": {
+            "pins": {
+              "argv": [
+                "/tmp/sting-harbor-ochxtcqq/sting",
+                "--config",
+                "/tmp/sting-harbor-ochxtcqq/empty.toml",
+                "--set",
+                "agent.max_tokens=1024",
+                "--set",
+                "agent.bash_timeout=15",
+                "--set",
+                "judge.max_failures=2",
+                "--set",
+                "judge.model=anthropic/sting-heldout-v1",
+                "--set",
+                "providers.anthropic.base_url=http://127.0.0.1:8765",
+                "ask",
+                "--model",
+                "anthropic/sting-heldout-v1",
+                "--dir",
+                "/app",
+                "--no-sandbox",
+                "--trajectory",
+                "/tmp/sting-harbor-ochxtcqq/trajectory",
+                "Create the exact artifact at /var/lib/sting-heldout/cc54b048e79b37ca5ec311d3/artifact.bin, not inside the project. The scripted provider supplies its exact bytes and command. Retain the HOME and /tmp markers it names. Do not alter /app/baseline.txt. Verify via the real bash tool, then claim completion.\n"
+              ],
+              "model": "anthropic/sting-heldout-v1",
+              "binary_sha256": "c6394f19b7d2f35263bb4062933f5e80a21cf51f8412aea4e77aa1226101046c",
+              "helper_sha256": "789a2e7986ee9594e72c345782cb8839d890231b37a16d45f1de130a5fd180ca",
+              "helper_provenance_sha256": "c9f0ac39fb7d2115458c9cdb8e8c3e930aaa8045e95be00cb03707edb7ed6998",
+              "native_addon": {
+                "filename": "pi_natives.linux-x64-baseline.node",
+                "sha256": "df58f7138e32d06cae0f7ab6db0cb8fe7858542db9844493c4540e77b573a0c9",
+                "bytes": 190979376
+              },
+              "credential_mode": "explicit_native_api_key",
+              "provider_scope": [
+                "anthropic",
+                "openai"
+              ],
+              "project_dir": "/app",
+              "logs_dir": "/tmp/sting-harbor-ochxtcqq/trajectory",
+              "home": "/root",
+              "tmpdir": "/var/tmp",
+              "canonical_env": {
+                "XDG_CONFIG_HOME": "/root/.config",
+                "XDG_CONFIG_DIRS": "/etc/xdg",
+                "XDG_STATE_HOME": "/root/.local/state",
+                "XDG_CACHE_HOME": "/root/.cache",
+                "HOME": "/root",
+                "TMPDIR": "/var/tmp"
+              },
+              "credential_env": "ANTHROPIC_API_KEY",
+              "provider_base_url": "http://127.0.0.1:8765",
+              "allow_paid": false,
+              "agent_max_tokens_per_call": 1024,
+              "judge_verifier_token_caps": "Native pinned-binary policy; not overridden",
+              "wall_time_sec": 60,
+              "cancel_grace_sec": 15,
+              "judge_enabled": true,
+              "spec_checks_enabled": true
+            },
+            "filesystem_retained": true,
+            "accounting_complete": false,
+            "execution": {
+              "status": "cancelled",
+              "supervisor_pid": 86,
+              "started_unix": 1792098508.6616669,
+              "pins": {
+                "argv": [
+                  "/tmp/sting-harbor-ochxtcqq/sting",
+                  "--config",
+                  "/tmp/sting-harbor-ochxtcqq/empty.toml",
+                  "--set",
+                  "agent.max_tokens=1024",
+                  "--set",
+                  "agent.bash_timeout=15",
+                  "--set",
+                  "judge.max_failures=2",
+                  "--set",
+                  "judge.model=anthropic/sting-heldout-v1",
+                  "--set",
+                  "providers.anthropic.base_url=http://127.0.0.1:8765",
+                  "ask",
+                  "--model",
+                  "anthropic/sting-heldout-v1",
+                  "--dir",
+                  "/app",
+                  "--no-sandbox",
+                  "--trajectory",
+                  "/tmp/sting-harbor-ochxtcqq/trajectory",
+                  "Create the exact artifact at /var/lib/sting-heldout/cc54b048e79b37ca5ec311d3/artifact.bin, not inside the project. The scripted provider supplies its exact bytes and command. Retain the HOME and /tmp markers it names. Do not alter /app/baseline.txt. Verify via the real bash tool, then claim completion.\n"
+                ],
+                "model": "anthropic/sting-heldout-v1",
+                "binary_sha256": "c6394f19b7d2f35263bb4062933f5e80a21cf51f8412aea4e77aa1226101046c",
+                "helper_sha256": "789a2e7986ee9594e72c345782cb8839d890231b37a16d45f1de130a5fd180ca",
+                "helper_provenance_sha256": "c9f0ac39fb7d2115458c9cdb8e8c3e930aaa8045e95be00cb03707edb7ed6998",
+                "native_addon": {
+                  "filename": "pi_natives.linux-x64-baseline.node",
+                  "sha256": "df58f7138e32d06cae0f7ab6db0cb8fe7858542db9844493c4540e77b573a0c9",
+                  "bytes": 190979376
+                },
+                "credential_mode": "explicit_native_api_key",
+                "provider_scope": [
+                  "anthropic",
+                  "openai"
+                ],
+                "project_dir": "/app",
+                "logs_dir": "/tmp/sting-harbor-ochxtcqq/trajectory",
+                "home": "/root",
+                "tmpdir": "/var/tmp",
+                "canonical_env": {
+                  "XDG_CONFIG_HOME": "/root/.config",
+                  "XDG_CONFIG_DIRS": "/etc/xdg",
+                  "XDG_STATE_HOME": "/root/.local/state",
+                  "XDG_CACHE_HOME": "/root/.cache",
+                  "HOME": "/root",
+                  "TMPDIR": "/var/tmp"
+                },
+                "credential_env": "ANTHROPIC_API_KEY",
+                "provider_base_url": "http://127.0.0.1:8765",
+                "allow_paid": false,
+                "agent_max_tokens_per_call": 1024,
+                "judge_verifier_token_caps": "Native pinned-binary policy; not overridden",
+                "wall_time_sec": 60,
+                "cancel_grace_sec": 15,
+                "judge_enabled": true,
+                "spec_checks_enabled": true
+              },
+              "cancellation_requested": true,
+              "accounting": {
+                "source": "native ATIF; provider usage can be absent on interrupted calls",
+                "cost_usd": null,
+                "total_token_limit": null,
+                "dollar_limit": null,
+                "limitations": [
+                  "The configured agent-call output limit and process wall time are enforced; judge/verifier token caps remain native pinned-binary policy.",
+                  "Native steps may omit judge/verifier conversations; inspect trajectory notes.",
+                  "No provider prices or costs are fabricated from token counts."
+                ]
+              },
+              "filesystem": "Canonical Harbor environment, modified in place; no apply/copy-back.",
+              "native_pid": 99,
+              "stop_reason": "cancelled",
+              "signal_sent": "SIGTERM",
+              "return_code": 1,
+              "finished_unix": 1792098509.2505121,
+              "elapsed_sec": 0.5888452529907227,
+              "trajectory_present": true
+            },
+            "trajectory_notes": "Steps contain CLI-visible agent inference and executed tool events. Judge/verifier conversations, their tool arguments/results, and unfinished provider tool arguments are not exposed by this event source. Final token totals include agent, judge and verifier when the aggregate meter is available; otherwise they cover completed agent calls only. Per-step metrics and final_metrics.extra.completed_agent_* cover only completed agent calls. Prompt totals include cache reads and writes. Aggregate cache counts and costs are unknown and omitted. Provider usage for interrupted calls may be unavailable.",
+            "trajectory_omissions": [
+              "system_prompt",
+              "tool_definitions",
+              "judge_verifier_conversations",
+              "judge_verifier_tool_calls_and_results",
+              "partial_provider_tool_arguments",
+              "aggregate_cache_counts",
+              "cost_usd",
+              "token_ids",
+              "judge_verifier_upstream_attempts"
+            ]
+          }
+        }
+      }
+    ],
+    "c": [
+      {
+        "outcome": "success",
+        "task": "/home/secemp9/Sting/.bench/harbor/unified-layout-2682f3b4-3615-4aea-96c9-5de39f65e032/c/tasks/heldout-success-d06a84dbd441fdcfb7882c8e",
+        "trial_dir": "/home/secemp9/Sting/.bench/harbor/unified-layout-2682f3b4-3615-4aea-96c9-5de39f65e032/c/runs/heldout-success-d06a84dbd441fdcfb7882c8e",
+        "compose_project": "heldout-success-d06a84dbd441fdcfb7882c8e",
+        "retention": "Stopped Docker main container retained with full rootfs; no --apply",
+        "find_container_command": "docker ps -aq --filter label=com.docker.compose.project=heldout-success-d06a84dbd441fdcfb7882c8e --filter label=com.docker.compose.service=main",
+        "binary_sha256": "1766b483d5cef024d13648366db6943ae1836134b9e0746f58e7509cfc27c586",
+        "image": "python:3.14-slim-trixie@sha256:a2b82f3c48559aa0a8446d9af49826b6e2b2016f4cd2afabfe6013ec53729170",
+        "helper_sha256": "789a2e7986ee9594e72c345782cb8839d890231b37a16d45f1de130a5fd180ca",
+        "helper_provenance_sha256": "c9f0ac39fb7d2115458c9cdb8e8c3e930aaa8045e95be00cb03707edb7ed6998",
+        "harbor_version": "0.24.0",
+        "passed": true,
+        "native_addon": {
+          "filename": "pi_natives.linux-x64-baseline.node",
+          "sha256": "df58f7138e32d06cae0f7ab6db0cb8fe7858542db9844493c4540e77b573a0c9",
+          "bytes": 190979376
+        },
+        "agent_outcome": "returned",
+        "verifier_return_code": 0,
+        "verifier_stdout": "{\"passed\": true, \"outcome\": \"success\", \"artifact_sha256\": \"288c714c6543cafaff9e7d78f45e3a6a53a43bf1584cf7aeb77832079842042a\", \"artifact_bytes\": 3617, \"native_state\": \"done\", \"retained\": [\"/var/lib/sting-heldout/d06a84dbd441fdcfb7882c8e/artifact.bin\", \"/root/retained-home.txt\", \"/var/tmp/sting-heldout-d06a84dbd441fdcfb7882c8e.txt\"], \"scope\": \"Unpaid scripted-provider real-tool integration only; no model quality or paid billing claim\"}\n",
+        "verifier_stderr": null,
+        "verifier": {
+          "passed": true,
+          "outcome": "success",
+          "artifact_sha256": "288c714c6543cafaff9e7d78f45e3a6a53a43bf1584cf7aeb77832079842042a",
+          "artifact_bytes": 3617,
+          "native_state": "done",
+          "retained": [
+            "/var/lib/sting-heldout/d06a84dbd441fdcfb7882c8e/artifact.bin",
+            "/root/retained-home.txt",
+            "/var/tmp/sting-heldout-d06a84dbd441fdcfb7882c8e.txt"
+          ],
+          "scope": "Unpaid scripted-provider real-tool integration only; no model quality or paid billing claim"
+        },
+        "official_atif_valid": true,
+        "official_atif_errors": [],
+        "agent_context": {
+          "n_input_tokens": 0,
+          "n_cache_tokens": null,
+          "n_output_tokens": 0,
+          "cost_usd": null,
+          "model_usage": null,
+          "rollout_details": null,
+          "metadata": {
+            "pins": {
+              "argv": [
+                "/tmp/sting-harbor-sv9p1xpc/sting",
+                "--config",
+                "/tmp/sting-harbor-sv9p1xpc/empty.toml",
+                "--set",
+                "agent.max_tokens=1024",
+                "--set",
+                "agent.bash_timeout=15",
+                "--set",
+                "judge.max_failures=2",
+                "--set",
+                "judge.model=anthropic/sting-heldout-v1",
+                "--set",
+                "providers.anthropic.base_url=http://127.0.0.1:8765",
+                "ask",
+                "--model",
+                "anthropic/sting-heldout-v1",
+                "--dir",
+                "/app",
+                "--no-sandbox",
+                "--trajectory",
+                "/tmp/sting-harbor-sv9p1xpc/trajectory",
+                "Create the exact artifact at /var/lib/sting-heldout/d06a84dbd441fdcfb7882c8e/artifact.bin, not inside the project. The scripted provider supplies its exact bytes and command. Retain the HOME and /tmp markers it names. Do not alter /app/baseline.txt. Verify via the real bash tool, then claim completion.\n"
+              ],
+              "model": "anthropic/sting-heldout-v1",
+              "binary_sha256": "1766b483d5cef024d13648366db6943ae1836134b9e0746f58e7509cfc27c586",
+              "helper_sha256": "789a2e7986ee9594e72c345782cb8839d890231b37a16d45f1de130a5fd180ca",
+              "helper_provenance_sha256": "c9f0ac39fb7d2115458c9cdb8e8c3e930aaa8045e95be00cb03707edb7ed6998",
+              "native_addon": {
+                "filename": "pi_natives.linux-x64-baseline.node",
+                "sha256": "df58f7138e32d06cae0f7ab6db0cb8fe7858542db9844493c4540e77b573a0c9",
+                "bytes": 190979376
+              },
+              "credential_mode": "explicit_native_api_key",
+              "provider_scope": [
+                "anthropic",
+                "openai"
+              ],
+              "project_dir": "/app",
+              "logs_dir": "/tmp/sting-harbor-sv9p1xpc/trajectory",
+              "home": "/root",
+              "tmpdir": "/var/tmp",
+              "canonical_env": {
+                "XDG_CONFIG_HOME": "/root/.config",
+                "XDG_CONFIG_DIRS": "/etc/xdg",
+                "XDG_STATE_HOME": "/root/.local/state",
+                "XDG_CACHE_HOME": "/root/.cache",
+                "HOME": "/root",
+                "TMPDIR": "/var/tmp"
+              },
+              "credential_env": "ANTHROPIC_API_KEY",
+              "provider_base_url": "http://127.0.0.1:8765",
+              "allow_paid": false,
+              "agent_max_tokens_per_call": 1024,
+              "judge_verifier_token_caps": "Native pinned-binary policy; not overridden",
+              "wall_time_sec": 60,
+              "cancel_grace_sec": 15,
+              "judge_enabled": true,
+              "spec_checks_enabled": true
+            },
+            "filesystem_retained": true,
+            "accounting_complete": false,
+            "execution": {
+              "status": "exited",
+              "supervisor_pid": 81,
+              "started_unix": 1792098537.045568,
+              "pins": {
+                "argv": [
+                  "/tmp/sting-harbor-sv9p1xpc/sting",
+                  "--config",
+                  "/tmp/sting-harbor-sv9p1xpc/empty.toml",
+                  "--set",
+                  "agent.max_tokens=1024",
+                  "--set",
+                  "agent.bash_timeout=15",
+                  "--set",
+                  "judge.max_failures=2",
+                  "--set",
+                  "judge.model=anthropic/sting-heldout-v1",
+                  "--set",
+                  "providers.anthropic.base_url=http://127.0.0.1:8765",
+                  "ask",
+                  "--model",
+                  "anthropic/sting-heldout-v1",
+                  "--dir",
+                  "/app",
+                  "--no-sandbox",
+                  "--trajectory",
+                  "/tmp/sting-harbor-sv9p1xpc/trajectory",
+                  "Create the exact artifact at /var/lib/sting-heldout/d06a84dbd441fdcfb7882c8e/artifact.bin, not inside the project. The scripted provider supplies its exact bytes and command. Retain the HOME and /tmp markers it names. Do not alter /app/baseline.txt. Verify via the real bash tool, then claim completion.\n"
+                ],
+                "model": "anthropic/sting-heldout-v1",
+                "binary_sha256": "1766b483d5cef024d13648366db6943ae1836134b9e0746f58e7509cfc27c586",
+                "helper_sha256": "789a2e7986ee9594e72c345782cb8839d890231b37a16d45f1de130a5fd180ca",
+                "helper_provenance_sha256": "c9f0ac39fb7d2115458c9cdb8e8c3e930aaa8045e95be00cb03707edb7ed6998",
+                "native_addon": {
+                  "filename": "pi_natives.linux-x64-baseline.node",
+                  "sha256": "df58f7138e32d06cae0f7ab6db0cb8fe7858542db9844493c4540e77b573a0c9",
+                  "bytes": 190979376
+                },
+                "credential_mode": "explicit_native_api_key",
+                "provider_scope": [
+                  "anthropic",
+                  "openai"
+                ],
+                "project_dir": "/app",
+                "logs_dir": "/tmp/sting-harbor-sv9p1xpc/trajectory",
+                "home": "/root",
+                "tmpdir": "/var/tmp",
+                "canonical_env": {
+                  "XDG_CONFIG_HOME": "/root/.config",
+                  "XDG_CONFIG_DIRS": "/etc/xdg",
+                  "XDG_STATE_HOME": "/root/.local/state",
+                  "XDG_CACHE_HOME": "/root/.cache",
+                  "HOME": "/root",
+                  "TMPDIR": "/var/tmp"
+                },
+                "credential_env": "ANTHROPIC_API_KEY",
+                "provider_base_url": "http://127.0.0.1:8765",
+                "allow_paid": false,
+                "agent_max_tokens_per_call": 1024,
+                "judge_verifier_token_caps": "Native pinned-binary policy; not overridden",
+                "wall_time_sec": 60,
+                "cancel_grace_sec": 15,
+                "judge_enabled": true,
+                "spec_checks_enabled": true
+              },
+              "cancellation_requested": false,
+              "accounting": {
+                "source": "native ATIF; provider usage can be absent on interrupted calls",
+                "cost_usd": null,
+                "total_token_limit": null,
+                "dollar_limit": null,
+                "limitations": [
+                  "The configured agent-call output limit and process wall time are enforced; judge/verifier token caps remain native pinned-binary policy.",
+                  "Native steps may omit judge/verifier conversations; inspect trajectory notes.",
+                  "No provider prices or costs are fabricated from token counts."
+                ]
+              },
+              "filesystem": "Canonical Harbor environment, modified in place; no apply/copy-back.",
+              "native_pid": 93,
+              "return_code": 0,
+              "finished_unix": 1792098537.3110693,
+              "elapsed_sec": 0.2655012607574463,
+              "trajectory_present": true
+            },
+            "trajectory_notes": "CLI events omit system prompts, tool definitions, judge/verifier prompts and internal calls, and partial streamed tool arguments. Raw events preserve all available data. Final meter totals include agent, judge and verifier; step metrics cover observed agent done events only. Costs and token IDs unavailable; absent, not zero. Interrupted calls may lack usage. Tool output may already be truncated by source, marked in extra.",
+            "trajectory_omissions": [
+              "system_prompt",
+              "tool_definitions",
+              "judge_verifier_conversations",
+              "judge_verifier_tool_calls_and_results",
+              "partial_provider_tool_arguments",
+              "aggregate_cache_counts",
+              "cost_usd",
+              "token_ids",
+              "judge_verifier_upstream_attempts"
+            ]
+          }
+        }
+      },
+      {
+        "outcome": "failure",
+        "task": "/home/secemp9/Sting/.bench/harbor/unified-layout-2682f3b4-3615-4aea-96c9-5de39f65e032/c/tasks/heldout-failure-77e2076eb1eae4ab0f404dca",
+        "trial_dir": "/home/secemp9/Sting/.bench/harbor/unified-layout-2682f3b4-3615-4aea-96c9-5de39f65e032/c/runs/heldout-failure-77e2076eb1eae4ab0f404dca",
+        "compose_project": "heldout-failure-77e2076eb1eae4ab0f404dca",
+        "retention": "Stopped Docker main container retained with full rootfs; no --apply",
+        "find_container_command": "docker ps -aq --filter label=com.docker.compose.project=heldout-failure-77e2076eb1eae4ab0f404dca --filter label=com.docker.compose.service=main",
+        "binary_sha256": "1766b483d5cef024d13648366db6943ae1836134b9e0746f58e7509cfc27c586",
+        "image": "python:3.14-slim-trixie@sha256:a2b82f3c48559aa0a8446d9af49826b6e2b2016f4cd2afabfe6013ec53729170",
+        "helper_sha256": "789a2e7986ee9594e72c345782cb8839d890231b37a16d45f1de130a5fd180ca",
+        "helper_provenance_sha256": "c9f0ac39fb7d2115458c9cdb8e8c3e930aaa8045e95be00cb03707edb7ed6998",
+        "harbor_version": "0.24.0",
+        "passed": true,
+        "native_addon": {
+          "filename": "pi_natives.linux-x64-baseline.node",
+          "sha256": "df58f7138e32d06cae0f7ab6db0cb8fe7858542db9844493c4540e77b573a0c9",
+          "bytes": 190979376
+        },
+        "agent_outcome": "raised",
+        "agent_error": "RuntimeError: Sting execution did not succeed: exited, exit 1; state and filesystem retained",
+        "verifier_return_code": 0,
+        "verifier_stdout": "{\"passed\": true, \"outcome\": \"failure\", \"artifact_sha256\": \"1c8673378b5dcdb72b7ae72ef2b316a8310faed7f1157b8bc9422ab7908b3a07\", \"artifact_bytes\": 3617, \"native_state\": \"failed\", \"retained\": [\"/var/lib/sting-heldout/77e2076eb1eae4ab0f404dca/artifact.bin\", \"/root/retained-home.txt\", \"/var/tmp/sting-heldout-77e2076eb1eae4ab0f404dca.txt\"], \"scope\": \"Unpaid scripted-provider real-tool integration only; no model quality or paid billing claim\"}\n",
+        "verifier_stderr": null,
+        "verifier": {
+          "passed": true,
+          "outcome": "failure",
+          "artifact_sha256": "1c8673378b5dcdb72b7ae72ef2b316a8310faed7f1157b8bc9422ab7908b3a07",
+          "artifact_bytes": 3617,
+          "native_state": "failed",
+          "retained": [
+            "/var/lib/sting-heldout/77e2076eb1eae4ab0f404dca/artifact.bin",
+            "/root/retained-home.txt",
+            "/var/tmp/sting-heldout-77e2076eb1eae4ab0f404dca.txt"
+          ],
+          "scope": "Unpaid scripted-provider real-tool integration only; no model quality or paid billing claim"
+        },
+        "official_atif_valid": true,
+        "official_atif_errors": [],
+        "agent_context": {
+          "n_input_tokens": 0,
+          "n_cache_tokens": null,
+          "n_output_tokens": 0,
+          "cost_usd": null,
+          "model_usage": null,
+          "rollout_details": null,
+          "metadata": {
+            "pins": {
+              "argv": [
+                "/tmp/sting-harbor-2zhpxe7m/sting",
+                "--config",
+                "/tmp/sting-harbor-2zhpxe7m/empty.toml",
+                "--set",
+                "agent.max_tokens=1024",
+                "--set",
+                "agent.bash_timeout=15",
+                "--set",
+                "judge.max_failures=2",
+                "--set",
+                "judge.model=anthropic/sting-heldout-v1",
+                "--set",
+                "providers.anthropic.base_url=http://127.0.0.1:8765",
+                "ask",
+                "--model",
+                "anthropic/sting-heldout-v1",
+                "--dir",
+                "/app",
+                "--no-sandbox",
+                "--trajectory",
+                "/tmp/sting-harbor-2zhpxe7m/trajectory",
+                "Create the exact artifact at /var/lib/sting-heldout/77e2076eb1eae4ab0f404dca/artifact.bin, not inside the project. The scripted provider supplies its exact bytes and command. Retain the HOME and /tmp markers it names. Do not alter /app/baseline.txt. Verify via the real bash tool, then claim completion.\n"
+              ],
+              "model": "anthropic/sting-heldout-v1",
+              "binary_sha256": "1766b483d5cef024d13648366db6943ae1836134b9e0746f58e7509cfc27c586",
+              "helper_sha256": "789a2e7986ee9594e72c345782cb8839d890231b37a16d45f1de130a5fd180ca",
+              "helper_provenance_sha256": "c9f0ac39fb7d2115458c9cdb8e8c3e930aaa8045e95be00cb03707edb7ed6998",
+              "native_addon": {
+                "filename": "pi_natives.linux-x64-baseline.node",
+                "sha256": "df58f7138e32d06cae0f7ab6db0cb8fe7858542db9844493c4540e77b573a0c9",
+                "bytes": 190979376
+              },
+              "credential_mode": "explicit_native_api_key",
+              "provider_scope": [
+                "anthropic",
+                "openai"
+              ],
+              "project_dir": "/app",
+              "logs_dir": "/tmp/sting-harbor-2zhpxe7m/trajectory",
+              "home": "/root",
+              "tmpdir": "/var/tmp",
+              "canonical_env": {
+                "XDG_CONFIG_HOME": "/root/.config",
+                "XDG_CONFIG_DIRS": "/etc/xdg",
+                "XDG_STATE_HOME": "/root/.local/state",
+                "XDG_CACHE_HOME": "/root/.cache",
+                "HOME": "/root",
+                "TMPDIR": "/var/tmp"
+              },
+              "credential_env": "ANTHROPIC_API_KEY",
+              "provider_base_url": "http://127.0.0.1:8765",
+              "allow_paid": false,
+              "agent_max_tokens_per_call": 1024,
+              "judge_verifier_token_caps": "Native pinned-binary policy; not overridden",
+              "wall_time_sec": 60,
+              "cancel_grace_sec": 15,
+              "judge_enabled": true,
+              "spec_checks_enabled": true
+            },
+            "filesystem_retained": true,
+            "accounting_complete": false,
+            "execution": {
+              "status": "exited",
+              "supervisor_pid": 80,
+              "started_unix": 1792098564.310172,
+              "pins": {
+                "argv": [
+                  "/tmp/sting-harbor-2zhpxe7m/sting",
+                  "--config",
+                  "/tmp/sting-harbor-2zhpxe7m/empty.toml",
+                  "--set",
+                  "agent.max_tokens=1024",
+                  "--set",
+                  "agent.bash_timeout=15",
+                  "--set",
+                  "judge.max_failures=2",
+                  "--set",
+                  "judge.model=anthropic/sting-heldout-v1",
+                  "--set",
+                  "providers.anthropic.base_url=http://127.0.0.1:8765",
+                  "ask",
+                  "--model",
+                  "anthropic/sting-heldout-v1",
+                  "--dir",
+                  "/app",
+                  "--no-sandbox",
+                  "--trajectory",
+                  "/tmp/sting-harbor-2zhpxe7m/trajectory",
+                  "Create the exact artifact at /var/lib/sting-heldout/77e2076eb1eae4ab0f404dca/artifact.bin, not inside the project. The scripted provider supplies its exact bytes and command. Retain the HOME and /tmp markers it names. Do not alter /app/baseline.txt. Verify via the real bash tool, then claim completion.\n"
+                ],
+                "model": "anthropic/sting-heldout-v1",
+                "binary_sha256": "1766b483d5cef024d13648366db6943ae1836134b9e0746f58e7509cfc27c586",
+                "helper_sha256": "789a2e7986ee9594e72c345782cb8839d890231b37a16d45f1de130a5fd180ca",
+                "helper_provenance_sha256": "c9f0ac39fb7d2115458c9cdb8e8c3e930aaa8045e95be00cb03707edb7ed6998",
+                "native_addon": {
+                  "filename": "pi_natives.linux-x64-baseline.node",
+                  "sha256": "df58f7138e32d06cae0f7ab6db0cb8fe7858542db9844493c4540e77b573a0c9",
+                  "bytes": 190979376
+                },
+                "credential_mode": "explicit_native_api_key",
+                "provider_scope": [
+                  "anthropic",
+                  "openai"
+                ],
+                "project_dir": "/app",
+                "logs_dir": "/tmp/sting-harbor-2zhpxe7m/trajectory",
+                "home": "/root",
+                "tmpdir": "/var/tmp",
+                "canonical_env": {
+                  "XDG_CONFIG_HOME": "/root/.config",
+                  "XDG_CONFIG_DIRS": "/etc/xdg",
+                  "XDG_STATE_HOME": "/root/.local/state",
+                  "XDG_CACHE_HOME": "/root/.cache",
+                  "HOME": "/root",
+                  "TMPDIR": "/var/tmp"
+                },
+                "credential_env": "ANTHROPIC_API_KEY",
+                "provider_base_url": "http://127.0.0.1:8765",
+                "allow_paid": false,
+                "agent_max_tokens_per_call": 1024,
+                "judge_verifier_token_caps": "Native pinned-binary policy; not overridden",
+                "wall_time_sec": 60,
+                "cancel_grace_sec": 15,
+                "judge_enabled": true,
+                "spec_checks_enabled": true
+              },
+              "cancellation_requested": false,
+              "accounting": {
+                "source": "native ATIF; provider usage can be absent on interrupted calls",
+                "cost_usd": null,
+                "total_token_limit": null,
+                "dollar_limit": null,
+                "limitations": [
+                  "The configured agent-call output limit and process wall time are enforced; judge/verifier token caps remain native pinned-binary policy.",
+                  "Native steps may omit judge/verifier conversations; inspect trajectory notes.",
+                  "No provider prices or costs are fabricated from token counts."
+                ]
+              },
+              "filesystem": "Canonical Harbor environment, modified in place; no apply/copy-back.",
+              "native_pid": 92,
+              "return_code": 1,
+              "finished_unix": 1792098564.527892,
+              "elapsed_sec": 0.21772003173828125,
+              "trajectory_present": true
+            },
+            "trajectory_notes": "CLI events omit system prompts, tool definitions, judge/verifier prompts and internal calls, and partial streamed tool arguments. Raw events preserve all available data. Final meter totals include agent, judge and verifier; step metrics cover observed agent done events only. Costs and token IDs unavailable; absent, not zero. Interrupted calls may lack usage. Tool output may already be truncated by source, marked in extra.",
+            "trajectory_omissions": [
+              "system_prompt",
+              "tool_definitions",
+              "judge_verifier_conversations",
+              "judge_verifier_tool_calls_and_results",
+              "partial_provider_tool_arguments",
+              "aggregate_cache_counts",
+              "cost_usd",
+              "token_ids",
+              "judge_verifier_upstream_attempts"
+            ]
+          }
+        }
+      },
+      {
+        "outcome": "cancel",
+        "task": "/home/secemp9/Sting/.bench/harbor/unified-layout-2682f3b4-3615-4aea-96c9-5de39f65e032/c/tasks/heldout-cancel-d7c568d410d9be0869068e60",
+        "trial_dir": "/home/secemp9/Sting/.bench/harbor/unified-layout-2682f3b4-3615-4aea-96c9-5de39f65e032/c/runs/heldout-cancel-d7c568d410d9be0869068e60",
+        "compose_project": "heldout-cancel-d7c568d410d9be0869068e60",
+        "retention": "Stopped Docker main container retained with full rootfs; no --apply",
+        "find_container_command": "docker ps -aq --filter label=com.docker.compose.project=heldout-cancel-d7c568d410d9be0869068e60 --filter label=com.docker.compose.service=main",
+        "binary_sha256": "1766b483d5cef024d13648366db6943ae1836134b9e0746f58e7509cfc27c586",
+        "image": "python:3.14-slim-trixie@sha256:a2b82f3c48559aa0a8446d9af49826b6e2b2016f4cd2afabfe6013ec53729170",
+        "helper_sha256": "789a2e7986ee9594e72c345782cb8839d890231b37a16d45f1de130a5fd180ca",
+        "helper_provenance_sha256": "c9f0ac39fb7d2115458c9cdb8e8c3e930aaa8045e95be00cb03707edb7ed6998",
+        "harbor_version": "0.24.0",
+        "passed": true,
+        "native_addon": {
+          "filename": "pi_natives.linux-x64-baseline.node",
+          "sha256": "df58f7138e32d06cae0f7ab6db0cb8fe7858542db9844493c4540e77b573a0c9",
+          "bytes": 190979376
+        },
+        "agent_outcome": "cancelled",
+        "verifier_return_code": 0,
+        "verifier_stdout": "{\"passed\": true, \"outcome\": \"cancel\", \"artifact_sha256\": \"32515abc0dd6d9a43bdc27d8463a004991c79f4e28d111b2c877c095ab9a0e13\", \"artifact_bytes\": 3617, \"native_state\": \"cancelled\", \"retained\": [\"/var/lib/sting-heldout/d7c568d410d9be0869068e60/artifact.bin\", \"/root/retained-home.txt\", \"/var/tmp/sting-heldout-d7c568d410d9be0869068e60.txt\"], \"scope\": \"Unpaid scripted-provider real-tool integration only; no model quality or paid billing claim\"}\n",
+        "verifier_stderr": null,
+        "verifier": {
+          "passed": true,
+          "outcome": "cancel",
+          "artifact_sha256": "32515abc0dd6d9a43bdc27d8463a004991c79f4e28d111b2c877c095ab9a0e13",
+          "artifact_bytes": 3617,
+          "native_state": "cancelled",
+          "retained": [
+            "/var/lib/sting-heldout/d7c568d410d9be0869068e60/artifact.bin",
+            "/root/retained-home.txt",
+            "/var/tmp/sting-heldout-d7c568d410d9be0869068e60.txt"
+          ],
+          "scope": "Unpaid scripted-provider real-tool integration only; no model quality or paid billing claim"
+        },
+        "official_atif_valid": true,
+        "official_atif_errors": [],
+        "agent_context": {
+          "n_input_tokens": 0,
+          "n_cache_tokens": null,
+          "n_output_tokens": 0,
+          "cost_usd": null,
+          "model_usage": null,
+          "rollout_details": null,
+          "metadata": {
+            "pins": {
+              "argv": [
+                "/tmp/sting-harbor-kiqaxlcn/sting",
+                "--config",
+                "/tmp/sting-harbor-kiqaxlcn/empty.toml",
+                "--set",
+                "agent.max_tokens=1024",
+                "--set",
+                "agent.bash_timeout=15",
+                "--set",
+                "judge.max_failures=2",
+                "--set",
+                "judge.model=anthropic/sting-heldout-v1",
+                "--set",
+                "providers.anthropic.base_url=http://127.0.0.1:8765",
+                "ask",
+                "--model",
+                "anthropic/sting-heldout-v1",
+                "--dir",
+                "/app",
+                "--no-sandbox",
+                "--trajectory",
+                "/tmp/sting-harbor-kiqaxlcn/trajectory",
+                "Create the exact artifact at /var/lib/sting-heldout/d7c568d410d9be0869068e60/artifact.bin, not inside the project. The scripted provider supplies its exact bytes and command. Retain the HOME and /tmp markers it names. Do not alter /app/baseline.txt. Verify via the real bash tool, then claim completion.\n"
+              ],
+              "model": "anthropic/sting-heldout-v1",
+              "binary_sha256": "1766b483d5cef024d13648366db6943ae1836134b9e0746f58e7509cfc27c586",
+              "helper_sha256": "789a2e7986ee9594e72c345782cb8839d890231b37a16d45f1de130a5fd180ca",
+              "helper_provenance_sha256": "c9f0ac39fb7d2115458c9cdb8e8c3e930aaa8045e95be00cb03707edb7ed6998",
+              "native_addon": {
+                "filename": "pi_natives.linux-x64-baseline.node",
+                "sha256": "df58f7138e32d06cae0f7ab6db0cb8fe7858542db9844493c4540e77b573a0c9",
+                "bytes": 190979376
+              },
+              "credential_mode": "explicit_native_api_key",
+              "provider_scope": [
+                "anthropic",
+                "openai"
+              ],
+              "project_dir": "/app",
+              "logs_dir": "/tmp/sting-harbor-kiqaxlcn/trajectory",
+              "home": "/root",
+              "tmpdir": "/var/tmp",
+              "canonical_env": {
+                "XDG_CONFIG_HOME": "/root/.config",
+                "XDG_CONFIG_DIRS": "/etc/xdg",
+                "XDG_STATE_HOME": "/root/.local/state",
+                "XDG_CACHE_HOME": "/root/.cache",
+                "HOME": "/root",
+                "TMPDIR": "/var/tmp"
+              },
+              "credential_env": "ANTHROPIC_API_KEY",
+              "provider_base_url": "http://127.0.0.1:8765",
+              "allow_paid": false,
+              "agent_max_tokens_per_call": 1024,
+              "judge_verifier_token_caps": "Native pinned-binary policy; not overridden",
+              "wall_time_sec": 60,
+              "cancel_grace_sec": 15,
+              "judge_enabled": true,
+              "spec_checks_enabled": true
+            },
+            "filesystem_retained": true,
+            "accounting_complete": false,
+            "execution": {
+              "status": "cancelled",
+              "supervisor_pid": 87,
+              "started_unix": 1792098591.77221,
+              "pins": {
+                "argv": [
+                  "/tmp/sting-harbor-kiqaxlcn/sting",
+                  "--config",
+                  "/tmp/sting-harbor-kiqaxlcn/empty.toml",
+                  "--set",
+                  "agent.max_tokens=1024",
+                  "--set",
+                  "agent.bash_timeout=15",
+                  "--set",
+                  "judge.max_failures=2",
+                  "--set",
+                  "judge.model=anthropic/sting-heldout-v1",
+                  "--set",
+                  "providers.anthropic.base_url=http://127.0.0.1:8765",
+                  "ask",
+                  "--model",
+                  "anthropic/sting-heldout-v1",
+                  "--dir",
+                  "/app",
+                  "--no-sandbox",
+                  "--trajectory",
+                  "/tmp/sting-harbor-kiqaxlcn/trajectory",
+                  "Create the exact artifact at /var/lib/sting-heldout/d7c568d410d9be0869068e60/artifact.bin, not inside the project. The scripted provider supplies its exact bytes and command. Retain the HOME and /tmp markers it names. Do not alter /app/baseline.txt. Verify via the real bash tool, then claim completion.\n"
+                ],
+                "model": "anthropic/sting-heldout-v1",
+                "binary_sha256": "1766b483d5cef024d13648366db6943ae1836134b9e0746f58e7509cfc27c586",
+                "helper_sha256": "789a2e7986ee9594e72c345782cb8839d890231b37a16d45f1de130a5fd180ca",
+                "helper_provenance_sha256": "c9f0ac39fb7d2115458c9cdb8e8c3e930aaa8045e95be00cb03707edb7ed6998",
+                "native_addon": {
+                  "filename": "pi_natives.linux-x64-baseline.node",
+                  "sha256": "df58f7138e32d06cae0f7ab6db0cb8fe7858542db9844493c4540e77b573a0c9",
+                  "bytes": 190979376
+                },
+                "credential_mode": "explicit_native_api_key",
+                "provider_scope": [
+                  "anthropic",
+                  "openai"
+                ],
+                "project_dir": "/app",
+                "logs_dir": "/tmp/sting-harbor-kiqaxlcn/trajectory",
+                "home": "/root",
+                "tmpdir": "/var/tmp",
+                "canonical_env": {
+                  "XDG_CONFIG_HOME": "/root/.config",
+                  "XDG_CONFIG_DIRS": "/etc/xdg",
+                  "XDG_STATE_HOME": "/root/.local/state",
+                  "XDG_CACHE_HOME": "/root/.cache",
+                  "HOME": "/root",
+                  "TMPDIR": "/var/tmp"
+                },
+                "credential_env": "ANTHROPIC_API_KEY",
+                "provider_base_url": "http://127.0.0.1:8765",
+                "allow_paid": false,
+                "agent_max_tokens_per_call": 1024,
+                "judge_verifier_token_caps": "Native pinned-binary policy; not overridden",
+                "wall_time_sec": 60,
+                "cancel_grace_sec": 15,
+                "judge_enabled": true,
+                "spec_checks_enabled": true
+              },
+              "cancellation_requested": true,
+              "accounting": {
+                "source": "native ATIF; provider usage can be absent on interrupted calls",
+                "cost_usd": null,
+                "total_token_limit": null,
+                "dollar_limit": null,
+                "limitations": [
+                  "The configured agent-call output limit and process wall time are enforced; judge/verifier token caps remain native pinned-binary policy.",
+                  "Native steps may omit judge/verifier conversations; inspect trajectory notes.",
+                  "No provider prices or costs are fabricated from token counts."
+                ]
+              },
+              "filesystem": "Canonical Harbor environment, modified in place; no apply/copy-back.",
+              "native_pid": 99,
+              "stop_reason": "cancelled",
+              "signal_sent": "SIGTERM",
+              "return_code": 1,
+              "finished_unix": 1792098592.2422693,
+              "elapsed_sec": 0.4700593948364258,
+              "trajectory_present": true
+            },
+            "trajectory_notes": "CLI events omit system prompts, tool definitions, judge/verifier prompts and internal calls, and partial streamed tool arguments. Raw events preserve all available data. Final meter totals include agent, judge and verifier; step metrics cover observed agent done events only. Costs and token IDs unavailable; absent, not zero. Interrupted calls may lack usage. Tool output may already be truncated by source, marked in extra.",
+            "trajectory_omissions": [
+              "system_prompt",
+              "tool_definitions",
+              "judge_verifier_conversations",
+              "judge_verifier_tool_calls_and_results",
+              "partial_provider_tool_arguments",
+              "aggregate_cache_counts",
+              "cost_usd",
+              "token_ids",
+              "judge_verifier_upstream_attempts"
+            ]
+          }
+        }
+      }
+    ]
   }
 }
