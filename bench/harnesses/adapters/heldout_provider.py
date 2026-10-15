@@ -1,10 +1,11 @@
 """Unpaid Anthropic-protocol fixture; emits real Sting tool calls, not agent results.
 
-Runs only inside the held-out task container. No upstream/model SDK is imported.
+Runs inside an isolated task runtime. No upstream/model SDK is imported.
 Protocol usage is zero because this scripted provider performs no token inference.
 """
 
 import base64
+import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -17,14 +18,34 @@ import time
 def main():
     os.umask(0o077)
     scenario = json.loads(Path(sys.argv[1]).read_text())
-    records = Path("/tmp/sting-fixture-records")
+    records = Path(scenario.get("records_directory", "/tmp/sting-fixture-records"))
     records.mkdir(parents=True, exist_ok=True, mode=0o700)
     lock = threading.Lock()
     sequence = 0
+    tool_steps = scenario["tool_steps"]
 
     def artifact_ok():
+        expected = base64.b64decode(scenario["artifact_base64"])
+        if scenario.get("result_tree_store"):
+            # Env-mode tools cannot modify the provider's host root. Inspect
+            # the real published post-change tree, not a host-side stand-in.
+            trees = Path(scenario["result_tree_store"]) / "trees"
+            relative = scenario["artifact_path"].lstrip("/")
+            for tree in trees.iterdir():
+                if len(tree.name) != 64 or not tree.is_dir():
+                    continue
+                try:
+                    if (tree / relative).read_bytes() == expected:
+                        (records / "observed-result-tree.json").write_text(json.dumps({
+                            "tree": tree.name, "artifact": relative,
+                            "sha256": hashlib.sha256(expected).hexdigest(),
+                        }) + "\n")
+                        return True
+                except OSError:
+                    continue
+            return False
         try:
-            return Path(scenario["artifact_path"]).read_bytes() == base64.b64decode(scenario["artifact_base64"])
+            return Path(scenario["artifact_path"]).read_bytes() == expected
         except OSError:
             return False
 
@@ -61,7 +82,7 @@ def main():
                     or number > scenario["max_requests"]):
                 self.failure("Fixture request pin or request-budget mismatch")
                 return
-            if kind == "agent" and agent_turn > 0 and scenario["outcome"] == "failure":
+            if kind == "agent" and agent_turn >= len(tool_steps) and scenario["outcome"] == "failure":
                 self.failure("Intentional held-out provider failure after the real filesystem tool completed")
                 return
             self.send_response(200)
@@ -77,7 +98,7 @@ def main():
                         "usage": {"input_tokens": 0, "output_tokens": 0},
                     },
                 })
-                if kind == "agent" and agent_turn > 0 and scenario["outcome"] == "cancel":
+                if kind == "agent" and agent_turn >= len(tool_steps) and scenario["outcome"] == "cancel":
                     self.event("content_block_start", {"type": "content_block_start", "index": 0,
                                "content_block": {"type": "text", "text": ""}})
                     self.event("content_block_delta", {"type": "content_block_delta", "index": 0,
@@ -93,21 +114,23 @@ def main():
                     import shlex
                     arguments = {"checks": [{
                         "id": "outside-project-exact-bytes", "requirement": "Exact bytes outside /app",
-                        "command": "python3 -c " + shlex.quote(check), "derivation": "task",
+                        "command": scenario.get("check_command", "python3 -c " + shlex.quote(check)), "derivation": "task",
                         "expect_exit": 0, "expect_stdout": None,
                     }]}
                     tool = "spec_checks"
                 elif kind == "judge":
                     properties = next(tool["input_schema"]["properties"] for tool in request["tools"] if tool["name"] == forced)
                     passed = artifact_ok()
-                    evidence = "Scripted fixture judge inspected the actual outside-project artifact: " + ("exact bytes match" if passed else "missing or mismatched")
+                    location = "published sandbox result tree" if scenario.get("result_tree_store") else "outside-project artifact"
+                    evidence = "Scripted fixture judge inspected the actual " + location + ": " + ("exact bytes match" if passed else "missing or mismatched")
                     arguments = {key: {"evidence": evidence, "result": "pass" if passed else "fail"} for key in properties}
                     tool = forced
-                elif agent_turn == 0:
-                    tool, arguments = "bash", {"cmd": scenario["tool_command"], "timeout_s": 15}
+                elif agent_turn < len(tool_steps):
+                    step = tool_steps[agent_turn]
+                    tool, arguments = step["name"], step["arguments"]
                 else:
                     tool, arguments = "done", {"summary": "Created the exact-byte outside-project artifact and retained HOME/tmp markers.",
-                                              "evidence": "The real bash tool printed the complete base64 artifact, SHA256, and retention paths; independent grading happens after exit."}
+                                              "evidence": "Real tool observations and the published result tree were recorded; independent grading happens after exit."}
                 self.event("content_block_start", {"type": "content_block_start", "index": 0,
                            "content_block": {"type": "tool_use", "id": f"fixture-call-{number}", "name": tool, "input": {}}})
                 self.event("content_block_delta", {"type": "content_block_delta", "index": 0,

@@ -204,7 +204,84 @@ Thirty-one interleaved rounds compare the same native workloads and record share
 
 Both optimized profiles win every paired parser/actor comparison; classifier and SSE spreads remain in the raw evidence rather than becoming a universal speedup claim. Retain ThinLTO as the optimized native build: on a fresh C checkout, `CFLAGS='-O3 -g -flto=thin' make CC=clang` sets the optimization flags in the environment while preserving the Makefile's required flags. The portable default keeps its existing compiler requirements. These are native-core fixtures and process RSS, not auth-helper/browser deployment footprint or model inference/quality measurements. The earlier Go v3/PGO samples alone did not establish an application-wide win; no optimization “plateau” is claimed.
 
+### Complete final-pass before/after runtime coverage
 
+[native-runtime-results.json](native-runtime-results.json) retains **1,416 actual process observations**, full executable hashes, arguments, fixture identities, load, raw output and paired distributions. This compares the final optimization batch: Go `08381c206aca2c6e528e9a6ec7509039881fbee4` → `9cbbc4532b02d53e3afd571eb5f845964c995da2`, C `c190b7db6882a264395705c383b79b70f87c08e8` → `5adc80b4ff3283df193f18904f10d8ee5986341b`. It does not relabel earlier cohorts or measure the later authentication package.
+
+Both arms use the same real frozen 25-package Alpine Bash/Python closure, 64 MiB sandbox/session budgets, disabled sandbox networking and unrestricted host affinity. Cold means fresh processes or object stores, not globally flushed filesystem caches or Internet downloads. Builds use signed local repositories with install scripts off; materialization uses the identical 1,870-entry/1,396-file tree and eight workers.
+
+| Port/root | Boundary | Before median | After median | Unit | Paired cohorts |
+|---|---|---:|---:|---|---:|
+| Go host | Complete CLI, including teardown | 67.306 | 66.783 | ms | 31 |
+| Go env | Complete CLI, including teardown | 115.838 | 115.835 | ms | 31 |
+| C host | Complete CLI, including teardown | 65.869 | 65.835 | ms | 31 |
+| C env | Complete CLI, including teardown | 66.103 | 65.974 | ms | 31 |
+| Go host | Subsequent sandbox in reused template | 9.456 | 9.892 | ms | 31 |
+| Go env | Subsequent sandbox in reused template | 15.397 | 14.614 | ms | 31 |
+| C host | Subsequent sandbox in reused template | 5.254 | 5.465 | ms | 31 |
+| C env | Subsequent sandbox in reused template | 12.375 | 12.982 | ms | 31 |
+| Go host | Genuinely parked shell handoff | 70.401 | 105.311 | µs | 9 |
+| Go env | Genuinely parked shell handoff | 144.051 | 143.121 | µs | 9 |
+| C host | Genuinely parked shell handoff | 148.421 | 110.961 | µs | 9 |
+| C env | Genuinely parked shell handoff | 135.081 | 114.891 | µs | 9 |
+
+The reused-template supplement actually creates three sandboxes per template and runs three commands in each; only the two subsequent starts enter that summary. Reused-sandbox command phases are retained separately. The original one-sandbox cohort is not mislabeled as repeated template acquisition.
+
+| Port | Fixed-closure operation | Before median ms | After median ms | Samples per arm / paired process cohorts |
+|---|---|---:|---:|---|
+| Go | Fresh object-store build from frozen repository | 1,037.828 | 1,055.778 | 9 / 9 |
+| Go | Warm environment build | 138.810 | 139.607 | 27 / 9 |
+| Go | Eight-worker materialization | 5.697 | 5.898 | 93 / 3 |
+| C | Fresh object-store build from frozen repository | 807.189 | 791.875 | 9 / 9 |
+| C | Warm environment build | 66.172 | 65.413 | 27 / 9 |
+| C | Eight-worker materialization | 4.915 | 4.745 | 93 / 3 |
+
+Materialization excludes import/removal. Inner observations are not independent process pairs. Go benchmark-name-prefixed JSON was recovered from the retained raw output without rerunning timings. The Go and C repeated-command workloads differ; comparisons are within each port, not a cross-port command-cost ranking.
+
+| Port/root | Before settled root VmRSS KiB | After settled root VmRSS KiB | Paired processes |
+|---|---:|---:|---:|
+| Go host | 11,240 | 11,360 | 7 |
+| Go env | 11,516 | 11,796 | 7 |
+| C host | 3,072 | 2,988 | 7 |
+| C env | 3,040 | 3,076 | 7 |
+
+Memory is sampled after a three-second settle with two actual parked shells and no active agent. Kernel root VmHWM and process-tree PSS are separately retained; every settled tree was readable. These are not substitutions for full-deployment cgroup peak memory or browser/auth-helper footprint.
+
+**Every reported before/after range overlaps.** The upward Go host handoff median is retained, not hidden. This closes the missing distribution coverage without claiming a universal speedup or reverting correctness/resource fencing to improve a number. Local source exports, authentic package archives and probe executables remain under `.bench/native-final`; all source revisions, binary hashes, commands and raw observations are retained in the report.
+
+### Complete packages, deployment and canonical verification
+
+The native-core RSS and timing distributions above do not describe the complete installed authentication package or a browser VM. Both executables ship their adjacent standalone `sting-auth`, its full baseline native addon and package provenance. The exact installed artifacts and previous package generations remain in [canonical-adapter-results.json](canonical-adapter-results.json); helper executable hashes are recorded separately for Go and C.
+
+Full-deployment accounting uses one exclusive ancestor containing preparation, store, proxy and native sandbox scopes. Kernel peak/swap/OOM/CPU observations are not reconstructed by summing independent process peaks. [deployment-accounting-results.json](deployment-accounting-results.json) retains the exercised boundaries and prerequisites; [native-runtime-results.json](native-runtime-results.json) separately retains the complete before/after native process distributions and their limitations.
+
+Harbor 0.24.0 introduced an independent grader only after the native harness exited and retained the complete stopped task-container root, including failures and cancellation, without relying on project Apply. Its official ATIF validator and the outside-project/HOME/TMPDIR/XDG verifier produced:
+
+| Port | Expected fixture outcomes | Official ATIF accepted | Independent state verifier passed |
+|---|---|---:|---:|
+| Go | success, provider failure, cancellation | 3/3 | 3/3 |
+| C | success, provider failure, cancellation | 3/3 | 3/3 |
+
+Passing a failure/cancellation fixture means the expected outcome and retained state were verified; it is not a successful model solve. These unpaid protocol fixtures make no claim about a paid canonical dataset, human provider grants, real-user credential reads or unseen judge/verifier conversations. The raw report preserves those omissions and every earlier package outcome.
+
+### Browser Linux: separate complete-runtime evidence
+
+[browser-linux-results.json](browser-linux-results.json) records real Chromium, Linux 6.6, native Go/C ELF binaries and the full adjacent AuthEngine package. The native-process measurements above do not describe this VM's footprint or startup.
+
+| Observed profile | Boot-to-Bash seconds | Meaning |
+|---|---:|---|
+| Release kernel/JIT1500, untraced cold boot | 162.018 | Before curl trust/TTY refinements; exact earlier helper cohort retained |
+| Committed ext4 restore with lazy curl trust and real TTY geometry | 158.280 | Linux CPU/RAM boot again; not a suspended VM |
+| Fetch-mode boot, current complete helper | 187.472 | One generated CA registered in the full trust directory |
+| Saved Fetch root restored in relay mode | 197.254 | Prior generated CA removed before normal trust resumed |
+
+The runtime keeps one virtual CPU, 768 MiB guest RAM, a 3 GiB WebAssembly memory bound and the real delegated 512 MiB interactive cgroup with swap disabled. Cold startup remains multi-minute; no timer/KASLR/APIC/watchdog bypass or longer boot deadline is used.
+
+Both native ports executed real read/write/edit/Bash calls and independent root/HOME/project checks, then Diff/Apply/default Commit. The committed changes survived a browser restart. Ctrl-C cancelled real partial model streams without applying their sandbox writes. Separate probes exercised actual OOM and swap controls, MMU/REP/POPCNT and second-page-only executable invalidation.
+
+Default guest curl negotiated HTTP/2 with normal certificate/hostname verification. Its complete hashed directory matched all 150 bundled trust anchors; explicit CA override, untrusted issuer and wrong-host rejection were exercised. Fetch uses its explicit CORS-restricted transport CA, not arbitrary-socket access; restoring a saved Fetch root into relay mode rejected that prior CA while preserving the base bundle.
+
+Registered PKCE/device flows used isolated fake grants; redacted SQLite accounts survived restart and cancellation stopped device polling. Explicit host mode rejected bad capabilities and preserved the complete 94-entry provider inventory through both native CLIs. These observations are not 94 human logins or paid model evaluation.
 
 ## Implemented design, compared with Puppy
 

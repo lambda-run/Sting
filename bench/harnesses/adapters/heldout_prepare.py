@@ -52,7 +52,8 @@ def prepare(root: Path, image: str, outcome: str):
         "artifact_path": outside, "artifact_base64": encoded, "artifact_sha256": digest,
         "tmp_marker": tmp_marker, "baseline": baseline,
         "canonical_env": canonical_env,
-        "tool_command": command, "tool_stdout": tool_stdout,
+        "tool_steps": [{"name": "bash", "arguments": {"cmd": command, "timeout_s": 15}}],
+        "tool_stdout": tool_stdout,
         "provider": "Unpaid scripted Anthropic SSE; no upstream connection, model tokenization, or billing",
         "image": image, "network": "Docker compose main service network_mode=none; provider is container loopback",
     }

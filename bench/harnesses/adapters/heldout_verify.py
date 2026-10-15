@@ -39,14 +39,15 @@ def verify(expected_path, logs_path, outcome):
     assert (config_home / "sting-heldout" / "baseline.txt").read_text() == expected["baseline"], "existing canonical HOME fixture changed"
     assert Path("/app/baseline.txt").read_text() == expected["baseline"], "project baseline changed"
     trace = json.loads((logs / "trajectory.json").read_text())
+    expected_command = expected["tool_steps"][0]["arguments"]["cmd"]
     calls = [(step, call) for step in trace["steps"] for call in step.get("tool_calls", [])
-             if call["function_name"] == "bash" and call["arguments"].get("cmd") == expected["tool_command"]]
+             if call["function_name"] == "bash" and call["arguments"].get("cmd") == expected_command]
     assert len(calls) == 1, "full real bash arguments missing or duplicated"
     step, call = calls[0]
     results = step.get("observation", {}).get("results", [])
     assert any(result.get("source_call_id") == call["tool_call_id"] and expected["tool_stdout"] in result["content"]
                for result in results), "full artifact-producing tool result was clipped or lost"
-    assert len(expected["tool_command"]) > 200 and len(expected["tool_stdout"]) > 200
+    assert len(expected_command) > 200 and len(expected["tool_stdout"]) > 200
     native_state = trace.get("extra", {}).get("final_state")
     if outcome == "success":
         assert state["status"] == "exited" and state["return_code"] == 0, state

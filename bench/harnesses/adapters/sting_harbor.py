@@ -80,6 +80,7 @@ class StingAgent(BaseAgent):
             raise ValueError("This adapter supports explicitly pinned anthropic/ or openai/ models")
         self.runtime_dir = None
         self.canonical_env = None
+        self.native_package = None
         self.logs_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.logs_dir.chmod(0o700)
 
@@ -117,6 +118,23 @@ class StingAgent(BaseAgent):
         for name in ("upstream", "commit", "archive_sha256", "bun", "target", "native"):
             if not metadata.get(name):
                 raise ValueError(f"Helper provenance is missing {name}")
+        native_name = "pi_natives.linux-x64-baseline.node"
+        native_metadata = metadata["native"]
+        if (metadata.get("schema") != 2 or metadata.get("bytecode") is not True
+                or metadata.get("format") != "esm" or metadata.get("target") != "bun-linux-x64-baseline"
+                or native_metadata.get("filename") != native_name
+                or native_metadata.get("packaging") != "adjacent"
+                or native_metadata.get("lookup") != "dirname(realpath(process.execPath))"):
+            raise ValueError("Canonical execution requires the complete adjacent-native AuthEngine package")
+        native = (helper.parent / native_name).resolve(strict=True)
+        with native.open("rb") as stream:
+            native_digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        native_bytes = native.stat().st_size
+        if (native_digest != native_metadata.get("source_sha256")
+                or native_digest != native_metadata.get("shipped_sha256")
+                or native_bytes != native_metadata.get("bytes")):
+            raise ValueError("Adjacent native addon does not match the pinned helper provenance")
+        self.native_package = {"filename": native_name, "sha256": native_digest, "bytes": native_bytes}
         created = await self.checked_exec(
             environment,
             "python3 -c " + shlex.quote(
@@ -144,6 +162,7 @@ class StingAgent(BaseAgent):
         await environment.upload_file(binary, str(runtime / "sting"))
         await environment.upload_file(helper, str(runtime / "sting-auth"))
         await environment.upload_file(provenance, str(runtime / "sting-auth.provenance.json"))
+        await environment.upload_file(native, str(runtime / native_name))
         await environment.upload_file(Path(__file__).with_name("sting_process.py"), str(runtime / "supervisor.py"))
         verify = (
             "import hashlib,pathlib; "
@@ -157,13 +176,20 @@ class StingAgent(BaseAgent):
             "import hashlib,json,pathlib\n"
             f"root=pathlib.Path({self.runtime_dir!r})\n"
             f"pins={{'sting-auth':{self.options.helper_sha256!r},"
-            f"'sting-auth.provenance.json':{self.options.helper_provenance_sha256!r}}}\n"
+            f"'sting-auth.provenance.json':{self.options.helper_provenance_sha256!r},"
+            f"{native_name!r}:{native_digest!r}}}\n"
             "for name,digest in pins.items():\n"
-            "    if hashlib.sha256((root/name).read_bytes()).hexdigest()!=digest:\n"
+            "    with (root/name).open('rb') as stream:\n"
+            "        observed=hashlib.file_digest(stream,'sha256').hexdigest()\n"
+            "    if observed!=digest:\n"
             "        raise ValueError('uploaded helper bundle digest mismatch: '+name)\n"
-            f"assert json.loads((root/'sting-auth.provenance.json').read_text())['executable_sha256']=={self.options.helper_sha256!r}\n"
+            "metadata=json.loads((root/'sting-auth.provenance.json').read_text())\n"
+            f"assert metadata['executable_sha256']=={self.options.helper_sha256!r}\n"
+            f"assert metadata['schema']==2 and metadata['native']['filename']=={native_name!r}\n"
+            f"assert metadata['native']['shipped_sha256']=={native_digest!r} and metadata['native']['bytes']=={native_bytes}\n"
             "(root/'sting-auth').chmod(0o700)\n"
             "(root/'sting-auth.provenance.json').chmod(0o600)\n"
+            f"(root/{native_name!r}).chmod(0o600)\n"
         )
         await self.checked_exec(environment, "python3 -c " + shlex.quote(verify_bundle), timeout_sec=10)
         if not self.options.allow_paid:
@@ -215,6 +241,7 @@ class StingAgent(BaseAgent):
             "binary_sha256": self.options.binary_sha256,
             "helper_sha256": self.options.helper_sha256,
             "helper_provenance_sha256": self.options.helper_provenance_sha256,
+            "native_addon": self.native_package,
             "credential_mode": "explicit_native_api_key",
             "provider_scope": ["anthropic", "openai"],
             "project_dir": self.options.project_dir,

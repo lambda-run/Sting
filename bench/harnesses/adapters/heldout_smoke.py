@@ -74,6 +74,7 @@ async def run_case(root, image, binary, digest, helper_pins, outcome):
         else:
             raise RuntimeError("Container-local unpaid provider did not become ready")
         await agent.setup(environment)
+        result["native_addon"] = agent.native_package
         execution = asyncio.create_task(agent.run((task / "instruction.md").read_text(), environment, context))
         try:
             if outcome == "cancel":
