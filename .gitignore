@@ -11,6 +11,12 @@
 !/reference/ram-env/sandbox-metadata-results.json
 !/reference/ram-env/store-scan-results.json
 !/reference/ram-env/runtime-profile-results.json
+!/reference/ram-env/map-tombstone-results.json
+!/reference/ram-env/deployment-accounting-results.json
+!/reference/ram-env/canonical-adapter-results.json
+!/reference/ram-env/compiler-optimization-results.json
+!/reference/ram-env/native-runtime-results.json
+!/reference/ram-env/browser-linux-results.json
 
 # Build outputs (go and c branches)
 /bin/
@@ -21,7 +27,13 @@
 
 # Cross-harness benchmark installs and scratch runs (bench/harnesses keeps tasks, scripts, results)
 /.bench/
+/.deps/
 
 # Python bytecode from test helpers
 __pycache__/
 *.test
+
+# Browser Linux dependency checkouts and generated VM assets.
+/browser-linux/.deps/
+/browser-linux/public/
+/browser-linux/node_modules/
