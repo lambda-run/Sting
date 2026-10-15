@@ -14,6 +14,7 @@
 !/reference/ram-env/map-tombstone-results.json
 !/reference/ram-env/deployment-accounting-results.json
 !/reference/ram-env/canonical-adapter-results.json
+!/reference/ram-env/compiler-optimization-results.json
 
 # Build outputs (go and c branches)
 /bin/

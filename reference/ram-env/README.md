@@ -192,7 +192,17 @@ All raw samples live in [runtime-profile-results.json](runtime-profile-results.j
 
 **SSE usage metering.** Complete SSE lines are borrowed directly (Go: 1016→888 B, 26→25 allocs per 389 KiB request; fragment path unchanged) and C skips JSON arena parsing only for non-collecting events containing neither a literal quoted `usage` nor a backslash (escaped keys and Codex assembly still parse): 128×4096-event CPU 543→132 ms and 1,573,760→896 allocations, terminal usage 10/73/4 exact. Real proxy binaries verified exact forwarded bytes, whole/17-byte-fragment delivery, fast-before-slow completion-log order, log observation latency and upstream cancellation after downstream close.
 
-**Compiler variants and corrected root cause.** Earlier samples favored clang ThinLTO (classify 4.27–4.37 vs 4.56–4.96 µs; parse 31.1–31.9 vs 27.5–27.6 MB/s; local SSE 5.5–6.0M vs 3.2–4.9M tokens/s), but the initial build failed Nix loading. This was not an unexplained compiler failure: `static const char smap_tomb[1]` could share storage with `""`, so the root key was mistaken for a deleted slot. An independent clang `-O2` identity probe observed equal addresses before and distinct addresses after making the sentinel writable. The actual public Farm reproducer fails before and passes after under clang `-O2`, clang `-O3 -flto=thin` and gcc `-O2`; see [commands and observed results](map-tombstone-results.json). The parser now conditions the sixth-field read on its validated field count; gcc `-O3 -flto=auto` compiles that module without the previous maybe-uninitialized warning. Full optimized suites and final performance selection follow the integrated build. No unverified “plateau” or universal speedup is claimed. The earlier Go v3/PGO samples alone did not establish a representative application-wide win.
+**Compiler variants and corrected root cause.** The clang-only Nix failure was a pointer-identity bug: read-only `smap_tomb[1]` could share storage with the empty root-key literal. Distinct writable sentinel storage fixes the real public Farm reproducer without adding allocation; the sixth-field parser now uses its validated field count. [Before/after evidence](map-tombstone-results.json). Full native suites now pass under gcc `-O2`, gcc `-O3 -flto=2` and clang `-O3 -flto=thin`: all 30 test programs per profile, including store/Nix, shell/sandbox and auth. Added canonical absent-versus-zero dispatch fields pass all three encoders.
+
+Thirty-one interleaved rounds compare the same native workloads and record shared-host load, binary hashes, conditions and every sample in [compiler-optimization-results.json](compiler-optimization-results.json). Medians:
+
+| C compiler profile | Classify µs/op | Parse MB/s | Actor kmsgs/s | Local SSE Mtokens/s | Native peak RSS KiB |
+|---|---:|---:|---:|---:|---:|
+| gcc `-O2` | 4.430 | 28.93 | 430.1 | 4.638 | 7,300 |
+| gcc `-O3` + LTO | 4.184 | 33.33 | 493.0 | 4.859 | 7,816 |
+| clang `-O3` + ThinLTO | 4.351 | 33.50 | 513.4 | 5.307 | 7,292 |
+
+Both optimized profiles win every paired parser/actor comparison; classifier and SSE spreads remain in the raw evidence rather than becoming a universal speedup claim. Retain ThinLTO as the optimized native build: on a fresh C checkout, `CFLAGS='-O3 -g -flto=thin' make CC=clang` sets the optimization flags in the environment while preserving the Makefile's required flags. The portable default keeps its existing compiler requirements. These are native-core fixtures and process RSS, not auth-helper/browser deployment footprint or model inference/quality measurements. The earlier Go v3/PGO samples alone did not establish an application-wide win; no optimization “plateau” is claimed.
 
 
 

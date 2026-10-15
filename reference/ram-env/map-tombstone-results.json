@@ -31,5 +31,5 @@
     "gcc -O3 -flto=auto store.c compilation has no warning after using the already-validated sixth-field count in the parser"
   ],
   "regression": "tests/test_store.c farm_top_level_directories checks top-level/nested directory modes and a relative symlink through the public Farm API.",
-  "limits": ["Full optimized gcc/clang suites and performance selection run after the auth/browser integration wave; this file records only the smokes already exercised."]
+  "limits": ["This file records the defect reproducer and direct smokes. All three full native compiler suites and the paired performance selection are retained separately in compiler-optimization-results.json; neither file establishes browser speed or model quality."]
 }
