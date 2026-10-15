@@ -49,7 +49,7 @@ Using ChatGPT/Codex or an OpenAI key instead? Sting uses a Claude model by defau
 ./bin/sting --model openai/gpt-5.5
 ```
 
-Both native builds ship `sting`, `sting-auth` and `sting-auth.provenance.json` together. Building the helper requires pinned Bun 1.4.0; the produced helper embeds its runtime, so installed users do not need Bun or a separate oh-my-pi installation. Use `make install` rather than copying only the main executable.
+Both native builds ship `sting`, `sting-auth`, `pi_natives.linux-x64-baseline.node` and `sting-auth.provenance.json` together. Pinned Bun 1.4.0 builds the helper with embedded runtime and ESM bytecode; the complete unchanged native addon stays adjacent instead of being copied out of a giant embedded payload at startup. Installed users need neither Bun nor a separate oh-my-pi installation. Use `make install`: copying only an executable is not a complete package.
 
 `sting providers` lists the pinned registry's provider and login capabilities. Use `sting login [provider]`, `sting accounts`, `sting usage`, `sting check` and `sting logout provider`; `claude`, `codex` and `chatgpt` remain supported provider aliases. Credential refresh, account selection, usage and trusted Claude-Code/Codex imports use the actual [oh-my-pi credential-engine contract](spec/protocol.md#7-credentials-and-token-routing). Native environment-key overrides keep their direct fast path.
 
@@ -78,6 +78,7 @@ The rest of this README is for people working on Sting itself.
 | `main` | Shared design and contract ([spec/](spec/README.md)), [optimization backlog](todo.md#aggressive-optimization-backlog), prior designs, research, diagrams and documentation; no Go or C implementation |
 | `go` | Primary implementation (Go 1.26, standard library + `mvdan.cc/sh/v3`); Go sources, build files and implementation tests stay here |
 | `c` | Parity implementation (C17, libc; OpenSSL loaded with `dlopen` for TLS, hashes and signatures); C sources, build files and implementation tests stay here |
+| `browser` | Browser terminal and Linux-on-WebAssembly runtime; packages the native Go and C executables from sibling source worktrees |
 
 Three-way parity is `main`'s contract ↔ Go ↔ C. Keep the newer design and onboarding on `main`; synchronize shared files into both implementation branches by path. Never merge an implementation into `main`, or merge `main`'s source-removal commits into an implementation branch. The Go embedding adapter `spec/embed.go` stays only on `go`.
 
@@ -105,6 +106,33 @@ git checkout c  && make && ./bin/sting            # C
 
 Subcommands: `classify`, `ast`, `ask` (headless agent task), `llm` (one model turn), `proxy`, `providers`, `login [provider]`, `logout`, `accounts`, `usage`, `check`, `serve`, `attach`, `sandbox`, `bench`, `config path|show|check|init`, `toml` (TOML → tagged JSON), `env build|ls|show|diff|run|shell|commit|rollback|gc|verify` (environments), `shell` (always the terminal), `help`, `version`. Global options `--config FILE` and `--set KEY=VALUE` go before the subcommand or the terminal options (`--session NAME`, `--model M`, `--no-sandbox`, `--no-net`, `-l`/`--login`, `-i`, `--noprofile`, `--norc`, `--rcfile FILE`). Native executables require Linux user namespaces and overlayfs.
 
+### Browser Linux
+
+The [browser runtime sources](https://github.com/lambda-run/Sting/tree/browser/browser-linux) boot a real Linux kernel, systemd user manager and Bash under QEMU compiled to WebAssembly. `sting-go` and `sting-c` inside the guest are native Linux executables, not JavaScript substitutes for the harness or its tools.
+
+Keep `go`, `c` and `browser` as sibling worktrees. From the `browser` worktree, with Bun 1.4.0, Go, make, Node/npm, Docker BuildKit and network access:
+
+```sh
+bun browser-linux/build.mjs
+bun browser-linux/check-artifacts.mjs
+bun browser-linux/serve.mjs
+```
+
+Open `http://127.0.0.1:8788/`. The loopback server supplies the COOP/COEP isolation required by shared WebAssembly memory. Generated SDK checkouts, binaries and browser assets stay under `browser-linux/.deps/` and `browser-linux/public/`; the runtime/source/image pins and patch checksum are in `browser-linux/runtime.lock.json`. The complete packaged AuthEngine and its baseline native addon accompany both executables.
+
+- **Terminal and tools:** real Bash, native ELF compilation, Linux namespaces, cgroup memory limits and the two harnesses' sandbox copy-up/Apply paths. The guest TTY receives xterm's actual geometry before Bash starts, so native status lines and wrapping use the displayed terminal dimensions. `sting-browser-smoke` exercises these inside the VM, including the exhaustive MMU, REP and executable-cache consumers, an actual OOM kill and a separate swap control.
+- **Networking:** the explicitly selected authenticated host relay carries general guest TCP/UDP traffic. Browser Fetch is a different transport with Fetch/CORS restrictions; it is not a replacement for arbitrary sockets.
+- **Persistence:** Freeze + save commits the frozen ext4 disk atomically to OPFS, including the mutable guest root overlay, then thaws the guest. Restore boots Linux again from that disk; it is not a saved RAM/CPU image. Save is gated by the observed idle top-level shell, and the running VM can make further unsaved changes.
+- **Credentials:** guest-owned AuthEngine/storage is the default. The host AuthEngine bridge requires an explicit selection and the relay; its guest client dispatches before initializing an unused local credential engine, without removing that engine from the package. Browser-facing metadata is redacted and private credential-resolution routes are not exposed. Guest root can inspect its own store; use the real environment sandbox and no-network mode for untrusted tools, not general relay access as a tenant-isolation claim.
+
+The runtime uses host-backed time, real platform-crypto entropy through virtio-rng, and normal HPET/ACPI discovery. KASLR, APIC and the clocksource watchdog remain enabled. The executable-cache regression consumer changes only the second page of a spanning instruction; both physical pages must participate in TB invalidation. These runtime checks are separate from paid model-quality evaluations.
+
+The guest's OpenSSL curl flavor uses the full Debian hashed CA directory for lazy issuer lookup instead of parsing the entire bundle after opening a connection. It is built from the authenticated, independently checksummed Debian security source package with its existing protocol/features and security patches; only that default configure option changes. The complete PEM bundle remains installed, explicit CA-file overrides still work, and peer/hostname verification remains enabled. Source, configure and package provenance is retained at `/usr/local/lib/sting-browser/curl-build/` in the guest.
+
+For isolated verification without reading a real user's credential files, run `bash browser-linux/probe-server.sh` in one terminal, then `bun browser-linux/proof.mjs` in another. The proof also requires Chromium (`CHROMIUM` selects an installed executable). Normal source builds rebuild the complete default auth helper; explicit prebuilt candidates retain their independently checked package pins.
+
+Actual Chromium boot/tools, committed root/HOME/project reloads, memory/swap/OOM consumers, both network transports and isolated auth/capability observations are retained in [the browser evidence](reference/ram-env/browser-linux-results.json). Boot remains multi-minute; these unpaid protocol checks are not paid model-quality or human-provider authorization results.
+
 ## Measured on this host
 
 Earlier `sting bench` runs (not rerun by this sandbox-only optimization pass; same workloads in both builds; 64-CPU Linux 6.8, go1.26.0 `-ldflags '-s -w'`, gcc 12.3 `-O2`):
@@ -130,6 +158,8 @@ One-shot sandbox start, before/after the first optimization pass: `sting --set s
 The shared host was heavily loaded (one-minute load 149 → 153); every before/after range overlaps. These are observations, not a general speedup claim. C mounts disjoint HOME overlays with four workers; Go avoids parsing allocations, redundant stat/open work and empty/single-plan workers. The original C trace made 890 `mount` calls around this HOME's then-current 37 FUSE mounts. Full ranges, paired deltas and verification are in [reference/ram-env/README.md](reference/ram-env/README.md#sandbox-optimization-pass).
 
 The second pass removes per-overlay metadata work without weakening containment: flat HOME upper/work directories, exact-mode mkdir under a helper-only zero umask restored before commands, and target creation only when the first mount reports `ENOENT`. Go `c5b90a8` and C `28813e8` are the baselines. On 31 interleaved pairs per port/mode at load 67.2 → 67.5, host medians were Go 460.77 → 446.68 ms and C 416.92 → 402.96 ms (median paired changes −2.6% and −2.5%). Both traces removed 833 mkdirs, 837 chmod calls and 834 target stats; mount count did not fall (841 → 842, including one failed first attempt for the hidden `/tmp` project). Ranges still overlap, and env medians were effectively unchanged. [Raw samples, kernel constraints and verification](reference/ram-env/README.md#sandbox-metadata-pass).
+
+The fresh-store scan pass keeps exact full scans rather than a stale incremental total: 32 inode shards, a frozen object phase for lock-free tree hardlink lookup, and allocation-free Go fstatat names. On 31 paired 100k-entry scans per port, medians fell Go 216.58→73.72 ms and C 164.04→66.93 ms; both match independent allocated-inode sums through external replacement, truncation and unlink. Refill fixes fence env/tree incarnations, preserve pending Go demand and avoid cloning cancelled queued C requests. [Measurements and consumer verification](reference/ram-env/README.md#fresh-store-scans-and-refill-lifecycle) are separate from [complete-package, deployment and unpaid canonical-adapter verification](reference/ram-env/README.md#complete-packages-deployment-and-canonical-verification). No new paid model-quality result is implied.
 
 Earlier session measurements: a sandbox taken from the warm pool, with its shell already running, is ready in 83–157 µs (C) and about 100 µs (Go); a cold sandbox from the session's template takes 9.5 ms (C) and 23 ms (Go) in env mode. A warm `sting env build` of the default world (73 Alpine packages) takes 11–25 ms (Go) and 1.4 ms (C); a cold one about 1.7 s from the network into RAM, and 2.1 s with `env.store = "disk"`.
 
@@ -158,4 +188,3 @@ Judge v1 passed 3 (Go) and 5 (C) runs that failed the hidden tests; v3's differe
 
 macOS/Metal front end, ZFS-in-RAM backend (not needed: environments are content-addressed trees on tmpfs, see [reference/ram-env/README.md](reference/ram-env/README.md)), and the full-fidelity language layer for languages other than Bash described in the prior designs. "TMC's MetalX" from todo.md could not be identified (candidates in [reference/todo/README.md](reference/todo/README.md)); "NAC" is taken to be `arcee-ai/nac`.
 
-The `browser` branch contains the Linux-on-WebAssembly runtime, including both native binaries. Its complete guest boot, tool, sandbox, persistence, network and browser-auth acceptance is still being verified; kernel execution alone is not declared full browser support.

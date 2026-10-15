@@ -1,0 +1,678 @@
+{
+  "schema": 1,
+  "scope": "Real Chromium Linux-on-WebAssembly runtime, actual native Go/C tools and sandbox state, unpaid protocol/auth fixtures and real network/TLS. No paid inference or model-quality score.",
+  "current_runtime": {
+    "container2wasm": {
+      "repository": "https://github.com/container2wasm/container2wasm.git",
+      "commit": "ecb4caa499f19f1d5cfcddd43b80aa78f98e5102",
+      "license": "Apache-2.0"
+    },
+    "qemuWasm": {
+      "repository": "https://github.com/ktock/qemu-wasm",
+      "commit": "8604ed49a3cde392890b014a8d5a959c8a2fe72a",
+      "license": "GPL-2.0-or-later"
+    },
+    "linux": {
+      "tag": "v6.6",
+      "commit": "ffc253263a1375a65fa6c9f62a893e9767fbebfa",
+      "license": "GPL-2.0-only WITH Linux-syscall-note"
+    },
+    "emscripten": "4.0.10",
+    "licenseHashes": {
+      "linux-GPL-2.0.txt": "f6b78c087c3ebdf0f3c13415070dd480a3f35d8fc76f3d02180a407c1c812f79",
+      "linux-syscall-note.txt": "8e378ab93586eb55135d3bc119cce787f7324f48394777d00c34fa3d0be3303f",
+      "qemu-COPYING.txt": "6f04ae8364d0079a192b14635f4b1da294ce18724c034c39a6a41d1b09df6100",
+      "qemu-COPYING.LIB.txt": "dc626520dcd53a22f727af3ee42c770e56c97a64fe3adb063799d8ab032fe551",
+      "oh-my-pi.txt": "16c45f9d667442781f03fa198914cc39abcaa48ec5ed8f644643e554ca2fbf63"
+    },
+    "buildImages": {
+      "ubuntu": "ubuntu:22.04@sha256:5ec03bb3441e8b0bf3b4f9cd4629a1ae763010dc3035bb8da3ae6cf026486401",
+      "emscripten": "emscripten/emsdk:4.0.10@sha256:90b757eb11fa9a0e3ce4d2d9f76d932a56018e4accc37b5a28b2783751e60eb7",
+      "gcc": "gcc:14@sha256:6f37e44a9b41181de5dd97366ec732652f5d895a72b5549c64694efed50a97e8",
+      "go": "golang:1.26.2-bookworm@sha256:47ce5636e9936b2c5cbf708925578ef386b4f8872aec74a67bd13a627d242b19",
+      "debian": "debian:bookworm-20251020-slim@sha256:78d2f66e0fec9e5a39fb2c72ea5e052b548df75602b5215ed01a17171529f706"
+    },
+    "guestCurl": {
+      "version": "7.88.1-10+deb12u15",
+      "sourceRepository": "https://deb.debian.org/debian",
+      "sourceSuites": [
+        "bookworm",
+        "bookworm-updates"
+      ],
+      "securityRepository": "https://deb.debian.org/debian-security",
+      "securitySuite": "bookworm-security",
+      "sourceAuthentication": "APT signed Debian archive InRelease/Sources using debian-archive-keyring; additional SHA-256 pins below",
+      "sourceSha256": {
+        "curl_7.88.1-10+deb12u15.dsc": "2744f12e3aef161c0361743fa1b318296b122e566e47f381e4a63320fbcc23f4",
+        "curl_7.88.1.orig.tar.gz": "cdb38b72e36bc5d33d5b8810f8018ece1baa29a8f215b4495e495ded82bbf3c7",
+        "curl_7.88.1.orig.tar.gz.asc": "7a5a55d7123149a1b357f298cf895bd0a601e3a2807005ef6c95f3752803485f",
+        "curl_7.88.1-10+deb12u15.debian.tar.xz": "961b78bc48492c5693e4decb352ddd176f343260a8956f48b2887874048ef23b"
+      },
+      "opensslConfigureChange": {
+        "from": "--with-ca-bundle=/etc/ssl/certs/ca-certificates.crt",
+        "to": "--without-ca-bundle",
+        "caPath": "/etc/ssl/certs"
+      }
+    },
+    "runc": {
+      "commit": "4ca628d1d4c974f92d24daccb901aa078aad748e",
+      "license": "Apache-2.0"
+    },
+    "tini": {
+      "commit": "de40ad007797e0dcd8b7126f27bb87401d224240",
+      "license": "MIT"
+    },
+    "vmtouch": {
+      "commit": "af86e27675843b3c7e4ddfee66ddbaf44eff43c4",
+      "license": "BSD-3-Clause"
+    },
+    "buildEpoch": 1760918400,
+    "guestCPU": "Westmere",
+    "guestContainerCgroup": "/sting-container",
+    "guestCgroupNamespace": "private",
+    "guestCapabilities": [
+      "CAP_CHOWN",
+      "CAP_DAC_OVERRIDE",
+      "CAP_DAC_READ_SEARCH",
+      "CAP_FOWNER",
+      "CAP_FSETID",
+      "CAP_KILL",
+      "CAP_SETGID",
+      "CAP_SETUID",
+      "CAP_SETPCAP",
+      "CAP_LINUX_IMMUTABLE",
+      "CAP_NET_BIND_SERVICE",
+      "CAP_NET_BROADCAST",
+      "CAP_NET_ADMIN",
+      "CAP_NET_RAW",
+      "CAP_IPC_LOCK",
+      "CAP_IPC_OWNER",
+      "CAP_SYS_MODULE",
+      "CAP_SYS_RAWIO",
+      "CAP_SYS_CHROOT",
+      "CAP_SYS_PTRACE",
+      "CAP_SYS_PACCT",
+      "CAP_SYS_ADMIN",
+      "CAP_SYS_BOOT",
+      "CAP_SYS_NICE",
+      "CAP_SYS_RESOURCE",
+      "CAP_SYS_TIME",
+      "CAP_SYS_TTY_CONFIG",
+      "CAP_MKNOD",
+      "CAP_LEASE",
+      "CAP_AUDIT_WRITE",
+      "CAP_AUDIT_CONTROL",
+      "CAP_SETFCAP",
+      "CAP_MAC_OVERRIDE",
+      "CAP_MAC_ADMIN",
+      "CAP_SYSLOG",
+      "CAP_WAKE_ALARM",
+      "CAP_BLOCK_SUSPEND",
+      "CAP_AUDIT_READ",
+      "CAP_PERFMON",
+      "CAP_BPF",
+      "CAP_CHECKPOINT_RESTORE"
+    ],
+    "qemuRuntimePatchSha256": "0ee12a5682ae5ed70eb3bc8fa4359c9d0a00dd8a037fb6730b3cd4c77472ba7b",
+    "wasmJitPromotionEntries": 1500,
+    "wasmSimd128": true,
+    "runtimePollLibrarySha256": "6f3e0baa15ea55683d02bdffe97c12d22c3ca6c90e482f3fae2b78bb2cac1d44",
+    "runtimePollProbeSha256": "9fdca01f50d0ae81d442e869d06691172cacd51c8600fa80217bb09d29d04a94",
+    "singleVcpuPauseHint": "normal-nop-with-interrupt-checks",
+    "tcg": {
+      "thread": "single",
+      "tbMiB": 500,
+      "clock": "realtime"
+    },
+    "guestRTC": {
+      "base": "utc",
+      "clock": "host"
+    },
+    "guestMachine": "pc,hpet=on",
+    "guestEntropy": {
+      "device": "virtio-rng-pci",
+      "backend": "rng-builtin",
+      "source": "platform-crypto"
+    },
+    "immutableArtifactShare": {
+      "tag": "wasi-hot",
+      "msize": 512000,
+      "cache": "readahead",
+      "readOnly": true
+    },
+    "kernelCompression": "lz4",
+    "kernelSlubDebug": false,
+    "kernelDebugPreempt": false,
+    "authEngine": {
+      "commit": "dc37184de9de44a219ddbcb3bf693b1f428d2d45",
+      "target": "bun-linux-x64-baseline",
+      "bun": "1.4.0",
+      "license": "MIT"
+    },
+    "guestMemoryMiB": 768,
+    "wasmMemoryMiB": 3072,
+    "persistentDiskMiB": 256,
+    "guestCgroupMemoryBytes": 536870912,
+    "guestCgroupSwapBytes": 0,
+    "guestCgroupPids": 256
+  },
+  "native_isa": {
+    "go": "GOAMD64=v1",
+    "c": "-O2; no -march=native",
+    "authHelper": "bun-linux-x64-baseline",
+    "authNative": "pi-natives-linux-x64@18.8.3 baseline"
+  },
+  "current_artifacts": {
+    "hot/boot": {
+      "bytes": 2404,
+      "sha256": "7069845c48b12f679fd0fe4942790e1548618240106df2661a95cf7a4c1d3532"
+    },
+    "hot/entry": {
+      "bytes": 2711,
+      "sha256": "337409ec7b29f5aba847ae96cf08cd585c523c17fb6f4260c62777c08445cd9d"
+    },
+    "hot/pi_natives.linux-x64-baseline.node": {
+      "bytes": 190979376,
+      "sha256": "df58f7138e32d06cae0f7ab6db0cb8fe7858542db9844493c4540e77b573a0c9"
+    },
+    "hot/sting-auth": {
+      "bytes": 127743176,
+      "sha256": "98bc02a9d7a52952eff6e9b3d04b20961b95179a9a0cda26e80bec1c219918a0"
+    },
+    "hot/sting-auth.provenance.json": {
+      "bytes": 10088,
+      "sha256": "efb5ee1bdd847812d09d18050a6e1bb9a1c5e45702dbb59b92a8004b727ba6ff"
+    },
+    "hot/sting-c": {
+      "bytes": 4763408,
+      "sha256": "477bff170b9cf32ec6a1d920d028bcc9b0181bfdf3ac7a11ebe35855a4e68c36"
+    },
+    "hot/sting-console.service": {
+      "bytes": 846,
+      "sha256": "740e232c1b27c06d34ab105b842cf1a6b91ed26100d684a758f6cd65dba5f01d"
+    },
+    "hot/sting-go": {
+      "bytes": 10621090,
+      "sha256": "5f03752403aab61a71b5141ea75b1add811b80122a86686288b342a37ab799a6"
+    },
+    "kernel.bzImage": {
+      "bytes": 6273680,
+      "sha256": "f259f39cdf3a17ac5f8afa569ee7d2b7922c17f1abf4d73077f2614ccdc4edd1"
+    },
+    "kernel.config": {
+      "bytes": 77828,
+      "sha256": "c922b4530fe7d19deee1e30d2933217b664ec10b6d51a120ab135b5886ab09c6"
+    },
+    "qemu-system-x86_64.wasm": {
+      "bytes": 11886896,
+      "sha256": "b944e5fd64eb5e100defb4e4b690ac5a6e9b690ed9005d8388cde343b7cf9d43"
+    }
+  },
+  "measurements": {
+    "cold_boot": {
+      "profile": "release, JIT1500, untraced, full native packages; measured before curl/terminal refinements",
+      "auth_helper_sha256": "f4810568b32a5b1d21f62691b0f1259f70512293cf0a6cdf9593867b448acaf0",
+      "frontend_seconds": 162.018,
+      "host_observer_ms": 162364,
+      "milestones": [
+        {
+          "name": "bios",
+          "elapsedMs": 7800.410000026226
+        },
+        {
+          "name": "linux",
+          "elapsedMs": 9900.425000011921
+        },
+        {
+          "name": "share",
+          "elapsedMs": 47302.91500002146
+        },
+        {
+          "name": "systemd",
+          "elapsedMs": 65001.47500002384
+        },
+        {
+          "name": "user_manager",
+          "elapsedMs": 154903.84000003338
+        },
+        {
+          "name": "bash",
+          "elapsedMs": 162300.18999999762
+        }
+      ]
+    },
+    "committed_ext4_restore": {
+      "profile": "lazy CA-directory curl and real Linux TTY geometry; CPU/RAM are cold-booted, not restored",
+      "frontend_seconds": 158.28,
+      "host_observer_ms": 158664,
+      "milestones": [
+        {
+          "name": "bios",
+          "elapsedMs": 8100.175000011921
+        },
+        {
+          "name": "linux",
+          "elapsedMs": 10300.410000026226
+        },
+        {
+          "name": "share",
+          "elapsedMs": 48608.20499998331
+        },
+        {
+          "name": "systemd",
+          "elapsedMs": 65200.280000030994
+        },
+        {
+          "name": "user_manager",
+          "elapsedMs": 151401.9700000286
+        },
+        {
+          "name": "bash",
+          "elapsedMs": 158607.93500000238
+        }
+      ]
+    },
+    "clock": {
+      "hostSeconds": 3.5481050000190737,
+      "guestEpochSeconds": 3.5104689598083496,
+      "guestUptimeSeconds": 3.5200000000000955,
+      "serial": "IFS=\" \" read -r up rest < /proc/uptime; printf \"\\nSTING_HOST_CLOCK_BEGIN epoch=%s uptime=%s\\n\" \"$EPOCHREALTIME\" \"$up\"; sleep 3; IFS=\" \" read -r up rest < /proc/uptime; printf \"\\nSTING_HOST_CLOCK_END epoch=%s uptime=%s\\n\" \"$EPOCHREALTIME\" \"$up\"\n\nSTING_HOST_CLOCK_BEGIN epoch=1792077985.976620 uptime=685.67\n\nSTING_HOST_CLOCK_END epoch=1792077989.487089 uptime=689.19\n"
+    },
+    "rejected_jit500": {
+      "frontend_seconds": 212.726,
+      "status": "Linux ready. Interactive terminal and Ctrl-C are live; Save becomes available only at an observed idle top-level Bash prompt.",
+      "retained": false
+    },
+    "default_public_https": {
+      "url": "https://example.com/",
+      "http_status": 200,
+      "http_version": "2",
+      "openssl_verify_result": 0,
+      "tls_seconds": 3.772415,
+      "total_seconds": 4.013975,
+      "forced_http1": false,
+      "verification_disabled": false
+    },
+    "fetch_mode_boot": {
+      "frontend_seconds": 187.472,
+      "http_fetch_and_https_default_directory_verified": true
+    },
+    "relay_boot_after_saved_fetch": {
+      "frontend_seconds": 197.254,
+      "generated_prior_ca_rejected": true,
+      "original_bundle_unchanged": true
+    }
+  },
+  "trust_directory": {
+    "complete_trust_anchor_parity": true,
+    "unique_trust_anchors": 150,
+    "hashed_lookup_files": 150,
+    "anchor_set_sha256": "ffb9164a1ec4a8d8c1cc2f1449a647d18ffbd986b5939fd5b07dd32321147302",
+    "bundle_sha256": "714d457d580922dbf1d0be8bd35ba236a842b50b0072ae791582a19adef772a5",
+    "explicit_ca_override": {
+      "exit": 0,
+      "response": "200 2 0"
+    },
+    "untrusted_issuer": {
+      "exit": 60,
+      "response": "000 0 18",
+      "error": "curl: (60) SSL certificate problem: self-signed certificate\nMore details here: https://curl.se/docs/sslcerts.html\n\ncurl failed to verify the legitimacy of the server and therefore could not\nestablish a secure connection to it. To learn more about this situation and\nhow to fix it, please visit the web page mentioned above."
+    },
+    "wrong_hostname": {
+      "exit": 60,
+      "response": "000 0 1",
+      "error": "curl: (60) SSL: no alternative certificate subject name matches target host name 'not-in-cert.invalid'\nMore details here: https://curl.se/docs/sslcerts.html\n\ncurl failed to verify the legitimacy of the server and therefore could not\nestablish a secure connection to it. To learn more about this situation and\nhow to fix it, please visit the web page mentioned above."
+    }
+  },
+  "agent_workflows": {
+    "scope": "Actual native Go/C ELF binaries and real env-root tools. The complete helper present during execution and the later restore helper are pinned separately; environment-key inference uses native adapters.",
+    "fixture_model": "anthropic/sting-heldout-v1",
+    "paid": false,
+    "tool_deadline_seconds": 15,
+    "root": "env",
+    "network": false,
+    "sandbox_size": "64M",
+    "shared_ram_budget": "192M",
+    "pool": 0,
+    "alpine": "3.24",
+    "base_signed_environment": "8e0d1d79c232e1e8a3a354a1245d797492c657d241402ac639678a086fe6625b",
+    "post_commit_environment": "574d403fb9d42354fdacd1ef16df9689210496c3e09834b272d35ba618651495",
+    "both_ports_after_browser_reload_exit": 0,
+    "observations": [
+      {
+        "implementation": "go",
+        "provider": "local scripted fixture, zero paid inference",
+        "tool_names": [
+          "read",
+          "write",
+          "edit",
+          "bash"
+        ],
+        "tool_results": [
+          {
+            "type": "tool_result",
+            "tool_use_id": "fixture-call-1",
+            "content": "     1\tunchanged project baseline\n"
+          },
+          {
+            "type": "tool_result",
+            "tool_use_id": "fixture-call-2",
+            "content": "created tool-proof.txt (20 bytes, 1 lines)"
+          },
+          {
+            "type": "tool_result",
+            "tool_use_id": "fixture-call-3",
+            "content": "edited tool-proof.txt at line 1 (-1 +1 lines)",
+            "cache_control": {
+              "type": "ephemeral"
+            }
+          },
+          {
+            "type": "tool_result",
+            "tool_use_id": "fixture-call-4",
+            "content": "real-agent-bash=5.3.9(1)-release\nroot=/etc/sting-browser-agent-proof-go.txt sha256=6a8e9221ff42ef1d3e2935c6730616398ae6b04a39ae076580d81bd3d03299ac\npid_ns=pid:[4026532103] net_ns=net:[4026532104]\ncgroup=0::/user.slice/user-0.slice/user@0.service/app.slice/sting-262.scope/a1\n\n[exit 0, cwd /workspace/browser-env-proof/go/project]",
+            "cache_control": {
+              "type": "ephemeral"
+            }
+          }
+        ],
+        "applied_project_files": {
+          "project-change.txt": "4af1fe904791037a0d96cf9a1a1f81597e91da6417d89e9b0c8e3eadbb577b63",
+          "tool-proof.txt": "7f54a8b1d0e4553c88234cc568d581d41251047bdcda09affe7efe047821aaff"
+        },
+        "outer_root_and_home_unchanged": true,
+        "source_agent_request": "0005-agent.json"
+      },
+      {
+        "implementation": "c",
+        "provider": "local scripted fixture, zero paid inference",
+        "tool_names": [
+          "read",
+          "write",
+          "edit",
+          "bash"
+        ],
+        "tool_results": [
+          {
+            "type": "tool_result",
+            "tool_use_id": "fixture-call-1",
+            "content": "     1\tunchanged project baseline\n"
+          },
+          {
+            "type": "tool_result",
+            "tool_use_id": "fixture-call-2",
+            "content": "created tool-proof.txt (20 bytes, 1 lines)"
+          },
+          {
+            "type": "tool_result",
+            "tool_use_id": "fixture-call-3",
+            "content": "edited tool-proof.txt at line 1 (-1 +1 lines)",
+            "cache_control": {
+              "type": "ephemeral"
+            }
+          },
+          {
+            "type": "tool_result",
+            "tool_use_id": "fixture-call-4",
+            "content": "real-agent-bash=5.3.9(1)-release\nroot=/etc/sting-browser-agent-proof-c.txt sha256=34c96dc44daa7d3aa9cbd3e1484270fd2ab0317e321dd26a3ad67aa9a03f8d96\npid_ns=pid:[4026532103] net_ns=net:[4026532104]\ncgroup=0::/user.slice/user-0.slice/user@0.service/app.slice/sting-418.scope/a1\n\n[exit 0, cwd /workspace/browser-env-proof/c/project]",
+            "cache_control": {
+              "type": "ephemeral"
+            }
+          }
+        ],
+        "applied_project_files": {
+          "project-change.txt": "70e39fd8c5a80a5fb8bd4bfecd5e0abf2d8670a5f11a179b441dbd1bac60c5f0",
+          "tool-proof.txt": "7f54a8b1d0e4553c88234cc568d581d41251047bdcda09affe7efe047821aaff"
+        },
+        "outer_root_and_home_unchanged": true,
+        "source_agent_request": "0005-agent.json"
+      }
+    ],
+    "root_home_committed": true,
+    "temporary_directory_excluded": true,
+    "outer_root_and_home_unchanged": true,
+    "project_changed_only_after_apply": true,
+    "execution_helper_sha256": "0fb48a3e52f2b53f7f84205fd70ce15cc95b622cc9ba8b8ca988a633ec64ca28",
+    "restore_helper_sha256": "98bc02a9d7a52952eff6e9b3d04b20961b95179a9a0cda26e80bec1c219918a0"
+  },
+  "agent_cancellation": {
+    "scope": "Actual foreground native agents with a real Bash file write followed by a deliberately incomplete SSE turn; browser Ctrl-C, not synthesized completion.",
+    "go": {
+      "state": "cancelled",
+      "ctrl_c_observation_ms": 281
+    },
+    "c": {
+      "state": "cancelled",
+      "ctrl_c_observation_ms": 968
+    },
+    "sandbox_diff_retained": true,
+    "outer_project_unchanged": true
+  },
+  "builtin_auth": {
+    "scope": "Actual registered Stencil PKCE and Kimi Code device implementations with local fake grants, not interactive real-provider authorizations.",
+    "go": {
+      "pkce_exit": 0,
+      "device_login_exit": 0
+    },
+    "c": {
+      "pkce_exit": 0,
+      "device_login_exit": 0
+    },
+    "pkce_validation_count": 2,
+    "device_grants": 2,
+    "device_polls_for_success": 4,
+    "total_fake_grants_minted": 4,
+    "callback_delivery": {
+      "browser": "separate owned Chromium process",
+      "http_status": 200,
+      "remote_ip": "127.0.0.1",
+      "port": 54547
+    },
+    "public_account_projection_refresh_grants_absent": true,
+    "sqlite_accounts_survived_browser_restore": true,
+    "device_cancellation": {
+      "go": {
+        "exit": 130,
+        "control_return_ms": 5185
+      },
+      "c": {
+        "exit": 130,
+        "control_return_ms": 5176
+      },
+      "minted_during_pending_flow": 0,
+      "polling_unchanged_after_cancel_observation_seconds": 3,
+      "helper_sha256": "0fb48a3e52f2b53f7f84205fd70ce15cc95b622cc9ba8b8ca988a633ec64ca28"
+    },
+    "execution_helper_sha256": "f4810568b32a5b1d21f62691b0f1259f70512293cf0a6cdf9593867b448acaf0",
+    "sqlite_restore_reader_helper_sha256": "0fb48a3e52f2b53f7f84205fd70ce15cc95b622cc9ba8b8ca988a633ec64ca28"
+  },
+  "host_auth_bridge": {
+    "explicit_selection": true,
+    "both_native_cli_bad_capabilities_rejected": true,
+    "actual_vm_inventory_verification_exit": 0,
+    "provider_entries": 94,
+    "complete_capability_sha256": "e685c45eec237aa1c84537779a0ac40c834e9501f733897d72debe766dbc3021",
+    "native_hosts_also_verified": [
+      {
+        "implementation": "go",
+        "providerEntries": 94,
+        "completeCapabilityDigest": "e685c45eec237aa1c84537779a0ac40c834e9501f733897d72debe766dbc3021"
+      },
+      {
+        "implementation": "c",
+        "providerEntries": 94,
+        "completeCapabilityDigest": "e685c45eec237aa1c84537779a0ac40c834e9501f733897d72debe766dbc3021"
+      }
+    ],
+    "private_credential_rpc_over_http_exposed": false,
+    "refresh_grants_enter_guest": false,
+    "current_complete_helper_sha256": "98bc02a9d7a52952eff6e9b3d04b20961b95179a9a0cda26e80bec1c219918a0",
+    "credential_engine_initialized_in_guest_client": false
+  },
+  "runtime_consumers": {
+    "popcnt": {
+      "rounds": 512,
+      "cases": 15,
+      "instructions": 30720
+    },
+    "mmu": {
+      "high_address_rounds": 4096,
+      "alias": true,
+      "cross_page": true,
+      "permissions": true,
+      "cow": true,
+      "remap": true
+    },
+    "rep": {
+      "cases": 728,
+      "widths": [
+        1,
+        2,
+        4,
+        8
+      ],
+      "directions": [
+        "DF0",
+        "DF1"
+      ],
+      "address32": true,
+      "gs": true,
+      "trap_flag": true,
+      "self_modifying_code": true
+    },
+    "code_cache": {
+      "parent_checks": 123009,
+      "child_checks": 4096,
+      "address_space_rounds": 4096,
+      "mutation_rounds": 64,
+      "blocks": 512,
+      "block_sets": 3,
+      "block_passes": 64,
+      "second_page_only_mutation": true,
+      "noexec_exit": 77
+    },
+    "actual_oom_kill_limit": "16MiB",
+    "swap_pages_disallowed_in_sandbox": true,
+    "separate_real_swap_control": true,
+    "full_smoke": {
+      "scope": "Actual accepted release kernel/JIT1500; same current kernel and QEMU execution hashes, earlier complete auth package cohort.",
+      "host_elapsed_ms": 413112,
+      "status": 0,
+      "results": [
+        "oom_kill 0",
+        "STING_POPCNT_OK rounds=512 cases=15 instructions=30720 widths=32,64 alias=both zero_extend=verified",
+        "STING_MEMORY_PROBE_OK rounds=4096 page=4096 high_tag_collision=verified cross_page=verified permissions=verified cow=verified remap=verified",
+        "STING_STRINGS_PROBE_OK cases=728 widths=1,2,4,8 df=both zero=verified pages=verified high_tags=verified overlap=verified shared_alias=verified fault_priority=verified partial_progress=verified permissions=verified cow=verified remap=verified addr32=verified gs=verified tf=verified smc=verified",
+        "STING_CODE_CACHE_OK parent_checks=123009 child_checks=4096 address_space_rounds=4096 mutation_rounds=64 blocks=512 block_sets=3 block_passes=64 parent_cookie=13579bdf child_cookie=2468ace1 noexec_exit=77 arena_bytes=57344",
+        "oom_kill 1",
+        "SWAP_CONTROL_BYTES=23580672",
+        "STING_SMOKE_OK start=1792078723.142930 end=1792079135.213185",
+        "STING_RELEASE_KERNEL_FULL_SMOKE_STATUS=0"
+      ]
+    }
+  },
+  "commands": {
+    "build": "bun browser-linux/build.mjs",
+    "integrity": "bun browser-linux/check-artifacts.mjs",
+    "serve": "bun browser-linux/serve.mjs",
+    "browser_lifecycle": "bun browser-linux/proof.mjs",
+    "native_auth": "bun authengine/proof.ts bin/sting-auth"
+  },
+  "boundaries": [
+    "Guest root and same-origin code are trusted credential owners; OPFS is not a hostile-origin credential vault.",
+    "Env-root/no-network sandboxes are the untrusted-tool boundary; general relay access is not tenant isolation.",
+    "Browser Fetch is explicit, HTTP/Fetch/CORS restricted, and not a general TCP/UDP transport.",
+    "Snapshots persist the frozen ext4 guest root overlay, not CPU/RAM or unsaved later writes.",
+    "Boot remains multi-minute; no instantaneous-start, paid model-quality or completed human-login claim."
+  ],
+  "retained_complete_browser_state": {
+    "path": ".bench/browser-golden-dc34f914-7a50-4867-ae6c-b712984ce2da/sting-golden-agent-auth.ext4.img",
+    "bytes": 268435456,
+    "sha256": "b87a6f341cd0b245e344632a55e2aceb05b8229dd15a752190ae536542bd9a36",
+    "saved_at": "2026-10-15T19:43:19.937Z",
+    "retention": "Complete committed ext4 mutable guest root overlay, not project Apply or a RAM dump; ignored local data artifact contains only isolated fake auth grants.",
+    "external_filesystem_checks": {
+      "default_environment": "574d403fb9d42354fdacd1ef16df9689210496c3e09834b272d35ba618651495",
+      "go_applied_unicode_file": "after λ 日本語\n",
+      "go_sqlite_store_mode": "0600",
+      "go_sqlite_store_bytes": 122880
+    }
+  },
+  "publication_omits": [
+    "Raw terminal OSC ownership nonces and callback state/code values",
+    "Generated VM images, private OPFS profile and fake-grant SQLite contents",
+    "Any claim that a fixture is paid model quality or a real human grant"
+  ],
+  "transport_trust_transition": {
+    "scope": "Actual browser Fetch-mode HTTPS without CURL_CA_BUNDLE/SSL_CERT_FILE override, atomic save, stop/reload into relay and cryptographic prior-CA rejection.",
+    "https_endpoint": "https://httpbingo.org/get",
+    "fetch_https_directory_exit": 0,
+    "prior_certificate_parse_exit": 0,
+    "prior_certificate_verify_exit": 2,
+    "unchanged_base_bundle_digest_verified": true,
+    "transition_exit": 0,
+    "clean_relay_disk_committed": true
+  },
+  "source_pins": {
+    "build.mjs": "8d1ebe6898fde97bc1942c078aa78f8a4a299a8bc713dea7dfda357c9af278fa",
+    "runtime.lock.json": "e011df08be144f36e8d782bcbd89839e957bdd0b5787f6adbf8a90a5ca2eaa41",
+    "Guest.Dockerfile": "2942923ebcd9ab3276f609ddd68bc93a73068641a2b9da0109ba8c34d6d81959",
+    "runtime-curl-build.py": "a908cd7b4d92c47f0421f406dac46474c002eb6a7552703f1ef3b6243a6fe798",
+    "proof.mjs": "35cfc0a8c57a4d20b32b2aa34f1acd285bcc39119f1721e44e9293209676b95f",
+    "qemu-runtime.patch": "0ee12a5682ae5ed70eb3bc8fa4359c9d0a00dd8a037fb6730b3cd4c77472ba7b",
+    "web/app.mjs": "3adfa5142741efa2cdc346aa2af0dae89f3a6d7888d00695230ab8e98e2518c1",
+    "web/vm.mjs": "cd8a04db732240880fb20576df65e4b09e8279207806831e7db02b93eef8c113",
+    "guest/entry": "337409ec7b29f5aba847ae96cf08cd585c523c17fb6f4260c62777c08445cd9d",
+    "guest/boot": "7069845c48b12f679fd0fe4942790e1548618240106df2661a95cf7a4c1d3532"
+  },
+  "snapshot_error_boundary": {
+    "scope": "Actual running guest freeze and Chromium origin quota override; not a simulated writer error. Earlier complete package cohort; OPFS freeze/commit/thaw protocol unchanged.",
+    "status": "Save failed; existing committed disk and recovery candidates retained: The operation failed because it would cause the application to exceed its storage quota.",
+    "frozen_bytes": 268435456,
+    "result": {
+      "ok": false,
+      "fatal": false,
+      "message": "The operation failed because it would cause the application to exceed its storage quota."
+    },
+    "prior_committed_image_retained": true
+  },
+  "probe_observation_limits": {
+    "linux_boot_ms": 300000,
+    "individual_cli_observer_ms": 120000,
+    "exhaustive_runtime_consumer_observer_ms": 600000,
+    "https_command_seconds": 30,
+    "agent_bash_fixture_seconds": 15,
+    "note": "Observer limits are not model/tool production deadlines; independent native CLI operations each retain their original120-second observer."
+  },
+  "boot_diagnosis": {
+    "removed_causes": [
+      "Synthetic instruction-count time was replaced by host-backed realtime TCG/UTC RTC; no forced guest timestamp.",
+      "Cryptographic entropy now comes from platform crypto through virtio-rng and the real kernel driver.",
+      "Normal HPET/ACPI PM reference timers are discovered; APIC/KASLR/watchdog checks remain enabled.",
+      "Release -O3/-g2 retains function names without DWARF limiting Binaryen optimization.",
+      "Release kernel disables allocator/preemption debugging and uses LZ4, without disabling isolation or timer checks.",
+      "Immutable complete native packages use a separate read-only readahead share; retained JIT instances remain strongly bounded.",
+      "Default curl uses complete lazy hashed trust anchors; Fetch boot no longer refreshes every system certificate."
+    ],
+    "remaining_observations": [
+      "One emulated vCPU still executes real Linux/systemd/user-manager startup; observed boot remains162–197s depending on profile and transport transition.",
+      "User-manager activation was not a fixed60-second sleep; dependency waiting and actual execution were separately observed.",
+      "Measured local timer cadence was normal100Hz, not an interrupt storm; FDSize64/256 ruled out a million-FD cleanup loop.",
+      "Tick accounting can lag host-backed boottime; uptime minus idle alone is not used as CPU attribution."
+    ],
+    "host_bridge_pre_dispatch_sample": {
+      "earlier_helper_sha256": "f4810568b32a5b1d21f62691b0f1259f70512293cf0a6cdf9593867b448acaf0",
+      "sample_elapsed_seconds": 79,
+      "sample_process_cpu_seconds": 65,
+      "socket_table_empty": true,
+      "not_a_completed_query_timing": true
+    },
+    "current_invalid_bridge_query": {
+      "helper_sha256": "98bc02a9d7a52952eff6e9b3d04b20961b95179a9a0cda26e80bec1c219918a0",
+      "elapsed_seconds": 38.353,
+      "exit": 1,
+      "invalid_capability_rejected": true
+    }
+  },
+  "browser_implementation_commit": "eafeb34"
+}
