@@ -16,7 +16,7 @@ auth-helper:
 install: build
 	install -d "$(DESTDIR)$(PREFIX)/bin"
 	install -m 755 bin/sting bin/sting-auth "$(DESTDIR)$(PREFIX)/bin/"
-	install -m 644 bin/sting-auth.provenance.json "$(DESTDIR)$(PREFIX)/bin/"
+	install -m 644 bin/pi_natives.linux-x64-baseline.node bin/sting-auth.provenance.json "$(DESTDIR)$(PREFIX)/bin/"
 
 test: auth-helper
 	STING_AUTH_HELPER="$(CURDIR)/bin/sting-auth" $(GO) test -count=1 $(PKGS)

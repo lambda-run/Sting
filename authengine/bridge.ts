@@ -35,12 +35,23 @@ export async function remoteAuthCli(args: string[]): Promise<number> {
     const stop = () => {
       process.stdin.off("data", input);
       process.stdout.off("resize", resize);
+      process.off("SIGINT", interrupt);
+      process.off("SIGTERM", terminate);
       process.stdin.pause();
       if (process.stdin.isTTY) process.stdin.setRawMode(Boolean(wasRaw));
     };
     const input = (chunk: Buffer) => { if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: "stdin", data: chunk.toString("base64") })); };
     const resize = () => { if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: "resize", cols: process.stdout.columns || 80, rows: process.stdout.rows || 24 })); };
+    const cancel = (code: number) => {
+      if (finished) return;
+      finished = true; stop(); socket.close(); resolve(code);
+    };
+    const interrupt = () => cancel(130);
+    const terminate = () => cancel(143);
+    process.once("SIGINT", interrupt);
+    process.once("SIGTERM", terminate);
     socket.onopen = () => {
+      if (finished) { socket.close(); return; }
       socket.send(JSON.stringify({ type: "start", argv, cols: process.stdout.columns || 80, rows: process.stdout.rows || 24 }));
       if (process.stdin.isTTY) process.stdin.setRawMode(true);
       process.stdin.on("data", input); process.stdout.on("resize", resize); process.stdin.resume();
@@ -53,7 +64,7 @@ export async function remoteAuthCli(args: string[]): Promise<number> {
         else if (message.type === "error") throw new Error(text(message.message, "Host auth bridge failed"));
       } catch (error) { finished = true; stop(); socket.close(); reject(error); }
     };
-    socket.onerror = () => { if (!finished) { finished = true; stop(); reject(new Error("Host auth bridge connection failed")); } };
-    socket.onclose = () => { if (!finished) { stop(); reject(new Error("Host auth bridge closed before command completion")); } };
+    socket.onerror = () => { if (!finished) { finished = true; stop(); socket.close(); reject(new Error("Host auth bridge connection failed")); } };
+    socket.onclose = () => { if (!finished) { finished = true; stop(); reject(new Error("Host auth bridge closed before command completion")); } };
   });
 }

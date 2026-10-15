@@ -24,12 +24,13 @@ import type { ImportSource } from "./imports";
 import { browserSession, prompt } from "./interaction";
 import { stingStream } from "./sting";
 import { foreignAwareRefresh } from "./foreign-refresh";
-import { remoteAuthCli } from "./bridge";
+import { baseArguments, command, configPath, finishCli, options, provider } from "./cli";
 import { RequestSlots } from "./slots";
 import type { RequestSlot } from "./slots";
 import { gateUpstreamHeaders, upstreamAcceptance } from "./upstream-acceptance";
 import type { UpstreamAcceptance } from "./upstream-acceptance";
-import { credentialSource, safeAccount, safeResolutionError, resolveCredentials } from "./resolution";
+import { credentialSource, safeAccount, resolveCredentials } from "./resolution";
+import { rememberRefreshSecrets, safeResolutionError, publicAuthJson, publicAuthResponse } from "./redaction";
 import { runResolveServer } from "./resolve-server";
 import { trackRefreshLeases } from "./refresh-lifecycle";
 import type { RefreshLeaseLifecycle } from "./refresh-lifecycle";
@@ -38,8 +39,6 @@ import type { AttemptScope } from "./attempts";
 import { Reason, register as registerCleanup } from "@oh-my-pi/pi-utils/postmortem";
 interface GatewaySelection { provider?: string; credentialId?: number; slot?: RequestSlot; abort: AbortController; signal: AbortSignal; acceptance: UpstreamAcceptance; attempts: AttemptScope }
 
-const args = process.argv.slice(2);
-const booleanFlags: Record<string, true> = { json: true, all: true, headless: true, "force-refresh": true, "stdio-lifetime": true, stdio: true, help: true };
 // Explicit endpoint overrides keep private/local deployments on the upstream engine.
 const upstreamFetch = globalThis.fetch;
 const endpointOverrides: Record<string, string | undefined> = {
@@ -51,26 +50,10 @@ globalThis.fetch = Object.assign((input: Parameters<typeof fetch>[0], init?: Par
   const replacement = endpointOverrides[original];
   return upstreamFetch(replacement ? (input instanceof Request ? new Request(replacement, input) : replacement) : input, init);
 }, { preconnect: upstreamFetch.preconnect });
-const valueFlags: Record<string, true> = { store: true, config: true, broker: true, session: true, account: true, listen: true, origin: true, "token-env": true, "secret-env": true, "rejected-token-env": true, source: true, file: true, "per-account": true };
-const options: Record<string, string> = {};
-const positionals: string[] = [];
-const baseArguments: string[] = [];
-for (let i = 0; i < args.length; i++) {
-  const arg = args[i];
-  if (!arg.startsWith("--")) { positionals.push(arg); continue; }
-  const flag = arg.slice(2);
-  if (booleanFlags[flag]) options[flag] = "1";
-  else if (flag === "base" && args[i + 1] !== undefined) baseArguments.push(args[++i]);
-  else if (valueFlags[flag] && args[i + 1] !== undefined && !args[i + 1].startsWith("--")) options[flag] = args[++i];
-  else { console.error(`Unknown flag or missing value: ${arg}`); process.exit(2); }
-}
-const command = positionals[0] ?? "help";
-const providerArgument = positionals[1];
-const provider = providerArgument === "codex" ? "openai-codex" : providerArgument === "claude" ? "anthropic" : providerArgument;
-const configPath = options.config || process.env.STING_AUTH_CONFIG;
 let config: ObjectJson = {};
 let storage: AuthStorage | undefined;
 let refreshLifecycle: RefreshLeaseLifecycle | undefined;
+const operationRefresh = new Set<string>();
 let exitCode = 0;
 const cancel = new AbortController();
 const shutdownComplete = Promise.withResolvers<void>();
@@ -86,10 +69,10 @@ function requireProvider(): string {
   return provider;
 }
 function emit(value: unknown) { process.stdout.write(`${JSON.stringify(value)}\n`); }
+function emitPublic(value: unknown) { process.stdout.write(`${publicAuthJson(storage, value, operationRefresh)}\n`); }
 
 try {
-  if (process.env.STING_AUTH_BRIDGE_URL && command !== "help" && !options.help) exitCode = await remoteAuthCli(args);
-  else if (command === "help" || options.help) {
+  if (command === "help" || options.help) {
     console.log("sting-auth providers|login [PROVIDER]|logout PROVIDER [--all|--account ID]|accounts|resolve PROVIDER [--all] [--session ID]|usage|check [PROVIDER]|import --source claude|codex|sting --file PATH|serve --listen 127.0.0.1:0 [--token-env NAME] [--origin URL] [--stdio-lifetime] [--per-account N] [--base PROVIDER=URL ...]|resolve-server --stdio\nGlobal: --json --store SQLITE_PATH --config JSON_PATH --broker URL. Login: --headless --secret-env NAME. Resolve: --force-refresh --rejected-token-env NAME. Store defaults to $XDG_CONFIG_HOME/sting/auth.db; no refresh token is exported. resolve-server accepts bounded semantic NDJSON requests only over private owner-controlled pipes; it has no HTTP endpoint. Guest auth CLI uses explicit STING_AUTH_BRIDGE_URL/TOKEN and permits only semantic auth operations.");
   } else {
     if (configPath) config = object(JSON.parse(await readFile(configPath, "utf8")), "authentication config");
@@ -123,6 +106,7 @@ try {
     }
     const auth = storage;
     await auth.credentials.reload();
+    rememberRefreshSecrets(auth, operationRefresh);
     if (config.configKeys !== undefined) for (const [id, value] of Object.entries(object(config.configKeys))) auth.keys.setConfig(id, text(value));
     if (config.runtimeKeys !== undefined) for (const [id, value] of Object.entries(object(config.runtimeKeys))) auth.keys.setRuntime(id, text(value));
     // User-selected trusted extension code runs in the helper, never the static browser frontend.
@@ -160,6 +144,7 @@ try {
       const count = await importSources(auth, storePath, sources);
       if (command === "import") emit({ imported: count });
     } else if (command === "import") throw new Error("Foreign import requires a local SQLite store; broker mutations use broker login");
+    rememberRefreshSecrets(auth, operationRefresh);
 
     if (command === "resolve-server") {
       if (!options.stdio) throw new Error("resolve-server requires --stdio and private owner-controlled pipes");
@@ -196,7 +181,7 @@ try {
         },
         onProgress(message) { console.error(message); },
         onPrompt(question) { return prompt(question, cancel.signal, options["secret-env"]); },
-        ...(options.headless ? { onManualCodeInput: (signal?: AbortSignal) => prompt({ message: "Paste authorization code or redirect URL:" }, signal ?? cancel.signal) } : {}),
+        onManualCodeInput: (signal?: AbortSignal) => prompt({ message: "Paste authorization code or redirect URL:" }, signal ?? cancel.signal),
         onBrowserSession: browserSession,
       });
       emit({ provider: loginProvider, ...(identity ?? { type: "none" }) });
@@ -225,10 +210,10 @@ try {
       emit(options.all ? results : results[0] ?? null);
       if (!results.length) exitCode = 3;
     } else if (command === "usage") {
-      emit(await auth.usage.reports({ signal: cancel.signal }) ?? []);
+      emitPublic(await auth.usage.reports({ signal: cancel.signal }) ?? []);
     } else if (command === "check") {
       const result = await auth.health.check({ signal: cancel.signal, ...(provider ? { excludeProviders: new Set(auth.credentials.list().map(row => row.provider).filter(id => id !== provider)) } : {}) });
-      emit(provider ? result.filter(row => row.provider === provider) : result);
+      emitPublic(provider ? result.filter(row => row.provider === provider) : result);
     } else if (command === "serve") {
       const providerBases: Record<string, string> = {};
       if (config.providerBases !== undefined) for (const [id, value] of Object.entries(object(config.providerBases))) providerBases[id] = text(value);
@@ -311,11 +296,13 @@ try {
           const requestAbort = new AbortController();
           req = new Request(req, { signal: AbortSignal.any([req.signal, requestAbort.signal, cancel.signal]) });
           const selected: GatewaySelection = { abort: requestAbort, signal: req.signal, acceptance: upstreamAcceptance(), attempts: createAttemptScope() };
+          const requestRefresh = rememberRefreshSecrets(auth);
           try {
             if (sources.length && !brokerUrl) await importSources(auth, storePath, sources);
             await auth.credentials.poll();
+            rememberRefreshSecrets(auth, requestRefresh);
             const peer = server.requestIP(req)?.address ?? "loopback";
-            const response = await withAttemptScope(selected.attempts, () => selections.run(selected, () => url.pathname === "/healthz" ? Promise.resolve(Response.json({ ok: true, upstream: "dc37184de9de44a219ddbcb3bf693b1f428d2d45" })) : url.pathname === "/v1/sting/stream" && req.method === "POST" ? stingStream(req, peer, router, resolveModel) : router.route(req, peer)));
+            const response = await publicAuthResponse(auth, await withAttemptScope(selected.attempts, () => selections.run(selected, () => url.pathname === "/healthz" ? Promise.resolve(Response.json({ ok: true, upstream: "dc37184de9de44a219ddbcb3bf693b1f428d2d45" })) : url.pathname === "/v1/sting/stream" && req.method === "POST" ? stingStream(req, peer, router, resolveModel) : router.route(req, peer))), requestRefresh);
             const gated = await gateUpstreamHeaders(response, selected.acceptance, req.signal);
             if (selected.provider) {
               const row = auth.credentials.list(selected.provider).find(row => row.id === selected.credentialId);
@@ -341,37 +328,32 @@ try {
             return new Response(body, { status: response.status, statusText: response.statusText, headers: response.headers });
           } catch (error) {
             selected.slot?.release();
-            return Response.json({ error: error instanceof Error ? error.message : String(error) }, { status: 400, headers });
+            return Response.json({ error: safeResolutionError(auth, error, requestRefresh) }, { status: 400, headers });
           }
         },
       });
       emit({ url: `http://${server.hostname?.includes(":") ? `[${server.hostname}]` : server.hostname}:${server.port}`, ...(tokenEnv ? {} : { token }) });
       if (options["stdio-lifetime"]) { process.stdin.resume(); process.stdin.once("end", () => cancel.abort()); }
-      const poll = setInterval(() => { void auth.credentials.poll().catch(error => console.error(`Credential reload: ${String(error)}`)); }, 1000);
+      const poll = setInterval(() => {
+        const knownRefresh = rememberRefreshSecrets(auth);
+        void auth.credentials.poll().catch(error => console.error(`Credential reload: ${safeResolutionError(auth, error, knownRefresh)}`));
+      }, 1000);
       await new Promise<void>(resolve => { if (cancel.signal.aborted) resolve(); else cancel.signal.addEventListener("abort", () => resolve(), { once: true }); });
       clearInterval(poll);
       server.stop(true); router.close(); slots.close(); process.stdin.pause();
     } else if (command !== "import") throw new Error(`Unknown command ${command}`);
   }
 } catch (error) {
-  console.error(`sting-auth: ${safeResolutionError(storage, error)}`);
+  console.error(`sting-auth: ${safeResolutionError(storage, error, operationRefresh)}`);
   exitCode = 1;
 } finally {
   try { await refreshLifecycle?.drain(); }
-  catch (error) { console.error(`sting-auth: ${safeResolutionError(storage, error)}`); exitCode = 1; }
+  catch (error) { console.error(`sting-auth: ${safeResolutionError(storage, error, operationRefresh)}`); exitCode = 1; }
   finally { storage?.close(); }
 }
 // Join the actual upstream signal cleanup before it calls exitProcess(143/130).
 try {
-  if (!process.stdout.destroyed && !process.stdout.writableFinished) {
-    await new Promise<void>(resolve => {
-      const failed = () => { exitCode = 1; done(); };
-      const done = () => { process.stdout.off("error", failed); resolve(); };
-      process.stdout.once("error", failed);
-      try { process.stdout.end(done); } catch { failed(); }
-    });
-  }
-  process.exitCode = exitCode;
+  await finishCli(exitCode);
 } finally {
   shutdownComplete.resolve();
   unregisterCleanup();

@@ -76,7 +76,10 @@ const (
 var retryBase = 500 * time.Millisecond
 
 // secretEnv names harness credentials that are not passed to agent shells.
-var secretEnv = []string{"STING_ANTHROPIC_API_KEY", "ANTHROPIC_API_KEY", "STING_OPENAI_API_KEY", "OPENAI_API_KEY"}
+var secretEnv = []string{
+	"STING_ANTHROPIC_API_KEY", "ANTHROPIC_API_KEY", "STING_OPENAI_API_KEY", "OPENAI_API_KEY",
+	"STING_AUTH_BRIDGE_TOKEN", "STING_AUTH_GATEWAY_TOKEN",
+}
 
 // New returns the agent's actor handler. Each incarnation gets a fresh
 // handler; its sandbox and shell are created on the first task and

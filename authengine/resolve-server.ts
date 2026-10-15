@@ -1,5 +1,6 @@
 import { fstatSync } from "node:fs";
-import { resolveCredentials, safeResolutionError } from "./resolution";
+import { resolveCredentials } from "./resolution";
+import { safeResolutionError } from "./redaction";
 import type { ResolveContext, ResolvedCredential, ResolveRequest } from "./resolution";
 
 // Private inherited pipes only. There is deliberately no startup frame or network route.

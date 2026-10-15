@@ -152,7 +152,7 @@ func workspaceErr(err error, noSandbox bool) (string, string) {
 	return "sandbox", strings.TrimPrefix(err.Error(), "sandbox: ")
 }
 
-// agentEnv is the environment minus the harness's own API keys.
+// agentEnv is the environment minus the harness's API keys and auth capabilities.
 func agentEnv() []string {
 	env := os.Environ()
 	out := env[:0:0]

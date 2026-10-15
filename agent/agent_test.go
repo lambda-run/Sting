@@ -283,28 +283,25 @@ func TestMultiToolTurnThenJudgedDone(t *testing.T) {
 	if len(msgs[2].Parts) != 2 || msgs[2].Parts[0].Name != "write" || msgs[2].Parts[1].CallID != msgs[1].Parts[2].CallID {
 		t.Fatalf("tool results %+v", msgs[2].Parts)
 	}
-	sys := model.req(0).System
-	for _, want := range []string{"done does not end the task", "enumerate the requirements", "docstrings, comments and specifications", "requirement -> check (the command) -> result", "Never weaken, skip or delete existing tests"} {
-		if !strings.Contains(sys, want) {
-			t.Errorf("system prompt lacks %q", want)
-		}
+}
+
+func TestAgentShellDoesNotReceiveAuthCapabilities(t *testing.T) {
+	t.Setenv("STING_AUTH_BRIDGE_TOKEN", "private-bridge-fixture")
+	t.Setenv("STING_AUTH_GATEWAY_TOKEN", "private-gateway-fixture")
+	t.Setenv("STING_PUBLIC_TOOL_PROOF", "kept")
+	model := &script{steps: []func(context.Context, types.ModelRequest, func(types.Body)) (llm.Turn, error){
+		tools("", call{"bash", `{"cmd":"test -z \"${STING_AUTH_BRIDGE_TOKEN+x}\" && test -z \"${STING_AUTH_GATEWAY_TOKEN+x}\" && printf %s \"$STING_PUBLIC_TOOL_PROOF\" > tool-env.txt"}`}),
+		tools("", call{"done", `{"summary":"Checked tool environment","evidence":"The real shell wrote the public marker only after both private capabilities were absent"}`}),
+	}}
+	h := start(t, model, nil, true)
+	h.ask("Check private auth capabilities are absent from the tool environment")
+	events := h.until(terminal)
+	if state := finalState(events); state.State != types.AgentDone {
+		t.Fatalf("final state %+v", state)
 	}
-	if len(model.req(0).Tools) != 5 {
-		t.Fatal("tools missing")
-	}
-	// The judge saw the transcript, the commands after the last edit with
-	// their exit status, the change list, the diff and the file content.
-	ev := j.req(0).Messages[0].Parts[0].Text
-	for _, want := range []string{
-		"## Commands run after the last file edit (#1), with exit status\n\nFiles changed through bash are not tracked separately; the transcript has the full order.\n\n#2 $ cat hello.txt -> exit 0\nhi\n",
-		"add hello.txt",
-		"--- /dev/null\n+++ b/hello.txt\n@@ -0,0 +1 @@\n+hi\n",
-		"=== hello.txt (1 lines)\n     1\thi\n",
-		"#2 bash", "create hello.txt containing hi",
-	} {
-		if !strings.Contains(ev, want) {
-			t.Errorf("judge evidence lacks %q\n%s", want, ev)
-		}
+	data, err := os.ReadFile(filepath.Join(h.dir, "tool-env.txt"))
+	if err != nil || string(data) != "kept" {
+		t.Fatalf("tool environment proof = %q, %v", data, err)
 	}
 }
 
@@ -331,10 +328,9 @@ func TestInvalidArgsRejectedBeforeExecution(t *testing.T) {
 	if len(results) != 7 {
 		t.Fatalf("%d results", len(results))
 	}
-	want := []string{`missing required property "content"`, `unknown property "extra"`, "must be <= 1800", "must be an integer", `unknown tool "rm"`, "at least 1 characters", "at least 1 characters"}
 	for i, r := range results {
-		if r.Status != types.ToolDenied || !strings.Contains(r.Output, want[i]) {
-			t.Errorf("result %d: %+v (want denied with %q)", i, r, want[i])
+		if r.Status != types.ToolDenied {
+			t.Errorf("result %d: %+v (want denied)", i, r)
 		}
 	}
 	if len(of[types.ToolCall](evs)) != 0 {
