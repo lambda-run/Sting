@@ -972,6 +972,57 @@
         "sha256": "14903579ff54664cd72f8e8699e6961a6272c21863ec1c3b118cdc8af5d4a972"
       }
     },
-    "source_manifest_generated_at": "2026-10-15T21:10:16.058Z"
+    "source_manifest_generated_at": "2026-10-15T21:10:16.058Z",
+    "build_source_sha256": {
+      "browser-linux/build.mjs": "526b7aeff07a3a474acf56b29d52cae8b4d0b89a5d39b6e33e75af8039363499",
+      "browser-linux/Guest.Dockerfile": "83010b2d001fb2e64253b9fe5fa736be1181961a68fe58d8a503ef00a21b25b2",
+      "browser-linux/manifest.mjs": "537c0b38fdd27dc386d1db6e198af9ca0ff8692f1d5018586fbf231e304cbc9e",
+      "browser-linux/serve.mjs": "d2b9c8a7bfba90353919abdcccc6a8baff442a8f45d63f94acffa2e4ca888f93",
+      "Makefile": "0721ebbf508ce3495d3a677641685b9959a6007e12a2e84aaf32546ac0ba7fb0",
+      ".github/workflows/ci.yml": "d338818c9745fc1bd80841818826cb30132d850849d3d95705edb29365e30e4d"
+    },
+    "chromium_replay": {
+      "scope": "Full proof.mjs replay against the exact normal-source unified-layout artifacts listed above; isolated Chromium 155 and private auth store, no real-user credentials or paid inference.",
+      "process_exit": 0,
+      "artifact_directory": "browser-linux/.deps/proof",
+      "proof_sha256": "35cfc0a8c57a4d20b32b2aa34f1acd285bcc39119f1721e44e9293209676b95f",
+      "measurements_sha256": "1d2b1c559ea640ea7803481984fc6e172762b7bd51bfcf9da3a128248e4bca77",
+      "measurements": {
+        "bootMs": 176730.39966999998,
+        "smokeMs": 397672.4751769999,
+        "hostRegistrySha256": "e685c45eec237aa1c84537779a0ac40c834e9501f733897d72debe766dbc3021",
+        "hostAuthCliMs": {
+          "go": 66370.37801500014,
+          "c": 60896.87772800005
+        },
+        "browserErrors": [],
+        "origin": "http://127.0.0.1:8788",
+        "output": "/runtime/.deps/proof"
+      },
+      "completed_scenarios": [
+        "Cold Linux boot within the unchanged 300-second observer",
+        "Exhaustive runtime, real native sandbox, OOM and swap consumers",
+        "Actual UI cancellation of a running sandbox child",
+        "Guest relay HTTPS with HTTP/2 and successful certificate verification",
+        "Atomic OPFS save and exact-byte file reload after a fresh Linux boot",
+        "Explicit browser Fetch HTTP and HTTPS through the normal hashed CA directory",
+        "Saved Fetch root reloaded in relay mode; original trust bundle unchanged and prior generated CA rejected",
+        "Invalid host bridge capability rejected by both native frontends",
+        "Both native host-auth provider inventories matched the full canonical host registry hash"
+      ],
+      "retained_serial_sha256": {
+        "first-boot-serial.txt": "c810d192a778397d4f8e37d9507707eeda35a08fe2bf3bfc57fcab7db04782a5",
+        "restored-serial.txt": "abd0fef3030b9dc724c5a9f8ba7d12e37e91089df131ead299af2c6b212e5c88",
+        "browser-fetch-serial.txt": "37954922ab7373458ee5b45708c7731e0bce3bcee5d0aac62d0d3aec8ffb85f2",
+        "host-auth-bridge-serial.txt": "653f3fc64e249453c876bc0e3f200417ebef15529a6864a1957acc03d3ca714d"
+      },
+      "retained_screenshot_sha256": {
+        "linux-running.png": "3da393fa3383aa565fa630c660c91bdb2021c2a86e045f14efb7b769ca5854ab",
+        "linux-restored.png": "6c5414adf7933235e681975ce22ab906a82f04981e2010fe35cc015087ea8c8c",
+        "linux-browser-fetch.png": "0c8a0856293708cc43415deb2afdecdb49171acfc97ff5b9d913cf8a16295a13",
+        "linux-host-auth-bridge.png": "c424f2cf7e79389cc24ae4498734f3269e88b187cedab12c64496773da72beff"
+      },
+      "visual_inspection": "Actual final browser surface shows Linux ready, prior Fetch CA rejected, invalid host capability rejected, and both native host registry checks passed."
+    }
   }
 }

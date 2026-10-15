@@ -10576,6 +10576,10 @@
           }
         }
       }
-    ]
+    ],
+    "standalone_evidence_refs": {
+      "go": "refs/tags/evidence/go-auth-browser-7233afe",
+      "c": "refs/tags/evidence/c-auth-browser-a8669ff"
+    }
   }
 }

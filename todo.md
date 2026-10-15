@@ -128,5 +128,5 @@ Correction: absence of direct Linux syscalls in browser APIs does **not** preven
 
 - [x] Integrate the completed Go/C runtime and authentication changes into `impl/go` and `impl/c`; preserve the canonical root `spec` module, Go default, named binaries, typed stream assertions and C behavior-vector-only dispatch.
 - [x] Use one shared root AuthEngine producer for root and focused builds/installs. Source browser builds consume both unified implementations and hash the shared specification; no sibling-worktree layout is required.
-- [x] Preserve pinned fixture fallback and serialized conformance. Root `make check`, both optimized compiler store/type consumers, all four installed auth frontends and six fresh official Harbor full-state/ATIF cases passed; paid canonical model evaluations remain unauthorized.
+- [x] Preserve pinned fixture fallback and serialized conformance. Root `make check`, both optimized compiler store/type consumers, all four installed auth frontends, six fresh official Harbor full-state/ATIF cases and the complete normal-source unified Chromium replay passed. Current replay: 176.730 s cold-boot observation, 397.672 s runtime consumers, no browser errors. Paid canonical model evaluations remain unauthorized.
 
