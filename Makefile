@@ -21,8 +21,8 @@ bin/sting: $(OBJ)
 	@mkdir -p $(@D)
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $^ $(LDLIBS)
 
-# The standalone embedded helper is installed next to sting; no Bun, omp or
-# PATH lookup is needed at runtime. build.sh maintains its dependency cache.
+# The helper and unchanged full native addon are installed together next to
+# sting; no Bun, omp or node_modules are needed at runtime.
 bin/sting-auth: FORCE
 	@mkdir -p $(@D)
 	./authengine/build.sh --output $@
@@ -30,13 +30,21 @@ bin/sting-auth: FORCE
 install: all
 	install -d "$(DESTDIR)$(BINDIR)"
 	install -m 0755 bin/sting bin/sting-auth "$(DESTDIR)$(BINDIR)/"
-	install -m 0644 bin/sting-auth.provenance.json "$(DESTDIR)$(BINDIR)/"
+	install -m 0644 bin/pi_natives.linux-x64-baseline.node bin/sting-auth.provenance.json "$(DESTDIR)$(BINDIR)/"
 
 FORCE:
 
 build/obj/%.o: src/%.c $(wildcard include/sting/*.h) $(shell find src -name '*.h')
 	@mkdir -p $(@D)
 	$(CC) $(CFLAGS) -c -o $@ $<
+
+# The version macro is consumed by main.c. A changed release/version override
+# must invalidate that object even when no C source timestamp changed.
+build/gen/version: FORCE
+	@mkdir -p $(@D)
+	@tmp=$@.$$$$; trap 'rm -f "$$tmp"' EXIT; printf '%s\n' '$(VERSION)' > "$$tmp"; \
+		if ! cmp -s "$$tmp" "$@"; then mv -f "$$tmp" "$@"; fi
+build/obj/main.o: build/gen/version
 
 # spec/sting.bash is embedded verbatim (spec/shell.md) through one generated
 # header; src/shell.c includes it.

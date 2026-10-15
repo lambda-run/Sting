@@ -23,23 +23,6 @@ export function safeAccount(storage: AuthStorage, provider: string, id: number, 
   return { provider, kind: credential.type, credential_id: id, source: credentialSource(storage, provider, id, credential), account_id: credential.type === "oauth" ? credential.accountId ?? "" : "", email: credential.type === "oauth" ? credential.email ?? "" : "", org_id: credential.type === "oauth" ? credential.orgId ?? "" : "", org_name: credential.type === "oauth" ? credential.orgName ?? "" : "", expires_ms: credential.type === "oauth" ? credential.expires : 0, authorized_at_ms: credential.type === "oauth" ? credential.authorizedAt ?? 0 : 0 };
 }
 
-export function safeResolutionError(storage: AuthStorage | undefined, error: unknown, knownRefresh: Iterable<string> = []): string {
-  let message = error instanceof Error ? error.message : String(error);
-  const secrets = new Set(knownRefresh);
-  for (const row of storage?.credentials.list() ?? []) {
-    if (row.credential.type !== "oauth") continue;
-    if (row.credential.refresh) secrets.add(row.credential.refresh);
-    if ("refreshToken" in row.credential && typeof row.credential.refreshToken === "string") secrets.add(row.credential.refreshToken);
-    if ("refresh_token" in row.credential && typeof row.credential.refresh_token === "string") secrets.add(row.credential.refresh_token);
-  }
-  for (const secret of secrets) {
-    if (!secret) continue;
-    message = message.replaceAll(secret, "[REDACTED]");
-    const escaped = JSON.stringify(secret).slice(1, -1);
-    if (escaped !== secret) message = message.replaceAll(escaped, "[REDACTED]");
-  }
-  return message;
-}
 
 /** Shared by the CLI and private local RPC; every token comes from live AuthStorage. */
 export async function resolveCredentials(context: ResolveContext, request: ResolveRequest): Promise<ResolvedCredential[]> {

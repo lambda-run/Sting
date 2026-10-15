@@ -59,7 +59,8 @@ extern char **environ;
 
 /* Harness credentials never passed to agent shells. */
 static const char *const secret_env[] = {"STING_ANTHROPIC_API_KEY", "ANTHROPIC_API_KEY",
-					 "STING_OPENAI_API_KEY", "OPENAI_API_KEY"};
+					 "STING_OPENAI_API_KEY", "OPENAI_API_KEY",
+					 "STING_AUTH_BRIDGE_TOKEN", "STING_AUTH_GATEWAY_TOKEN"};
 
 static st_str S(const char *s)
 {
@@ -569,8 +570,8 @@ static bool is_secret(const char *kv)
 	return false;
 }
 
-/* st_spawn_fn for agent shells: the environment minus the harness's API
- * keys, then the sandbox (or, without one, posix_spawn on the host). */
+/* st_spawn_fn for agent shells: the environment minus the harness's API keys
+ * and auth capabilities, then the sandbox (or posix_spawn on the host). */
 static pid_t ws_spawn(void *ud, char *const argv[], char *const envp[], const char *dir,
 		      const int *fds, int n_fds, bool setsid_, bool ctty)
 {

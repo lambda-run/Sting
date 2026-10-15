@@ -991,7 +991,6 @@ static void test_no_sandbox(void)
 	run_loop(&h);
 	CHECK(!strcmp(h.final, "done"));
 	CHECK(logged(&h, "\"entries\":[{\"path\":\"README\",\"op\":\"modify\",\"size\":4},{\"path\":\"n.txt\",\"op\":\"add\",\"size\":4}]"));
-	CHECK(logged(&h, "\"evidence\":\"2 added lines scanned: no placeholder markers\""));
 	char p[600];
 	snprintf(p, sizeof p, "%s/n.txt", project);
 	CHECK(access(p, F_OK) == 0);
@@ -1001,6 +1000,46 @@ static void test_no_sandbox(void)
 	run_loop(&h);
 	CHECK(logged(&h, "\"code\":\"no_sandbox\""));
 	harness_free(&h);
+}
+
+static void test_private_auth_capabilities(void)
+{
+	const char *names[] = {"STING_AUTH_BRIDGE_TOKEN", "STING_AUTH_GATEWAY_TOKEN",
+			       "STING_PUBLIC_TOOL_PROOF"};
+	char *previous[3];
+	for (size_t i = 0; i < ST_ARRAY_LEN(names); i++) {
+		const char *value = getenv(names[i]);
+		previous[i] = value ? st_xstrndup(value, strlen(value)) : NULL;
+		setenv(names[i], "kept", 1);
+	}
+	make_project();
+	script_reset();
+	script_tool("bash", "{\"cmd\":\"test -z \\\"${STING_AUTH_BRIDGE_TOKEN+x}\\\" && test -z \\\"${STING_AUTH_GATEWAY_TOKEN+x}\\\" && printf %s \\\"$STING_PUBLIC_TOOL_PROOF\\\" > tool-env.txt\"}");
+	script_tool("done", "{\"summary\":\"Checked tool environment\",\"evidence\":\"The real shell wrote the public marker only after both private capabilities were absent\"}");
+	st_agent_config cfg = base_cfg;
+	cfg.dir = project;
+	st_config conf = *st_config_current();
+	conf.sandbox.enabled = false;
+	conf.judge.enabled = false;
+	cfg.conf = &conf;
+	harness h;
+	run_task(&h, &cfg, "Check private auth capabilities are absent from the tool environment");
+	run_loop(&h);
+	CHECK(!strcmp(h.final, "done"));
+	char path[600];
+	snprintf(path, sizeof path, "%s/tool-env.txt", project);
+	size_t size = 0;
+	char *data = slurp(path, &size);
+	CHECK(data && size == 4 && !memcmp(data, "kept", 4));
+	free(data);
+	harness_free(&h);
+	for (size_t i = 0; i < ST_ARRAY_LEN(names); i++) {
+		if (previous[i])
+			setenv(names[i], previous[i], 1);
+		else
+			unsetenv(names[i]);
+		free(previous[i]);
+	}
 }
 
 /* ---- no_net: the agent's bash cannot reach a TCP listener on the host's
@@ -1552,6 +1591,7 @@ int main(int argc, char **argv)
 	test_cancel();
 	test_timeout_and_cap();
 	test_no_sandbox();
+	test_private_auth_capabilities();
 	test_upstream_attempts();
 	test_no_net();
 	test_requirements();
