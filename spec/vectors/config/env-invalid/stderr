@@ -1,3 +1,3 @@
-$STING_MODEL: error: model: "gpt-5.5" is not anthropic/<id> or openai/<id>
+$STING_MODEL: error: model: "gpt-5.5" is not provider/<id>
 $STING_ANTHROPIC_BASE_URL: error: providers.anthropic.base_url: "api.anthropic.com" is not an http:// or https:// URL
 $STING_CODEX_BASE_URL: error: providers.codex.base_url: "ftp://x" is not an http:// or https:// URL

@@ -368,6 +368,8 @@ static void read_log(const char *home, st_buf *b)
  * turned into LF) in out and the startup/logout files' log in log. */
 static void session(st_shell_startup s, const char *rcfile, const char *home, st_buf *out, st_buf *log)
 {
+	/* Public STING_* configuration belongs to the caller. Only temporary
+	 * shell-bootstrap variables must disappear after startup. */
 	static const char probe[] =
 		"shopt -q login_shell && echo login=on || echo login=off; "
 		"shopt -oq posix && echo posix=on || echo posix=off; "
@@ -375,7 +377,8 @@ static void session(st_shell_startup s, const char *rcfile, const char *home, st
 		"echo \"ENV=${ENV-<unset>} exported=$(printenv ENV || echo no)\"; "
 		"echo \"HISTFILE=${HISTFILE-<unset>} exported=$(printenv HISTFILE || echo no)\"; "
 		"echo \"argv0=$0\"; "
-		"compgen -v STING_ | grep -v -x -e STING_NONCE || echo no-sting-vars; "
+		"compgen -v STING_ | grep -x -e STING_INJECT -e STING_RCFILE -e STING_ORIG_ENV "
+		"-e STING_UNEXPORT_HISTFILE -e STING_NO_USER_RC || echo no-sting-vars; "
 		"echo log:; cat ~/log 2>/dev/null; rm -f ~/log";
 	struct t t;
 	memset(&t, 0, sizeof t);

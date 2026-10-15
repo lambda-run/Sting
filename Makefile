@@ -5,18 +5,34 @@ VERSION ?= $(shell git describe --always --dirty 2>/dev/null || echo dev)
 CFLAGS ?= -O2 -g
 CFLAGS += -std=c17 -D_GNU_SOURCE -Wall -Wextra -Wshadow -Wno-unused-parameter -Iinclude -Isrc -DSTING_VERSION='"$(VERSION)"'
 LDLIBS += -ldl
+PREFIX ?= /usr/local
+BINDIR ?= $(PREFIX)/bin
+DESTDIR ?=
 
 SRC := $(shell find src -name '*.c' | sort)
 OBJ := $(SRC:src/%.c=build/obj/%.o)
 LIBOBJ := $(filter-out build/obj/main.o,$(OBJ))
 TESTS := $(patsubst tests/%.c,build/tests/%,$(wildcard tests/test_*.c))
 
-.PHONY: all test clean
-all: bin/sting
+.PHONY: all test install clean FORCE
+all: bin/sting bin/sting-auth
 
 bin/sting: $(OBJ)
 	@mkdir -p $(@D)
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $^ $(LDLIBS)
+
+# The standalone embedded helper is installed next to sting; no Bun, omp or
+# PATH lookup is needed at runtime. build.sh maintains its dependency cache.
+bin/sting-auth: FORCE
+	@mkdir -p $(@D)
+	./authengine/build.sh --output $@
+
+install: all
+	install -d "$(DESTDIR)$(BINDIR)"
+	install -m 0755 bin/sting bin/sting-auth "$(DESTDIR)$(BINDIR)/"
+	install -m 0644 bin/sting-auth.provenance.json "$(DESTDIR)$(BINDIR)/"
+
+FORCE:
 
 build/obj/%.o: src/%.c $(wildcard include/sting/*.h) $(shell find src -name '*.h')
 	@mkdir -p $(@D)
@@ -53,8 +69,11 @@ build/tests/%: tests/%.c $(LIBOBJ) $(wildcard tests/*.h)
 	@mkdir -p $(@D)
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $(filter %.c %.o,$^) $(LDLIBS)
 
+# Lifecycle CLI tests execute the real dispatch binary with an isolated helper.
+build/tests/test_auth: bin/sting
+
 # Tests run from the repo root so they can read spec/vectors/.
-test: $(TESTS) bin/sting
+test: $(TESTS) bin/sting bin/sting-auth
 	@set -e; for t in $(TESTS); do echo "== $$t"; ./$$t; done
 
 clean:

@@ -97,6 +97,7 @@ static void serve_one(int c)
 		body = idx < srv.n_responses ? srv.responses[idx] : NULL;
 	}
 	pthread_mutex_unlock(&srv.mu);
+	bool normalized = strstr(req.p, "POST /v1/sting/stream ") == req.p;
 	st_buf_free(&req);
 	if (!body) {
 		const char *e = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
@@ -105,7 +106,9 @@ static void serve_one(int c)
 		close(c);
 		return;
 	}
-	const char *h = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+	const char *h = normalized
+		? "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nConnection: close\r\n\r\n"
+		: "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
 	ssize_t w = write(c, h, strlen(h));
 	if (!strcmp(body, "HANG")) {
 		/* stream started, nothing more: wait for the client to go away */
@@ -898,6 +901,76 @@ static void test_cancel(void)
 	harness_free(&h);
 }
 
+/* Reported summaries survive retry errors and subsequent success separately. */
+static void test_upstream_attempts(void)
+{
+	const char *retry = "{\"type\":\"error\",\"code\":\"upstream\",\"message\":\"first request failed\",\"retryable\":true,"
+		"\"upstream_attempts\":{\"generation\":1,\"transport\":1,\"control\":0,\"failed\":1}}\n";
+	const char *success =
+		"{\"type\":\"tool\",\"call_id\":\"done-1\",\"name\":\"done\",\"args\":{\"summary\":\"s\",\"evidence\":\"e\"}}\n"
+		"{\"type\":\"done\",\"message\":{\"role\":\"assistant\",\"parts\":["
+		"{\"type\":\"tool_call\",\"call_id\":\"done-1\",\"name\":\"done\",\"args\":{\"summary\":\"s\",\"evidence\":\"e\"}}]},"
+		"\"done\":{\"model\":\"reported/model\",\"stop\":\"tool_use\",\"usage\":{\"input_tokens\":2,\"output_tokens\":3},"
+		"\"upstream_attempts\":{\"generation\":1,\"transport\":1,\"control\":0,\"failed\":0}}}\n";
+	const char *failure = "{\"type\":\"error\",\"code\":\"upstream\",\"message\":\"terminal failure\","
+		"\"upstream_attempts\":{\"generation\":2,\"transport\":1,\"control\":1,\"failed\":2}}\n";
+	for (int scenario = 0; scenario < 3; scenario++) {
+		bool terminal_failure = scenario != 0, judge_failure = scenario == 2;
+		make_project();
+		script_reset();
+		pthread_mutex_lock(&srv.mu);
+		srv.responses[srv.n_responses++] = strdup(judge_failure ? success : terminal_failure ? failure : retry);
+		if (!terminal_failure) srv.responses[srv.n_responses++] = strdup(success);
+		else if (judge_failure) srv.responses[srv.n_responses++] = strdup(failure);
+		pthread_mutex_unlock(&srv.mu);
+		char url[64]; snprintf(url, sizeof url, "http://127.0.0.1:%d", srv.port);
+		setenv("STING_AUTH_GATEWAY_URL", url, 1);
+		setenv("STING_AUTH_GATEWAY_TOKEN", "isolated-attempt-capability", 1);
+		st_config conf = *st_config_current();
+		conf.sandbox.enabled = false; conf.judge.enabled = judge_failure;
+		conf.judge.spec_checks = false; conf.judge.max_failures = 1;
+		st_agent_config cfg = base_cfg;
+		cfg.dir = project; cfg.model = "reported/model"; cfg.conf = &conf;
+		harness h;
+		run_task(&h, &cfg, "finish this task");
+		run_loop(&h);
+		CHECK(!strcmp(h.final, terminal_failure ? "failed" : "done"));
+		CHECK(srv.n_requests == (size_t)(terminal_failure && !judge_failure ? 1 : 2));
+		int errors = 0, completions = 0;
+		for (const char *line = h.log.p; line && *line;) {
+			const char *nl = strchr(line, '\n');
+			size_t n = nl ? (size_t)(nl - line) + 1 : strlen(line);
+			st_envelope event;
+			int rc = st_envelope_decode(line, n, &event);
+			CHECK(rc == 0);
+			if (!rc) {
+				if (event.kind == ST_KIND_ERROR && event.body.error.has_upstream_attempts) {
+					const st_error *error = &event.body.error;
+					errors++;
+					CHECK(error->upstream_attempts.generation == (terminal_failure ? 2 : 1));
+					CHECK(error->upstream_attempts.transport == 1 &&
+						error->upstream_attempts.control == (terminal_failure ? 1 : 0) &&
+						error->upstream_attempts.failed == (terminal_failure ? 2 : 1));
+					const char *code = judge_failure ? "judge" : terminal_failure ? "upstream" : "retry";
+					CHECK(error->code.n == strlen(code) && !memcmp(error->code.p, code, error->code.n));
+				}
+				if (event.kind == ST_KIND_DONE) {
+					const st_done *done = &event.body.done;
+					completions++;
+					CHECK(done->has_upstream_attempts && done->upstream_attempts.generation == 1 &&
+						done->upstream_attempts.transport == 1 && done->upstream_attempts.control == 0 &&
+						done->upstream_attempts.failed == 0);
+				}
+				st_envelope_free(&event);
+			}
+			line += n;
+		}
+		CHECK(errors == 1 && completions == (terminal_failure && !judge_failure ? 0 : 1));
+		harness_free(&h);
+		unsetenv("STING_AUTH_GATEWAY_URL"); unsetenv("STING_AUTH_GATEWAY_TOKEN");
+	}
+}
+
 /* ---- without a sandbox, writes hit the disk and the change list comes
  * from the files the tools touched; apply is refused ---- */
 static void test_no_sandbox(void)
@@ -1464,6 +1537,8 @@ int main(int argc, char **argv)
 	snprintf(home, sizeof home, "%s/home", root);
 	mkdir(home, 0700);
 	setenv("HOME", home, 1);
+	unsetenv("STING_AUTH_GATEWAY_URL"); unsetenv("STING_AUTH_GATEWAY_TOKEN");
+	unsetenv("STING_AUTH_SESSION_ID");
 	server_start();
 	test_tool_turns();
 	test_ignored_cache();
@@ -1477,6 +1552,7 @@ int main(int argc, char **argv)
 	test_cancel();
 	test_timeout_and_cap();
 	test_no_sandbox();
+	test_upstream_attempts();
 	test_no_net();
 	test_requirements();
 	test_evidence_bounded();

@@ -1513,8 +1513,18 @@ static void emit_state(struct agent *a, const char *op, const char *state, const
 static void emit_error(struct agent *a, const char *op, const char *code, const char *msg,
 		       bool retryable)
 {
-	st_error e = {S(code), S(msg), retryable};
+	st_error e = {.code = S(code), .message = S(msg), .retryable = retryable};
 	emit(a, op, ST_KIND_ERROR, &e);
+}
+
+static void emit_judge_error(struct agent *a, const char *op, const char *message, const st_done *done)
+{
+	st_error error = {.code = S("judge"), .message = S(message)};
+	if (done) {
+		error.upstream_attempts = done->upstream_attempts;
+		error.has_upstream_attempts = done->has_upstream_attempts;
+	}
+	emit(a, op, ST_KIND_ERROR, &error);
 }
 
 /* ---- conversation ---- */
@@ -2472,9 +2482,9 @@ static void outcomes_free(st_check_outcome *o, size_t n)
 }
 
 /* Once, with the verdict (v NULL and err set on failure) and the check
- * results (valid during the call). */
+ * results and model-call metadata (valid only during the callback). */
 typedef void (*vjob_cb)(void *ud, const st_verdict *v, const st_check_result *res, size_t n,
-			const char *err);
+			const char *err, const st_done *done);
 
 /* One evaluation of a claim (Go agent.verdict): unless the evidence is
  * given, the verifier's checks (written, or reused from the cache while its
@@ -2518,9 +2528,9 @@ static void vjob_free(struct vjob *j)
 	free(j);
 }
 
-static void vjob_fail(struct vjob *j, const char *err)
+static void vjob_fail(struct vjob *j, const char *err, const st_done *done)
 {
-	j->cb(j->ud, NULL, NULL, 0, err);
+	j->cb(j->ud, NULL, NULL, 0, err, done);
 	vjob_free(j);
 }
 
@@ -2530,10 +2540,10 @@ static void vjob_judged(void *ud, const st_verdict *v, const st_done *done, cons
 	j->judge = NULL;
 	meter_end(j->a->meter, done ? &done->usage : NULL);
 	if (err) {
-		vjob_fail(j, err);
+		vjob_fail(j, err, done);
 		return;
 	}
-	j->cb(j->ud, v, j->res, j->n_res, NULL);
+	j->cb(j->ud, v, j->res, j->n_res, NULL, done);
 	vjob_free(j);
 }
 
@@ -2594,7 +2604,7 @@ static void vjob_runs_done(struct vjob *j)
 	if (rc < 0) {
 		char m[600];
 		snprintf(m, sizeof m, "%s", st_errmsg());
-		vjob_fail(j, m);
+		vjob_fail(j, m, NULL);
 	}
 }
 
@@ -2666,7 +2676,7 @@ static void vjob_verified(void *ud, const st_check *ok, size_t n_ok, const st_ch
 	j->ver = NULL;
 	meter_end(j->a->meter, done ? &done->usage : NULL);
 	if (err) {
-		vjob_fail(j, err);
+		vjob_fail(j, err, done);
 		return;
 	}
 	if (j->cache) {
@@ -2779,12 +2789,12 @@ static void vjob_cancel(struct vjob *j, bool abort)
 /* ---- done: the completion gate ---- */
 
 static void verdict_result(struct agent *a, const st_verdict *v, const st_check_result *res,
-			   size_t n_res, const char *err)
+			   size_t n_res, const char *err, const st_done *done)
 {
 	struct run *r = a->cur;
 	r->failures++;
 	if (err) {
-		emit_error(a, r->op, "judge", err, false);
+		emit_judge_error(a, r->op, err, done);
 		complete_toolf(a, "error",
 			       "the judge could not evaluate the claim (%s); this counts as failed verdict %d of %d. Call done again once the work is complete.",
 			       err, r->failures, (int)a->max_failures);
@@ -2825,12 +2835,12 @@ static void verdict_result(struct agent *a, const st_verdict *v, const st_check_
 }
 
 static void done_judged(void *ud, const st_verdict *v, const st_check_result *res, size_t n,
-			const char *err)
+			const char *err, const st_done *done)
 {
 	struct agent *a = ud;
 	struct run *r = a->cur;
 	r->job = NULL;
-	verdict_result(a, v, res, n, err);
+	verdict_result(a, v, res, n, err, done);
 	r->phase = PH_TOOLS;
 	kick(a);
 }
@@ -2849,7 +2859,7 @@ static void tool_done(struct agent *a, const st_json *args)
 	if (ws_changes(a->ws, &ch, &n, &files) < 0) {
 		char m[600];
 		snprintf(m, sizeof m, "%s", st_errmsg());
-		verdict_result(a, NULL, NULL, 0, m);
+		verdict_result(a, NULL, NULL, 0, m, NULL);
 		st_judge_files_free(&files);
 		return;
 	}
@@ -2857,7 +2867,7 @@ static void tool_done(struct agent *a, const st_json *args)
 		st_arena *ar = st_arena_new(4096);
 		st_verdict v;
 		st_judge_mechanical(&files.added, ar, &v);
-		verdict_result(a, &v, NULL, 0, NULL);
+		verdict_result(a, &v, NULL, 0, NULL, NULL);
 		st_arena_free(ar);
 	} else {
 		r->job = vjob_start(a, &r->checks, a->judge_model ? a->judge_model : r->model,
@@ -2866,7 +2876,7 @@ static void tool_done(struct agent *a, const st_json *args)
 		if (!r->job) {
 			char m[600];
 			snprintf(m, sizeof m, "%s", st_errmsg());
-			verdict_result(a, NULL, NULL, 0, m);
+			verdict_result(a, NULL, NULL, 0, m, NULL);
 		}
 	}
 	st_changes_free(ch, n);
@@ -3118,16 +3128,17 @@ static void turn_finish(void *ud, const st_done *done, const st_message *assista
 			char m[1200];
 			snprintf(m, sizeof m, "%s; retry %d/%d in %lldms", msg, r->attempt + 1, MAX_RETRIES,
 				 (long long)(delay / 1000000));
-			emit_error(a, r->op, "retry", m, true);
+			st_error retry = *err;
+			retry.code = S("retry");
+			retry.message = S(m);
+			retry.retryable = true;
+			emit(a, r->op, ST_KIND_ERROR, &retry);
 			r->attempt++;
 			r->phase = PH_RETRY;
 			r->retry_timer = st_loop_timer(a->loop, delay, retry_fire, a);
 			return;
 		}
-		char code[64], m[1024];
-		snprintf(code, sizeof code, "%.*s", (int)err->code.n, err->code.p);
-		snprintf(m, sizeof m, "%.*s", (int)err->message.n, err->message.p);
-		emit_error(a, r->op, code, m, err->retryable);
+		emit(a, r->op, ST_KIND_ERROR, err);
 		char d[1100];
 		snprintf(d, sizeof d, "model call: %s", msg);
 		finish_run(a, "failed", d);
@@ -3371,12 +3382,12 @@ static void apply(struct agent *a, const char *op, const st_apply *b)
 }
 
 static void ondemand_cb(void *ud, const st_verdict *v, const st_check_result *res, size_t n_res,
-			const char *err)
+			const char *err, const st_done *done)
 {
 	struct ondemand *o = ud;
 	struct agent *a = o->a;
 	if (err)
-		emit_error(a, o->op, "judge", err, false);
+		emit_judge_error(a, o->op, err, done);
 	else
 		emit(a, o->op, ST_KIND_VERDICT, v);
 	for (struct ondemand **p = &a->ods; *p; p = &(*p)->next) {
@@ -3568,6 +3579,7 @@ st_actor *st_agent_spawn(st_system *sys, const st_agent_config *cfg)
 }
 
 /* ============================================================ sting ask */
+#include "sting/trajectory.h"
 
 #define DIM "\x1b[2m"
 #define BOLD "\x1b[1m"
@@ -3595,6 +3607,8 @@ struct ask_cli {
 	st_usage usage;
 	st_token_rate rate;
 	bool overflow;
+	st_trajectory *trajectory;
+	bool trajectory_failed;
 };
 
 static void cli_flush_line(struct ask_cli *c)
@@ -3682,6 +3696,11 @@ static void cli_event(void *ud, const st_envelope *env)
 	bool mine = str_is(env->from.actor, "ask"), meter = str_is(env->from.actor, "tokens");
 	if (!mine && !meter)
 		return;
+	if (st_trajectory_event(c->trajectory, env) < 0) {
+		fprintf(stderr, "sting ask: %s\n", st_errmsg());
+		c->trajectory_failed = true;
+		st_loop_stop(c->loop);
+	}
 	switch (env->kind) {
 	case ST_KIND_DELTA: {
 		const st_delta *d = &env->body.delta;
@@ -3792,6 +3811,7 @@ static void cli_signal(st_loop *l, int fd, uint32_t ev, void *ud)
 	struct signalfd_siginfo si;
 	while (read(fd, &si, sizeof si) == (ssize_t)sizeof si) {
 		fprintf(stderr, "\nsting ask: cancelling…\n");
+		st_trajectory_cancel(c->trajectory);
 		st_control ctl = {S("cancel"), S(c->op)};
 		st_send(c->sys, st_envelope_new((st_address){S("cli"), 0}, c->addr, NULL, ST_KIND_CONTROL,
 						&ctl));
@@ -3823,7 +3843,7 @@ static void ask_usage(const char *model)
 {
 	fprintf(stderr,
 		"usage: sting ask [--model provider/model] [--dir D] [--no-judge] [--apply] "
-		"[--no-sandbox] [--no-net] \"task\"\n"
+		"[--no-sandbox] [--no-net] [--trajectory DIR] \"task\"\n"
 		"  -apply\n"
 		"    \tdump the sandbox to disk when the task passes\n"
 		"  -dir string\n"
@@ -3834,6 +3854,8 @@ static void ask_usage(const char *model)
 		"    \tskip the rubric model call: done is checked mechanically only\n"
 		"  -no-net\n"
 		"    \tno network for the agent: own network namespace (also cuts off the host's abstract Unix sockets)\n"
+		"  -trajectory string\n"
+		"    \twrite a private ATIF-v1.7 trajectory.json in DIR\n"
 		"  -no-sandbox\n"
 		"    \trun directly on --dir (writes hit the disk immediately)\n",
 		model);
@@ -3845,6 +3867,7 @@ int cmd_ask(int argc, char **argv)
 	st_config conf = *st_config_current();
 	st_agent_config cfg = {.name = "ask", .dir = ".", .conf = &conf};
 	bool apply = false, no_sandbox = false, no_net = false;
+	const char *trajectory_dir = NULL;
 	st_buf task = {0};
 	int i = 1;
 	/* Flags as Go's flag package takes them: -x or --x, values as
@@ -3859,7 +3882,7 @@ int cmd_ask(int argc, char **argv)
 		size_t nl = eq ? (size_t)(eq - name) : strlen(name);
 		const char *val = eq ? eq + 1 : NULL;
 #define IS(lit) (nl == sizeof(lit) - 1 && !strncmp(name, lit, nl))
-		if ((IS("model") || IS("dir")) && !val) {
+		if ((IS("model") || IS("dir") || IS("trajectory")) && !val) {
 			if (i + 1 >= argc) {
 				fprintf(stderr, "flag needs an argument: -%.*s\n", (int)nl, name);
 				ask_usage(conf.model);
@@ -3874,6 +3897,8 @@ int cmd_ask(int argc, char **argv)
 			conf.model = val;
 		} else if (IS("dir")) {
 			cfg.dir = val;
+		} else if (IS("trajectory")) {
+			trajectory_dir = val;
 		} else if (IS("no-judge") && !val) {
 			conf.judge.enabled = false;
 		} else if (IS("apply") && !val) {
@@ -3914,12 +3939,23 @@ int cmd_ask(int argc, char **argv)
 	}
 	int64_t began = st_mono_ns();
 	struct ask_cli c = {.apply = apply};
+	if (trajectory_dir && *trajectory_dir) {
+		c.trajectory = st_trajectory_open(trajectory_dir, conf.model, (st_str){task.p + ts, tn});
+		if (!c.trajectory) {
+			fprintf(stderr, "sting ask: %s\n", st_errmsg());
+			st_buf_free(&task);
+			return 1;
+		}
+	}
 	c.loop = st_loop_new();
 	c.sys = st_system_new(c.loop);
 	uint64_t sub = st_subscribe(c.sys, 1 << 14, cli_event, cli_overflow, &c);
 	st_actor *agent = st_agent_spawn(c.sys, &cfg);
 	if (!agent) {
 		fprintf(stderr, "sting ask: %s\n", st_errmsg());
+		if (st_trajectory_finish(c.trajectory, "failed", st_errmsg(), true) < 0)
+			fprintf(stderr, "sting ask: %s\n", st_errmsg());
+		st_trajectory_free(c.trajectory);
 		return 1;
 	}
 	c.addr = st_actor_address(agent);
@@ -3928,6 +3964,9 @@ int cmd_ask(int argc, char **argv)
 	if (st_send(c.sys, st_envelope_new((st_address){S("cli"), 0}, c.addr, c.op, ST_KIND_ASK,
 					   &ask_body)) < 0) {
 		fprintf(stderr, "sting ask: %s\n", st_errmsg());
+		if (st_trajectory_finish(c.trajectory, "failed", st_errmsg(), true) < 0)
+			fprintf(stderr, "sting ask: %s\n", st_errmsg());
+		st_trajectory_free(c.trajectory);
 		return 1;
 	}
 	sigset_t set;
@@ -3992,6 +4031,13 @@ int cmd_ask(int argc, char **argv)
 			 !c.apply_failed
 		     ? 0
 		     : 1;
+	int trajectory_rc = st_trajectory_finish(c.trajectory, c.state, c.detail,
+	    c.overflow || c.trajectory_failed || strcmp(c.state, "done") != 0);
+	if (c.trajectory_failed || trajectory_rc < 0) {
+		fprintf(stderr, "sting ask: trajectory incomplete or unwritable: %s\n", st_errmsg());
+		rc = 1;
+	}
+	st_trajectory_free(c.trajectory);
 	if (sigfd >= 0) {
 		st_loop_del_fd(c.loop, sigfd);
 		close(sigfd);

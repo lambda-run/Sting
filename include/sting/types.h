@@ -171,10 +171,21 @@ typedef struct {
 	int64_t cache_write_tokens; /* "cache_write_tokens", omitempty */
 } st_usage;
 
+/* Actual upstream attempt summary reported by the auth engine, not inferred
+ * from native retries or token usage. Presence is explicit even for all zeros. */
+typedef struct {
+	int64_t generation; /* "generation" */
+	int64_t transport;  /* "transport" */
+	int64_t control;    /* "control" */
+	int64_t failed;     /* "failed" */
+} st_upstream_attempts;
+
 typedef struct {
 	st_str model;   /* "model" */
 	st_str stop;    /* "stop" */
 	st_usage usage; /* "usage" */
+	st_upstream_attempts upstream_attempts; /* "upstream_attempts", optional */
+	bool has_upstream_attempts;
 } st_done;
 
 /* OpState: "received" "accepted" "running" "completed" "rejected" "cancelled" "unknown" */
@@ -211,7 +222,7 @@ typedef struct {
 } st_tool_spec;
 
 typedef struct {
-	st_str model;          /* "model": "anthropic/<id>" or "openai/<id>" */
+	st_str model;          /* "model": provider/<id>, both nonempty; <id> is literal (spaces/# included) */
 	st_str system;         /* "system" */
 	st_message *messages;  /* "messages" */
 	size_t n_messages;
@@ -293,6 +304,8 @@ typedef struct {
 	st_str code;     /* "code" */
 	st_str message;  /* "message" */
 	bool retryable;  /* "retryable", omitempty */
+	st_upstream_attempts upstream_attempts; /* "upstream_attempts", optional */
+	bool has_upstream_attempts;
 } st_error;
 
 /* Informational output of a meta-command (/agents, /model, /hook list);

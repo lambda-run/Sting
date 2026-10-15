@@ -233,7 +233,7 @@ static void m_kick_slow(struct member *m)
 	m->qn = keep;
 	char msg[128];
 	snprintf(msg, sizeof msg, "disconnected: more than %zu envelopes queued", s->queue);
-	st_error e = {sstr("slow_consumer"), sstr(msg), false};
+	st_error e = {.code = sstr("slow_consumer"), .message = sstr(msg)};
 	st_envelope *env = st_envelope_new(addr("session"), addr(m->principal), NULL, ST_KIND_ERROR, &e);
 	struct line *l = line_new(env);
 	st_envelope_destroy(env);
@@ -260,7 +260,7 @@ static void m_enqueue(struct member *m, struct line *l)
 /* Reply to one member only (Go: reply). */
 static void m_reply(struct member *m, const st_envelope *cause, const char *code, const char *msg, bool retryable)
 {
-	st_error e = {sstr(code), sstr(msg), retryable};
+	st_error e = {.code = sstr(code), .message = sstr(msg), .retryable = retryable};
 	char op[256] = "";
 	if (cause && cause->op.n && cause->op.n < sizeof op)
 		memcpy(op, cause->op.p, cause->op.n), op[cause->op.n] = '\0';
@@ -278,7 +278,7 @@ static void m_reply(struct member *m, const st_envelope *cause, const char *code
 /* Before joining: write one error and hang up (Go: writeOne). */
 static void refuse(int fd, const char *code, const char *msg)
 {
-	st_error e = {sstr(code), sstr(msg), false};
+	st_error e = {.code = sstr(code), .message = sstr(msg)};
 	st_envelope *env = st_envelope_new(addr("session"), addr(NULL), NULL, ST_KIND_ERROR, &e);
 	struct line *l = line_new(env);
 	st_envelope_destroy(env);
@@ -650,7 +650,8 @@ static void on_bus(void *ud, const st_envelope *env)
 	s->busy++;
 	if (s->overflow) {
 		s->overflow = false;
-		st_error e = {sstr("overflow"), sstr("session bus subscription overflowed; events were lost"), true};
+		st_error e = {.code = sstr("overflow"), .message = sstr("session bus subscription overflowed; events were lost"),
+			      .retryable = true};
 		st_envelope *oe = st_envelope_new(addr("session"), addr(NULL), NULL, ST_KIND_ERROR, &e);
 		struct line *ol = line_new(oe);
 		st_envelope_destroy(oe);

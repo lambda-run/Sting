@@ -171,7 +171,7 @@ static st_address addr(const char *name, uint64_t inc)
 static st_envelope *error_env(st_address from, st_address to, const st_str *op, const st_str *cause,
 			      const char *code, const char *msg)
 {
-	st_error e = {{(char *)code, strlen(code)}, {(char *)msg, strlen(msg)}, false};
+	st_error e = {.code = {(char *)code, strlen(code)}, .message = {(char *)msg, strlen(msg)}};
 	char opbuf[ST_ID_LEN * 4 + 1];
 	const char *ops = NULL;
 	if (op && op->n && op->n < sizeof opbuf) {

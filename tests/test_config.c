@@ -272,7 +272,7 @@ static void test_file_diagnostics(void)
 	st_buf_printf(&w, "%s:1:1: warning: unknown key \"modle\" (did you mean \"model\"?)\n", P);
 	st_buf_printf(&w, "%s:3:1: error: agent.max_tokens: expected integer, got string\n", P);
 	st_buf_printf(&w, "%s:4:1: error: agent.bash_timeout: must be between 1 and 1800, got 0\n", P);
-	st_buf_printf(&w, "%s:6:1: error: judge.model: \"gpt\" is not anthropic/<id> or openai/<id>\n", P);
+	st_buf_printf(&w, "%s:6:1: error: judge.model: \"gpt\" is not provider/<id>\n", P);
 	st_buf_printf(&w, "%s:7:1: error: judge.max_failures: expected integer, got float\n", P);
 	st_buf_printf(&w, "%s:9:1: error: sandbox.enabled: expected boolean, got datetime\n", P);
 	st_buf_printf(&w,
@@ -346,7 +346,7 @@ static void test_file_diagnostics(void)
 	setenv("STING_MODEL", "bad", 1);
 	setenv("STING_ANTHROPIC_BASE_URL", "x\x01\xff\"", 1);
 	c = load(NULL, 0);
-	CHECK(diags_are(c, "$STING_MODEL: error: model: \"bad\" is not anthropic/<id> or openai/<id>\n"
+	CHECK(diags_are(c, "$STING_MODEL: error: model: \"bad\" is not provider/<id>\n"
 			   "$STING_ANTHROPIC_BASE_URL: error: providers.anthropic.base_url: \"x\\u0001\xEF\xBF\xBD\\\"\" "
 			   "is not an http:// or https:// URL\n"));
 	CHECK(!strcmp(c->model, "anthropic/claude-haiku-4-5"));
@@ -522,7 +522,7 @@ static void test_set_errors(void)
 	set_error("judge.enabled=maybe", "--set judge.enabled=maybe: judge.enabled: expected boolean, got string");
 	set_error("agent.max_tokens=0", "--set agent.max_tokens=0: agent.max_tokens: must be between 1 and 1000000, "
 					"got 0");
-	set_error("model=gpt", "--set model=gpt: model: \"gpt\" is not anthropic/<id> or openai/<id>");
+	set_error("model=gpt", "--set model=gpt: model: \"gpt\" is not provider/<id>");
 	set_error("agent=5", "--set agent=5: agent: expected table, got integer");
 	set_error("hooks.f2=builtin:fly", "--set hooks.f2=builtin:fly: hooks.f2: unknown builtin \"fly\"");
 	set_error("hooks.f2=[\"builtin:help\", \"x\"]",
@@ -563,7 +563,12 @@ static void test_set_errors(void)
 	CHECK(st_config_parse_size("3k", &b, &pct) == 0 && b == 3072 && pct == 0);
 	CHECK(st_config_parse_size("7%", &b, &pct) == 0 && b == 0 && pct == 7);
 	CHECK(st_config_parse_size("2G", &b, &pct) == 0 && b == 2LL << 30);
-	CHECK(st_config_valid_model("openai/x") && !st_config_valid_model("openai/") && !st_config_valid_model("x/y"));
+	CHECK(st_config_valid_model("openai/x") && !st_config_valid_model("openai/") && st_config_valid_model("x/y"));
+	CHECK(st_config_valid_model("long-custom_provider.id/organization/model.v2"));
+	CHECK(st_config_valid_model("openai-codex/gpt-5"));
+	CHECK(!st_config_valid_model("/model") && !st_config_valid_model("provider/"));
+	CHECK(st_config_valid_model("openai/gpt-5.5 # not a comment"));
+	CHECK(st_config_valid_model("provider/model with literal spaces/#suffix"));
 }
 
 static void test_args(void)

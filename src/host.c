@@ -142,7 +142,7 @@ int64_t host_applicable(const st_changes *c)
 /* ---- meta-commands ---- */
 
 static const char *const meta_names[] = {"help", "quit", "agents", "spawn", "stop", "diff", "apply",
-					 "judge", "model", "login", "hook", "env", "commit"};
+					 "judge", "model", "login", "providers", "accounts", "logout", "usage", "check", "hook", "env", "commit"};
 
 /* A line whose exact first word is a meta-command (no newlines). */
 bool parse_meta(const char *text, size_t n, meta_cmd *out)
@@ -349,7 +349,7 @@ static void host_pub(host *h, const char *principal, const char *op, st_kind kin
 
 void host_error(host *h, const char *code, const char *msg)
 {
-	st_error e = {S(code), S(msg), false};
+	st_error e = {.code = S(code), .message = S(msg)};
 	host_pub(h, NULL, NULL, ST_KIND_ERROR, &e);
 }
 
@@ -783,7 +783,7 @@ static void commit_ctx_free(struct commit_ctx *c)
 
 static void host_pub_error(host *h, const char *principal, const char *op, const char *code, const char *msg)
 {
-	st_error e = {S(code), S(msg), false};
+	st_error e = {.code = S(code), .message = S(msg)};
 	host_pub(h, principal, op, ST_KIND_ERROR, &e);
 }
 
@@ -923,7 +923,7 @@ static void meta(host *h, const char *name, char **args, size_t n, const char *p
 			return;
 		}
 		if (!st_config_valid_model(args[0])) {
-			snprintf(msg, sizeof msg, "model \"%s\" is not anthropic/<id> or openai/<id>", args[0]);
+			snprintf(msg, sizeof msg, "model \"%s\" is not provider/<id>", args[0]);
 			host_error(h, "model", msg);
 			return;
 		}
@@ -932,21 +932,23 @@ static void meta(host *h, const char *name, char **args, size_t n, const char *p
 		publish_state(h, false);
 		snprintf(msg, sizeof msg, "model: %s", h->model);
 		host_say(h, msg);
-	} else if (!strcmp(name, "login")) {
-		if (n != 1 || (strcmp(args[0], "claude") && strcmp(args[0], "codex"))) {
-			host_error(h, "usage", "/login claude|codex");
-			return;
-		}
+	} else if (!strcmp(name, "login") || !strcmp(name, "providers") || !strcmp(name, "accounts") ||
+		   !strcmp(name, "logout") || !strcmp(name, "usage") || !strcmp(name, "check")) {
 		char exe[PATH_MAX];
 		ssize_t len = readlink("/proc/self/exe", exe, sizeof exe - 1);
 		if (len <= 0) {
-			host_error(h, "login", strerror(errno));
+			host_error(h, name, strerror(errno));
 			return;
 		}
 		exe[len] = '\0';
 		st_buf cmd = {0};
 		shell_quote(&cmd, exe);
-		st_buf_printf(&cmd, " login %s", args[0]);
+		st_buf_putc(&cmd, ' ');
+		shell_quote(&cmd, name);
+		for (size_t i = 0; i < n; i++) {
+			st_buf_putc(&cmd, ' ');
+			shell_quote(&cmd, args[i]);
+		}
 		run_shell(h, cmd.p, principal, true);
 		st_buf_free(&cmd);
 	} else if (!strcmp(name, "hook")) {
@@ -1617,7 +1619,7 @@ static int parse_session_flags(int argc, char **argv, host_opts *o, const char *
 		return 2;
 	}
 	if (o->model && *o->model && !st_config_valid_model(o->model)) {
-		fprintf(stderr, "sting serve: --model: model \"%s\" is not anthropic/<id> or openai/<id>\n", o->model);
+		fprintf(stderr, "sting serve: --model: model \"%s\" is not provider/<id>\n", o->model);
 		return 2;
 	}
 	return -1;

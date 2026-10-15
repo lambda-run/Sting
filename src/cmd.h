@@ -32,6 +32,11 @@ ST_WEAK int cmd_classify(int argc, char **argv); /* src/classify.c */
 ST_WEAK int cmd_ast(int argc, char **argv);      /* src/bash/json.c */
 ST_WEAK int cmd_proxy(int argc, char **argv);    /* src/proxy.c */
 ST_WEAK int cmd_login(int argc, char **argv);    /* src/auth.c */
+ST_WEAK int cmd_providers(int argc, char **argv); /* src/auth.c: bundled sting-auth */
+ST_WEAK int cmd_accounts(int argc, char **argv);  /* src/auth.c */
+ST_WEAK int cmd_logout(int argc, char **argv);    /* src/auth.c */
+ST_WEAK int cmd_usage(int argc, char **argv);     /* src/auth.c */
+ST_WEAK int cmd_check(int argc, char **argv);     /* src/auth.c */
 ST_WEAK int cmd_serve(int argc, char **argv);    /* src/host.c (transport in src/session.c) */
 ST_WEAK int cmd_attach(int argc, char **argv);   /* src/ui.c (transport in src/session.c) */
 ST_WEAK int cmd_sandbox(int argc, char **argv);  /* src/rt.c */

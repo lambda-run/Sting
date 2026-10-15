@@ -11,6 +11,7 @@
  */
 #include "sting/fetch.h"
 #include "sting/json.h"
+#include "proxy_env.h"
 
 #include <arpa/inet.h>
 #include <ctype.h>
@@ -50,210 +51,6 @@ static void set_errno(int e)
 	st_seterr("%s", out);
 }
 
-/* ---- proxies (Go's golang.org/x/net/http/httpproxy) ---- */
-
-typedef struct {
-	bool set;
-	char host[256];
-	char port[8];
-	char *auth; /* "Basic <base64>" or NULL */
-	bool bad;   /* a scheme Sting does not speak */
-	char bad_scheme[32];
-} proxy_conf;
-
-static struct {
-	proxy_conf http, https;
-	char *no_proxy;
-} proxies;
-static pthread_once_t proxy_once = PTHREAD_ONCE_INIT;
-
-static const char *env2(const char *upper, const char *lower)
-{
-	const char *v = getenv(upper);
-	if (!v || !*v)
-		v = getenv(lower);
-	return v && *v ? v : NULL;
-}
-
-static void parse_proxy(const char *v, proxy_conf *pc)
-{
-	if (!v)
-		return;
-	pc->set = true;
-	st_buf u = {0};
-	const char *sep = strstr(v, "://");
-	if (!sep) {
-		st_buf_puts(&u, "http://");
-		st_buf_puts(&u, v);
-	} else {
-		size_t sn = (size_t)(sep - v);
-		if (!(sn == 4 && !strncasecmp(v, "http", 4))) {
-			pc->bad = true;
-			snprintf(pc->bad_scheme, sizeof pc->bad_scheme, "%.*s", (int)sn, v);
-			return;
-		}
-		st_buf_puts(&u, "http://");
-		st_buf_puts(&u, sep + 3);
-	}
-	/* userinfo */
-	char *hostpart = u.p + 7;
-	char *slash = hostpart + strcspn(hostpart, "/?#");
-	char *at = NULL;
-	for (char *q = hostpart; q < slash; q++)
-		if (*q == '@')
-			at = q;
-	if (at) {
-		st_buf cred = {0};
-		/* percent-decoding of user:password */
-		for (char *q = hostpart; q < at; q++) {
-			if (*q == '%' && q + 2 < at && isxdigit((unsigned char)q[1]) && isxdigit((unsigned char)q[2])) {
-				char hx[3] = {q[1], q[2], 0};
-				st_buf_putc(&cred, (char)strtol(hx, NULL, 16));
-				q += 2;
-			} else {
-				st_buf_putc(&cred, *q);
-			}
-		}
-		st_buf a = {0};
-		st_buf_puts(&a, "Basic ");
-		st_b64_encode(&a, (const uint8_t *)cred.p, cred.n);
-		pc->auth = a.p;
-		st_buf_free(&cred);
-		memmove(hostpart, at + 1, strlen(at + 1) + 1);
-	}
-	st_url url;
-	if (st_url_parse(u.p, &url) < 0) {
-		pc->bad = true;
-		snprintf(pc->bad_scheme, sizeof pc->bad_scheme, "?");
-	} else {
-		snprintf(pc->host, sizeof pc->host, "%s", url.host);
-		snprintf(pc->port, sizeof pc->port, "%s", url.port);
-	}
-	st_buf_free(&u);
-}
-
-static void load_proxies(void)
-{
-	/* Under CGI, HTTP_PROXY may come from a request header: ignored. */
-	if (!getenv("REQUEST_METHOD"))
-		parse_proxy(env2("HTTP_PROXY", "http_proxy"), &proxies.http);
-	parse_proxy(env2("HTTPS_PROXY", "https_proxy"), &proxies.https);
-	const char *np = env2("NO_PROXY", "no_proxy");
-	if (np)
-		proxies.no_proxy = st_xstrndup(np, strlen(np));
-}
-
-static bool host_is_loopback(const char *host)
-{
-	if (!strcasecmp(host, "localhost"))
-		return true;
-	struct in_addr a4;
-	struct in6_addr a6;
-	if (inet_pton(AF_INET, host, &a4) == 1)
-		return (ntohl(a4.s_addr) >> 24) == 127;
-	if (inet_pton(AF_INET6, host, &a6) == 1)
-		return IN6_IS_ADDR_LOOPBACK(&a6);
-	return false;
-}
-
-/* host inside CIDR "a.b.c.d/n" or "x::/n". */
-static bool in_cidr(const char *host, const char *cidr)
-{
-	const char *slash = strchr(cidr, '/');
-	if (!slash)
-		return false;
-	char net[64];
-	size_t nn = (size_t)(slash - cidr);
-	if (nn >= sizeof net)
-		return false;
-	memcpy(net, cidr, nn);
-	net[nn] = 0;
-	int bits = atoi(slash + 1);
-	uint8_t a[16], b[16];
-	int len;
-	if (inet_pton(AF_INET, net, b) == 1 && inet_pton(AF_INET, host, a) == 1)
-		len = 4;
-	else if (inet_pton(AF_INET6, net, b) == 1 && inet_pton(AF_INET6, host, a) == 1)
-		len = 16;
-	else
-		return false;
-	if (bits < 0 || bits > len * 8)
-		return false;
-	for (int i = 0; i < bits; i++)
-		if (((a[i / 8] ^ b[i / 8]) >> (7 - i % 8)) & 1)
-			return false;
-	return true;
-}
-
-/* Whether NO_PROXY exempts host:port. */
-static bool no_proxy_match(const char *host, const char *port)
-{
-	if (!proxies.no_proxy)
-		return false;
-	char *list = st_xstrndup(proxies.no_proxy, strlen(proxies.no_proxy));
-	bool match = false;
-	char *save = NULL;
-	for (char *tok = strtok_r(list, ",", &save); tok && !match; tok = strtok_r(NULL, ",", &save)) {
-		while (*tok == ' ')
-			tok++;
-		size_t tn = strlen(tok);
-		while (tn && tok[tn - 1] == ' ')
-			tok[--tn] = 0;
-		if (!tn)
-			continue;
-		for (char *q = tok; *q; q++)
-			*q = (char)tolower((unsigned char)*q);
-		if (!strcmp(tok, "*")) {
-			match = true;
-			break;
-		}
-		if (strchr(tok, '/')) {
-			match = in_cidr(host, tok);
-			continue;
-		}
-		struct in6_addr a6;
-		struct in_addr a4;
-		if (inet_pton(AF_INET, tok, &a4) == 1 || inet_pton(AF_INET6, tok, &a6) == 1) {
-			match = !strcmp(tok, host);
-			continue;
-		}
-		/* host[:port] */
-		char *colon = strrchr(tok, ':');
-		const char *mport = NULL;
-		if (colon && !strchr(tok, ']')) {
-			*colon = 0;
-			mport = colon + 1;
-		}
-		if (mport && strcmp(mport, port))
-			continue;
-		if (!strncmp(tok, "*.", 2))
-			tok++;
-		char lhost[256];
-		snprintf(lhost, sizeof lhost, "%s", host);
-		for (char *q = lhost; *q; q++)
-			*q = (char)tolower((unsigned char)*q);
-		size_t hn = strlen(lhost), dn = strlen(tok);
-		if (tok[0] == '.') {
-			/* ".example.com" matches example.com and its subdomains */
-			if ((hn >= dn && !strcmp(lhost + hn - dn, tok)) || !strcmp(lhost, tok + 1))
-				match = true;
-		} else if (!strcmp(lhost, tok) || (hn > dn && lhost[hn - dn - 1] == '.' && !strcmp(lhost + hn - dn, tok))) {
-			match = true;
-		}
-	}
-	free(list);
-	return match;
-}
-
-/* The proxy for a URL, NULL for a direct connection. */
-static const proxy_conf *proxy_for(const st_url *u)
-{
-	pthread_once(&proxy_once, load_proxies);
-	const proxy_conf *pc = u->tls ? &proxies.https : &proxies.http;
-	if (!pc->set || host_is_loopback(u->host) || no_proxy_match(u->host, u->port))
-		return NULL;
-	return pc;
-}
 
 /* ---- connections and the pool ---- */
 
@@ -900,10 +697,8 @@ static bool is_redirect(int status)
 /* Opens a connection for u (through pc when set). */
 static conn *open_conn(const st_url *u, const proxy_conf *pc, const char *key)
 {
-	if (pc && pc->bad) {
-		st_seterr("proxyconnect: unsupported proxy scheme \"%s\"", pc->bad_scheme);
+	if (st_proxy_check(pc) < 0)
 		return NULL;
-	}
 	int fd = pc ? dial(pc->host, pc->port) : dial(u->host, u->port);
 	if (fd < 0)
 		return NULL;
@@ -1000,7 +795,7 @@ static int one(const st_fetch_req *rq, const char *url, char **location, bool ma
 		free(copy);
 		return -1;
 	}
-	const proxy_conf *pc = proxy_for(&u);
+	const proxy_conf *pc = st_proxy_for(&u);
 	bool v6 = strchr(u.host, ':') != NULL;
 	bool default_port = !strcmp(u.port, u.tls ? "443" : "80");
 	st_buf key = {0};

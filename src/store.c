@@ -377,7 +377,8 @@ typedef struct {
 	size_t cap, n, used; /* used counts tombstones too */
 } smap;
 
-static const char smap_tomb[1];
+/* Pointer identity must not alias a pooled empty string literal. */
+static char smap_tomb[1];
 
 static uint64_t hash_bytes(const char *p, size_t n)
 {
@@ -817,7 +818,7 @@ static int parse_entry_line(st_arena *a, st_buf *tmp, const char *l, const char 
 		st_seterr("invalid escape in path");
 		return -1;
 	}
-	if (e->type == ST_ENT_SYMLINK) {
+	if (n == 6) { /* Only symlinks have a sixth field (checked above). */
 		e->target = unesc_dup(a, tmp, f[5], fl[5]);
 		if (!e->target) {
 			st_seterr("invalid escape in target");

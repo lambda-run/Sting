@@ -65,7 +65,12 @@ static const char help_text[] =
 	"/apply [agent] [paths\xe2\x80\xa6]     write sandbox changes to disk\n"
 	"/judge [agent]              judge the agent's last task now\n"
 	"/model provider/model       set the model for new tasks\n"
-	"/login claude|codex         log in with a subscription account\n"
+	"/login [PROVIDER] [--headless] log in with any supported provider\n"
+	"/providers                  list supported authentication providers\n"
+	"/accounts                   list saved accounts\n"
+	"/logout PROVIDER [--all|--account ID] remove saved credentials\n"
+	"/usage                      show authentication usage\n"
+	"/check [PROVIDER]            check available credentials\n"
 	"/env                        environment, pool, store residency and memory\n"
 	"/commit AGENT [NAME]        the agent's root changes become a new environment\n"
 	"/hook push SLOT action      push builtin:\xe2\x80\xa6 shell:\xe2\x80\xa6 or llm:\xe2\x80\xa6 onto F1-F10 / alt-N / an event\n"
@@ -1556,7 +1561,7 @@ int st_terminal_run(const st_terminal_opts *t)
 		return 2;
 	}
 	if (t->model && *t->model && !st_config_valid_model(t->model)) {
-		fprintf(stderr, "sting: --model: model \"%s\" is not anthropic/<id> or openai/<id>\n", t->model);
+		fprintf(stderr, "sting: --model: model \"%s\" is not provider/<id>\n", t->model);
 		return 2;
 	}
 	host_opts o = {.session = t->session, .model = t->model, .no_sandbox = t->no_sandbox,

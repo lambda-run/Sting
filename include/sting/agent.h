@@ -46,7 +46,7 @@ typedef struct st_rt st_rt;
 
 typedef struct {
 	const char *name;       /* actor name (default "agent") */
-	const char *model;      /* "anthropic/<id>" or "openai/<id>"; NULL = conf->model */
+	const char *model;      /* provider/<id>, literal model ID; NULL = conf->model */
 	const char *dir;        /* project directory (default: cwd) */
 	const st_config *conf;  /* NULL = st_config_current(); must outlive the agent */
 	/* The session's sandbox runtime (rt.h): the agent takes its sandbox

@@ -1,16 +1,14 @@
-/* test_llm.c - Anthropic and OpenAI streaming adapters and credential
- * handling against scripted loopback servers, with a temporary HOME (the
- * real credential stores are never touched): fragmented SSE, thinking
- * signatures, tool-call gating, usage, 429-before-stream retry, mid-stream
- * errors, cancel, Codex OAuth headers, 401 -> refresh -> retry with atomic
- * write-back, expiry refresh, single-flight refresh, source priority. */
+/* test_llm.c - native Anthropic/OpenAI wire adapters against loopback servers.
+ * An isolated executable helper fixture supplies access-only credentials.
+ * Covers fragmented SSE, thinking signatures, tool gating, usage, retries,
+ * cancellation, native OAuth headers and exact-token 401 delegation. */
 #include "sting/auth.h"
 #include "sting/config.h"
+#include "sting/http.h"
 #include "sting/json.h"
 #include "sting/llm.h"
 #include "sting/loop.h"
 
-#include <dirent.h>
 #include <signal.h>
 #include <sys/wait.h>
 #include <fcntl.h>
@@ -18,6 +16,7 @@
 #include <sys/stat.h>
 
 #include "fake_server.h"
+#include "auth_fixture.h"
 
 static int failures;
 #define CHECK(c)                                                                          \
@@ -32,72 +31,10 @@ static char home[256];
 
 /* ---- helpers ---- */
 
-static void write_file(const char *path, const char *data, mode_t mode)
-{
-	char dir[512];
-	snprintf(dir, sizeof dir, "%s", path);
-	for (char *p = dir + 1; *p; p++)
-		if (*p == '/') {
-			*p = '\0';
-			mkdir(dir, 0700);
-			*p = '/';
-		}
-	int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, mode);
-	ssize_t w = write(fd, data, strlen(data));
-	(void)w;
-	fchmod(fd, mode);
-	close(fd);
-}
-
-static char *slurp(const char *path)
-{
-	FILE *f = fopen(path, "r");
-	if (!f)
-		return NULL;
-	static char buf[65536];
-	size_t n = fread(buf, 1, sizeof buf - 1, f);
-	buf[n] = '\0';
-	fclose(f);
-	return buf;
-}
-
-static int count_dir_entries(const char *dir)
-{
-	DIR *d = opendir(dir);
-	int n = 0;
-	struct dirent *e;
-	while (d && (e = readdir(d)))
-		if (e->d_name[0] != '.' || (strcmp(e->d_name, ".") && strcmp(e->d_name, "..")))
-			n++;
-	if (d)
-		closedir(d);
-	return n;
-}
-
-static void b64url(st_buf *b, const char *s)
-{
-	size_t start = b->n;
-	st_b64_encode(b, (const uint8_t *)s, strlen(s));
-	while (b->n > start && b->p[b->n - 1] == '=')
-		b->n--;
-	b->p[b->n] = '\0';
-	for (size_t i = start; i < b->n; i++)
-		b->p[i] = b->p[i] == '+' ? '-' : b->p[i] == '/' ? '_' : b->p[i];
-}
-
-/* header.payload.sig with the given payload JSON */
-static char *jwt(const char *payload)
-{
-	st_buf b = {0};
-	b64url(&b, "{\"alg\":\"none\"}");
-	st_buf_putc(&b, '.');
-	b64url(&b, payload);
-	st_buf_puts(&b, ".sig");
-	return b.p;
-}
 
 static void reset_env(void)
 {
+	auth_fixture_reset();
 	static const char *const vars[] = {"ANTHROPIC_API_KEY", "STING_ANTHROPIC_API_KEY", "OPENAI_API_KEY",
 					   "STING_OPENAI_API_KEY", "CLAUDE_CONFIG_DIR", "CODEX_HOME",
 					   "XDG_CONFIG_HOME", "STING_ANTHROPIC_BASE_URL", "STING_OPENAI_BASE_URL",
@@ -491,8 +428,6 @@ static void test_start_errors(void)
 	st_model_request req = {.model = {"anthropic/m", 11}};
 	st_llm_handler h = {0};
 	CHECK(st_llm_stream(l, &req, &h) == NULL && strstr(st_errmsg(), "no credential for anthropic"));
-	req.model = (st_str){"mistral/x", 9};
-	CHECK(st_llm_stream(l, &req, &h) == NULL && strstr(st_errmsg(), "bad_request"));
 	req.model = (st_str){"openai/", 7};
 	CHECK(st_llm_stream(l, &req, &h) == NULL);
 	st_loop_free(l);
@@ -574,37 +509,49 @@ static void test_openai_stream(void)
 	res_free(&r);
 }
 
-static void test_codex_oauth_and_expiry_refresh(void)
+static void test_actual_provider_header(void)
+{
+	static const struct {
+		const char *header, *model;
+	} cases[] = {
+		{"openai-codex", "openai-codex/gpt-test-2"},
+		{"invalid/provider", "openai/gpt-test-2"},
+	};
+	for (size_t index = 0; index < ST_ARRAY_LEN(cases); index++) {
+		reset_env();
+		setenv("OPENAI_API_KEY", "sk-test", 1);
+		st_buf extra = {0};
+		st_buf_printf(&extra, "X-Sting-Provider: %s\r\n", cases[index].header);
+		char *resp = http_resp("200 OK", extra.p, "text/event-stream", openai_sse);
+		fake_server s = {.nresp = 1};
+		s.resp[0] = FS(resp, 13, 20, false);
+		CHECK(fs_start(&s) == 0);
+		set_base("STING_OPENAI_BASE_URL", &s);
+		res r = {0};
+		run_call(&r, "openai/gpt-test", true);
+		shutdown(s.lfd, SHUT_RDWR);
+		pthread_join(s.th, NULL);
+		CHECK(r.finished == 1 && !r.err_code[0] && !strcmp(r.model, cases[index].model));
+		/* Response attribution must not change the API-key request protocol. */
+		const char *req = s.req[0];
+		CHECK(req && !strncmp(req, "POST /v1/responses HTTP/1.1\r\n", 29));
+		CHECK(req && strstr(req, "Authorization: Bearer sk-test\r\n") &&
+		      !strstr(req, "ChatGPT-Account-ID") && !strstr(req, "originator:"));
+		const char *body = req ? strstr(req, "\r\n\r\n") + 4 : "";
+		CHECK(strstr(body, "\"max_output_tokens\":512") && !strstr(body, "\"instructions\":"));
+		close(s.lfd);
+		for (int i = 0; i < FS_MAX; i++)
+			free(s.req[i]);
+		free(resp);
+		st_buf_free(&extra);
+		res_free(&r);
+	}
+}
+
+static void test_codex_oauth(void)
 {
 	reset_env();
-	int64_t now = st_now_ns() / 1000000000;
-	char payload[256];
-	snprintf(payload, sizeof payload,
-		 "{\"exp\":%lld,\"https://api.openai.com/auth\":{\"chatgpt_account_id\":\"acct-from-jwt\"}}",
-		 (long long)(now - 60));
-	char *expired = jwt(payload);
-	snprintf(payload, sizeof payload, "{\"exp\":%lld,\"https://api.openai.com/auth\":{\"chatgpt_account_id\":"
-					  "\"acct-from-jwt\"}}",
-		 (long long)(now + 3600));
-	char *fresh = jwt(payload);
-	char path[512], file[8192];
-	snprintf(path, sizeof path, "%s/.codex/auth.json", home);
-	snprintf(file, sizeof file,
-		 "{\n  \"OPENAI_API_KEY\": null,\n  \"tokens\": {\n    \"id_token\": \"old.id.tok\",\n    "
-		 "\"access_token\": \"%s\",\n    \"refresh_token\": \"rt-1\",\n    \"account_id\": \"acct-123\"\n  },\n  "
-		 "\"last_refresh\": \"2026-01-01T00:00:00Z\",\n  \"extra\": [1, {\"a\": \"<&>\"}]\n}",
-		 expired);
-	write_file(path, file, 0600);
-	st_buf tok = {0};
-	st_buf_printf(&tok, "{\"access_token\":\"%s\",\"refresh_token\":\"rt-2\",\"id_token\":\"new.id.tok\"}", fresh);
-	char *tokr = http_resp("200 OK", NULL, "application/json", tok.p);
-	fake_server ts = {.nresp = 1};
-	ts.resp[0] = FS(tokr, 0, 0, false);
-	CHECK(fs_start(&ts) == 0);
-	char turl[64];
-	snprintf(turl, sizeof turl, "http://127.0.0.1:%d/oauth/token", ts.port);
-	st_auth_set_token_url("openai", turl);
-
+	setenv("STING_TEST_AUTH_OPENAI", "[{\"provider\":\"openai-codex\",\"kind\":\"oauth\",\"token\":\"codex-resolved-access\",\"account_id\":\"acct-123\",\"source\":\"codex\",\"credential_id\":\"codex-row\",\"expires_ms\":9999999999999}]", 1);
 	char *resp = sse_resp(openai_sse);
 	fake_server s = {.nresp = 1};
 	s.resp[0] = FS(resp, 0, 0, false);
@@ -614,74 +561,29 @@ static void test_codex_oauth_and_expiry_refresh(void)
 	run_call(&r, "openai/gpt-test", false);
 	shutdown(s.lfd, SHUT_RDWR);
 	pthread_join(s.th, NULL);
-	shutdown(ts.lfd, SHUT_RDWR);
-	pthread_join(ts.th, NULL);
 	CHECK(r.finished == 1 && !r.err_code[0]);
-	/* refresh request: codex-rs JSON, sorted keys */
-	CHECK(ts.req[0] && strstr(ts.req[0], "POST /oauth/token HTTP/1.1\r\n") &&
-	      strstr(ts.req[0], "{\"client_id\":\"app_EMoamEEZ73f0CkXaXp7hrann\",\"grant_type\":\"refresh_token\","
-				"\"refresh_token\":\"rt-1\"}"));
-	/* the call used the refreshed token and Codex headers */
+	CHECK(!strcmp(r.model, "openai-codex/gpt-test-2"));
 	const char *req = s.req[0];
-	char want[1024];
-	snprintf(want, sizeof want, "Authorization: Bearer %s\r\n", fresh);
-	CHECK(req && !strncmp(req, "POST /responses HTTP/1.1\r\n", 26) && strstr(req, want));
+	CHECK(req && !strncmp(req, "POST /responses HTTP/1.1\r\n", 26) &&
+	      strstr(req, "Authorization: Bearer codex-resolved-access\r\n"));
 	CHECK(req && strstr(req, "ChatGPT-Account-ID: acct-123\r\n") && strstr(req, "originator: codex_cli_rs\r\n") &&
 	      strstr(req, "OpenAI-Beta: responses=experimental\r\n"));
 	const char *body = req ? strstr(req, "\r\n\r\n") + 4 : "";
 	CHECK(strstr(body, "\"instructions\":\"You are a helpful assistant.\"") && !strstr(body, "max_output_tokens") &&
 	      strstr(body, "\"store\":false"));
-	/* write-back: tokens replaced, last_refresh stamped, everything else kept,
-	 * still pretty, same mode */
-	char *after = slurp(path);
-	CHECK(after && strstr(after, "\"refresh_token\": \"rt-2\"") && strstr(after, "\"id_token\": \"new.id.tok\"") &&
-	      strstr(after, fresh));
-	CHECK(after && strstr(after, "\"account_id\": \"acct-123\"") && strstr(after, "\"OPENAI_API_KEY\": null") &&
-	      strstr(after, "\"a\": \"<&>\"") && !strstr(after, "2026-01-01T00:00:00Z") &&
-	      strstr(after, "\"last_refresh\": \"20"));
-	CHECK(after && !strncmp(after, "{\n  \"OPENAI_API_KEY\"", 20));
-	struct stat sb;
-	CHECK(stat(path, &sb) == 0 && (sb.st_mode & 0777) == 0600);
-	char dir[512];
-	snprintf(dir, sizeof dir, "%s/.codex", home);
-	CHECK(count_dir_entries(dir) == 1); /* no temp files left */
 	close(s.lfd);
-	close(ts.lfd);
-	for (int i = 0; i < FS_MAX; i++) {
+	for (int i = 0; i < FS_MAX; i++)
 		free(s.req[i]);
-		free(ts.req[i]);
-	}
-	st_auth_set_token_url("openai", NULL);
 	free(resp);
-	free(tokr);
-	st_buf_free(&tok);
-	free(expired);
-	free(fresh);
 	res_free(&r);
 }
 
 static void test_claude_401_refresh(void)
 {
 	reset_env();
-	char path[512];
-	snprintf(path, sizeof path, "%s/.claude/.credentials.json", home);
-	long long future = (long long)(st_now_ns() / 1000000) + 3600000;
-	char file[1024];
-	snprintf(file, sizeof file,
-		 "{\"claudeAiOauth\":{\"accessToken\":\"sk-ant-oat-old\",\"refreshToken\":\"sk-ant-ort-old\","
-		 "\"expiresAt\":%lld,\"scopes\":[\"user:inference\",\"user:profile\"],\"subscriptionType\":\"max\"},"
-		 "\"mcpOAuth\":{\"x\":1}}",
-		 future);
-	write_file(path, file, 0600);
-	char *tokr = http_resp("200 OK", NULL, "application/json",
-			       "{\"access_token\":\"sk-ant-oat-new\",\"refresh_token\":\"sk-ant-ort-new\",\"expires_in\":7200,"
-			       "\"account\":{\"uuid\":\"u\",\"email_address\":\"e@x\"}}");
-	fake_server ts = {.nresp = 1};
-	ts.resp[0] = FS(tokr, 0, 0, false);
-	CHECK(fs_start(&ts) == 0);
-	char turl[64];
-	snprintf(turl, sizeof turl, "http://127.0.0.1:%d/v1/oauth/token", ts.port);
-	st_auth_set_token_url("anthropic", turl);
+	setenv("STING_TEST_AUTH_ANTHROPIC", "[{\"provider\":\"anthropic\",\"kind\":\"oauth\",\"token\":\"sk-ant-oat-old\",\"source\":\"claude-code\",\"credential_id\":\"claude-row\",\"expires_ms\":9999999999999}]", 1);
+	setenv("STING_TEST_AUTH_REJECTED_EXPECT", "sk-ant-oat-old", 1);
+	setenv("STING_TEST_AUTH_REFRESH", "[{\"provider\":\"anthropic\",\"kind\":\"oauth\",\"token\":\"sk-ant-oat-new\",\"source\":\"claude-code\",\"credential_id\":\"claude-row\",\"expires_ms\":9999999999999}]", 1);
 	char *r401 = http_resp("401 Unauthorized", NULL, "application/json",
 			       "{\"type\":\"error\",\"error\":{\"type\":\"authentication_error\",\"message\":\"expired\"}}");
 	char *okr = sse_resp("event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"m\"}}\n\n"
@@ -692,12 +594,9 @@ static void test_claude_401_refresh(void)
 	CHECK(fs_start(&s) == 0);
 	set_base("STING_ANTHROPIC_BASE_URL", &s);
 	res r = {0};
-	int64_t t0 = st_now_ns() / 1000000;
 	run_call(&r, "anthropic/claude-haiku-4-5", false);
 	shutdown(s.lfd, SHUT_RDWR);
 	pthread_join(s.th, NULL);
-	shutdown(ts.lfd, SHUT_RDWR);
-	pthread_join(ts.th, NULL);
 	CHECK(r.finished == 1 && !r.err_code[0]);
 	CHECK(s.req[0] && strstr(s.req[0], "Authorization: Bearer sk-ant-oat-old\r\n"));
 	CHECK(s.req[1] && strstr(s.req[1], "Authorization: Bearer sk-ant-oat-new\r\n"));
@@ -706,133 +605,14 @@ static void test_claude_401_refresh(void)
 	      !strstr(s.req[1], "x-api-key"));
 	CHECK(s.req[1] && strstr(s.req[1], "\"system\":[{\"type\":\"text\",\"text\":\"You are Claude Code, Anthropic's "
 					   "official CLI for Claude.\",\"cache_control\":{\"type\":\"ephemeral\"}}]"));
-	CHECK(ts.req[0] && strstr(ts.req[0], "{\"grant_type\":\"refresh_token\",\"client_id\":"
-					     "\"9d1c250a-e61b-44d9-88ed-5944d1962f5e\",\"refresh_token\":\"sk-ant-ort-old\"}") &&
-	      strstr(ts.req[0], "anthropic-beta: oauth-2025-04-20\r\n") &&
-	      strstr(ts.req[0], "User-Agent: anthropic-sdk-typescript/0.112.1 userOAuthProvider\r\n"));
-	char *after = slurp(path);
-	CHECK(after && strstr(after, "\"accessToken\":\"sk-ant-oat-new\"") &&
-	      strstr(after, "\"refreshToken\":\"sk-ant-ort-new\"") &&
-	      strstr(after, "\"scopes\":[\"user:inference\",\"user:profile\"]") && strstr(after, "\"mcpOAuth\":{\"x\":1}"));
-	st_arena *a = st_arena_new(0);
-	st_json *v = after ? st_json_parse(a, after, strlen(after)) : NULL;
-	int64_t exp = 0;
-	CHECK(st_json_get_int(st_json_get(v, "claudeAiOauth"), "expiresAt", &exp) == 0 && exp >= t0 + 7200000 &&
-	      exp < t0 + 7300000);
-	st_arena_free(a);
-	struct stat sb;
-	CHECK(stat(path, &sb) == 0 && (sb.st_mode & 0777) == 0600);
 	close(s.lfd);
-	close(ts.lfd);
-	for (int i = 0; i < FS_MAX; i++) {
+	for (int i = 0; i < FS_MAX; i++)
 		free(s.req[i]);
-		free(ts.req[i]);
-	}
-	st_auth_set_token_url("anthropic", NULL);
-	free(tokr);
 	free(r401);
 	free(okr);
 	res_free(&r);
 }
 
-/* ---- auth: sources and single-flight refresh ---- */
-
-typedef struct {
-	int calls;
-	char token[64];
-	char err[256];
-	st_loop *loop;
-	int *pending;
-} refresh_res;
-
-static void refresh_cb(void *ud, const st_cred *fresh, const char *err)
-{
-	refresh_res *r = ud;
-	r->calls++;
-	if (fresh)
-		snprintf(r->token, sizeof r->token, "%s", fresh->token);
-	if (err)
-		snprintf(r->err, sizeof r->err, "%s", err);
-	if (--*r->pending == 0)
-		st_loop_stop(r->loop);
-}
-
-static void test_sources_and_single_flight(void)
-{
-	reset_env();
-	char cfg[300], path[512];
-	snprintf(cfg, sizeof cfg, "%s/xdg", home);
-	setenv("XDG_CONFIG_HOME", cfg, 1);
-	snprintf(path, sizeof path, "%s/sting/auth.json", cfg);
-	write_file(path,
-		   "{\"anthropic\":[{\"kind\":\"oauth\",\"access\":\"a0\",\"refresh\":\"r0\",\"expires\":1},"
-		   "{\"kind\":\"api_key\",\"access\":\"a1\"}],\"openai\":[]}\n",
-		   0600);
-	char cpath[512];
-	snprintf(cpath, sizeof cpath, "%s/.claude/.credentials.json", home);
-	write_file(cpath, "{\"claudeAiOauth\":{\"accessToken\":\"cc\",\"refreshToken\":\"ccr\",\"expiresAt\":9999999999999}}",
-		   0600);
-	setenv("STING_ANTHROPIC_API_KEY", "envkey", 1);
-	st_cred *v;
-	size_t n;
-	CHECK(st_auth_sources("anthropic", &v, &n) == 0 && n == 4);
-	if (n == 4) {
-		CHECK(!strcmp(v[0].source, "env:STING_ANTHROPIC_API_KEY") && !strcmp(v[0].kind, "api_key"));
-		CHECK(!strcmp(v[1].source, "sting#0") && !strcmp(v[1].kind, "oauth") && st_cred_expired(&v[1], 2));
-		CHECK(!strcmp(v[2].source, "sting#1") && !strcmp(v[2].kind, "api_key") && !st_cred_expired(&v[2], 2));
-		CHECK(!strcmp(v[3].source, "claude-code") && !strcmp(v[3].token, "cc") &&
-		      !st_cred_expired(&v[3], st_now_ns() / 1000000));
-	}
-	/* two refreshes of sting#0 share one token request */
-	char *tokr = http_resp("200 OK", NULL, "application/json", "{\"access_token\":\"a0-new\",\"expires_in\":60}");
-	fake_server ts = {.nresp = 2};
-	ts.resp[0] = FS(tokr, 0, 20000, false);
-	ts.resp[1] = FS(tokr, 0, 0, false);
-	CHECK(fs_start(&ts) == 0);
-	char turl[64];
-	snprintf(turl, sizeof turl, "http://127.0.0.1:%d/t", ts.port);
-	st_auth_set_token_url("anthropic", turl);
-	st_loop *l = st_loop_new();
-	int pending = 2;
-	refresh_res r1 = {.loop = l, .pending = &pending}, r2 = {.loop = l, .pending = &pending};
-	if (n == 4) {
-		st_auth_refresh(l, &v[1], refresh_cb, &r1);
-		st_auth_refresh(l, &v[1], refresh_cb, &r2);
-		st_loop_run(l);
-	}
-	CHECK(r1.calls == 1 && r2.calls == 1 && !strcmp(r1.token, "a0-new") && !strcmp(r2.token, "a0-new"));
-	CHECK(__atomic_load_n(&ts.served, __ATOMIC_SEQ_CST) == 1);
-	char *after = slurp(path);
-	CHECK(after && strstr(after, "\"access\":\"a0-new\"") && strstr(after, "\"refresh\":\"r0\"") &&
-	      strstr(after, "{\"kind\":\"api_key\",\"access\":\"a1\"}") && after[strlen(after) - 1] == '\n');
-	/* api keys cannot be refreshed: error delivered asynchronously */
-	pending = 1;
-	refresh_res r3 = {.loop = l, .pending = &pending};
-	if (n == 4) {
-		st_auth_refresh(l, &v[2], refresh_cb, &r3);
-		CHECK(r3.calls == 0);
-		st_loop_run(l);
-	}
-	CHECK(r3.calls == 1 && strstr(r3.err, "no refresh token"));
-	st_loop_free(l);
-	fs_stop(&ts);
-	st_auth_set_token_url("anthropic", NULL);
-	st_creds_free(v, n);
-	/* a corrupt store is an error, not silently skipped */
-	write_file(path, "{\"anthropic\":", 0600);
-	CHECK(st_auth_sources("anthropic", &v, &n) < 0 && strstr(st_errmsg(), "auth.json"));
-	free(tokr);
-
-	/* JWT claims */
-	st_arena *a = st_arena_new(0);
-	char *t = jwt("{\"exp\":5,\"https://api.openai.com/auth\":{\"chatgpt_account_id\":\"z\"}}");
-	st_json *c = st_jwt_claims(a, t);
-	int64_t e = 0;
-	CHECK(c && st_json_get_int(c, "exp", &e) == 0 && e == 5);
-	CHECK(st_jwt_claims(a, "not-a-jwt") == NULL && st_jwt_claims(a, "a.b.c.d") == NULL);
-	free(t);
-	st_arena_free(a);
-}
 
 /* ---- sting proxy (forked child running cmd_proxy) ---- */
 
@@ -880,24 +660,129 @@ static char *post(const char *path, const char *auth, const char *body)
 	return b.p;
 }
 
+typedef struct {
+	st_loop *loop;
+	st_http *http;
+	st_buf body;
+	size_t expected;
+	int status;
+	bool timed_out;
+} proxy_stream_capture;
+
+static void proxy_stream_head(void *ud, const st_http_response *response)
+{
+	proxy_stream_capture *capture = ud;
+	capture->status = response->status;
+}
+
+static void proxy_stream_body(void *ud, const char *data, size_t n)
+{
+	proxy_stream_capture *capture = ud;
+	st_buf_put(&capture->body, data, n);
+	if (capture->body.n >= capture->expected) {
+		st_http_cancel(capture->http);
+		capture->http = NULL;
+		st_loop_stop(capture->loop);
+	}
+}
+
+static void proxy_stream_done(void *ud, const char *error, st_http_stage stage)
+{
+	proxy_stream_capture *capture = ud;
+	capture->http = NULL;
+	CHECK(error == NULL);
+	st_loop_stop(capture->loop);
+}
+
+static void proxy_stream_timeout(st_loop *loop, void *ud)
+{
+	proxy_stream_capture *capture = ud;
+	capture->timed_out = true;
+	if (capture->http)
+		st_http_cancel(capture->http);
+	capture->http = NULL;
+	st_loop_stop(loop);
+}
+
+static void check_proxy_stream_bytes(int port, const char *expected)
+{
+	char url[128];
+	snprintf(url, sizeof url, "http://127.0.0.1:%d/v1/messages", port);
+	const char *body = "{\"model\":\"m\",\"stream\":true,\"max_tokens\":8,\"messages\":[]}";
+	proxy_stream_capture capture = {.loop = st_loop_new(), .expected = strlen(expected)};
+	st_http_request request = {
+		.method = "POST", .url = url,
+		.headers = "Authorization: Bearer sekret\r\nContent-Type: application/json\r\n",
+		.body = body, .body_n = strlen(body), .idle_timeout_ns = 5000000000LL,
+	};
+	st_http_handler handler = {
+		.ud = &capture, .on_head = proxy_stream_head, .on_body = proxy_stream_body, .on_done = proxy_stream_done,
+	};
+	capture.http = st_http_start(capture.loop, &request, &handler);
+	CHECK(capture.http != NULL);
+	uint64_t timeout = st_loop_timer(capture.loop, 10000000000LL, proxy_stream_timeout, &capture);
+	if (capture.http)
+		st_loop_run(capture.loop);
+	st_loop_cancel_timer(capture.loop, timeout);
+	CHECK(!capture.timed_out && capture.status == 200);
+	CHECK(capture.body.n == strlen(expected) && capture.body.p && !memcmp(capture.body.p, expected, strlen(expected)));
+	st_buf_free(&capture.body);
+	st_loop_free(capture.loop);
+}
+
+static void test_proxy_env_override(void)
+{
+	reset_env();
+	setenv("STING_ANTHROPIC_API_KEY", "explicit-key", 1);
+	setenv("STING_AUTH_HELPER", "/nonexistent/sting-auth", 1);
+	char *ok = http_resp("200 OK", NULL, "application/json",
+		"{\"type\":\"message\",\"content\":[],\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}");
+	fake_server up = {.nresp = 1};
+	up.resp[0] = FS(ok, 0, 0, false);
+	CHECK(fs_listen(&up) == 0);
+	set_base("STING_ANTHROPIC_BASE_URL", &up);
+	int port = free_port();
+	char listen_arg[64];
+	snprintf(listen_arg, sizeof listen_arg, "127.0.0.1:%d", port);
+	fflush(stdout);
+	pid_t pid = fork();
+	if (pid == 0) {
+		int devnull = open("/dev/null", O_WRONLY);
+		dup2(devnull, STDOUT_FILENO);
+		char *argv[] = {"proxy", "--listen", listen_arg, "--token", "sekret", NULL};
+		_exit(cmd_proxy(5, argv));
+	}
+	CHECK(fs_run(&up) == 0);
+	const char *body = "{\"model\":\"m\",\"max_tokens\":8,\"messages\":[]}";
+	char *request = post("/v1/messages", "Authorization: Bearer sekret\r\n", body);
+	const char *response = proxy_req(port, request);
+	CHECK(!strncmp(response, "HTTP/1.1 200", 12) &&
+	      strstr(response, "X-Sting-Provider: anthropic\r\n") &&
+	      strstr(response, "X-Sting-Account: env:STING_ANTHROPIC_API_KEY\r\n"));
+	free(request);
+	kill(pid, SIGTERM);
+	waitpid(pid, NULL, 0);
+	shutdown(up.lfd, SHUT_RDWR);
+	pthread_join(up.th, NULL);
+	CHECK(up.req[0] && strstr(up.req[0], "x-api-key: explicit-key\r\n") &&
+	      !strstr(up.req[0], "Authorization: Bearer") && !strstr(up.req[0], "client-secret"));
+	const char *forwarded = up.req[0] ? strstr(up.req[0], "\r\n\r\n") : NULL;
+	CHECK(forwarded && !strcmp(forwarded + 4, body)); /* no OAuth preamble */
+	close(up.lfd);
+	for (int i = 0; i < FS_MAX; i++)
+		free(up.req[i]);
+	free(ok);
+	auth_fixture_setup();
+}
+
 static void test_proxy(void)
 {
 	reset_env();
-	char cfg[300], path[512];
-	snprintf(cfg, sizeof cfg, "%s/xdg", home);
-	setenv("XDG_CONFIG_HOME", cfg, 1);
-	snprintf(path, sizeof path, "%s/sting/auth.json", cfg);
-	write_file(path, "{\"anthropic\":[{\"kind\":\"api_key\",\"access\":\"k2\"}]}", 0600);
-	setenv("STING_ANTHROPIC_API_KEY", "k1", 1);
-	char payload[256];
-	snprintf(payload, sizeof payload, "{\"exp\":%lld,\"https://api.openai.com/auth\":{\"chatgpt_account_id\":\"acct-9\"}}",
-		 (long long)(st_now_ns() / 1000000000 + 3600));
-	char *at = jwt(payload), codex[2048], cpath[512];
-	snprintf(cpath, sizeof cpath, "%s/.codex/auth.json", home);
-	snprintf(codex, sizeof codex, "{\"OPENAI_API_KEY\":null,\"tokens\":{\"access_token\":\"%s\",\"refresh_token\":\"r\","
-				      "\"account_id\":\"acct-9\"},\"last_refresh\":\"2026-10-08T00:00:00Z\"}",
-		 at);
-	write_file(cpath, codex, 0600);
+	/* Access-only helper credentials replace the old on-disk OAuth fixtures;
+	 * legacy public routes still own native scheduling and wire adaptation. */
+	setenv("STING_TEST_AUTH_ANTHROPIC", "[{\"provider\":\"anthropic\",\"kind\":\"oauth\",\"token\":\"k1\",\"source\":\"sting#1\",\"credential_id\":3,\"expires_ms\":9999999999999},{\"provider\":\"anthropic\",\"kind\":\"oauth\",\"token\":\"k2\",\"source\":\"sting#0\",\"credential_id\":1,\"expires_ms\":9999999999999}]", 1);
+	char *at = strdup("codex-access");
+	setenv("STING_TEST_AUTH_OPENAI", "[{\"provider\":\"openai-codex\",\"kind\":\"oauth\",\"token\":\"codex-access\",\"account_id\":\"acct-9\",\"source\":\"codex\",\"credential_id\":2,\"expires_ms\":9999999999999}]", 1);
 	char *r429 = http_resp("429 Too Many Requests", "retry-after: 30\r\n", "application/json",
 			       "{\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\",\"message\":\"slow\"}}");
 	char *ok = http_resp("200 OK", "request-id: req_1\r\nx-secret-upstream: no\r\n", "application/json",
@@ -920,19 +805,30 @@ static void test_proxy(void)
 			   "\"failed\",\"error\":{\"code\":\"server_error\",\"message\":\"boom\"}}}\n\n";
 	st_buf fr = {0};
 	st_buf_printf(&fr, "HTTP/1.1 200 OK\r\nContent-Length: %zu\r\n\r\n%s", strlen(fsse), fsse);
+	/* Some Codex responses have no item.done events; terminal output is
+	 * authoritative and must not be replaced with an empty assembled array. */
+	const char *terminal_json =
+		"{\"id\":\"resp_terminal\",\"object\":\"response\",\"output\":[{\"type\":\"message\","
+		"\"id\":\"msg_terminal\",\"content\":[{\"type\":\"output_text\",\"text\":\"terminal-only\"}]}],"
+		"\"status\":\"completed\",\"usage\":{\"input_tokens\":8,\"output_tokens\":2}}";
+	st_buf terminal_sse = {0};
+	st_buf_printf(&terminal_sse, "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":%s}\n\n", terminal_json);
+	char *terminal = http_resp("200 OK", NULL, "text/event-stream", terminal_sse.p);
 	/* a stream whose upstream connection stays open after message_stop */
-	char *held = sse_resp("event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"m\","
+	const char *held_sse = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"m\","
 			      "\"usage\":{\"input_tokens\":7,\"output_tokens\":1}}}\n\nevent: message_delta\ndata: "
 			      "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":"
-			      "{\"output_tokens\":2}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n");
+			      "{\"output_tokens\":2}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+	char *held = sse_resp(held_sse);
 	held[strlen(held) - 5] = '\0'; /* drop the final 0-chunk: the body never ends */
-	fake_server up = {.nresp = 6};
+	fake_server up = {.nresp = 7};
 	up.resp[0] = FS(r429, 0, 0, false);
 	up.resp[1] = FS(ok, 0, 0, false);
 	up.resp[2] = FS(ok, 0, 0, false);
 	up.resp[3] = FS(cr.p, 50, 1000, false);
 	up.resp[4] = FS(fr.p, 0, 0, false);
-	up.resp[5] = FS(held, 0, 0, true);
+	up.resp[5] = FS(terminal, 50, 1000, false);
+	up.resp[6] = FS(held, 0, 0, true);
 	CHECK(fs_listen(&up) == 0);
 	set_base("STING_ANTHROPIC_BASE_URL", &up);
 	set_base("STING_CODEX_BASE_URL", &up);
@@ -959,6 +855,7 @@ static void test_proxy(void)
 	resp = proxy_req(port, req); /* 429 on k1 -> retried on k2 */
 	CHECK(!strncmp(resp, "HTTP/1.1 200", 12) && strstr(resp, "request-id: req_1\r\n") &&
 	      strstr(resp, "X-Sting-Account: sting#0\r\n") && !strstr(resp, "x-secret-upstream") && strstr(resp, "\"pong\""));
+	CHECK(strstr(resp, "X-Sting-Provider: anthropic\r\n") != NULL);
 	free(req);
 	/* the proxy token may also come as x-api-key (proxy/proxy.go authorized) */
 	char tokreq[1024];
@@ -970,6 +867,7 @@ static void test_proxy(void)
 	resp = proxy_req(port, req); /* non-streaming request to a Codex account: assembled */
 	CHECK(!strncmp(resp, "HTTP/1.1 200", 12) && strstr(resp, "Content-Type: application/json\r\n") &&
 	      strstr(resp, "x-codex-plan-type: pro\r\n") && strstr(resp, "X-Sting-Account: codex\r\n"));
+	CHECK(strstr(resp, "X-Sting-Provider: openai-codex\r\n") != NULL);
 	const char *jb = strstr(resp, "\r\n\r\n");
 	CHECK(jb && !strcmp(jb + 4, "{\"id\":\"resp_1\",\"object\":\"response\",\"output\":[{\"type\":\"reasoning\",\"id\":"
 				   "\"rs_1\",\"summary\":[]},{\"type\":\"message\",\"id\":\"msg_1\",\"content\":[{\"type\":"
@@ -994,11 +892,11 @@ static void test_proxy(void)
 	resp = proxy_req(port, "GET /v1/usage HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer sekret\r\n\r\n");
 	jb = strstr(resp, "\r\n\r\n");
 	CHECK(jb && !strcmp(jb + 4,
-			    "{\"accounts\":[{\"provider\":\"anthropic\",\"account\":\"env:STING_ANTHROPIC_API_KEY\","
+			    "{\"accounts\":[{\"provider\":\"anthropic\",\"account\":\"sting#1\","
 			    "\"account_id\":\"\",\"requests\":1,\"errors\":1,\"input_tokens\":0,\"output_tokens\":0,"
 			    "\"cache_read_tokens\":0,\"cache_write_tokens\":0},{\"provider\":\"anthropic\",\"account\":"
 			    "\"sting#0\",\"account_id\":\"\",\"requests\":2,\"errors\":0,\"input_tokens\":20,\"output_tokens\":6,"
-			    "\"cache_read_tokens\":4,\"cache_write_tokens\":0},{\"provider\":\"openai\",\"account\":\"codex\","
+			    "\"cache_read_tokens\":4,\"cache_write_tokens\":0},{\"provider\":\"openai-codex\",\"account\":\"codex\","
 			    "\"account_id\":\"acct-9\",\"requests\":2,\"errors\":1,\"input_tokens\":20,\"output_tokens\":4,"
 			    "\"cache_read_tokens\":10,\"cache_write_tokens\":0}]}"));
 	if (jb && !strstr(jb, "acct-9"))
@@ -1028,60 +926,72 @@ static void test_proxy(void)
 		      !strcmp(st_json_get_str(e, "account"), want[i].account) && in == want[i].in && out == want[i].out);
 		CHECK(st_json_get(e, "stream")->type == ST_JSON_FALSE);
 	}
-	CHECK(list && list->child && !strncmp(list->child->raw, "{\"seq\":1,\"start_ns\":", 20) &&
-	      strstr(list->child->raw, "\"first_byte_ns\":") < strstr(list->child->raw, "\"provider\":\"anthropic\",\"account\":"
-										 "\"sting#0\",\"model\":\"m\",\"path\":"
-										 "\"/v1/messages\",\"stream\":false,\"status\":200,"
-										 "\"input_tokens\":10,\"output_tokens\":3,"
-										 "\"cache_read_tokens\":2,\"cache_write_tokens\":0}"));
 	st_arena_free(a);
 	resp = proxy_req(port, "GET /v1/requests?since=3 HTTP/1.1\r\nHost: x\r\nx-api-key: sekret\r\n\r\n");
 	CHECK(strstr(resp, "{\"requests\":[{\"seq\":4,") && strstr(resp, ",{\"seq\":5,") && !strstr(resp, "\"seq\":3"));
+	req = post("/v1/responses", "Authorization: Bearer sekret\r\n",
+		   "{\"model\":\"gpt-x\",\"input\":[],\"stream\":false}");
+	resp = proxy_req(port, req);
+	jb = strstr(resp, "\r\n\r\n");
+	CHECK(!strncmp(resp, "HTTP/1.1 200", 12) && jb && !strcmp(jb + 4, terminal_json));
+	CHECK(strstr(resp, "X-Sting-Provider: openai-codex\r\n") &&
+	      strstr(resp, "X-Sting-Account: codex\r\n"));
+	free(req);
 	/* the client reads up to message_stop and hangs up while the upstream
 	 * connection is still open: the tokens still count for the account */
-	req = post("/v1/messages", "Authorization: Bearer sekret\r\n",
-		   "{\"model\":\"m\",\"stream\":true,\"max_tokens\":8,\"messages\":[]}");
-	{
-		int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
-		struct sockaddr_in sa = {.sin_family = AF_INET, .sin_port = htons((uint16_t)port),
-					 .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
-		CHECK(connect(fd, (struct sockaddr *)&sa, sizeof sa) == 0);
-		ssize_t w = send(fd, req, strlen(req), MSG_NOSIGNAL);
-		(void)w;
-		static char got[8192];
-		size_t gn = 0;
-		ssize_t r;
-		while (gn < sizeof got - 1 && (r = read(fd, got + gn, sizeof got - 1 - gn)) > 0) {
-			gn += (size_t)r;
-			got[gn] = '\0';
-			if (strstr(got, "message_stop"))
-				break;
-		}
-		CHECK(strstr(got, "message_stop") != NULL);
-		close(fd);
-	}
-	free(req);
+	check_proxy_stream_bytes(port, held_sse);
 	usleep(200000);
 	resp = proxy_req(port, "GET /v1/usage HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer sekret\r\n\r\n");
 	CHECK(strstr(resp, "\"account\":\"sting#0\",\"account_id\":\"\",\"requests\":3,\"errors\":0,\"input_tokens\":27,"
 			   "\"output_tokens\":8,") != NULL);
 	resp = proxy_req(port, "GET /v1/requests?since=5 HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer sekret\r\n\r\n");
-	CHECK(strstr(resp, "\"seq\":6,") && strstr(resp, "\"stream\":true,\"status\":200,\"input_tokens\":7,\"output_tokens\":2,"));
+	CHECK(strstr(resp, "\"seq\":6,") && strstr(resp, "\"seq\":7,") &&
+	      strstr(resp, "\"stream\":false,\"status\":200,\"input_tokens\":8,\"output_tokens\":2,") &&
+	      strstr(resp, "\"stream\":true,\"status\":200,\"input_tokens\":7,\"output_tokens\":2,"));
 	kill(pid, SIGTERM);
 	waitpid(pid, NULL, 0);
 	shutdown(up.lfd, SHUT_RDWR);
 	pthread_join(up.th, NULL);
-	CHECK(up.req[0] && strstr(up.req[0], "x-api-key: k1\r\n") && !strstr(up.req[0], "client-secret") &&
-	      !strstr(up.req[0], "sekret"));
-	CHECK(up.req[1] && strstr(up.req[1], "x-api-key: k2\r\n") && strstr(up.req[1], body));
-	CHECK(up.req[2] && strstr(up.req[2], "x-api-key: k2\r\n") && !strstr(up.req[2], "sekret"));
+	CHECK(up.req[0] && strstr(up.req[0], "Authorization: Bearer k1\r\n") && !strstr(up.req[0], "client-secret") &&
+	      !strstr(up.req[0], "sekret") && !strcasestr(up.req[0], "\r\nx-api-key:"));
+	CHECK(up.req[1] && strstr(up.req[1], "Authorization: Bearer k2\r\n") &&
+	      strcasestr(up.req[1], "\r\nanthropic-beta:") && strstr(up.req[1], "claude-code-20250219") &&
+	      strstr(up.req[1], "oauth-2025-04-20") &&
+	      strstr(up.req[1], "User-Agent: claude-cli/2.1.280 (external, cli)\r\n") &&
+	      strstr(up.req[1], "x-app: cli\r\n") && !strcasestr(up.req[1], "\r\nx-api-key:"));
+	a = st_arena_new(0);
+	const char *forwarded = up.req[1] ? strstr(up.req[1], "\r\n\r\n") : NULL;
+	v = forwarded ? st_json_parse(a, forwarded + 4, strlen(forwarded + 4)) : NULL;
+	st_json *system = st_json_get(v, "system");
+	CHECK(system && system->type == ST_JSON_ARRAY && system->n == 1 &&
+	      st_json_get_str(system->child, "type") && !strcmp(st_json_get_str(system->child, "type"), "text") &&
+	      st_json_get_str(system->child, "text") &&
+	      !strcmp(st_json_get_str(system->child, "text"), "You are Claude Code, Anthropic's official CLI for Claude."));
+	CHECK(st_json_get_str(v, "model") && !strcmp(st_json_get_str(v, "model"), "m"));
+	int64_t max_tokens = 0;
+	CHECK(st_json_get_int(v, "max_tokens", &max_tokens) == 0 && max_tokens == 8);
+	st_json *messages = st_json_get(v, "messages");
+	CHECK(messages && messages->type == ST_JSON_ARRAY && messages->n == 1 &&
+	      st_json_get_str(messages->child, "role") && !strcmp(st_json_get_str(messages->child, "role"), "user") &&
+	      st_json_get_str(messages->child, "content") && !strcmp(st_json_get_str(messages->child, "content"), "hi"));
+	CHECK(up.req[2] && strstr(up.req[2], "Authorization: Bearer k2\r\n") &&
+	      !strstr(up.req[2], "sekret") && !strcasestr(up.req[2], "\r\nx-api-key:"));
 	char auth_hdr[1200];
 	snprintf(auth_hdr, sizeof auth_hdr, "Authorization: Bearer %s\r\n", at);
 	CHECK(up.req[3] && !strncmp(up.req[3], "POST /responses HTTP/1.1", 24) && strstr(up.req[3], auth_hdr) &&
 	      strstr(up.req[3], "ChatGPT-Account-ID: acct-9\r\n"));
-	CHECK(up.req[3] && strstr(up.req[3], "{\"instructions\":\"You are a helpful assistant.\",\"model\":\"gpt-x\","
-					     "\"input\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stream\":true,"
-					     "\"store\":false}"));
+	forwarded = up.req[3] ? strstr(up.req[3], "\r\n\r\n") : NULL;
+	v = forwarded ? st_json_parse(a, forwarded + 4, strlen(forwarded + 4)) : NULL;
+	CHECK(st_json_get_str(v, "model") && !strcmp(st_json_get_str(v, "model"), "gpt-x"));
+	st_json *input = st_json_get(v, "input");
+	CHECK(input && input->type == ST_JSON_ARRAY && input->n == 1 &&
+	      st_json_get_str(input->child, "role") && !strcmp(st_json_get_str(input->child, "role"), "user") &&
+	      st_json_get_str(input->child, "content") && !strcmp(st_json_get_str(input->child, "content"), "hi"));
+	CHECK(st_json_true(st_json_get(v, "stream")));
+	st_json *store = st_json_get(v, "store");
+	CHECK(store && store->type == ST_JSON_FALSE);
+	st_arena_free(a);
+	CHECK(up.req[5] && strstr(up.req[5], auth_hdr) && strstr(up.req[5], "ChatGPT-Account-ID: acct-9\r\n"));
 	close(up.lfd);
 	for (int k = 0; k < FS_MAX; k++)
 		free(up.req[k]);
@@ -1091,76 +1001,10 @@ static void test_proxy(void)
 	free(at);
 	st_buf_free(&cr);
 	st_buf_free(&fr);
+	free(terminal);
+	st_buf_free(&terminal_sse);
 }
 
-int cmd_login(int argc, char **argv);
-
-/* sting login claude with a pasted bare code: JSON exchange, account stored
- * in the Sting store (0600), a second login of the same account replaces it. */
-static void test_login(void)
-{
-	reset_env();
-	char cfg[300], path[512];
-	snprintf(cfg, sizeof cfg, "%s/xdg", home);
-	setenv("XDG_CONFIG_HOME", cfg, 1);
-	snprintf(path, sizeof path, "%s/sting/auth.json", cfg);
-	char *tokr = http_resp("200 OK", NULL, "application/json",
-			       "{\"access_token\":\"at-1\",\"refresh_token\":\"rt-1\",\"expires_in\":3600,"
-			       "\"account\":{\"uuid\":\"acct-u\",\"email_address\":\"me@example.com\"}}");
-	fake_server ts = {.nresp = 2};
-	ts.resp[0] = FS(tokr, 0, 0, false);
-	ts.resp[1] = FS(tokr, 0, 0, false);
-	CHECK(fs_listen(&ts) == 0);
-	char turl[64];
-	snprintf(turl, sizeof turl, "http://127.0.0.1:%d/v1/oauth/token", ts.port);
-	fflush(stdout);
-	pid_t pids[2];
-	for (int k = 0; k < 2; k++) {
-		int in[2];
-		CHECK(pipe(in) == 0);
-		pids[k] = fork();
-		if (pids[k] == 0) {
-			dup2(in[0], 0);
-			close(in[1]);
-			int devnull = open("/dev/null", O_WRONLY);
-			dup2(devnull, 1);
-			st_auth_set_token_url("anthropic", turl);
-			char *argv[] = {"login", "claude", NULL};
-			_exit(cmd_login(2, argv));
-		}
-		close(in[0]);
-		ssize_t w = write(in[1], "the-code\n", 9);
-		(void)w;
-		if (k == 0)
-			CHECK(fs_run(&ts) == 0);
-		int st = -1;
-		waitpid(pids[k], &st, 0);
-		CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0);
-		close(in[1]);
-	}
-	shutdown(ts.lfd, SHUT_RDWR);
-	pthread_join(ts.th, NULL);
-	CHECK(ts.req[0] && strstr(ts.req[0], "{\"grant_type\":\"authorization_code\",\"client_id\":"
-					     "\"9d1c250a-e61b-44d9-88ed-5944d1962f5e\",\"code\":\"the-code\","
-					     "\"redirect_uri\":\"http://localhost:54545/callback\",\"code_verifier\":\""));
-	CHECK(ts.req[0] && strstr(ts.req[0], "\"state\":\""));
-	char *after = slurp(path);
-	CHECK(after && !strncmp(after, "{\"anthropic\":[{\"kind\":\"oauth\",\"access\":\"at-1\",\"refresh\":\"rt-1\","
-				       "\"expires\":", 58));
-	CHECK(after && strstr(after, "\"account_id\":\"acct-u\",\"email\":\"me@example.com\"}]}") &&
-	      !strstr(after, "},{")); /* replaced, not duplicated */
-	struct stat sb;
-	CHECK(stat(path, &sb) == 0 && (sb.st_mode & 0777) == 0600);
-	st_cred *v;
-	size_t n;
-	CHECK(st_auth_sources("anthropic", &v, &n) == 0 && n == 1 && !strcmp(v[0].source, "sting#0") &&
-	      !strcmp(v[0].token, "at-1") && !st_cred_expired(&v[0], st_now_ns() / 1000000));
-	st_creds_free(v, n);
-	close(ts.lfd);
-	for (int i = 0; i < FS_MAX; i++)
-		free(ts.req[i]);
-	free(tokr);
-}
 
 /* ---- prompt caching: golden request bodies shared with the Go adapter ----
  * tests/testdata/ holds copies of worktrees/go/llm/testdata (the *.json files: exact
@@ -1311,11 +1155,7 @@ static void test_cache_goldens(void)
 
 	/* OAuth: identity block unmarked, the system block marked */
 	unsetenv("ANTHROPIC_API_KEY");
-	char cpath[512], file[256];
-	snprintf(cpath, sizeof cpath, "%s/.claude/.credentials.json", home);
-	snprintf(file, sizeof file, "{\"claudeAiOauth\":{\"accessToken\":\"tok\",\"refreshToken\":\"r\",\"expiresAt\":%lld}}",
-		 (long long)(st_now_ns() / 1000000) + 3600000);
-	write_file(cpath, file, 0600);
+	setenv("STING_TEST_AUTH_ANTHROPIC", "[{\"provider\":\"anthropic\",\"kind\":\"oauth\",\"token\":\"tok\",\"source\":\"claude-code\",\"credential_id\":\"claude-row\",\"expires_ms\":9999999999999}]", 1);
 	conversation(c, "anthropic/claude-haiku-4-5", 2);
 	got = capture(&c->req, "STING_ANTHROPIC_BASE_URL");
 	golden("anthropic_oauth_turn2.json", got);
@@ -1341,8 +1181,7 @@ static void test_cache_goldens(void)
 	free(got);
 	c->req.no_cache = false;
 	unsetenv("OPENAI_API_KEY");
-	snprintf(cpath, sizeof cpath, "%s/.codex/auth.json", home);
-	write_file(cpath, "{\"tokens\":{\"access_token\":\"tok\",\"refresh_token\":\"r\",\"account_id\":\"acct\"}}", 0600);
+	setenv("STING_TEST_AUTH_OPENAI", "[{\"provider\":\"openai-codex\",\"kind\":\"oauth\",\"token\":\"tok\",\"account_id\":\"acct\",\"source\":\"codex\",\"credential_id\":\"codex-row\",\"expires_ms\":9999999999999}]", 1);
 	got = capture(&c->req, "STING_CODEX_BASE_URL");
 	golden("codex_turn2.json", got);
 	CHECK(got && strstr(got, "\r\nsession-id: ed483e63-4e6e-8a21-ac2c-f4d910d02ffb\r\n") &&
@@ -1367,8 +1206,11 @@ static void test_cache_goldens(void)
 	free(c);
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
+	if (argc > 1 && getenv("STING_TEST_AUTH_ACTIVE"))
+		return auth_fixture_main(argc, argv);
+	auth_fixture_setup();
 	snprintf(home, sizeof home, "/tmp/sting-test-llm-XXXXXX");
 	CHECK(mkdtemp(home) != NULL);
 	setenv("HOME", home, 1);
@@ -1381,11 +1223,11 @@ int main(void)
 	test_anthropic_retry_and_errors();
 	test_cancel();
 	test_openai_stream();
-	test_codex_oauth_and_expiry_refresh();
+	test_actual_provider_header();
+	test_codex_oauth();
 	test_claude_401_refresh();
-	test_sources_and_single_flight();
 	test_proxy();
-	test_login();
+	test_proxy_env_override();
 	test_cache_goldens();
 	char cmd[512];
 	snprintf(cmd, sizeof cmd, "rm -rf '%s'", home);

@@ -1,4 +1,4 @@
-@USER@:1:1: error: model: "openai" is not anthropic/<id> or openai/<id>
+@USER@:1:1: error: model: "openai" is not provider/<id>
 @USER@:4:1: error: agent.max_tokens: must be between 1 and 1000000, got 1000001
 @USER@:5:1: error: agent.bash_timeout: must be between 1 and 1800, got -5
 @USER@:8:1: error: judge.max_failures: must be between 1 and 100, got 0

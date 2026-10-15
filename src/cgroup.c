@@ -253,6 +253,13 @@ static void start_transient_unit_msg(st_buf *out, uint32_t serial, uint8_t flags
 	e_str(&e, "MemorySwapMax");
 	e_sig(&e, "t");
 	e_u64(&e, 0);
+	const char *slice = getenv("STING_BENCH_SLICE");
+	if (slice && *slice) {
+		e_pad(&e, 8);
+		e_str(&e, "Slice");
+		e_sig(&e, "s");
+		e_str(&e, slice);
+	}
 	e_array_end(&e, props);
 	e_array_end(&e, e_array_begin(&e, 8));
 	struct field f[5];
@@ -968,8 +975,61 @@ int st_cgroup_scope_start(const struct st_cgroup_scope_req *q)
 	return r;
 }
 
+/* Private benchmark routing never moves a template out of its existing
+ * exclusive slice. The case driver supplies one flat, unguessable slice. */
+static bool benchmark_slice_valid(const char *slice)
+{
+	if (strlen(slice) != 48 || memcmp(slice, "stingbench", 10) || strcmp(slice + 42, ".slice"))
+		return false;
+	for (size_t i = 10; i < 42; i++)
+		if (!((slice[i] >= '0' && slice[i] <= '9') || (slice[i] >= 'a' && slice[i] <= 'f')))
+			return false;
+	return true;
+}
+
+static int benchmark_ancestry(int pid, const char *slice, bool scoped)
+{
+	char filename[64], want[96], data[PATH_MAX + 16];
+	snprintf(filename, sizeof filename, "/proc/%d/cgroup", pid);
+	int fd = open(filename, O_RDONLY | O_CLOEXEC);
+	if (fd < 0)
+		return unavailable("cannot verify benchmark cgroup ancestry");
+	ssize_t n;
+	do {
+		n = read(fd, data, sizeof data - 1);
+	} while (n < 0 && errno == EINTR);
+	close(fd);
+	if (n <= 0 || n == (ssize_t)sizeof data - 1)
+		return unavailable("cannot verify benchmark cgroup ancestry");
+	data[n] = 0;
+	if (scoped)
+		snprintf(want, sizeof want, "/%s/sting-%d.scope", slice, pid);
+	else
+		snprintf(want, sizeof want, "/%s/", slice);
+	char *line = data;
+	while (line && *line) {
+		char *end = strchr(line, '\n');
+		if (end)
+			*end = 0;
+		if (!strncmp(line, "0::/", 4)) {
+			char *hit = strstr(line + 3, want);
+			if (hit && (!scoped || hit[strlen(want)] == 0 || hit[strlen(want)] == '/'))
+				return 0;
+		}
+		line = end ? end + 1 : NULL;
+	}
+	return unavailable("benchmark scope is outside its dedicated accounting slice");
+}
+
 int st_cgroup_start_scope(int pid, uint64_t budget)
 {
+	const char *slice = getenv("STING_BENCH_SLICE");
+	if (slice && *slice) {
+		if (!benchmark_slice_valid(slice))
+			return unavailable("invalid STING_BENCH_SLICE");
+		if (benchmark_ancestry(pid, slice, false) < 0)
+			return -1;
+	}
 	struct st_cgroup_scope_req q = {
 		.cgroup_root = ST_CGROUP_ROOT,
 		.runtime_dir = getenv("XDG_RUNTIME_DIR"),
@@ -978,7 +1038,10 @@ int st_cgroup_start_scope(int pid, uint64_t budget)
 		.pid = pid,
 		.budget = budget,
 	};
-	return st_cgroup_scope_start(&q);
+	int r = st_cgroup_scope_start(&q);
+	if (!r && slice && *slice)
+		r = benchmark_ancestry(pid, slice, true);
+	return r;
 }
 
 /* ======================================================================

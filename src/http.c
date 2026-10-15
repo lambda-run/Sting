@@ -1,11 +1,13 @@
 /* http.c - non-blocking HTTP/1.1 client on st_loop (include/sting/http.h).
  *
  * States: resolve (inline for IP literals, else a helper thread) -> connect (each address in turn) ->
- * TLS handshake -> send -> response head -> body (content-length, chunked or
- * close-delimited) -> done. One connection per request, "Connection: close".
+ * optional HTTP proxy CONNECT -> verified origin TLS handshake -> send ->
+ * response head -> body (content-length, chunked or close-delimited) -> done.
+ * One connection per request, "Connection: close"; proxy selection is shared with fetch.c.
  * Buffers are bounded: 16 KiB read buffer, 64 KiB response head.
  */
 #include "sting/http.h"
+#include "proxy_env.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -94,7 +96,7 @@ const char *st_http_header_get(const st_http_response *r, const char *name, size
 
 /* ---- connection state ---- */
 
-enum state { S_RESOLVE, S_CONNECT, S_HANDSHAKE, S_SEND, S_HEAD, S_BODY, S_DONE };
+enum state { S_RESOLVE, S_CONNECT, S_PROXY_SEND, S_PROXY_HEAD, S_HANDSHAKE, S_SEND, S_HEAD, S_BODY, S_DONE };
 enum body { B_NONE, B_LEN, B_CHUNKED, B_CLOSE };
 enum chunk { C_SIZE, C_DATA, C_DATA_END, C_TRAILER };
 
@@ -103,6 +105,9 @@ struct st_http {
 	st_http_handler h;
 	st_url url;
 	char *url_copy;
+	const proxy_conf *proxy;
+	st_buf tunnel;
+	size_t tunnel_off, tunnel_read;
 	st_buf req;
 	size_t req_off;
 	int fd;
@@ -157,6 +162,7 @@ static void destroy(st_http *h)
 	if (h->ai)
 		freeaddrinfo(h->ai);
 	st_buf_free(&h->req);
+	st_buf_free(&h->tunnel);
 	st_buf_free(&h->head);
 	free(h->url_copy);
 	free(h->rbuf);
@@ -366,7 +372,9 @@ static void *resolve_thread(void *ud)
 static int start_resolve(st_http *h)
 {
 	struct addrinfo hints = {.ai_family = AF_UNSPEC, .ai_socktype = SOCK_STREAM, .ai_flags = AI_NUMERICHOST};
-	if (getaddrinfo(h->url.host, h->url.port, &hints, &h->ai) == 0) {
+	const char *host = h->proxy ? h->proxy->host : h->url.host;
+	const char *port = h->proxy ? h->proxy->port : h->url.port;
+	if (getaddrinfo(host, port, &hints, &h->ai) == 0) {
 		h->ai_cur = h->ai;
 		h->state = S_CONNECT;
 		h->kick = st_loop_timer(h->loop, 0, kicked, h); /* callbacks never run inside st_http_start */
@@ -376,8 +384,8 @@ static int start_resolve(st_http *h)
 	atomic_init(&j->state, JOB_RUNNING);
 	j->loop = h->loop;
 	j->h = h;
-	snprintf(j->host, sizeof j->host, "%s", h->url.host);
-	snprintf(j->port, sizeof j->port, "%s", h->url.port);
+	snprintf(j->host, sizeof j->host, "%s", host);
+	snprintf(j->port, sizeof j->port, "%s", port);
 	pthread_attr_t attr;
 	pthread_attr_init(&attr);
 	pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
@@ -423,6 +431,21 @@ static void try_connect(st_http *h)
 	fail_errno(h, "connect", ECONNREFUSED);
 }
 
+static void begin_origin(st_http *h)
+{
+	if (h->url.tls) {
+		h->tls = st_tls_client(h->fd, h->url.host);
+		if (!h->tls) {
+			fail_st(h);
+			return;
+		}
+		h->state = S_HANDSHAKE;
+	} else {
+		h->state = S_SEND;
+	}
+	step(h);
+}
+
 static void connected(st_http *h)
 {
 	int err = 0;
@@ -440,17 +463,12 @@ static void connected(st_http *h)
 	}
 	freeaddrinfo(h->ai);
 	h->ai = h->ai_cur = NULL;
-	if (h->url.tls) {
-		h->tls = st_tls_client(h->fd, h->url.host);
-		if (!h->tls) {
-			fail_st(h);
-			return;
-		}
-		h->state = S_HANDSHAKE;
+	if (h->proxy && h->url.tls) {
+		h->state = S_PROXY_SEND;
+		step(h);
 	} else {
-		h->state = S_SEND;
+		begin_origin(h);
 	}
-	step(h);
 }
 
 /* ---- raw I/O over plain or TLS ---- */
@@ -742,12 +760,93 @@ static void do_read(st_http *h)
 	}
 }
 
+/* CONNECT stays in the connection phase: no origin bytes have been sent.
+ * Both aggregate proxy head bytes and the individual head are bounded. */
+static void proxy_read(st_http *h)
+{
+	for (;;) {
+		ssize_t n = io_read(h, h->rbuf, READ_BUF);
+		if (n == ST_IO_AGAIN) {
+			watch(h, ST_EV_READ);
+			return;
+		}
+		if (n < 0) {
+			fail_st(h);
+			return;
+		}
+		if (!n) {
+			finish(h, "proxyconnect: EOF before CONNECT response");
+			return;
+		}
+		touch(h);
+		h->tunnel_read += (size_t)n;
+		if (h->tunnel_read > MAX_HEAD) {
+			finish(h, "proxyconnect: CONNECT response head too large");
+			return;
+		}
+		st_buf_put(&h->head, h->rbuf, (size_t)n);
+		for (;;) {
+			char *end = strstr(h->head.p, "\r\n\r\n");
+			if (!end)
+				break;
+			size_t used = (size_t)(end + 4 - h->head.p);
+			const char *p = h->head.p;
+			if (used < 16 || (strncmp(p, "HTTP/1.1 ", 9) && strncmp(p, "HTTP/1.0 ", 9)) ||
+			    !isdigit((unsigned char)p[9]) || !isdigit((unsigned char)p[10]) ||
+			    !isdigit((unsigned char)p[11]) || (p[12] != ' ' && p[12] != '\r')) {
+				finish(h, "proxyconnect: malformed CONNECT response status");
+				return;
+			}
+			int status = (p[9] - '0') * 100 + (p[10] - '0') * 10 + p[11] - '0';
+			if (status >= 100 && status < 200 && status != 101) {
+				memmove(h->head.p, h->head.p + used, h->head.n - used);
+				h->head.n -= used;
+				h->head.p[h->head.n] = 0;
+				continue;
+			}
+			if (status < 200 || status >= 300) {
+				char msg[96];
+				snprintf(msg, sizeof msg, "proxyconnect: CONNECT rejected with HTTP %d", status);
+				finish(h, msg);
+				return;
+			}
+			if (used != h->head.n) {
+				finish(h, "proxyconnect: unexpected bytes after CONNECT response");
+				return;
+			}
+			st_buf_free(&h->head);
+			begin_origin(h);
+			return;
+		}
+	}
+}
+
 static void step(st_http *h)
 {
 	switch (h->state) {
 	case S_RESOLVE:
 	case S_DONE: return;
 	case S_CONNECT: try_connect(h); return;
+	case S_PROXY_SEND:
+		while (h->tunnel_off < h->tunnel.n) {
+			ssize_t n = io_write(h, h->tunnel.p + h->tunnel_off, h->tunnel.n - h->tunnel_off);
+			if (n == ST_IO_AGAIN) {
+				watch(h, ST_EV_WRITE);
+				return;
+			}
+			if (n <= 0) {
+				if (!n)
+					st_seterr("proxyconnect: EOF sending CONNECT");
+				fail_st(h);
+				return;
+			}
+			h->tunnel_off += (size_t)n;
+			touch(h);
+		}
+		st_buf_free(&h->tunnel);
+		h->state = S_PROXY_HEAD;
+		/* fallthrough */
+	case S_PROXY_HEAD: proxy_read(h); return;
 	case S_HANDSHAKE: {
 		int r = st_tls_handshake(h->tls);
 		if (r == ST_IO_AGAIN) {
@@ -804,6 +903,12 @@ st_http *st_http_start(st_loop *l, const st_http_request *req, const st_http_han
 		free(h);
 		return NULL;
 	}
+	h->proxy = st_proxy_for(&h->url);
+	if (st_proxy_check(h->proxy) < 0) {
+		free(h->url_copy);
+		free(h);
+		return NULL;
+	}
 	if (h->url.tls && st_tls_init() < 0) {
 		free(h->url_copy);
 		free(h);
@@ -820,9 +925,25 @@ st_http *st_http_start(st_loop *l, const st_http_request *req, const st_http_han
 	const char *method = req->method ? req->method : "GET";
 	bool default_port = !strcmp(h->url.port, h->url.tls ? "443" : "80");
 	bool v6 = strchr(h->url.host, ':') != NULL;
-	st_buf_printf(&h->req, "%s %s HTTP/1.1\r\nHost: %s%s%s%s%s\r\nConnection: close\r\n", method, h->url.path,
+	if (h->proxy && !h->url.tls)
+		st_buf_printf(&h->req, "%s http://%s%s%s%s%s%s HTTP/1.1\r\n", method,
+			      v6 ? "[" : "", h->url.host, v6 ? "]" : "", default_port ? "" : ":",
+			      default_port ? "" : h->url.port, h->url.path);
+	else
+		st_buf_printf(&h->req, "%s %s HTTP/1.1\r\n", method, h->url.path);
+	st_buf_printf(&h->req, "Host: %s%s%s%s%s\r\nConnection: close\r\n",
 		      v6 ? "[" : "", h->url.host, v6 ? "]" : "", default_port ? "" : ":",
 		      default_port ? "" : h->url.port);
+	if (h->proxy && !h->url.tls && h->proxy->auth)
+		st_buf_printf(&h->req, "Proxy-Authorization: %s\r\n", h->proxy->auth);
+	if (h->proxy && h->url.tls) {
+		st_buf_printf(&h->tunnel, "CONNECT %s%s%s:%s HTTP/1.1\r\nHost: %s%s%s:%s\r\n",
+			      v6 ? "[" : "", h->url.host, v6 ? "]" : "", h->url.port,
+			      v6 ? "[" : "", h->url.host, v6 ? "]" : "", h->url.port);
+		if (h->proxy->auth)
+			st_buf_printf(&h->tunnel, "Proxy-Authorization: %s\r\n", h->proxy->auth);
+		st_buf_puts(&h->tunnel, "\r\n");
+	}
 	if (req->body || strcmp(method, "GET"))
 		st_buf_printf(&h->req, "Content-Length: %zu\r\n", req->body_n);
 	if (req->headers)

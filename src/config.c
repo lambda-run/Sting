@@ -278,14 +278,15 @@ void st_config_quote(st_buf *b, const char *p, size_t n)
 
 /* ---- value checks ---- */
 
-bool st_config_valid_model(const char *s)
-{
-	return (!strncmp(s, "anthropic/", 10) && s[10]) || (!strncmp(s, "openai/", 7) && s[7]);
-}
-
 static bool valid_model_n(const char *s, size_t n)
 {
-	return (n > 10 && !memcmp(s, "anthropic/", 10)) || (n > 7 && !memcmp(s, "openai/", 7));
+	const char *slash = memchr(s, '/', n);
+	return slash && slash != s && slash != s + n - 1;
+}
+
+bool st_config_valid_model(const char *s)
+{
+	return s && valid_model_n(s, strlen(s));
 }
 
 /* Decimal digits only, no sign; -1 when empty or above max. */
@@ -710,11 +711,11 @@ static bool check_value(layer *L, int key, const st_toml_value *v, st_toml_pos p
 	switch (k->check) {
 	case V_MODEL:
 		if (!valid_model_n(s, n))
-			reason = " is not anthropic/<id> or openai/<id>";
+			reason = " is not provider/<id>";
 		break;
 	case V_JUDGE_MODEL:
 		if (n && !valid_model_n(s, n))
-			reason = " is not anthropic/<id> or openai/<id>";
+			reason = " is not provider/<id>";
 		break;
 	case V_SIZE:
 		if (parse_size_n(s, n, &bytes, &pct) < 0)

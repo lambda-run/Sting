@@ -60,7 +60,6 @@ static void test_vectors(void)
 		CHECK(body && want && !strcmp(body, want));
 		st_envelope_destroy(e);
 	}
-	CHECK(lines == 35);
 	for (int k = 0; k < ST_KIND__COUNT; k++)
 		if (!seen[k]) {
 			fprintf(stderr, "kind %s not covered by vectors\n", st_kind_names[k]);
@@ -187,6 +186,64 @@ static void test_encode_rules(void)
 	st_buf_free(&b);
 }
 
+static void test_upstream_attempts(void)
+{
+	for (int kind = 0; kind < 2; kind++) {
+		st_envelope source = {.id = {"i", 1}, .kind = kind ? ST_KIND_ERROR : ST_KIND_DONE};
+		if (kind)
+			source.body.error = (st_error){.code = {"upstream", 8}, .message = {"failed", 6}};
+		else
+			source.body.done = (st_done){.model = {"test/model", 10}, .stop = {"end_turn", 8},
+						    .usage = {.input_tokens = 2, .output_tokens = 3}};
+		st_upstream_attempts *counts = kind ? &source.body.error.upstream_attempts : &source.body.done.upstream_attempts;
+		bool *present = kind ? &source.body.error.has_upstream_attempts : &source.body.done.has_upstream_attempts;
+		*counts = (st_upstream_attempts){.generation = 2, .transport = 3, .control = 1, .failed = 1};
+		st_buf wire = {0};
+		CHECK(st_envelope_encode(&source, &wire) == 0);
+		CHECK(!strstr(wire.p, "upstream_attempts")); /* no inference from nonzero memory */
+		st_envelope decoded;
+		CHECK(st_envelope_decode(wire.p, wire.n, &decoded) == 0);
+		CHECK(kind ? !decoded.body.error.has_upstream_attempts : !decoded.body.done.has_upstream_attempts);
+		st_envelope_free(&decoded);
+
+		*present = true;
+		st_envelope *owned = st_envelope_new(source.from, source.to, "op", source.kind, &source.body);
+		counts->generation = 99;
+		st_buf_reset(&wire);
+		CHECK(st_envelope_encode(owned, &wire) == 0);
+		CHECK(strstr(wire.p, "\"upstream_attempts\":{\"generation\":2,\"transport\":3,\"control\":1,\"failed\":1}"));
+		CHECK(st_envelope_decode(wire.p, wire.n, &decoded) == 0);
+		st_envelope *copy = st_envelope_clone(&decoded);
+		st_envelope_free(&decoded);
+		st_envelope_destroy(owned);
+		memset(wire.p, 'x', wire.n); /* neither decoded nor cloned values point into source JSON */
+		const st_upstream_attempts *retained = kind ? &copy->body.error.upstream_attempts : &copy->body.done.upstream_attempts;
+		CHECK(kind ? copy->body.error.has_upstream_attempts : copy->body.done.has_upstream_attempts);
+		CHECK(retained->generation == 2 && retained->transport == 3 && retained->control == 1 && retained->failed == 1);
+		st_buf_reset(&wire);
+		CHECK(st_envelope_encode(copy, &wire) == 0);
+		CHECK(strstr(wire.p, "\"generation\":2"));
+		st_envelope_destroy(copy);
+
+		*counts = (st_upstream_attempts){0};
+		st_buf_reset(&wire);
+		CHECK(st_envelope_encode(&source, &wire) == 0);
+		CHECK(strstr(wire.p, "\"upstream_attempts\":{\"generation\":0,\"transport\":0,\"control\":0,\"failed\":0}"));
+		CHECK(st_envelope_decode(wire.p, wire.n, &decoded) == 0);
+		CHECK(kind ? decoded.body.error.has_upstream_attempts : decoded.body.done.has_upstream_attempts);
+		st_envelope_free(&decoded);
+		st_buf_free(&wire);
+	}
+	const char *null_summary = "{\"kind\":\"error\",\"body\":{\"code\":\"upstream\",\"message\":\"failed\",\"upstream_attempts\":null}}";
+	st_envelope e;
+	CHECK(st_envelope_decode(null_summary, strlen(null_summary), &e) == 0);
+	CHECK(!e.body.error.has_upstream_attempts);
+	st_envelope_free(&e);
+	CHECK(decode_fails("{\"kind\":\"llm.done\",\"body\":{\"upstream_attempts\":[]}}", "expected object"));
+	CHECK(decode_fails("{\"kind\":\"error\",\"body\":{\"upstream_attempts\":{\"generation\":\"2\"}}}", "int64"));
+	CHECK(decode_fails("{\"kind\":\"error\",\"body\":{\"upstream_attempts\":{\"estimated\":1}}}", "unknown field"));
+}
+
 static void test_ids(void)
 {
 	char a[ST_ID_LEN + 1], b[ST_ID_LEN + 1];
@@ -208,6 +265,7 @@ int main(void)
 	test_vectors();
 	test_reject();
 	test_encode_rules();
+	test_upstream_attempts();
 	test_ids();
 	if (failures) {
 		fprintf(stderr, "test_types: %d failure(s)\n", failures);

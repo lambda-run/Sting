@@ -158,6 +158,43 @@ static void test_vectors(void)
 	st_buf_free(&auth);
 }
 
+static bool buffer_contains(const st_buf *b, const char *text)
+{
+	size_t n = strlen(text);
+	for (size_t i = 0; i + n <= b->n; i++)
+		if (!memcmp(b->p + i, text, n))
+			return true;
+	return false;
+}
+
+static void test_benchmark_slice(void)
+{
+	static const char slice[] = "stingbench0123456789abcdef0123456789abcdef.slice";
+	static const char *const invalid[] = {
+		"app.slice", "../escape.slice",
+		"stingbench0123456789abcdef0123456789abcdef-extra.slice",
+		"stingbench0123456789ABCDEF0123456789abcdef.slice",
+	};
+	for (size_t i = 0; i < ST_ARRAY_LEN(invalid); i++) {
+		CHECK(setenv("STING_BENCH_SLICE", invalid[i], 1) == 0);
+		CHECK(st_cgroup_start_scope((int)getpid(), GIB8) < 0);
+		CHECK_STR(st_errmsg(), "invalid STING_BENCH_SLICE");
+	}
+	CHECK(setenv("STING_BENCH_SLICE", slice, 1) == 0);
+	st_buf bytes = {0};
+	st_cgroup_private_stream(&bytes, 1000, 4242, GIB8);
+	CHECK(buffer_contains(&bytes, "Slice"));
+	CHECK(buffer_contains(&bytes, slice));
+	st_buf_reset(&bytes);
+	st_cgroup_bus_calls(&bytes, 4242, GIB8);
+	CHECK(buffer_contains(&bytes, "Slice"));
+	CHECK(buffer_contains(&bytes, slice));
+	CHECK(st_cgroup_start_scope((int)getpid(), GIB8) < 0);
+	CHECK_STR(st_errmsg(), "benchmark scope is outside its dedicated accounting slice");
+	st_buf_free(&bytes);
+	unsetenv("STING_BENCH_SLICE");
+}
+
 /* ---- server messages in either byte order ---- */
 
 enum { T_RETURN = 2, T_ERROR = 3, T_SIGNAL = 4 };
@@ -1189,6 +1226,8 @@ int main(void)
 	void (*real_after_mkdir)(const char *) = st_cgroup_after_mkdir;
 	int (*real_remove_dir)(int, const char *) = st_cgroup_remove_dir;
 
+	unsetenv("STING_BENCH_SLICE");
+	test_benchmark_slice();
 	test_vectors();
 	test_converse();
 	test_start_fallback();

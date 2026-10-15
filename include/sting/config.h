@@ -198,7 +198,7 @@ void st_config_print_diags(const st_config *c, void *file, bool color);
 /* sandbox.size grammar: "N%" (1..100) or N bytes with an optional k, M, G
  * or T suffix (1024-based), N >= 1. 0, or -1 when s is not a size. */
 int st_config_parse_size(const char *s, int64_t *bytes, int *percent);
-/* model grammar: "anthropic/<id>" or "openai/<id>", <id> non-empty. */
+/* model grammar: provider/<id>, both nonempty; the model ID is literal. */
 bool st_config_valid_model(const char *s);
 
 /* s as a TOML basic string, appended to b: `"` and `\` escaped, \b \t \n

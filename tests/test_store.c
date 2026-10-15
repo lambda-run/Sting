@@ -1440,6 +1440,31 @@ static void store_tests(void)
 	rm_rf(tmp_run);
 }
 
+static void farm_top_level_directories(void)
+{
+	char root[] = "/tmp/sting-farm-dirs-XXXXXX";
+	CHECK(mkdtemp(root));
+	st_entry entries[] = {
+		{.type = ST_ENT_DIR, .mode = 0751, .path = "nix"},
+		{.type = ST_ENT_DIR, .mode = 0710, .path = "nix/store"},
+		{.type = ST_ENT_SYMLINK, .mode = 0777, .path = "nix/current", .target = "store"},
+	};
+	st_manifest m = {.kind = ST_KIND_TREE, .ent = entries, .n_ent = ST_ARRAY_LEN(entries)};
+	CHECK(st_farm(&m, -1, root) == 0);
+	for (size_t i = 0; i < 2; i++) {
+		char path[128];
+		snprintf(path, sizeof path, "%s/%s", root, entries[i].path);
+		struct stat st = {0};
+		CHECK(stat(path, &st) == 0);
+		CHECK(S_ISDIR(st.st_mode) && (st.st_mode & 0777) == entries[i].mode);
+	}
+	char path[128], target[32];
+	snprintf(path, sizeof path, "%s/nix/current", root);
+	ssize_t n = readlink(path, target, sizeof target);
+	CHECK(n == 5 && !memcmp(target, "store", 5));
+	rm_rf(root);
+}
+
 int main(void)
 {
 	tsv("esc.tsv", esc_row);
@@ -1451,6 +1476,7 @@ int main(void)
 	vec_apply();
 	vec_env();
 	text_rules();
+	farm_top_level_directories();
 	store_tests();
 	if (failures) {
 		fprintf(stderr, "test_store: %d failures\n", failures);

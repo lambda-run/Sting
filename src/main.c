@@ -28,17 +28,21 @@ struct command {
 /* Sorted by name: usage lists them in this order. help, shell and version
  * are dispatched by main itself. */
 static const struct command commands[] = {
+	{"accounts", "list provider accounts: sting accounts [--json]", cmd_accounts, false},
 	{"ask", "run one agent task headless in a RAM sandbox; exit 0 only if the judge passes", cmd_ask, true},
 	{"ast", "print the Bash AST record of a file (spec/vectors/bash/README.md)", cmd_ast, false},
 	{"attach", "join a running session as a remote terminal (no PTY passthrough)", cmd_attach, false},
 	{"bench", "measure footprint and throughput (JSON lines {name, value, unit, conditions})", cmd_bench, false},
+	{"check", "check provider credentials: sting check [PROVIDER] [--json]", cmd_check, false},
 	{"classify", "route input as shell or llm (spec/classify.md)", cmd_classify, false},
 	{"config", "show, check or create the configuration: sting config path|show [--json]|check [FILE]|init",
 	 cmd_config, false},
 	{"env", "build, inspect and use agent environments (Alpine roots kept in RAM)", cmd_env, false},
 	{"help", "print this help", NULL, false},
 	{"llm", "stream one model turn: sting llm [--model provider/id] [--json] \"prompt\"", cmd_llm, true},
-	{"login", "log in with a Claude or ChatGPT subscription: sting login claude|codex", cmd_login, false},
+	{"login", "log in with any provider: sting login [PROVIDER] [--headless]", cmd_login, false},
+	{"logout", "remove provider accounts: sting logout PROVIDER [--all|--account ID]", cmd_logout, false},
+	{"providers", "list supported providers: sting providers [--json]", cmd_providers, false},
 	{"proxy", "serve /v1/messages and /v1/responses with Sting's credentials; GET /v1/usage, /v1/requests",
 	 cmd_proxy, true},
 	{"sandbox", "run a command in a RAM overlay of a directory, then list (or --apply) its changes", cmd_sandbox,
@@ -46,6 +50,7 @@ static const struct command commands[] = {
 	{"serve", "host a headless session (shell + agents) for `sting attach` clients", cmd_serve, false},
 	{"shell", "the inverted terminal (default): valid bash runs, everything else goes to the agent", NULL, false},
 	{"toml", "decode TOML 1.1.0 from stdin and print it as toml-test tagged JSON", cmd_toml, false},
+	{"usage", "show provider account usage: sting usage [--json]", cmd_usage, false},
 	{"version", "print the version", NULL, false},
 };
 

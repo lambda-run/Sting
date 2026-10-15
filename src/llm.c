@@ -31,6 +31,7 @@
 
 #include "cmd.h"
 #include "sting/auth.h"
+#include "sting/auth_helper.h"
 #include "sting/config.h"
 #include "sting/http.h"
 #include "sting/json.h"
@@ -86,6 +87,9 @@ struct st_llm_call {
 	st_loop *loop;
 	st_llm_handler h;
 	bool openai, codex, json_mode;
+	bool gateway;
+	st_auth_gateway *gateway_owner;
+	st_buf gateway_line;
 	char cache_key[37]; /* OpenAI prompt_cache_key, "" when none */
 	char *model; /* provider-less id */
 	st_arena *arena; /* request copy + finished parts */
@@ -108,8 +112,10 @@ struct st_llm_call {
 	st_part *parts;
 	size_t n_parts, cap_parts;
 	arg_count args[16];
-	char *done_model, *stop;
+	char *done_model, *stop, *actual_provider;
 	st_usage usage;
+	st_upstream_attempts upstream_attempts;
+	bool has_upstream_attempts;
 	/* lifecycle */
 	bool finished, cancelled;
 	int depth;
@@ -145,6 +151,18 @@ static bool eq(st_str s, const char *lit)
 	return s.n == strlen(lit) && !memcmp(s.p, lit, s.n);
 }
 
+static bool valid_provider_id(const char *provider, size_t n)
+{
+	if (!provider || !n) return false;
+	for (size_t i = 0; i < n; i++) {
+		unsigned char b = (unsigned char)provider[i];
+		if (!((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') ||
+		      (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.'))
+			return false;
+	}
+	return true;
+}
+
 static void jw_str(st_jw *w, const char *k, st_str v)
 {
 	st_jw_key(w, k);
@@ -169,10 +187,12 @@ static void free_call(st_llm_call *c)
 	free(c->blocks);
 	free(c->parts);
 	st_buf_free(&c->errbody);
+	st_buf_free(&c->gateway_line);
 	st_sse_free(&c->sse);
 	st_cred_clear(&c->cred);
 	free(c->model);
 	free(c->done_model);
+	free(c->actual_provider);
 	free(c->stop);
 	st_arena_free(c->arena);
 	free(c);
@@ -199,6 +219,10 @@ static void stop_io(st_llm_call *c)
 	if (c->auth) {
 		st_auth_cancel(c->auth);
 		c->auth = NULL;
+	}
+	if (c->gateway_owner) {
+		st_auth_gateway_close(c->gateway_owner);
+		c->gateway_owner = NULL;
 	}
 }
 
@@ -227,18 +251,26 @@ static void finish(st_llm_call *c, const char *code, const char *msg, bool retry
 		return;
 	c->finished = true;
 	stop_io(c);
-	if (!c->openai)
+	if (!c->openai && !c->gateway)
 		collect_blocks(c);
-	char model[512];
-	snprintf(model, sizeof model, "%s/%s", c->openai ? "openai" : "anthropic",
-		 c->done_model ? c->done_model : c->model);
-	st_done d = {.model = S(model), .stop = S(c->stop ? c->stop : ""), .usage = c->usage};
+	st_buf model = {0};
+	if (c->gateway)
+		st_buf_puts(&model, c->done_model ? c->done_model : "");
+	else
+		st_buf_printf(&model, "%s/%s",
+			      c->actual_provider ? c->actual_provider :
+			      c->cred.provider ? c->cred.provider : c->openai ? "openai" : "anthropic",
+			      c->done_model ? c->done_model : c->model);
+	st_done d = {.model = S(model.p), .stop = S(c->stop ? c->stop : ""), .usage = c->usage,
+		     .upstream_attempts = c->upstream_attempts, .has_upstream_attempts = c->has_upstream_attempts};
 	st_message m = {.role = S("assistant"), .parts = c->parts, .n_parts = c->n_parts};
-	st_error e = {.code = S(code), .message = S(msg), .retryable = retryable};
+	st_error e = {.code = S(code), .message = S(msg), .retryable = retryable,
+		      .upstream_attempts = c->upstream_attempts, .has_upstream_attempts = c->has_upstream_attempts};
 	c->depth++;
 	if (c->h.on_finish)
 		c->h.on_finish(c->h.ud, &d, &m, code ? &e : NULL);
 	c->depth--;
+	st_buf_free(&model);
 	release(c);
 }
 
@@ -920,31 +952,12 @@ static void refreshed_cb(void *ud, const st_cred *fresh, const char *err)
 	send_request(c);
 }
 
-static const char *provider_name(const st_llm_call *c)
-{
-	return c->openai ? "openai" : "anthropic";
-}
-
-/* 401 with OAuth: re-read the stores; refresh the first credential when it
- * still holds the rejected token (auth/auth.go Invalidate + load). */
+/* Pass the actually rejected credential to the helper, which atomically
+ * compares, refreshes and rotates accounts under its durable lease. */
 static void reauth(st_llm_call *c)
 {
 	c->refreshed = true;
-	st_cred *v;
-	size_t n;
-	if (st_auth_sources(provider_name(c), &v, &n) < 0 || !n) {
-		st_creds_free(n ? v : NULL, 0);
-		finish(c, E_AUTH, n ? st_errmsg() : "credential disappeared after 401", false);
-		return;
-	}
-	bool same = !strcmp(v[0].token, c->cred.token);
-	use_cred(c, &v[0]);
-	st_creds_free(v, n);
-	if (same && st_cred_oauth(&c->cred)) {
-		c->auth = st_auth_refresh(c->loop, &c->cred, refreshed_cb, c);
-		return;
-	}
-	send_request(c);
+	c->auth = st_auth_refresh(c->loop, &c->cred, refreshed_cb, c);
 }
 
 static void http_failed(st_llm_call *c)
@@ -1334,6 +1347,143 @@ static int on_sse(void *ud, const char *event, const char *data, size_t n)
 	return rc;
 }
 
+/* Exact provider-neutral ModelRequest; signatures are opaque on every part. */
+static void gateway_body(st_llm_call *c, st_buf *body)
+{
+	const st_model_request *r = &c->req;
+	st_jw w;
+	st_jw_init(&w, body);
+	st_jw_obj(&w);
+	jw_str(&w, "model", r->model); jw_str(&w, "system", r->system);
+	st_jw_key(&w, "max_tokens"); st_jw_int(&w, r->max_tokens);
+	st_jw_key(&w, "thinking"); st_jw_bool(&w, r->thinking);
+	st_jw_key(&w, "strict"); st_jw_bool(&w, r->strict);
+	st_jw_key(&w, "no_cache"); st_jw_bool(&w, r->no_cache);
+	jw_str(&w, "force_tool", r->force_tool);
+	st_jw_key(&w, "messages"); st_jw_arr(&w);
+	for (size_t i = 0; i < r->n_messages; i++) {
+		const st_message *m = &r->messages[i];
+		st_jw_obj(&w); jw_str(&w, "role", m->role);
+		st_jw_key(&w, "parts"); st_jw_arr(&w);
+		for (size_t k = 0; k < m->n_parts; k++) {
+			const st_part *p = &m->parts[k];
+			st_jw_obj(&w);
+			jw_str(&w, "type", p->type); jw_str(&w, "text", p->text);
+			jw_str(&w, "call_id", p->call_id); jw_str(&w, "name", p->name);
+			jw_str(&w, "status", p->status); jw_str(&w, "signature", p->signature);
+			if (p->args.n) { st_jw_key(&w, "args"); st_jw_raw(&w, p->args.p, p->args.n); }
+			st_jw_end_obj(&w);
+		}
+		st_jw_end_arr(&w); st_jw_end_obj(&w);
+	}
+	st_jw_end_arr(&w);
+	st_jw_key(&w, "tools"); st_jw_arr(&w);
+	for (size_t i = 0; i < r->n_tools; i++) {
+		st_jw_obj(&w); jw_str(&w, "name", r->tools[i].name);
+		jw_str(&w, "description", r->tools[i].description);
+		st_jw_key(&w, "schema"); st_jw_raw(&w, r->tools[i].schema.p, r->tools[i].schema.n);
+		st_jw_end_obj(&w);
+	}
+	st_jw_end_arr(&w); st_jw_end_obj(&w);
+}
+
+static int gateway_part(st_llm_call *c, st_json *v, st_part *p)
+{
+	if (!v || v->type != ST_JSON_OBJECT) return -1;
+	*p = (st_part){.type = jstr(c, v, "type"), .text = jstr(c, v, "text"),
+		.call_id = jstr(c, v, "call_id"), .name = jstr(c, v, "name"),
+		.status = jstr(c, v, "status"), .signature = jstr(c, v, "signature")};
+	if (!eq(p->type, "text") && !eq(p->type, "thinking") && !eq(p->type, "tool_call") &&
+	    !eq(p->type, "tool_result")) return -1;
+	st_json *args = st_json_get(v, "args");
+	if (eq(p->type, "tool_call") || args) {
+		if (!args || args->type != ST_JSON_OBJECT) return -1;
+		if (gate_args(c, p->name.p, args->raw, args->raw_n, &p->args) < 0) return -1;
+	}
+	return 0;
+}
+
+/* Copy reported facts only. Native retries never synthesize upstream counts. */
+static bool gateway_attempts(st_llm_call *c, const st_json *terminal)
+{
+	const st_json *v = st_json_get(terminal, "upstream_attempts");
+	if (!v || v->type == ST_JSON_NULL) return true;
+	st_upstream_attempts attempts;
+	if (v->type != ST_JSON_OBJECT ||
+	    st_json_get_int(v, "generation", &attempts.generation) < 0 ||
+	    st_json_get_int(v, "transport", &attempts.transport) < 0 ||
+	    st_json_get_int(v, "control", &attempts.control) < 0 ||
+	    st_json_get_int(v, "failed", &attempts.failed) < 0) return false;
+	c->upstream_attempts = attempts;
+	c->has_upstream_attempts = true;
+	return true;
+}
+
+static int gateway_event(st_llm_call *c)
+{
+	st_arena *a = st_arena_new(0);
+	st_json *v = st_json_parse_opts(a, c->gateway_line.p, c->gateway_line.n, ST_JSON_MAX_DEPTH, MAX_EVENT);
+	const char *type = st_json_get_str(v, "type");
+	bool bad = !type;
+	if (type && !strcmp(type, "delta")) {
+		st_json *text = st_json_get(v, "text");
+		const char *channel = st_json_get_str(v, "channel");
+		if (!text || text->type != ST_JSON_STRING || !channel ||
+		    (strcmp(channel, "text") && strcmp(channel, "thinking"))) bad = true;
+		else emit_delta(c, channel, text->s, text->n);
+	} else if (type && !strcmp(type, "tool")) {
+		st_json *args = st_json_get(v, "args");
+		st_part p = {.call_id = jstr(c, v, "call_id"), .name = jstr(c, v, "name")};
+		if (!p.call_id.n || !p.name.n || !args || args->type != ST_JSON_OBJECT) bad = true;
+		else if (gate_args(c, p.name.p, args->raw, args->raw_n, &p.args) == 0) emit_tool(c, &p);
+	} else if (type && !strcmp(type, "done")) {
+		st_json *done = st_json_get(v, "done"), *message = st_json_get(v, "message");
+		st_json *parts = st_json_get(message, "parts");
+		const char *model = st_json_get_str(done, "model"), *role = st_json_get_str(message, "role");
+		const char *stop = st_json_get_str(done, "stop");
+		if (!gateway_attempts(c, done) || !model || !st_config_valid_model(model) || !stop || !role || strcmp(role, "assistant") ||
+		    !parts || parts->type != ST_JSON_ARRAY || parts->n > MAX_BLOCKS) bad = true;
+		else {
+			for (st_json *p = parts->child; p && !bad; p = p->next)
+				if (gateway_part(c, p, add_part(c)) < 0) bad = true;
+			if (!bad && !c->finished && !c->cancelled) {
+				set_owned(&c->done_model, model); set_owned(&c->stop, stop);
+				st_json *u = st_json_get(done, "usage");
+				st_json_get_int(u, "input_tokens", &c->usage.input_tokens);
+				st_json_get_int(u, "output_tokens", &c->usage.output_tokens);
+				st_json_get_int(u, "cache_read_tokens", &c->usage.cache_read_tokens);
+				st_json_get_int(u, "cache_write_tokens", &c->usage.cache_write_tokens);
+				finish(c, NULL, NULL, false);
+			}
+		}
+	} else if (type && !strcmp(type, "error")) {
+		const char *code = st_json_get_str(v, "code"), *message = st_json_get_str(v, "message");
+		if (!gateway_attempts(c, v) || !code || !message) bad = true;
+		else finish(c, code, message, st_json_true(st_json_get(v, "retryable")));
+	} else bad = true;
+	if (bad && !c->finished && !c->cancelled)
+		finish(c, E_STREAM, "invalid normalized gateway event", false);
+	st_arena_free(a);
+	return c->finished || c->cancelled;
+}
+
+static int gateway_feed(st_llm_call *c, const char *p, size_t n)
+{
+	while (n) {
+		const char *nl = memchr(p, '\n', n);
+		size_t take = nl ? (size_t)(nl - p) : n;
+		if (take > MAX_EVENT - c->gateway_line.n) {
+			st_seterr("gateway event exceeds size limit"); return -1;
+		}
+		st_buf_put(&c->gateway_line, p, take);
+		if (!nl) break;
+		if (c->gateway_line.n && gateway_event(c)) return 1;
+		st_buf_reset(&c->gateway_line);
+		n -= take + 1; p += take + 1;
+	}
+	return 0;
+}
+
 /* ---- HTTP callbacks ---- */
 
 static void on_head(void *ud, const st_http_response *r)
@@ -1341,6 +1491,12 @@ static void on_head(void *ud, const st_http_response *r)
 	st_llm_call *c = ud;
 	c->status = r->status;
 	if (r->status == 200) {
+		if (!c->gateway) {
+			size_t n = 0;
+			const char *provider = st_http_header_get(r, "x-sting-provider", &n);
+			if (valid_provider_id(provider, n))
+				c->actual_provider = st_xstrndup(provider, n);
+		}
 		c->streaming = true;
 		st_sse_init(&c->sse, MAX_EVENT, on_sse, c);
 	} else {
@@ -1357,12 +1513,33 @@ static void on_body(void *ud, const char *p, size_t n)
 		return;
 	}
 	c->depth++;
-	int rc = st_sse_feed(&c->sse, p, n);
-	c->depth--;
+	int rc = c->gateway ? gateway_feed(c, p, n) : st_sse_feed(&c->sse, p, n);
 	if (rc < 0 && !c->finished && !c->cancelled)
 		finishf(c, E_STREAM, false, "%s", st_errmsg());
+	c->depth--;
 	if (c->free_pending && !c->depth)
 		free_call(c);
+}
+
+static void gateway_done(void *ud, const char *err, st_http_stage stage)
+{
+	st_llm_call *c = ud;
+	c->http = NULL;
+	if (!c->streaming) {
+		char message[2100];
+		provider_message(&c->errbody, message, sizeof message);
+		finish(c, E_HTTP, err ? err : message, false);
+		return;
+	}
+	if (!err && c->gateway_line.n) {
+		c->depth++;
+		gateway_event(c);
+		c->depth--;
+		if (c->free_pending && !c->depth) { free_call(c); return; }
+		if (c->finished || c->cancelled) return;
+	}
+	finish(c, err ? E_NETWORK : E_STREAM, err ? err : "gateway stream ended before done", false);
+	(void)stage;
 }
 
 static void on_done(void *ud, const char *err, st_http_stage stage)
@@ -1407,6 +1584,19 @@ static void send_request(st_llm_call *c)
 	st_buf_reset(&c->errbody);
 	st_sse_free(&c->sse);
 	memset(&c->sse, 0, sizeof c->sse);
+	if (c->gateway) {
+		st_buf body = {0};
+		gateway_body(c, &body);
+		st_http_handler h = {.ud = c, .on_head = on_head, .on_body = on_body, .on_done = gateway_done};
+		c->http = st_auth_gateway_request(c->gateway_owner, c->loop, "/v1/sting/stream",
+						body.p, body.n, &h, true);
+		st_buf_free(&body);
+		if (!c->http) {
+			st_buf_puts(&c->errbody, st_errmsg());
+			st_loop_defer(c->loop, start_failed, c);
+		}
+		return;
+	}
 	bool oauth = st_cred_oauth(&c->cred);
 	char base[1024], url[1100];
 	st_buf body = {0}, hdr = {0};
@@ -1491,19 +1681,23 @@ st_llm_call *st_llm_stream(st_loop *loop, const st_model_request *req, const st_
 	size_t pn = slash ? (size_t)(slash - req->model.p) : 0;
 	bool openai = pn == 6 && !memcmp(req->model.p, "openai", 6);
 	bool anthropic = pn == 9 && !memcmp(req->model.p, "anthropic", 9);
-	if (!slash || slash + 1 == req->model.p + req->model.n || (!openai && !anthropic)) {
-		st_seterr("llm: bad_request: model \"%.*s\" is not anthropic/<id> or openai/<id>", (int)req->model.n,
-			  req->model.p ? req->model.p : "");
+	if (!pn || !slash || slash + 1 == req->model.p + req->model.n) {
+		st_seterr("llm: bad_request: model must be provider/<id>");
 		return NULL;
 	}
+	if (memchr(req->model.p, '\0', req->model.n)) {
+		st_seterr("llm: bad_request: model contains a NUL byte");
+		return NULL;
+	}
+	bool gateway = (!openai && !anthropic) || getenv("STING_AUTH_GATEWAY_URL");
 	const char *provider = openai ? "openai" : "anthropic";
-	st_cred *v;
-	size_t n;
-	if (st_auth_sources(provider, &v, &n) < 0) {
+	st_cred *v = NULL;
+	size_t n = 0;
+	if (!gateway && st_auth_sources(provider, &v, &n) < 0) {
 		st_seterr("llm: auth: %s", st_errmsg());
 		return NULL;
 	}
-	if (!n) {
+	if (!gateway && !n) {
 		st_seterr("llm: auth: no credential for %s: set %s, run `sting login %s`, or log in with %s", provider,
 			  openai ? "OPENAI_API_KEY" : "ANTHROPIC_API_KEY", openai ? "codex" : "claude",
 			  openai ? "the Codex CLI" : "Claude Code");
@@ -1514,15 +1708,22 @@ st_llm_call *st_llm_stream(st_loop *loop, const st_model_request *req, const st_
 	c->loop = loop;
 	c->h = *h;
 	c->openai = openai;
+	c->gateway = gateway;
 	c->model = st_xstrndup(slash + 1, (size_t)(req->model.p + req->model.n - slash - 1));
 	c->arena = st_arena_new(8192);
 	copy_request(c->arena, &c->req, req);
-	use_cred(c, &v[0]);
-	st_creds_free(v, n);
-	if (st_cred_expired(&c->cred, st_now_ns() / 1000000))
-		c->auth = st_auth_refresh(loop, &c->cred, refreshed_cb, c);
-	else
+	if (gateway) {
+		c->gateway_owner = st_auth_gateway_open(0);
+		if (!c->gateway_owner) { free_call(c); return NULL; }
 		send_request(c);
+	} else {
+		use_cred(c, &v[0]);
+		st_creds_free(v, n);
+		if (st_cred_expired(&c->cred, st_now_ns() / 1000000))
+			c->auth = st_auth_refresh(loop, &c->cred, refreshed_cb, c);
+		else
+			send_request(c);
+	}
 	return c;
 }
 

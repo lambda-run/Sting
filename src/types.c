@@ -95,7 +95,7 @@ void st_new_id(char out[ST_ID_LEN + 1])
 
 /* ---- field tables ---- */
 
-enum ftype { F_STR, F_BYTES, F_RAW, F_BOOL, F_INT, F_UINT, F_U16, F_OBJ, F_ARR, F_STRS };
+enum ftype { F_STR, F_BYTES, F_RAW, F_BOOL, F_INT, F_UINT, F_U16, F_OBJ, F_OPT_OBJ, F_ARR, F_STRS };
 
 typedef struct desc desc;
 typedef struct {
@@ -103,7 +103,7 @@ typedef struct {
 	enum ftype type;
 	bool omit;
 	size_t off;
-	size_t noff; /* F_ARR / F_STRS: offset of the size_t count */
+	size_t noff; /* F_ARR/F_STRS: count offset; F_OPT_OBJ: bool presence offset */
 	const desc *sub;
 } field;
 struct desc {
@@ -120,6 +120,7 @@ struct desc {
 #define FU(T, m, nm, om) {nm, F_UINT, om, offsetof(T, m), 0, NULL}
 #define F16(T, m, nm) {nm, F_U16, false, offsetof(T, m), 0, NULL}
 #define FO(T, m, nm, sub) {nm, F_OBJ, false, offsetof(T, m), 0, &sub}
+#define FOPT(T, m, present, nm, sub) {nm, F_OPT_OBJ, true, offsetof(T, m), offsetof(T, present), &sub}
 #define FA(T, m, cnt, nm, om, sub) {nm, F_ARR, om, offsetof(T, m), offsetof(T, cnt), &sub}
 #define FSS(T, m, cnt, nm, om) {nm, F_STRS, om, offsetof(T, m), offsetof(T, cnt), NULL}
 #define DESC(name, T, ...)                                                          \
@@ -167,8 +168,14 @@ DESC(d_usage, st_usage, FI(st_usage, input_tokens, "input_tokens", false),
      FI(st_usage, output_tokens, "output_tokens", false),
      FI(st_usage, cache_read_tokens, "cache_read_tokens", true),
      FI(st_usage, cache_write_tokens, "cache_write_tokens", true));
+DESC(d_upstream_attempts, st_upstream_attempts,
+     FI(st_upstream_attempts, generation, "generation", false),
+     FI(st_upstream_attempts, transport, "transport", false),
+     FI(st_upstream_attempts, control, "control", false),
+     FI(st_upstream_attempts, failed, "failed", false));
 DESC(d_done, st_done, FS(st_done, model, "model", false), FS(st_done, stop, "stop", false),
-     FO(st_done, usage, "usage", d_usage));
+     FO(st_done, usage, "usage", d_usage),
+     FOPT(st_done, upstream_attempts, has_upstream_attempts, "upstream_attempts", d_upstream_attempts));
 DESC(d_op_update, st_op_update, FS(st_op_update, state, "state", false),
      FS(st_op_update, detail, "detail", true));
 DESC(d_token_rate, st_token_rate, FI(st_token_rate, window_ms, "window_ms", false),
@@ -202,7 +209,8 @@ DESC(d_hook_stack, st_hook_stack, FI(st_hook_stack, slot, "slot", false),
      FSS(st_hook_stack, actions, n_actions, "actions", false));
 DESC(d_control, st_control, FS(st_control, action, "action", false), FS(st_control, target, "target", true));
 DESC(d_error, st_error, FS(st_error, code, "code", false), FS(st_error, message, "message", false),
-     FBOOL(st_error, retryable, "retryable", true));
+     FBOOL(st_error, retryable, "retryable", true),
+     FOPT(st_error, upstream_attempts, has_upstream_attempts, "upstream_attempts", d_upstream_attempts));
 DESC(d_notice, st_notice, FS(st_notice, text, "text", false));
 
 static const desc *const body_desc[ST_KIND__COUNT] = {
@@ -260,6 +268,7 @@ static bool is_zero(const field *f, const void *p)
 	case F_ARR:
 	case F_STRS: return *CAT(p, f->noff, size_t) == 0;
 	case F_OBJ: return false;
+	case F_OPT_OBJ: return !*CAT(p, f->noff, bool);
 	}
 	return false;
 }
@@ -292,7 +301,8 @@ static void enc_field(st_buf *b, const field *f, const void *p)
 	case F_INT: st_json_put_int(b, *CAT(p, f->off, int64_t)); return;
 	case F_UINT: st_json_put_uint(b, *CAT(p, f->off, uint64_t)); return;
 	case F_U16: st_json_put_uint(b, *CAT(p, f->off, uint16_t)); return;
-	case F_OBJ: enc_struct(b, f->sub, CAT(p, f->off, char)); return;
+	case F_OBJ:
+	case F_OPT_OBJ: enc_struct(b, f->sub, CAT(p, f->off, char)); return;
 	case F_ARR:
 	case F_STRS: {
 		const void *arr = *CAT(p, f->off, void *const);
@@ -461,6 +471,10 @@ static int dec_field(st_arena *a, const field *f, const st_json *v, void *p, con
 		return 0;
 	}
 	case F_OBJ: return dec_struct(a, f->sub, v, AT(p, f->off, char), f->name);
+	case F_OPT_OBJ:
+		if (dec_struct(a, f->sub, v, AT(p, f->off, char), f->name) < 0) return -1;
+		*AT(p, f->noff, bool) = true;
+		return 0;
 	case F_ARR:
 	case F_STRS: {
 		if (v->type != ST_JSON_ARRAY)
@@ -621,6 +635,9 @@ static void copy_struct(st_arena *a, const desc *d, void *p)
 			break;
 		}
 		case F_OBJ: copy_struct(a, f->sub, AT(p, f->off, char)); break;
+		case F_OPT_OBJ:
+			if (*AT(p, f->noff, bool)) copy_struct(a, f->sub, AT(p, f->off, char));
+			break;
 		case F_ARR:
 		case F_STRS: {
 			void **arr = AT(p, f->off, void *);

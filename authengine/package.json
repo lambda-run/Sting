@@ -1,0 +1,9 @@
+{
+  "name": "sting-auth",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": { "build": "bun build.ts", "proof": "bun proof.ts" },
+  "engines": { "bun": "1.4.0" },
+  "dependencies": { "@oh-my-pi/pi-natives-linux-x64": "18.8.3" }
+}

@@ -1,7 +1,8 @@
 /* test_http.c - HTTP/1.1 client on the loop against a scripted loopback
  * server: framing (content-length, chunked, close-delimited), fragmentation,
  * 1xx, failures with their stage, cancel from a callback, pause/resume,
- * idle timeout, TLS against a plaintext peer, URL parsing. */
+ * idle timeout, TLS against a plaintext peer, URL parsing, and actual local
+ * HTTP proxy/CONNECT relay with verified TLS, rejection and cancellation. */
 #include "sting/http.h"
 #include "sting/loop.h"
 
@@ -354,8 +355,11 @@ static void test_deadlines(void)
 	fs_stop(&s);
 }
 
+#include "http_proxy_test.h"
+
 int main(void)
 {
+	test_http_proxies();
 	test_urls();
 	test_content_length();
 	test_chunked();
