@@ -408,10 +408,10 @@ void st_auth_cancel(st_auth_op *op)
 		destroy_op(op);
 }
 
-/* Exec preserves the helper's terminal IO, exit status and signal behavior. */
+/* Local helpers retain exec ownership; explicit host bridges run natively. */
 static int auth_command(int argc, char **argv)
 {
-	return st_auth_helper_exec((size_t)argc, (const char *const *)argv);
+	return st_auth_cli((size_t)argc, (const char *const *)argv);
 }
 
 int cmd_login(int argc, char **argv) { return auth_command(argc, argv); }

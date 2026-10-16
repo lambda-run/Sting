@@ -266,7 +266,7 @@ Passing a failure/cancellation fixture means the expected outcome and retained s
 
 ### Browser Linux: separate complete-runtime evidence
 
-[browser-linux-results.json](browser-linux-results.json) records real Chromium, Linux 6.6, native Go/C ELF binaries and the full adjacent AuthEngine package. The native-process measurements above do not describe this VM's footprint or startup.
+[browser-linux-results.json](browser-linux-results.json) records real Chromium, Linux 6.6, native Go/C ELF binaries and the full adjacent AuthEngine package. The native-process measurements above do not describe this VM's footprint or startup. The following four rows retain their earlier source/artifact cohorts; they are not relabeled as the hyper-aggressive implementation.
 
 | Observed profile | Boot-to-Bash seconds | Meaning |
 |---|---:|---|
@@ -275,13 +275,58 @@ Passing a failure/cancellation fixture means the expected outcome and retained s
 | Fetch-mode boot, current complete helper | 187.472 | One generated CA registered in the full trust directory |
 | Saved Fetch root restored in relay mode | 197.254 | Prior generated CA removed before normal trust resumed |
 
-The runtime keeps one virtual CPU, 768 MiB guest RAM, a 3 GiB WebAssembly memory bound and the real delegated 512 MiB interactive cgroup with swap disabled. Cold startup remains multi-minute; no timer/KASLR/APIC/watchdog bypass or longer boot deadline is used.
+Those earlier profiles kept one virtual CPU, 768 MiB guest RAM, a 3 GiB WebAssembly memory bound and the real delegated 512 MiB interactive cgroup with swap disabled. Cold startup was multi-minute; no timer/KASLR/APIC/watchdog bypass or longer boot deadline was used.
 
 Both native ports executed real read/write/edit/Bash calls and independent root/HOME/project checks, then Diff/Apply/default Commit. The committed changes survived a browser restart. Ctrl-C cancelled real partial model streams without applying their sandbox writes. Separate probes exercised actual OOM and swap controls, MMU/REP/POPCNT and second-page-only executable invalidation.
 
 Default guest curl negotiated HTTP/2 with normal certificate/hostname verification. Its complete hashed directory matched all 150 bundled trust anchors; explicit CA override, untrusted issuer and wrong-host rejection were exercised. Fetch uses its explicit CORS-restricted transport CA, not arbitrary-socket access; restoring a saved Fetch root into relay mode rejected that prior CA while preserving the base bundle.
 
 Registered PKCE/device flows used isolated fake grants; redacted SQLite accounts survived restart and cancellation stopped device polling. Explicit host mode rejected bad capabilities and preserved the complete 94-entry provider inventory through both native CLIs. These observations are not 94 human logins or paid model evaluation.
+
+#### Hyper-aggressive runtime cohorts
+
+All five current profiles passed the complete real Chromium Linux/security/persistence proof, including both native harnesses, MMU/REP/SMC consumers, actual OOM/swap controls, both networking transports, TLS/trust transitions and four fresh runtime bindings with committed root/HOME/project state. No browser errors were observed. The two-CPU profiles additionally passed the shared-code, split-lock, memory-order and cancellation consumer.
+
+These are single full-proof observations on a shared host, not repeated-boot medians or SLA claims. Two-CPU smoke includes additional SMP work, so its total is not a pure scaling comparison. Native host-auth CLI latency includes real guest ELF execution and the complete host credential engine, not emulated Bun startup.
+
+| Profile | Resume-to-Bash seconds | Full smoke seconds | Host-auth Go CLI seconds | Host-auth C CLI seconds |
+|---|---:|---:|---:|---:|
+| Asyncify, 2 CPUs | 122.516 | 583.045 | 13.141 | 10.733 |
+| JSPI, 2 CPUs | 117.217 | 575.272 | 12.400 | 9.483 |
+| JSPI, 2 CPUs, whole-build LTO | 128.590 | 582.264 | 12.340 | 10.149 |
+| JSPI, 1 CPU | 140.349 | 415.057 | 10.432 | 8.756 |
+| JSPI, 1 CPU, whole-build LTO | 133.204 | 377.987 | 10.450 | 8.216 |
+
+The LTO candidate is the explicit QEMU/dependency `-O3 -flto` bundle; its control uses QEMU `-O3` and dependency `-O2`. It is not an isolated LTO-only causal claim. Common inputs include `dlmalloc`, full WasmFS integration, the unchanged kernel/config, pinned complete AuthEngine/native addon, private fresh runtime bindings and native preboot with real nanosecond TSC units.
+
+Cooperative CPU suspension retains the same `MAX_EXEC_NUM=50000` translated-block dispatch budget but posts a real worker `MessageChannel` task instead of a nested zero-delay timer. This avoids the [documented nested-timer minimum](https://developer.mozilla.org/en-US/docs/Web/API/Window/setTimeout#nested_timeouts); [MessageChannel is supported in workers](https://developer.mozilla.org/en-US/docs/Web/API/MessageChannel). Positive timers, cancellation, actual clocks and all observers remain unchanged. The isolated worker-scheduling measurement is platform evidence, not a VM speedup multiplier.
+
+##### Repeated boot measurements and selected default
+
+Thirty additional starts completed in three interleaved rounds: one fresh Chromium process/context per configuration/mode/round, rotating configuration order and alternating cold/resume order. All observed the requested real Linux startup mode with no browser page errors. These are shared-host/page-cache observations, not globally cold-storage measurements or significance/SLA claims. Cold selects a full Linux boot within the same checkpoint-capable package; it does not remove that package's checkpoint asset download.
+
+| Profile | Cold median seconds, n=3 | Resume median seconds, n=3 |
+|---|---:|---:|
+| Asyncify, 2 CPUs | 217.915 | 113.270 |
+| JSPI, 2 CPUs | 149.690 | 107.478 |
+| JSPI, 2 CPUs, whole-build LTO | 148.905 | 109.324 |
+| JSPI, 1 CPU | 147.362 | 125.231 |
+| JSPI, 1 CPU, whole-build LTO | 148.185 | 126.096 |
+
+The identical regular-file workload uses one discarded warmup followed by three 8 MiB writes with `fsync` and warm-page-cache reads with byte-for-byte verification. It measures RAM-backed guest ext4, not physical storage or OPFS commit. Compilation is excluded from these phase medians.
+
+| Profile | Write + fsync median ms | Read + verify median ms |
+|---|---:|---:|
+| Asyncify, 2 CPUs | 1976.683 | 319.545 |
+| JSPI, 2 CPUs | 1692.429 | 283.899 |
+| JSPI, 2 CPUs, whole-build LTO | 1687.943 | 276.525 |
+| JSPI, 1 CPU | 1465.030 | 181.175 |
+| JSPI, 1 CPU, whole-build LTO | 1269.250 | 158.295 |
+
+Selected default: `dlmalloc`, one guest CPU, JSPI/native Wasm longjmp, whole-build LTO, WasmFS and independently rebound native preboot. It favors sequential shell/agent-tool work and the observed same-workload I/O/full-smoke results. Repeated boot sampling does not establish an LTO startup win. The verified two-CPU profile remains available for lower resume latency and parallel work; no universal CPU-count speedup is claimed.
+
+The rebuilt root's runtime and core kernel/Wasm/data/native artifacts matched the selected measured profile exactly. Its actual managed-Chromium UI reached Bash and executed both native ELF versions with the selected CPU count and an independently checked host-backed clock, then stopped normally. One package request was reported aborted and an automation helper wait failed; the separately retained UI record states those limits rather than claiming a clean no-network-error run. The five complete proofs and thirty timing runs are retained as distinct cohorts in `hyper_aggressive_optimization` in the JSON evidence.
+
 
 ## Implemented design, compared with Puppy
 

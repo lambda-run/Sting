@@ -1,5 +1,5 @@
 diff --git a/accel/tcg/cpu-exec.c b/accel/tcg/cpu-exec.c
-index c938eb96f8..569dbb4907 100644
+index c938eb96f8..46bd9cf08a 100644
 --- a/accel/tcg/cpu-exec.c
 +++ b/accel/tcg/cpu-exec.c
 @@ -268,9 +268,7 @@ static inline TranslationBlock *tb_lookup(CPUState *cpu, vaddr pc,
@@ -23,7 +23,20 @@ index c938eb96f8..569dbb4907 100644
      }
  
      return tb;
-@@ -1013,12 +1010,9 @@ cpu_exec_loop(CPUState *cpu, SyncClocks *sc)
+@@ -631,7 +628,12 @@ void tb_set_jmp_target(TranslationBlock *tb, int n, uintptr_t addr)
+     uintptr_t jmp_rx = (uintptr_t)tb->tc.ptr + offset;
+     uintptr_t jmp_rw = jmp_rx - tcg_splitwx_diff;
+ 
++#if defined(EMSCRIPTEN) && !defined(CONFIG_TCG_INTERPRETER)
++    /* Wasm and TCI readers acquire this shared indirect-link slot. */
++    qatomic_store_release(&tb->jmp_target_addr[n], addr);
++#else
+     tb->jmp_target_addr[n] = addr;
++#endif
+     tb_target_set_jmp_target(c_tb, n, jmp_rx, jmp_rw);
+ }
+ 
+@@ -1013,12 +1015,9 @@ cpu_exec_loop(CPUState *cpu, SyncClocks *sc)
                  h = tb_jmp_cache_hash_func(pc);
                  jc = cpu->tb_jmp_cache;
                  if (cflags & CF_PCREL) {
@@ -133,8 +146,31 @@ index 6867d8d47c..cae850e90f 100644
  
      assert(paddr0 != -1);
      if (unlikely(paddr1 != -1) && pindex0 != pindex1) {
+diff --git a/accel/tcg/tcg-accel-ops-mttcg.c b/accel/tcg/tcg-accel-ops-mttcg.c
+index 276b6367d0..bbbda8f4f8 100644
+--- a/accel/tcg/tcg-accel-ops-mttcg.c
++++ b/accel/tcg/tcg-accel-ops-mttcg.c
+@@ -70,7 +70,7 @@ static void *mttcg_cpu_thread_fn(void *arg)
+     CPUState *cpu = arg;
+ 
+ #if defined(EMSCRIPTEN) && !defined(CONFIG_TCG_INTERPRETER)
+-    init_wasm32();
++    init_wasm32(cpu->cpu_index);
+ #endif
+     
+     assert(tcg_enabled());
+@@ -128,6 +128,9 @@ static void *mttcg_cpu_thread_fn(void *arg)
+     qemu_mutex_unlock_iothread();
+     rcu_remove_force_rcu_notifier(&force_rcu.notifier);
+     rcu_unregister_thread();
++#if defined(EMSCRIPTEN) && !defined(CONFIG_TCG_INTERPRETER)
++    fini_wasm32();
++#endif
+     return NULL;
+ }
+ 
 diff --git a/accel/tcg/tcg-accel-ops-rr.c b/accel/tcg/tcg-accel-ops-rr.c
-index 611932f3c3..b9af52105b 100644
+index 611932f3c3..2e5fbd2762 100644
 --- a/accel/tcg/tcg-accel-ops-rr.c
 +++ b/accel/tcg/tcg-accel-ops-rr.c
 @@ -36,6 +36,9 @@
@@ -152,12 +188,22 @@ index 611932f3c3..b9af52105b 100644
      CPUState *cpu = arg;
  
 +#if defined(EMSCRIPTEN) && !defined(CONFIG_TCG_INTERPRETER)
-+    init_wasm32();
++    init_wasm32(0);
 +#endif
 +
      assert(tcg_enabled());
      rcu_register_thread();
      force_rcu.notify = rr_force_rcu;
+@@ -304,6 +311,9 @@ static void *rr_cpu_thread_fn(void *arg)
+ 
+     rcu_remove_force_rcu_notifier(&force_rcu);
+     rcu_unregister_thread();
++#if defined(EMSCRIPTEN) && !defined(CONFIG_TCG_INTERPRETER)
++    fini_wasm32();
++#endif
+     return NULL;
+ }
+ 
 diff --git a/accel/tcg/translate-all.c b/accel/tcg/translate-all.c
 index 79a88f5fb7..ffda74eed5 100644
 --- a/accel/tcg/translate-all.c
@@ -197,6 +243,130 @@ index 79a88f5fb7..ffda74eed5 100644
 +    }
 +#endif
  }
+diff --git a/hw/9pfs/9p-util.h b/hw/9pfs/9p-util.h
+index 7f2d653341..14d61b6e80 100644
+--- a/hw/9pfs/9p-util.h
++++ b/hw/9pfs/9p-util.h
+@@ -15,7 +15,8 @@
+ 
+ #include "qemu/error-report.h"
+ 
+-#ifdef O_PATH
++/* Pinned WasmFS rejects O_PATH; retain the supported open/fstat fallback. */
++#if defined(O_PATH) && !defined(__EMSCRIPTEN__)
+ #define O_PATH_9P_UTIL O_PATH
+ #else
+ #define O_PATH_9P_UTIL 0
+@@ -62,7 +63,54 @@ static inline uint64_t host_dev_to_dotl_dev(dev_t dev)
+ 
+ /* Translates errno from host -> Linux if needed */
+ static inline int errno_to_dotl(int err) {
+-#if defined(CONFIG_LINUX) || defined(EMSCRIPTEN)
++#if defined(__EMSCRIPTEN__)
++    /* Emscripten uses WASI errno numbers plus musl extensions, not Linux. */
++    static const uint8_t dotl_errno[EL2NSYNC + 1] = {
++        [EPERM] = 1, [ENOENT] = 2, [ESRCH] = 3, [EINTR] = 4,
++        [EIO] = 5, [ENXIO] = 6, [E2BIG] = 7, [ENOEXEC] = 8,
++        [EBADF] = 9, [ECHILD] = 10, [EAGAIN] = 11, [ENOMEM] = 12,
++        [EACCES] = 13, [EFAULT] = 14, [ENOTBLK] = 15, [EBUSY] = 16,
++        [EEXIST] = 17, [EXDEV] = 18, [ENODEV] = 19, [ENOTDIR] = 20,
++        [EISDIR] = 21, [EINVAL] = 22, [ENFILE] = 23, [EMFILE] = 24,
++        [ENOTTY] = 25, [ETXTBSY] = 26, [EFBIG] = 27, [ENOSPC] = 28,
++        [ESPIPE] = 29, [EROFS] = 30, [EMLINK] = 31, [EPIPE] = 32,
++        [EDOM] = 33, [ERANGE] = 34, [EDEADLK] = 35, [ENAMETOOLONG] = 36,
++        [ENOLCK] = 37, [ENOSYS] = 38, [ENOTEMPTY] = 39, [ELOOP] = 40,
++        [ENOMSG] = 42, [EIDRM] = 43, [ECHRNG] = 44, [EL2NSYNC] = 45,
++        [EL3HLT] = 46, [EL3RST] = 47, [ELNRNG] = 48, [EUNATCH] = 49,
++        [ENOCSI] = 50, [EL2HLT] = 51, [EBADE] = 52, [EBADR] = 53,
++        [EXFULL] = 54, [ENOANO] = 55, [EBADRQC] = 56, [EBADSLT] = 57,
++        [EBFONT] = 59, [ENOSTR] = 60, [ENODATA] = 61, [ETIME] = 62,
++        [ENOSR] = 63, [ENONET] = 64, [ENOPKG] = 65, [EREMOTE] = 66,
++        [ENOLINK] = 67, [EADV] = 68, [ESRMNT] = 69, [ECOMM] = 70,
++        [EPROTO] = 71, [EMULTIHOP] = 72, [EDOTDOT] = 73, [EBADMSG] = 74,
++        [EOVERFLOW] = 75, [ENOTUNIQ] = 76, [EBADFD] = 77, [EREMCHG] = 78,
++        [ELIBACC] = 79, [ELIBBAD] = 80, [ELIBSCN] = 81, [ELIBMAX] = 82,
++        [ELIBEXEC] = 83, [EILSEQ] = 84, [ERESTART] = 85, [ESTRPIPE] = 86,
++        [EUSERS] = 87, [ENOTSOCK] = 88, [EDESTADDRREQ] = 89, [EMSGSIZE] = 90,
++        [EPROTOTYPE] = 91, [ENOPROTOOPT] = 92, [EPROTONOSUPPORT] = 93,
++        [ESOCKTNOSUPPORT] = 94, [EOPNOTSUPP] = 95, [EPFNOSUPPORT] = 96,
++        [EAFNOSUPPORT] = 97, [EADDRINUSE] = 98, [EADDRNOTAVAIL] = 99,
++        [ENETDOWN] = 100, [ENETUNREACH] = 101, [ENETRESET] = 102,
++        [ECONNABORTED] = 103, [ECONNRESET] = 104, [ENOBUFS] = 105,
++        [EISCONN] = 106, [ENOTCONN] = 107, [ESHUTDOWN] = 108,
++        [ETOOMANYREFS] = 109, [ETIMEDOUT] = 110, [ECONNREFUSED] = 111,
++        [EHOSTDOWN] = 112, [EHOSTUNREACH] = 113, [EALREADY] = 114,
++        [EINPROGRESS] = 115, [ESTALE] = 116, [EUCLEAN] = 117,
++        [ENOTNAM] = 118, [ENAVAIL] = 119, [EISNAM] = 120,
++        [EREMOTEIO] = 121, [EDQUOT] = 122, [ENOMEDIUM] = 123,
++        [EMEDIUMTYPE] = 124, [ECANCELED] = 125, [ENOKEY] = 126,
++        [EKEYEXPIRED] = 127, [EKEYREVOKED] = 128, [EKEYREJECTED] = 129,
++        [EOWNERDEAD] = 130, [ENOTRECOVERABLE] = 131,
++        [ERFKILL] = 132, [EHWPOISON] = 133,
++        [__WASI_ERRNO_NOTSUP] = 95, [__WASI_ERRNO_NOTCAPABLE] = 1,
++    };
++    if ((unsigned)err >= G_N_ELEMENTS(dotl_errno) ||
++        (err && !dotl_errno[err])) {
++        return 5; /* Unrecognized host failure is Linux EIO, not raw WASI. */
++    }
++    return dotl_errno[err];
++#elif defined(CONFIG_LINUX)
+     /* nothing to translate (Linux -> Linux) */
+ #elif defined(CONFIG_DARWIN)
+     /*
+diff --git a/hw/i386/x86.c b/hw/i386/x86.c
+index 2b6291ad8d..22a67fe40d 100644
+--- a/hw/i386/x86.c
++++ b/hw/i386/x86.c
+@@ -26,6 +26,7 @@
+ #include "qemu/cutils.h"
+ #include "qemu/units.h"
+ #include "qemu/datadir.h"
++#include "qemu/timer.h"
+ #include "qapi/error.h"
+ #include "qapi/qapi-visit-common.h"
+ #include "qapi/clone-visitor.h"
+@@ -541,7 +542,13 @@ static long get_file_size(FILE *f)
+ /* TSC handling */
+ uint64_t cpu_get_tsc(CPUX86State *env)
+ {
+-    return cpus_get_elapsed_ticks();
++    /*
++     * Native preboot and Wasm must expose the same TSC unit. Host cycle
++     * counters vary by architecture; Wasm uses nanoseconds. Keep both ends
++     * on the real host-backed virtual nanosecond clock so saved Linux TSC
++     * calibration remains valid without disabling its watchdog.
++     */
++    return qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+ }
+ 
+ /* IRQ handling */
+diff --git a/migration/migration.c b/migration/migration.c
+index 3ce04b2aaf..b6885f24ec 100644
+--- a/migration/migration.c
++++ b/migration/migration.c
+@@ -589,6 +589,10 @@ static void qemu_start_incoming_migration(const char *uri, bool has_channels,
+     }
+ }
+ 
++#ifdef __EMSCRIPTEN__
++extern void sting_incoming_ready(void);
++#endif
++
+ static void process_incoming_migration_bh(void *opaque)
+ {
+     Error *local_err = NULL;
+@@ -650,6 +654,11 @@ static void process_incoming_migration_bh(void *opaque)
+                       MIGRATION_STATUS_COMPLETED);
+     qemu_bh_delete(mis->bh);
+     migration_incoming_state_destroy();
++#ifdef __EMSCRIPTEN__
++    if (runstate_is_running()) {
++        sting_incoming_ready();
++    }
++#endif
+ }
+ 
+ static void coroutine_fn
 diff --git a/target/i386/helper.h b/target/i386/helper.h
 index ac2b04abd6..2a3da1852d 100644
 --- a/target/i386/helper.h
@@ -446,8 +616,131 @@ index 037bc47e7c..b43af5d23d 100644
              gen_update_cc_op(s);
              gen_update_eip_cur(s);
              gen_helper_pause(tcg_env, cur_insn_len_i32(s));
+diff --git a/tcg/tcg.c b/tcg/tcg.c
+index 7a24a245f0..69f6e54761 100644
+--- a/tcg/tcg.c
++++ b/tcg/tcg.c
+@@ -426,6 +426,12 @@ tlb_mask_table_ofs(TCGContext *s, int which)
+             sizeof(CPUNegativeOffsetState));
+ }
+ 
++/* Signal overflow, starting over with fewer guest insns. */
++static G_NORETURN
++void tcg_raise_tb_overflow(TCGContext *s)
++{
++    siglongjmp(s->jmp_trans, -2);
++}
+ #if defined(EMSCRIPTEN) && !defined(CONFIG_TCG_INTERPRETER)
+ 
+ #define SUB_BUF_MAX 100000
+@@ -434,17 +440,19 @@ __thread uint8_t *sub_buf_ptr;
+ 
+ static inline void tcg_sub_out8(TCGContext *s, uint8_t v)
+ {
+-    *sub_buf_ptr++ = v;
+-    if ((sub_buf_ptr - sub_buf) > SUB_BUF_MAX) {
+-        printf("buffer too small\n"); fflush(stdout);
+-        exit(1);
++    if (unlikely(sub_buf_ptr == sub_buf + sizeof(sub_buf))) {
++        tcg_raise_tb_overflow(s);
+     }
++    *sub_buf_ptr++ = v;
+ }
+ 
+ static inline void tcg_sub_out32(TCGContext *s, uint32_t v)
+ {
++    if (unlikely(sub_buf_ptr > sub_buf + sizeof(sub_buf) - sizeof(v))) {
++        tcg_raise_tb_overflow(s);
++    }
+     memcpy(sub_buf_ptr, &v, sizeof(v));
+-    sub_buf_ptr += 4;
++    sub_buf_ptr += sizeof(v);
+ }
+ 
+ static inline void* cur_sub_buf_ptr()
+@@ -514,9 +522,13 @@ static int write_uint32_leb128(uintptr_t bi, uint32_t v) {
+     return (int)((uintptr_t)b - (uintptr_t)bi);
+ }
+ 
+-static uint8_t * wasm_get_helper_types_begin(TCGContext *s)
++static uint8_t *wasm_get_helper_types_begin(TCGContext *s, unsigned needed)
+ {
+-    return &(target_helper_types[target_helper_types_pos]);
++    if (unlikely(target_helper_types_pos + needed >
++                 WASM_HELPER_ADDED_TYPES_SECTION_MAX)) {
++        tcg_raise_tb_overflow(s);
++    }
++    return &target_helper_types[target_helper_types_pos];
+ }
+ 
+ static void wasm_add_helper_types_pos(TCGContext *s, int i)
+@@ -527,13 +539,15 @@ static void wasm_add_helper_types_pos(TCGContext *s, int i)
+ 
+ static int wasm_register_helper_alloc_num(TCGContext *s)
+ {
+-    tcg_debug_assert(num_helper_funcs <= WASM_NUM_HELPER_FUNCS_MAX);
++    if (unlikely(num_helper_funcs >= WASM_NUM_HELPER_FUNCS_MAX)) {
++        tcg_raise_tb_overflow(s);
++    }
+     return num_helper_funcs++;
+ }
+ 
+ static void wasm_register_helper(TCGContext *s, int idx_on_tb, int helper_idx_on_qemu)
+ {
+-    tcg_debug_assert(idx_on_tb <= WASM_NUM_HELPER_FUNCS_MAX);
++    tcg_debug_assert(idx_on_tb < WASM_NUM_HELPER_FUNCS_MAX);
+     target_helper_funcs[idx_on_tb] = helper_idx_on_qemu;
+ }
+ 
+@@ -549,26 +563,26 @@ static int get_wasm_helper_idx(TCGContext *s, int helper_idx_on_qemu)
+ 
+ static void wasm_add_label_context(TCGContext *s, int label, int block)
+ {
+-    tcg_debug_assert(label <= LABEL_MAX);
++    if (unlikely((unsigned)label >= LABEL_MAX)) {
++        tcg_raise_tb_overflow(s);
++    }
+     label_to_block[label] = block;
+ }
+ 
+-static void wasm_add_label_block_ptr_placeholder(int label, uintptr_t code_ptr)
++static void wasm_add_label_block_ptr_placeholder(TCGContext *s, int label,
++                                                 uintptr_t code_ptr)
+ {
++    if (unlikely((unsigned)label >= LABEL_MAX ||
++                 block_ptr_placeholder_idx_pos >= LABEL_MAX)) {
++        tcg_raise_tb_overflow(s);
++    }
+     int i = block_ptr_placeholder_idx_pos++;
+-    tcg_debug_assert(i <= LABEL_MAX);
+     block_ptr_placeholder[i].label = label;
+     block_ptr_placeholder[i].ptr = code_ptr;
+ }
+ 
+ #endif
+ 
+-/* Signal overflow, starting over with fewer guest insns. */
+-static G_NORETURN
+-void tcg_raise_tb_overflow(TCGContext *s)
+-{
+-    siglongjmp(s->jmp_trans, -2);
+-}
+ 
+ /*
+  * Used by tcg_out_movext{1,2} to hold the arguments for tcg_out_movext.
+@@ -6607,10 +6621,6 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
+     s->code_ptr += sub_buf_len;
+ 
+     // write blob size
+-    if (sub_buf_len > SUB_BUF_MAX) {
+-        printf("sub too large sub_buf_len: %d\n", sub_buf_len); fflush(stdout);
+-        exit(1);
+-    }
+     *(uint32_t *)wasm_blob_ptr_base = s->code_ptr - wasm_blob_ptr_base - 4;
+ 
+     // record importing helper functions
 diff --git a/tcg/wasm32.c b/tcg/wasm32.c
-index d60ce4b5ee..0237fe42a3 100644
+index d60ce4b5ee..81e9e7d760 100644
 --- a/tcg/wasm32.c
 +++ b/tcg/wasm32.c
 @@ -25,6 +25,9 @@
@@ -478,9 +771,11 @@ index d60ce4b5ee..0237fe42a3 100644
          const fidx = addFunction(inst.exports.start, 'ii');
  
          return fidx;
-@@ -85,94 +86,85 @@ __thread int counter_vec_off = -1;
+@@ -83,185 +84,171 @@ __thread int cur_core_num = -1;
+ __thread int export_vec_off = -1;
+ __thread int counter_vec_off = -1;
  __thread int all_cores_num = -1;
- int cur_core_num_max = 0;
+-int cur_core_num_max = 0;
  
 -EM_JS(void, remove_module_js, (), {
 -        const memory_v = new DataView(HEAP8.buffer);
@@ -514,13 +809,16 @@ index d60ce4b5ee..0237fe42a3 100644
 -__thread int instance_running_begin = 0;
 +__thread int instance_clock_hand = 0;
  __thread int instance_running_end = 0;
++/* Idle vCPUs must not consume the cache budget needed by their peers. */
++__thread int instance_cache_limit;
  
 -#define TO_REMOVE_INSTANCE_SIZE 50000
 -__thread static int to_remove_instance[TO_REMOVE_INSTANCE_SIZE];
 -__thread static int to_remove_instance_idx = 0;
 -
 -static bool can_add_instance()
--{
++static bool reserve_instance()
+ {
 -    return qatomic_read(&instance_alive_global) < MAX_INSTANCE_ALIVE;
 -}
 -
@@ -531,8 +829,7 @@ index d60ce4b5ee..0237fe42a3 100644
 -}
 -
 -static int instance_pending_gc_local()
-+static bool reserve_instance()
- {
+-{
 -    return (instance_alive_local - instance_running_local);
 -}
 -
@@ -599,6 +896,9 @@ index d60ce4b5ee..0237fe42a3 100644
  {
 -    instance_running[instance_running_end].tb = tb_ptr;
 -    instance_running[instance_running_end].fidx = fidx;
+-
+-    int tb_export_ptr = (uint32_t)tb_ptr + export_vec_off;
+-    *(uint32_t*)tb_export_ptr = (uint32_t)(&(instance_running[instance_running_end]));
 +    while (instance_running[instance_running_end].tb != NULL) {
 +        if (++instance_running_end == INSTANCE_RUNNING_LEN) {
 +            instance_running_end = 0;
@@ -609,13 +909,12 @@ index d60ce4b5ee..0237fe42a3 100644
 +    entry->fidx = fidx;
 +    entry->referenced = true;
  
-     int tb_export_ptr = (uint32_t)tb_ptr + export_vec_off;
--    *(uint32_t*)tb_export_ptr = (uint32_t)(&(instance_running[instance_running_end]));
--
 -    instance_running_end  = (instance_running_end+1)%INSTANCE_RUNNING_LEN;
 -    inc_instance_local();
 -    qatomic_inc(&instance_alive_global);
-+    *(uint32_t*)tb_export_ptr = (uint32_t)entry;
++    uint32_t *tb_export = (uint32_t *)((uint8_t *)tb_ptr + export_vec_off);
++    /* Never publish a TLS address: replacement vCPU threads have new TLS. */
++    *tb_export = instance_running_end + 1;
  
 +    if (++instance_running_end == INSTANCE_RUNNING_LEN) {
 +        instance_running_end = 0;
@@ -624,7 +923,23 @@ index d60ce4b5ee..0237fe42a3 100644
  }
  
  static int get_instance_running_local(void *tb_ptr)
-@@ -188,6 +180,7 @@ static int get_instance_running_local(void *tb_ptr)
+ {
+-    int tb_export_ptr = (uint32_t)tb_ptr + export_vec_off;
+-    struct instance_info *elm = (struct instance_info *)(*(uint32_t*)tb_export_ptr);
+-    if (elm == NULL) {
++    uint32_t *tb_export = (uint32_t *)((uint8_t *)tb_ptr + export_vec_off);
++    uint32_t slot = *tb_export;
++    struct instance_info *elm;
++
++    if (slot == 0) {
+         return 0;
+     }
++    g_assert(slot <= INSTANCE_RUNNING_LEN);
++    elm = &instance_running[slot - 1];
+     if (elm->tb != tb_ptr) {
+-        *(uint32_t*)tb_export_ptr = 0;
++        *tb_export = 0;
+         int tb_counter_ptr = (uint32_t)tb_ptr + counter_vec_off;
          *(uint32_t*)tb_counter_ptr = INSTANTIATE_NUM; // will be instanciated immediately
          return 0;
      }
@@ -632,7 +947,9 @@ index d60ce4b5ee..0237fe42a3 100644
      return elm->fidx;
  }
  
-@@ -196,10 +189,7 @@ __thread int exec_cnt = MAX_EXEC_NUM;
+ #define MAX_EXEC_NUM 50000
+ __thread int exec_cnt = MAX_EXEC_NUM;
++extern void sting_worker_yield(void);
  static inline void trysleep()
  {
      if (--exec_cnt == 0) {
@@ -640,11 +957,31 @@ index d60ce4b5ee..0237fe42a3 100644
 -            emscripten_sleep(0); // return to the browser main loop
 -            check_instance_garbage_collected();
 -        }
-+        emscripten_sleep(0); // return to the worker event loop
++        sting_worker_yield();
          exec_cnt = MAX_EXEC_NUM;
      }
  }
-@@ -227,23 +217,17 @@ typedef uint32_t (*wasm_func_ptr)(struct wasmContext*);
+ 
+-__thread struct wasmContext ctx = {
+-    .tb_ptr = 0,
+-    .stack = NULL,
+-    /* .func_ptr = 0, */
+-    /* .next_func_ptr = 0, */
+-    .do_init = 1,
+-    .stack128 = NULL,
+-};
+-
+-void set_done_flag()
+-{
+-    ctx.done_flag = 1;
+-}
+-
+-void set_unwinding_flag()
+-{
+-    ctx.unwinding = 1;
+-}
+ 
+ typedef uint32_t (*wasm_func_ptr)(struct wasmContext*);
  
  int get_core_nums()
  {
@@ -673,7 +1010,17 @@ index d60ce4b5ee..0237fe42a3 100644
          };
  });
  
-@@ -257,7 +241,7 @@ void init_wasm32()
+-void init_wasm32()
++void init_wasm32(unsigned cpu_index)
+ {
+     if (!initdone) {
+-        cur_core_num = qatomic_fetch_inc(&cur_core_num_max);
+         all_cores_num = get_core_nums();
++        g_assert(cpu_index < all_cores_num);
++        cur_core_num = cpu_index;
+         export_vec_off = 4 + 4 + cur_core_num * 4;
+         counter_vec_off = 4 + 4 + all_cores_num * 4 + 4 + cur_core_num * 4;
++        instance_cache_limit = MAX(1, MAX_INSTANCE_CACHED / all_cores_num);
          ctx.stack = (uint64_t*)malloc(TCG_STATIC_CALL_ARGS_SIZE + TCG_STATIC_FRAME_SIZE);
          ctx.stack128 = (uint64_t*)malloc(TCG_STATIC_CALL_ARGS_SIZE + TCG_STATIC_FRAME_SIZE);
          ctx.tci_tb_ptr = (uint32_t*)&tci_tb_ptr;
@@ -682,7 +1029,28 @@ index d60ce4b5ee..0237fe42a3 100644
          initdone = true;
      }
  }
-@@ -522,11 +506,12 @@ static uint64_t tlb_load(CPUArchState *env, uint64_t taddr, MemOp mop, uint64_t*
+ 
++void fini_wasm32(void)
++{
++    while (remove_instance_running_local()) {
++        /* Only this worker owns its function table and CLOCK entries. */
++    }
++    free(ctx.stack);
++    free(ctx.stack128);
++    ctx.stack = NULL;
++    ctx.stack128 = NULL;
++    initdone = false;
++}
++
+ __thread uintptr_t tci_tb_ptr;
+ 
+ static void tci_write_reg64(tcg_target_ulong *regs, uint32_t high_index,
+@@ -519,16 +506,19 @@ static uint64_t tlb_load(CPUArchState *env, uint64_t taddr, MemOp mop, uint64_t*
+ 
+     unsigned s_bits = mop & MO_SIZE;
+     unsigned s_mask = (1u << s_bits) - 1;
++    /* The direct C path uses host atomics, which require natural alignment. */
++    a_mask |= s_mask;
      tcg_target_long compare_mask;
      int add_off = offsetof(CPUTLBEntry, addend);
  
@@ -698,9 +1066,81 @@ index d60ce4b5ee..0237fe42a3 100644
 +    uintptr_t tmp3 = (tmp0 & mask) + (uintptr_t)table;
 +    int off = is_ld ? offsetof(CPUTLBEntry, addr_read)
          : offsetof(CPUTLBEntry, addr_write);
-     uint64_t target = *(uint64_t*)((uint8_t*)tmp3 + off);
+-    uint64_t target = *(uint64_t*)((uint8_t*)tmp3 + off);
++    uint64_t target = qatomic_read((uint64_t *)((uint8_t *)tmp3 + off));
      uint64_t c_addr = taddr;
-@@ -1333,14 +1318,13 @@ uintptr_t QEMU_DISABLE_CFI tcg_qemu_tb_exec(CPUArchState *env,
+     if (a_mask < s_mask) {
+         c_addr += s_mask - a_mask;
+@@ -554,19 +544,19 @@ static uint64_t tci_qemu_ld(CPUArchState *env, uint64_t taddr,
+     if (target_addr != 0) {
+         switch (mop & MO_SSIZE) {
+         case MO_UB:
+-            return *(uint8_t*)target_addr;
++            return qatomic_read((uint8_t *)target_addr);
+         case MO_SB:
+-            return *(int8_t*)target_addr;
++            return (int8_t)qatomic_read((uint8_t *)target_addr);
+         case MO_UW:
+-            return *(uint16_t*)target_addr;
++            return qatomic_read((uint16_t *)target_addr);
+         case MO_SW:
+-            return *(int16_t*)target_addr;
++            return (int16_t)qatomic_read((uint16_t *)target_addr);
+         case MO_UL:
+-            return *(uint32_t*)target_addr;
++            return qatomic_read((uint32_t *)target_addr);
+         case MO_SL:
+-            return *(int32_t*)target_addr;
++            return (int32_t)qatomic_read((uint32_t *)target_addr);
+         case MO_UQ:
+-            return *(uint64_t*)target_addr;
++            return qatomic_read((uint64_t *)target_addr);
+         default:
+             g_assert_not_reached();
+         }
+@@ -602,16 +592,16 @@ static void tci_qemu_st(CPUArchState *env, uint64_t taddr, uint64_t val,
+     if (target_addr != 0) {
+         switch (mop & MO_SIZE) {
+         case MO_UB:
+-            *(uint8_t*)target_addr = (uint8_t)val;
++            qatomic_set((uint8_t *)target_addr, (uint8_t)val);
+             break;
+         case MO_UW:
+-            *(uint16_t*)target_addr = (uint16_t)val;
++            qatomic_set((uint16_t *)target_addr, (uint16_t)val);
+             break;
+         case MO_UL:
+-            *(uint32_t*)target_addr = (uint32_t)val;
++            qatomic_set((uint32_t *)target_addr, (uint32_t)val);
+             break;
+         case MO_UQ:
+-            *(uint64_t*)target_addr = (uint64_t)val;
++            qatomic_set((uint64_t *)target_addr, val);
+             break;
+         default:
+             g_assert_not_reached();
+@@ -818,7 +808,7 @@ static inline uintptr_t tcg_qemu_tb_exec_tci(CPUArchState *env)
+         CASE_64(ld32u)
+             tci_args_rrs(insn, &r0, &r1, &ofs);
+             ptr = (void *)(regs[r1] + ofs);
+-            regs[r0] = *(uint32_t *)ptr;
++            regs[r0] = qatomic_read((uint32_t *)ptr);
+             break;
+         CASE_32_64(st8)
+             tci_args_rrs(insn, &r0, &r1, &ofs);
+@@ -1221,8 +1211,9 @@ static inline uintptr_t tcg_qemu_tb_exec_tci(CPUArchState *env)
+ 
+         case INDEX_op_goto_tb:
+             tci_args_l(insn, tb_ptr, &ptr);
+-            if (*(uint32_t **)ptr != 0) {
+-                tb_ptr = *(uint32_t **)ptr;
++            ptr = qatomic_load_acquire((uint32_t **)ptr);
++            if (ptr != NULL) {
++                tb_ptr = ptr;
+                 ctx.tb_ptr = tb_ptr;
+                 int tb_counter_ptr = (uint32_t)tb_ptr + counter_vec_off;
+                 if ((*(int32_t*)tb_counter_ptr >= 0) && (*(int32_t*)tb_counter_ptr < INSTANTIATE_NUM)) {
+@@ -1333,14 +1324,14 @@ uintptr_t QEMU_DISABLE_CFI tcg_qemu_tb_exec(CPUArchState *env,
          } else if (*(int32_t*)tb_counter_ptr < INSTANTIATE_NUM) {
              *(int32_t*)tb_counter_ptr += 1;
              res = tcg_qemu_tb_exec_tci(env);
@@ -709,8 +1149,9 @@ index d60ce4b5ee..0237fe42a3 100644
 -            check_instance_garbage_collected();
 -            res = tcg_qemu_tb_exec_tci(env);
 -        } else {
-+        } else if (reserve_instance() ||
-+                   (remove_instance_running_local() && reserve_instance())) {
++        } else if ((instance_running_local < instance_cache_limit ||
++                    remove_instance_running_local()) &&
++                   reserve_instance()) {
              int fidx = instantiate_wasm();
              add_instance_running_local(fidx, ctx.tb_ptr);
              res = ((wasm_func_ptr)(fidx))(&ctx);
@@ -720,12 +1161,42 @@ index d60ce4b5ee..0237fe42a3 100644
          if ((uint32_t)ctx.tb_ptr == 0) {
              return res;
 diff --git a/tcg/wasm32.h b/tcg/wasm32.h
-index 82ac7e3767..93653217f5 100644
+index 82ac7e3767..67c315bd80 100644
 --- a/tcg/wasm32.h
 +++ b/tcg/wasm32.h
-@@ -37,6 +37,8 @@ int get_core_nums();
+@@ -3,7 +3,7 @@
  
- void init_wasm32();
+ struct wasmContext {
+     // 0
+-    CPUArchState *env;
++    void *env;
+     // 4
+     uint64_t *stack;
+     // 8
+@@ -20,6 +20,8 @@ struct wasmContext {
+     uint32_t unwinding;
+ };
+ 
++extern __thread struct wasmContext ctx;
++
+ #define ENV_OFF 0
+ #define STACK_OFF 4
+ #define TB_PTR_OFF 8
+@@ -29,14 +31,17 @@ struct wasmContext {
+ #define STACK128_OFF 24
+ #define UNWINDING_OFF 28
+ 
+-void set_done_flag();
++void set_done_flag(void);
+ 
+-void set_unwinding_flag();
++void set_unwinding_flag(void);
+ 
+ int get_core_nums();
+ 
+-void init_wasm32();
++void init_wasm32(unsigned cpu_index);
++void fini_wasm32(void);
  
 +#ifndef INSTANTIATE_NUM
  #define INSTANTIATE_NUM 1500
@@ -733,10 +1204,52 @@ index 82ac7e3767..93653217f5 100644
  
  #endif
 diff --git a/tcg/wasm32/tcg-target.c.inc b/tcg/wasm32/tcg-target.c.inc
-index 3c85588be9..7b81b4600d 100644
+index 3c85588be9..0af856cb57 100644
 --- a/tcg/wasm32/tcg-target.c.inc
 +++ b/tcg/wasm32/tcg-target.c.inc
-@@ -1501,6 +1501,7 @@ static void tcg_wasm_out_ctpop_i32(TCGContext *s, TCGReg dest, TCGReg src)
+@@ -514,6 +514,16 @@ static void tcg_wasm_out_op_loadstore(TCGContext *s, uint8_t instr, uint32_t a,
+     tcg_wasm_out_leb128_uint32_t(s, o);
+ }
+ 
++/* All WebAssembly atomic memory instructions are sequentially consistent. */
++static void tcg_wasm_out_op_atomic(TCGContext *s, uint8_t op,
++                                   unsigned align, uint32_t offset)
++{
++    tcg_wasm_out8(s, 0xfe);
++    tcg_wasm_out_leb128_uint32_t(s, op);
++    tcg_wasm_out_leb128_uint32_t(s, align);
++    tcg_wasm_out_leb128_uint32_t(s, offset);
++}
++
+ static void tcg_wasm_out_op_i64_store(TCGContext *s, uint32_t a, uint32_t o)
+ {
+     tcg_wasm_out_op_loadstore(s, 0x37, a, o);
+@@ -982,6 +992,10 @@ static void tcg_wasm_out_neg(TCGContext *s, TCGReg ret, TCGReg arg){
+ static void tcg_wasm_out_ld(TCGContext *s, TCGType type, TCGReg val, TCGReg base,
+                        intptr_t offset)
+ {
++    bool interrupt_count = base == TCG_AREG0 && type == TCG_TYPE_I32 &&
++        offset == offsetof(CPUNegativeOffsetState, icount_decr.u32) -
++                  (intptr_t)sizeof(CPUNegativeOffsetState);
++
+     switch (type) {
+     case TCG_TYPE_I32:
+         tcg_wasm_out_op_global_get_r_i32(s, base);
+@@ -990,7 +1004,12 @@ static void tcg_wasm_out_ld(TCGContext *s, TCGType type, TCGReg val, TCGReg base
+             tcg_wasm_out_op_i32_add(s);
+             offset = 0;
+         }
+-        tcg_wasm_out_op_i64_load32_u(s, 0, (uint32_t)offset);
++        if (interrupt_count) {
++            /* A remote cpu_exit() must interrupt even a compiled self-loop. */
++            tcg_wasm_out_op_atomic(s, 0x16, 2, (uint32_t)offset);
++        } else {
++            tcg_wasm_out_op_i64_load32_u(s, 0, (uint32_t)offset);
++        }
+         tcg_wasm_out_op_global_set_r(s, val);
+         break;
+     case TCG_TYPE_I64:
+@@ -1501,6 +1520,7 @@ static void tcg_wasm_out_ctpop_i32(TCGContext *s, TCGReg dest, TCGReg src)
      tcg_wasm_out_op_global_get_r(s, src);
      tcg_wasm_out_op_i32_wrap_i64(s);
      tcg_wasm_out_op_i32_popcnt(s);
@@ -744,7 +1257,73 @@ index 3c85588be9..7b81b4600d 100644
      tcg_wasm_out_op_global_set_r(s, dest);
  }
  
-@@ -2168,6 +2169,7 @@ static uint8_t tcg_wasm_out_tlb_load(TCGContext *s, TCGReg addr, MemOpIdx oi, bo
+@@ -1762,7 +1782,7 @@ static void tcg_wasm_out_op_br_to_label(TCGContext *s, TCGLabel *l, bool br_if)
+         toploop_depth++;
+     }
+     tcg_wasm_out8(s, 0x42); // i64.const
+-    wasm_add_label_block_ptr_placeholder(l->id + 1, cur_wasm_ptr(s));
++    wasm_add_label_block_ptr_placeholder(s, l->id + 1, cur_wasm_ptr(s));
+     tcg_wasm_out8(s, 0x80); // filled before instantiation
+     tcg_wasm_out8(s, 0x80);
+     tcg_wasm_out8(s, 0x80);
+@@ -1833,7 +1853,8 @@ static void tcg_wasm_out_goto_ptr(TCGContext *s, TCGReg arg)
+ static void tcg_wasm_out_goto_tb(TCGContext *s, int which)
+ {
+     tcg_wasm_out_op_i32_const(s, (int32_t)get_jmp_target_addr(s, which));
+-    tcg_wasm_out_op_i32_load(s, 0, 0);
++    /* Pair with publication and unlinking of jmp_target_addr. */
++    tcg_wasm_out_op_atomic(s, 0x10, 2, 0);
+     tcg_wasm_out_op_local_set(s, TMP32_LOCAL_0_IDX);
+ 
+     tcg_wasm_out_op_local_get(s, TMP32_LOCAL_0_IDX);
+@@ -1979,13 +2000,11 @@ void gen_func_wrapper_code(TCGContext *s, const tcg_insn_unit *func, const TCGHe
+ 
+ static void gen_func_type(TCGContext *s, const TCGHelperInfo *info)
+ {
+-    int nargs;
+     unsigned typemask = info->typemask;
+     int rettype = typemask & 7;
+-    uint8_t * buf_start = wasm_get_helper_types_begin(s);
+-    uint8_t * buf_ptr = buf_start;
+-    nargs = 32 - clz32(typemask >> 3);
+-    nargs = DIV_ROUND_UP(nargs, 3);
++    int nargs = DIV_ROUND_UP(32 - clz32(typemask >> 3), 3);
++    uint8_t *buf_start = wasm_get_helper_types_begin(s, 4 + nargs);
++    uint8_t *buf_ptr = buf_start;
+ 
+     *buf_ptr++ = 0x60;
+     uint8_t * buf_ptr_vec_size = buf_ptr;
+@@ -2055,7 +2074,7 @@ static void gen_func_type(TCGContext *s, const TCGHelperInfo *info)
+ 
+ static void gen_func_type_qemu_ld(TCGContext *s, uint32_t oi)
+ {
+-    uint8_t * buf_start = wasm_get_helper_types_begin(s);
++    uint8_t *buf_start = wasm_get_helper_types_begin(s, 8);
+     uint8_t * buf_ptr = buf_start;
+     *buf_ptr++ = 0x60;
+     *buf_ptr++ = 0x4;
+@@ -2079,7 +2098,7 @@ static void gen_func_type_qemu_ld(TCGContext *s, uint32_t oi)
+ 
+ static void gen_func_type_qemu_st(TCGContext *s, uint32_t oi)
+ {
+-    uint8_t * buf_start = wasm_get_helper_types_begin(s);
++    uint8_t *buf_start = wasm_get_helper_types_begin(s, 8);
+     uint8_t * buf_ptr = buf_start;
+     *buf_ptr++ = 0x60;
+     *buf_ptr++ = 0x5;
+@@ -2155,6 +2174,11 @@ static uint8_t tcg_wasm_out_tlb_load(TCGContext *s, TCGReg addr, MemOpIdx oi, bo
+ 
+     aa = atom_and_align_for_opc(s, opc, MO_ATOM_IFALIGN, false);
+     a_mask = (1u << aa.align) - 1;
++    if (qatomic_read(&s->gen_tb->cflags) & CF_PARALLEL) {
++        /* Wasm atomics trap when misaligned; helpers retain the guest's
++         * unaligned atomicity and serial-reexecution rules. */
++        a_mask |= (1u << (opc & MO_SIZE)) - 1;
++    }
+ 
+     unsigned s_bits = opc & MO_SIZE;
+     unsigned s_mask = (1u << s_bits) - 1;
+@@ -2168,6 +2192,7 @@ static uint8_t tcg_wasm_out_tlb_load(TCGContext *s, TCGReg addr, MemOpIdx oi, bo
      tcg_wasm_out_op_global_get_r(s, addr);
      tcg_wasm_out_op_i64_const(s, s->page_bits - CPU_TLB_ENTRY_BITS);
      tcg_wasm_out_op_i64_shr_u(s);
@@ -752,7 +1331,7 @@ index 3c85588be9..7b81b4600d 100644
      
      tcg_wasm_out_op_global_get_r_i32(s, TCG_AREG0);
      int off = mask_ofs;
-@@ -2176,12 +2178,8 @@ static uint8_t tcg_wasm_out_tlb_load(TCGContext *s, TCGReg addr, MemOpIdx oi, bo
+@@ -2176,12 +2201,8 @@ static uint8_t tcg_wasm_out_tlb_load(TCGContext *s, TCGReg addr, MemOpIdx oi, bo
          tcg_wasm_out_op_i32_add(s);
          off = 0;
      }
@@ -767,7 +1346,7 @@ index 3c85588be9..7b81b4600d 100644
  
      tcg_wasm_out_op_global_get_r_i32(s, TCG_AREG0);
      off = table_ofs;
-@@ -2190,10 +2188,8 @@ static uint8_t tcg_wasm_out_tlb_load(TCGContext *s, TCGReg addr, MemOpIdx oi, bo
+@@ -2190,10 +2211,8 @@ static uint8_t tcg_wasm_out_tlb_load(TCGContext *s, TCGReg addr, MemOpIdx oi, bo
          tcg_wasm_out_op_i32_add(s);
          off = 0;
      }
@@ -780,7 +1359,68 @@ index 3c85588be9..7b81b4600d 100644
      tcg_wasm_out_op_local_tee(s, TMP32_LOCAL_0_IDX);
  
      off = is_ld ? offsetof(CPUTLBEntry, addr_read)
-@@ -3688,10 +3684,10 @@ static void tcg_out_op(TCGContext *s, TCGOpcode opc,
+@@ -2203,7 +2222,7 @@ static uint8_t tcg_wasm_out_tlb_load(TCGContext *s, TCGReg addr, MemOpIdx oi, bo
+         tcg_wasm_out_op_i32_add(s);
+         off = 0;
+     }
+-    tcg_wasm_out_op_i64_load(s, 0, (uint64_t)off);
++    tcg_wasm_out_op_atomic(s, 0x11, 3, (uint32_t)off);
+ 
+     tcg_wasm_out_op_global_get_r(s, addr);
+     if (a_mask < s_mask) {
+@@ -2243,6 +2262,32 @@ static void tcg_wasm_out_qemu_ld_direct(TCGContext *s, TCGReg r, uint8_t base, M
+ {
+     /* Byte swapping is left to middle-end expansion. */
+     tcg_debug_assert((opc & MO_BSWAP) == 0);
++    if (qatomic_read(&s->gen_tb->cflags) & CF_PARALLEL) {
++        unsigned size = opc & MO_SIZE;
++        static const uint8_t loads[] = { 0x14, 0x15, 0x16, 0x11 };
++
++        tcg_debug_assert(size <= MO_64);
++        tcg_wasm_out_op_local_get(s, base);
++        tcg_wasm_out_op_i32_wrap_i64(s);
++        tcg_wasm_out_op_atomic(s, loads[size], size, 0);
++        if (opc & MO_SIGN) {
++            switch (size) {
++            case MO_8:
++                tcg_wasm_out_op_i64_extend8_s(s);
++                break;
++            case MO_16:
++                tcg_wasm_out_op_i64_extend16_s(s);
++                break;
++            case MO_32:
++                tcg_wasm_out_op_i32_wrap_i64(s);
++                tcg_wasm_out_op_i64_extend_i32_s(s);
++                break;
++            }
++        }
++        tcg_wasm_out_op_global_set_r(s, r);
++        return;
++    }
++
+ 
+     switch (opc & (MO_SSIZE)) {
+     case MO_UB:
+@@ -2394,6 +2439,18 @@ static void tcg_wasm_out_qemu_st_direct(TCGContext *s, TCGReg lo, uint8_t base,
+ {
+     /* Byte swapping is left to middle-end expansion. */
+     tcg_debug_assert((opc & MO_BSWAP) == 0);
++    if (qatomic_read(&s->gen_tb->cflags) & CF_PARALLEL) {
++        unsigned size = opc & MO_SIZE;
++        static const uint8_t stores[] = { 0x1b, 0x1c, 0x1d, 0x18 };
++
++        tcg_debug_assert(size <= MO_64);
++        tcg_wasm_out_op_local_get(s, base);
++        tcg_wasm_out_op_i32_wrap_i64(s);
++        tcg_wasm_out_op_global_get_r(s, lo);
++        tcg_wasm_out_op_atomic(s, stores[size], size, 0);
++        return;
++    }
++
+ 
+     switch (opc & (MO_SSIZE)) {
+     case MO_8:
+@@ -3688,10 +3745,10 @@ static void tcg_out_op(TCGContext *s, TCGOpcode opc,
          tcg_out_not(s, opc, args[0], args[1]);
          break;
      case INDEX_op_ctpop_i32:
@@ -793,3 +1433,131 @@ index 3c85588be9..7b81b4600d 100644
          break;
      case INDEX_op_add2_i32:
      case INDEX_op_add2_i64:
+@@ -3722,7 +3779,10 @@ static void tcg_out_op(TCGContext *s, TCGOpcode opc,
+         break;
+     case INDEX_op_mb:
+         tcg_tci_out_op_v(s, opc);
+-        tcg_wasm_out8(s, 0x01); // nop
++        /* atomic.fence, including the required zero reserved immediate. */
++        tcg_wasm_out8(s, 0xfe);
++        tcg_wasm_out8(s, 0x03);
++        tcg_wasm_out8(s, 0x00);
+         break;
+     case INDEX_op_extract_i32:
+         tcg_out_extract_i32(s, opc, args[0], args[1], args[2], args[3]);
+diff --git a/util/coroutine-fiber.c b/util/coroutine-fiber.c
+index a7920676ab..edd0980d15 100644
+--- a/util/coroutine-fiber.c
++++ b/util/coroutine-fiber.c
+@@ -24,6 +24,7 @@
+ #include "qemu/coroutine-tls.h"
+ 
+ #include <emscripten/fiber.h>
++#include <emscripten/eventloop.h>
+ 
+ typedef struct {
+     Coroutine base;
+@@ -34,6 +35,7 @@ typedef struct {
+     size_t asyncify_stack_size;
+ 
+     CoroutineAction action;
++    bool needs_restart;
+     
+     emscripten_fiber_t fiber;
+ } CoroutineEmscripten;
+@@ -49,10 +51,9 @@ static void coroutine_trampoline(void *co_)
+ {
+     Coroutine *co = co_;
+ 
+-    while (true) {
+-        co->entry(co->entry_arg);
+-        qemu_coroutine_switch(co, co->caller, COROUTINE_TERMINATE);
+-    }
++    co->entry(co->entry_arg);
++    qemu_coroutine_switch(co, co->caller, COROUTINE_TERMINATE);
++    abort();
+ }
+ 
+ Coroutine *qemu_coroutine_new(void)
+@@ -92,10 +93,28 @@ CoroutineAction qemu_coroutine_switch(Coroutine *from_, Coroutine *to_,
+ #if defined(EMSCRIPTEN) && !defined(CONFIG_TCG_INTERPRETER)
+     set_unwinding_flag();
+ #endif
++
++    if (to->needs_restart) {
++        /* Completed coroutines cross the shared release pool. Asyncify rewind
++         * IDs belong to a worker's JS map, so restart rather than importing
++         * the previous worker's suspended termination continuation. */
++        emscripten_fiber_init(&to->fiber, coroutine_trampoline, &to->base,
++                             to->stack, to->stack_size,
++                             to->asyncify_stack, to->asyncify_stack_size);
++        to->needs_restart = false;
++    }
++    if (action == COROUTINE_TERMINATE) {
++        from->needs_restart = true;
++    }
+     
+     set_current(to_);
+     to->action = action;
+     emscripten_fiber_swap(&from->fiber, &to->fiber);
++    if (from->action == COROUTINE_TERMINATE) {
++        /* The completed context will be restarted, not rewound. Release the
++         * keepalive owned by its now-discarded termination continuation. */
++        emscripten_runtime_keepalive_pop();
++    }
+     return from->action;
+ }
+ 
+diff --git a/util/meson.build b/util/meson.build
+index c2322ef6e7..1036d96534 100644
+--- a/util/meson.build
++++ b/util/meson.build
+@@ -1,4 +1,7 @@
+ util_ss.add(files('osdep.c', 'cutils.c', 'unicode.c', 'qemu-timer-common.c'))
++if cpu == 'wasm32'
++  util_ss.add(files('wasm-context.c'))
++endif
+ util_ss.add(files('thread-context.c'), numa)
+ if not config_host_data.get('CONFIG_ATOMIC64')
+   util_ss.add(files('atomic64.c'))
+diff --git a/util/qemu-thread-posix.c b/util/qemu-thread-posix.c
+index b2e26e2120..330bdf41d6 100644
+--- a/util/qemu-thread-posix.c
++++ b/util/qemu-thread-posix.c
+@@ -543,7 +543,13 @@ static void *qemu_thread_start(void *args)
+ 
+ #pragma GCC diagnostic pop
+ 
++#ifdef __EMSCRIPTEN__
++    /* Fiber switching unwinds the original JS invocation. Publish the real
++     * result from C instead of relying on that invocation's return value. */
++    pthread_exit(r);
++#else
+     return r;
++#endif
+ }
+ 
+ void qemu_thread_create(QemuThread *thread, const char *name,
+diff --git a/util/wasm-context.c b/util/wasm-context.c
+new file mode 100644
+index 0000000000..48cd83c783
+--- /dev/null
++++ b/util/wasm-context.c
+@@ -0,0 +1,17 @@
++/* Shared suspension state: both coroutine and TCG users link the same TLS cell. */
++#include "qemu/osdep.h"
++#include "../tcg/wasm32.h"
++
++__thread struct wasmContext ctx = {
++    .do_init = 1,
++};
++
++void set_done_flag(void)
++{
++    ctx.done_flag = 1;
++}
++
++void set_unwinding_flag(void)
++{
++    ctx.unwinding = 1;
++}

@@ -1,5 +1,9 @@
 #!/bin/bash
 set -euo pipefail
+# systemd mounts /run after entry; publish only into the final runtime tmpfs.
+mkdir -p /run/sting-browser
+printf '%s\n' "$STING_BROWSER_RUNTIME_ID" > /run/sting-browser/runtime-id
+printf '%s\n' "$STING_BROWSER_STARTUP_MODE" > /run/sting-browser/startup-mode
 # The UART carries bytes, not window-size ioctls; use the actual xterm geometry.
 if [[ ! ${STING_BROWSER_TERM_COLS:-} =~ ^[1-9][0-9]{0,3}$ || ! ${STING_BROWSER_TERM_ROWS:-} =~ ^[1-9][0-9]{0,3}$ ]]; then
   printf 'Invalid browser terminal geometry\n' >&2
@@ -39,7 +43,7 @@ __sting_prompt() {
       IFS= read -r kernel < /proc/sys/kernel/osrelease
       IFS= read -r ram < "$STING_BROWSER_CGROUP/memory.max"
       IFS= read -r swap < "$STING_BROWSER_CGROUP/memory.swap.max"
-      printf '\nSTING_LINUX_READY kernel=%s ram=%s swap=%s\n' "$kernel" "$ram" "$swap"
+      printf '\nSTING_LINUX_READY kernel=%s ram=%s swap=%s startup=%s runtime=%s\n' "$kernel" "$ram" "$swap" "$STING_BROWSER_STARTUP_MODE" "$STING_BROWSER_RUNTIME_ID"
     fi
     printf '\033]777;sting-shell-idle;%s;%s\007' "$STING_BROWSER_PROMPT_NONCE" "$__sting_prompt_sequence"
   fi

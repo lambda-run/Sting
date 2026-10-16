@@ -1,0 +1,342 @@
+diff --git a/meson.build b/meson.build
+index c748cae034..26dbbdd044 100644
+--- a/meson.build
++++ b/meson.build
+@@ -318,6 +318,9 @@ ucontext_probe = '''
+ # For POSIX prefer ucontext, but it's not always possible. The fallback
+ # is sigcontext.
+ supported_backends = ['fiber']
++if cpu == 'wasm32'
++  supported_backends += ['jspi']
++endif
+ if targetos == 'windows'
+   supported_backends += ['windows']
+ else
+diff --git a/meson_options.txt b/meson_options.txt
+index c5c76c771c..fde973b3fa 100644
+--- a/meson_options.txt
++++ b/meson_options.txt
+@@ -32,7 +32,7 @@ option('fuzzing_engine', type : 'string', value : '',
+ option('trace_file', type: 'string', value: 'trace',
+        description: 'Trace file prefix for simple backend')
+ option('coroutine_backend', type: 'combo',
+-       choices: ['ucontext', 'sigaltstack', 'windows', 'auto', 'fiber'],
++       choices: ['ucontext', 'sigaltstack', 'windows', 'auto', 'fiber', 'jspi'],
+        value: 'auto', description: 'coroutine backend to use')
+ 
+ # Everything else can be set via --enable/--disable-* option
+diff --git a/scripts/meson-buildoptions.sh b/scripts/meson-buildoptions.sh
+index 43ebd65d5e..6041b2c4e3 100644
+--- a/scripts/meson-buildoptions.sh
++++ b/scripts/meson-buildoptions.sh
+@@ -75,7 +75,7 @@ meson_options_help() {
+   printf "%s\n" '  --tls-priority=VALUE     Default TLS protocol/cipher priority string'
+   printf "%s\n" '                           [NORMAL]'
+   printf "%s\n" '  --with-coroutine=CHOICE  coroutine backend to use (choices:'
+-  printf "%s\n" '                           auto/fiber/sigaltstack/ucontext/windows)'
++  printf "%s\n" '                           auto/fiber/jspi/sigaltstack/ucontext/windows)'
+   printf "%s\n" '  --with-pkgversion=VALUE  use specified string as sub-version of the'
+   printf "%s\n" '                           package'
+   printf "%s\n" '  --with-suffix=VALUE      Suffix for QEMU data/modules/config directories'
+diff --git a/tests/unit/test-coroutine.c b/tests/unit/test-coroutine.c
+index 49d4d9b251..b98e794009 100644
+--- a/tests/unit/test-coroutine.c
++++ b/tests/unit/test-coroutine.c
+@@ -11,8 +11,15 @@
+  *
+  */
+ 
++#undef G_DISABLE_ASSERT
++#undef NDEBUG
+ #include "qemu/osdep.h"
+ #include "qemu/coroutine_int.h"
++#ifdef __EMSCRIPTEN__
++#include "qemu/thread.h"
++#include <emscripten.h>
++#include <emscripten/stack.h>
++#endif
+ 
+ /*
+  * Check that qemu_in_coroutine() works
+@@ -637,6 +644,82 @@ static void perf_cost(void)
+                    (unsigned long)(1000000000.0 * duration / maxcycles));
+ }
+ 
++#ifdef __EMSCRIPTEN__
++static void coroutine_fn wasm_stack_suspend(void *opaque)
++{
++    volatile uint64_t canary[16];
++    uintptr_t address = (uintptr_t)&canary[0];
++    unsigned int i;
++
++    g_assert_cmpuint(address, >=, emscripten_stack_get_end());
++    g_assert_cmpuint(address + sizeof(canary), <=, emscripten_stack_get_base());
++    for (i = 0; i < G_N_ELEMENTS(canary); i++) {
++        canary[i] = UINT64_C(0xfedcba9876543200) + i;
++    }
++    emscripten_sleep(0);
++    qemu_coroutine_yield();
++    emscripten_sleep(0);
++    for (i = 0; i < G_N_ELEMENTS(canary); i++) {
++        g_assert_cmpuint(canary[i], ==, UINT64_C(0xfedcba9876543200) + i);
++    }
++}
++
++static void test_wasm_stack_suspend(void)
++{
++    volatile uint64_t leader_canary = UINT64_C(0x0123456789abcdef);
++    Coroutine *co;
++    unsigned int i;
++
++    /* Exceed the pool's minimum batch size so completed coroutines exercise
++     * the shared release pool as well as per-thread reuse. */
++    for (i = 0; i < 128; i++) {
++        co = qemu_coroutine_create(wasm_stack_suspend, NULL);
++        qemu_coroutine_enter(co);
++        g_assert_cmpuint(leader_canary, ==, UINT64_C(0x0123456789abcdef));
++        qemu_coroutine_enter(co);
++        g_assert_cmpuint(leader_canary, ==, UINT64_C(0x0123456789abcdef));
++    }
++}
++
++static void *wasm_stack_thread(void *opaque)
++{
++    test_wasm_stack_suspend();
++    return opaque;
++}
++
++static void test_wasm_pthread_stacks(void)
++{
++    QemuThread first, second;
++    char first_token, second_token;
++
++    qemu_thread_create(&first, "co-stack-a", wasm_stack_thread, &first_token,
++                       QEMU_THREAD_JOINABLE);
++    qemu_thread_create(&second, "co-stack-b", wasm_stack_thread, &second_token,
++                       QEMU_THREAD_JOINABLE);
++    g_assert(qemu_thread_join(&first) == &first_token);
++    g_assert(qemu_thread_join(&second) == &second_token);
++}
++#endif
++
++/*
++ * GLib 2.75's g_test_add_func casts void(void) to the two-argument fixture
++ * callback. Wasm indirect calls require the exact signature; preserve the real
++ * tests behind a correctly typed fixture boundary rather than enabling global
++ * function-pointer-cast emulation in the emulator.
++ */
++static void coroutine_test_fixture(gpointer fixture, gconstpointer opaque)
++{
++    GTestFunc test = (GTestFunc)opaque;
++
++    test();
++}
++
++static void add_coroutine_test(const char *path, GTestFunc test)
++{
++    g_test_add_vtable(path, 0, (gconstpointer)test, NULL,
++                      coroutine_test_fixture, NULL);
++}
++
+ int main(int argc, char **argv)
+ {
+     g_test_init(&argc, &argv, NULL);
+@@ -646,26 +729,30 @@ int main(int argc, char **argv)
+      * crash, so skip it.
+      */
+     if (IS_ENABLED(CONFIG_COROUTINE_POOL)) {
+-        g_test_add_func("/basic/no-dangling-access", test_no_dangling_access);
++        add_coroutine_test("/basic/no-dangling-access", test_no_dangling_access);
+     }
+ 
+-    g_test_add_func("/basic/lifecycle", test_lifecycle);
+-    g_test_add_func("/basic/yield", test_yield);
+-    g_test_add_func("/basic/nesting", test_nesting);
+-    g_test_add_func("/basic/self", test_self);
+-    g_test_add_func("/basic/entered", test_entered);
+-    g_test_add_func("/basic/in_coroutine", test_in_coroutine);
+-    g_test_add_func("/basic/order", test_order);
+-    g_test_add_func("/locking/co-mutex", test_co_mutex);
+-    g_test_add_func("/locking/co-mutex/lockable", test_co_mutex_lockable);
+-    g_test_add_func("/locking/co-rwlock/upgrade", test_co_rwlock_upgrade);
+-    g_test_add_func("/locking/co-rwlock/downgrade", test_co_rwlock_downgrade);
++    add_coroutine_test("/basic/lifecycle", test_lifecycle);
++    add_coroutine_test("/basic/yield", test_yield);
++    add_coroutine_test("/basic/nesting", test_nesting);
++    add_coroutine_test("/basic/self", test_self);
++    add_coroutine_test("/basic/entered", test_entered);
++    add_coroutine_test("/basic/in_coroutine", test_in_coroutine);
++    add_coroutine_test("/basic/order", test_order);
++    add_coroutine_test("/locking/co-mutex", test_co_mutex);
++    add_coroutine_test("/locking/co-mutex/lockable", test_co_mutex_lockable);
++    add_coroutine_test("/locking/co-rwlock/upgrade", test_co_rwlock_upgrade);
++    add_coroutine_test("/locking/co-rwlock/downgrade", test_co_rwlock_downgrade);
++#ifdef __EMSCRIPTEN__
++    add_coroutine_test("/emscripten/c-stack-suspension", test_wasm_stack_suspend);
++    add_coroutine_test("/emscripten/pthread-stacks", test_wasm_pthread_stacks);
++#endif
+     if (g_test_perf()) {
+-        g_test_add_func("/perf/lifecycle", perf_lifecycle);
+-        g_test_add_func("/perf/nesting", perf_nesting);
+-        g_test_add_func("/perf/yield", perf_yield);
+-        g_test_add_func("/perf/function-call", perf_baseline);
+-        g_test_add_func("/perf/cost", perf_cost);
++        add_coroutine_test("/perf/lifecycle", perf_lifecycle);
++        add_coroutine_test("/perf/nesting", perf_nesting);
++        add_coroutine_test("/perf/yield", perf_yield);
++        add_coroutine_test("/perf/function-call", perf_baseline);
++        add_coroutine_test("/perf/cost", perf_cost);
+     }
+     return g_test_run();
+ }
+diff --git a/util/coroutine-jspi.c b/util/coroutine-jspi.c
+new file mode 100644
+index 0000000000..9cc365ccff
+--- /dev/null
++++ b/util/coroutine-jspi.c
+@@ -0,0 +1,145 @@
++/*
++ * QEMU coroutines using WebAssembly JavaScript Promise Integration.
++ *
++ * SPDX-License-Identifier: LGPL-2.1-or-later
++ *
++ * Each coroutine owns an ordinary QEMU C stack and a suspended Wasm value
++ * stack. The latter lives in its pthread's JS realm, as with the pinned Wasm
++ * fiber backend. Completed coroutines have no continuation and may migrate
++ * through QEMU's global release pool. Live continuations must not migrate.
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/coroutine_int.h"
++#include "qemu/coroutine-tls.h"
++#include "qemu/error-report.h"
++#include "qemu/notify.h"
++#include "qemu/thread.h"
++#include <emscripten/stack.h>
++
++#ifndef __EMSCRIPTEN__
++#error The JSPI coroutine backend requires Emscripten
++#endif
++
++/* Implemented by browser-linux/runtime-execution.js, not Asyncify fibers. */
++void sting_jspi_init(uintptr_t leader, uintptr_t base, uintptr_t limit,
++                     uintptr_t entry, uintptr_t current);
++CoroutineAction sting_jspi_swap(uintptr_t from, uintptr_t to,
++                               CoroutineAction action,
++                               uintptr_t base, uintptr_t limit);
++void sting_jspi_thread_cleanup(uintptr_t leader);
++
++typedef struct {
++    Coroutine base;
++    void *stack;
++    size_t stack_size;
++    pthread_t owner;
++    bool owner_valid;
++} CoroutineJspi;
++
++QEMU_DEFINE_STATIC_CO_TLS(Coroutine *, current);
++QEMU_DEFINE_STATIC_CO_TLS(CoroutineJspi *, leader);
++QEMU_DEFINE_STATIC_CO_TLS(Notifier, leader_cleanup_notifier);
++
++static uintptr_t coroutine_trampoline(CoroutineJspi *co)
++{
++    Coroutine *caller;
++
++    co->base.entry(co->base.entry_arg);
++    caller = co->base.caller;
++    co->owner_valid = false;
++    /* Return, rather than parking a terminated continuation. The JS scheduler
++     * waits for the promising entry to settle before resuming the caller. */
++    return (uintptr_t)caller;
++}
++
++Coroutine *qemu_coroutine_new(void)
++{
++    CoroutineJspi *co = g_malloc0(sizeof(*co));
++
++    co->stack_size = COROUTINE_STACK_SIZE;
++    co->stack = qemu_alloc_stack(&co->stack_size);
++    return &co->base;
++}
++
++void qemu_coroutine_delete(Coroutine *base)
++{
++    CoroutineJspi *co = DO_UPCAST(CoroutineJspi, base, base);
++
++    if (co->owner_valid) {
++        error_report("cannot delete a live JSPI coroutine");
++        abort();
++    }
++    qemu_free_stack(co->stack, co->stack_size);
++    g_free(co);
++}
++
++CoroutineAction qemu_coroutine_switch(Coroutine *from, Coroutine *to,
++                                      CoroutineAction action)
++{
++    CoroutineJspi *target = DO_UPCAST(CoroutineJspi, base, to);
++    uintptr_t limit = (uintptr_t)target->stack;
++    uintptr_t base = (limit + target->stack_size) & ~(uintptr_t)15;
++
++    if (target->owner_valid && !pthread_equal(target->owner, pthread_self())) {
++        /* JSPI promises and suspended Wasm stacks cannot be transferred via
++         * postMessage. Never resume a different worker's stack accidentally.
++         * The fork already keeps 9p coroutines on their original pthread in
++         * hw/9pfs/coth.h; this does not change that scheduling contract. */
++        error_report("live JSPI coroutine cannot migrate between pthreads");
++        abort();
++    }
++    if (!target->owner_valid) {
++        target->owner = pthread_self();
++        target->owner_valid = true;
++    }
++    return sting_jspi_swap((uintptr_t)from, (uintptr_t)to, action, base, limit);
++}
++
++static void leader_cleanup(Notifier *notifier, void *opaque)
++{
++    CoroutineJspi *co = get_leader();
++
++    sting_jspi_thread_cleanup((uintptr_t)&co->base);
++    set_current(NULL);
++    set_leader(NULL);
++    g_free(co);
++}
++
++Coroutine *qemu_coroutine_self(void)
++{
++    Coroutine *self = get_current();
++
++    if (!self) {
++        CoroutineJspi *co = get_leader();
++
++        if (!co) {
++            Notifier *cleanup = get_ptr_leader_cleanup_notifier();
++
++            co = g_malloc0(sizeof(*co));
++            co->stack = (void *)emscripten_stack_get_end();
++            co->stack_size = emscripten_stack_get_base() -
++                             emscripten_stack_get_end();
++            co->owner = pthread_self();
++            co->owner_valid = true;
++            cleanup->notify = leader_cleanup;
++            set_leader(co);
++            qemu_thread_atexit_add(cleanup);
++            sting_jspi_init((uintptr_t)&co->base,
++                            emscripten_stack_get_base(),
++                            emscripten_stack_get_end(),
++                            (uintptr_t)coroutine_trampoline,
++                            (uintptr_t)get_ptr_current());
++        }
++        self = &co->base;
++        set_current(self);
++    }
++    return self;
++}
++
++bool qemu_in_coroutine(void)
++{
++    Coroutine *self = get_current();
++
++    return self && self->caller;
++}

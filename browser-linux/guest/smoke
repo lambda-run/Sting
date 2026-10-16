@@ -12,6 +12,16 @@ cat /proc/self/cgroup
 for f in memory.max memory.swap.max pids.max memory.events; do printf '%s=' "$f"; cat "$STING_BROWSER_CGROUP/$f"; done
 zcat /proc/config.gz | grep -E '^CONFIG_(USER_NS|OVERLAY_FS|MEMCG|CGROUPS|SWAP|SECCOMP|SECURITY_LANDLOCK)='
 unshare --user --map-root-user --mount --pid --fork /bin/bash -lc 'test "$$" = 1; printf "namespace isolation verified\n"'
+python3 - <<'PY'
+import errno
+import os
+try:
+    os.open("/hot/.sting-errno-probe-missing", os.O_RDONLY)
+except OSError as failure:
+    assert failure.errno == errno.ENOENT, failure
+else:
+    raise AssertionError("missing immutable-share file unexpectedly opened")
+PY
 cat > /tmp/elf.c <<'C'
 #include <stdio.h>
 int main(void) { puts("native ELF toolchain executed"); return 0; }
@@ -25,6 +35,10 @@ cc -O2 -march=x86-64 /hot/strings.c -o /tmp/sting-strings
 /tmp/sting-strings
 cc -O2 -march=x86-64 /hot/code-cache.c -o /tmp/sting-code-cache
 /tmp/sting-code-cache
+if (( $(getconf _NPROCESSORS_ONLN) > 1 )); then
+  cc -O2 -std=gnu11 -march=x86-64 -pthread /hot/smp.c -o /tmp/sting-smp
+  /tmp/sting-smp
+fi
 mkdir -p /workspace/proof
 run_bounded() {
   local log status=0

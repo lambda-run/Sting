@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><title>Runtime execution integration probe</title>
+<link rel="stylesheet" href="xterm.css">
+<h1>Actual Wasm coroutine and libffi integration</h1>
+<p>This runs the compiled runtime consumer. It does not substitute for Linux guest acceptance.</p>
+<pre id="status">Starting…</pre><div id="terminal"></div>
+<script src="xterm.js"></script><script src="xterm-pty.js"></script>
+<script type="module">
+const kind = new URL(location.href).searchParams.get('probe') || 'ffi';
+if (!['ffi', 'coroutine'].includes(kind)) throw Error('probe must be ffi or coroutine');
+const filename = kind === 'coroutine' ? 'coroutine-probe.js' : 'execution-probe.js';
+const {default: initialize} = await import('./' + filename);
+const terminal = new Terminal({cols: 110, rows: 24});
+terminal.open(document.getElementById('terminal'));
+const {master, slave} = openpty();
+const decoder = new TextDecoder();
+const original = terminal.write.bind(terminal);
+window.executionProbe = {kind, exitCode: null, transcript: '', error: null};
+let runtime;
+const deadline = setTimeout(() => {
+  if (executionProbe.exitCode !== null || executionProbe.error) return;
+  executionProbe.error = 'Real execution consumer exceeded its 30-second observer';
+  document.getElementById('status').textContent = 'FAIL: ' + executionProbe.error;
+  runtime?.PThread?.terminateAllThreads?.();
+}, 30000);
+terminal.write = (data, callback) => {
+  executionProbe.transcript += typeof data === 'string' ? data : decoder.decode(Uint8Array.from(data), {stream: true});
+  original(data, callback);
+};
+terminal.loadAddon(master);
+document.getElementById('status').textContent = 'Running actual ' + kind + ' consumer…';
+try {
+  runtime = await initialize({
+    pty: slave,
+    mainScriptUrlOrBlob: new URL(filename, location.href).href,
+    onExit(code) {
+      clearTimeout(deadline);
+      executionProbe.exitCode = code;
+      const proven = kind === 'ffi'
+        ? executionProbe.transcript.includes('STING_EXECUTION_PROBE_OK')
+        : executionProbe.transcript.includes('/emscripten/c-stack-suspension')
+          && executionProbe.transcript.includes('/emscripten/pthread-stacks');
+      if (code === 0 && !proven) executionProbe.error = 'Consumer exited without its required behavior markers';
+      document.getElementById('status').textContent = code === 0 && !executionProbe.error
+        ? 'PASS: actual ' + kind + ' consumer exited 0 with behavior markers'
+        : 'FAIL: ' + (executionProbe.error || 'consumer exited ' + code);
+    },
+    onAbort(reason) {
+      clearTimeout(deadline);
+      executionProbe.error = String(reason);
+      document.getElementById('status').textContent = 'ABORT: ' + reason;
+    },
+  });
+} catch (error) {
+  clearTimeout(deadline);
+  executionProbe.error = String(error.stack || error);
+  document.getElementById('status').textContent = 'FAIL: ' + executionProbe.error;
+}
+</script></html>

@@ -1,4 +1,5 @@
 import init from './out.js';
+import {preparePrebootRuntime} from './migration.mjs';
 
 const term = new Terminal({cols: 110, rows: 32, scrollback: 10000, fontSize: 14});
 term.open(document.getElementById('terminal'));
@@ -19,6 +20,7 @@ let shellIdle = false;
 let promptSequence = 0;
 let controlText = '';
 let snapshot = null;
+let coldPrebootRelease = null;
 
 function notify(type, fields = {}) {
   parent.postMessage({type, vmId, ...fields}, location.origin);
@@ -125,8 +127,8 @@ function guestControl(control) {
       queueMicrotask(() => {
         if (snapshot !== operation || operation.phase !== 'frozen') return;
         try {
-          // FS.readFile makes the one frozen-disk copy; transfer it without another copy.
-          const bytes = runtime.FS.readFile('/disk.img').buffer;
+          // Native WasmFS makes one frozen-disk copy into a transferable buffer.
+          const bytes = runtime.stingFS.readFile('/disk.img').buffer;
           parent.postMessage({type: 'snapshot', vmId, requestId: operation.id, bytes}, location.origin, [bytes]);
         } catch (error) {
           abortSnapshot(operation, 'Frozen disk copy failed: ' + error.message);
@@ -186,6 +188,9 @@ term.write = (data, callback) => {
     failureReported = true;
     notify('error', {message: 'Linux halted before shell startup. Inspect the retained serial console.'});
   }
+  if (coldPrebootRelease && /STING_PREBOOT_CHECKPOINT_V1\r*\n/.test(rolling)) {
+    coldPrebootRelease();
+  }
   // Guest TTY and QEMU stdio can each apply ONLCR; retain raw diagnostics.
   if (!begun && /STING_LINUX_READY[^\r\n]*\r*\n/.test(rolling)) {
     begun = true;
@@ -234,7 +239,19 @@ async function boot(message) {
   config.mainScriptUrlOrBlob = new URL('out.js', location.href).href;
   config.onAbort = sendError;
   config.printErr = line => console.error(line);
+  const preboot = preparePrebootRuntime(config, message, manifest);
+  let releaseSent = false;
+  const releasePreboot = () => {
+    if (releaseSent) return;
+    releaseSent = true;
+    coldPrebootRelease = null;
+    queueMicrotask(() => controlInput(preboot.release));
+  };
+  if (preboot.mode === 'cold') coldPrebootRelease = releasePreboot;
+  config.stingIncomingReady = releasePreboot;
+  const initializeFiles = [];
   let info = 'mr: hot\ne: /hot/entry\n';
+  info += preboot.info;
   info += 'env: STING_BROWSER_PROMPT_NONCE=' + shellNonce + '\n';
   info += 'env: STING_BROWSER_CALLBACK_PORT=' + (message.callbackPort || '') + '\n';
   info += 'env: STING_BROWSER_TRANSPORT=' + message.transport + '\n';
@@ -242,8 +259,11 @@ async function boot(message) {
   info += 'env: STING_BROWSER_TERM_ROWS=' + term.rows + '\n';
   const mac = '02:00:00:00:00:01';
   if (message.transport === 'relay') {
+    if (message.session?.vmId !== message.vmId) throw Error('Relay session does not belong to this VM');
     config.websocket = {
-      url: new URL('/relay?cap=' + encodeURIComponent(message.session.capability) + '&callback=' + encodeURIComponent(message.callbackPort || ''), location.href)
+      url: new URL('/relay?cap=' + encodeURIComponent(message.session.capability)
+        + '&vmId=' + encodeURIComponent(message.session.vmId)
+        + '&callback=' + encodeURIComponent(message.callbackPort || ''), location.href)
         .href.replace(/^http/, 'ws'),
     };
     info += 'n:' + mac + '\n';
@@ -265,9 +285,9 @@ async function boot(message) {
         cert => { clearTimeout(deadline); resolve(cert); },
       );
     });
-    config.preRun.push(module => {
-      module.FS.mkdir('/.wasmenv');
-      module.FS.writeFile('/.wasmenv/proxy.crt', certificate);
+    initializeFiles.push(module => {
+      module.stingFS.mkdir('/.wasmenv');
+      module.stingFS.writeFile('/.wasmenv/proxy.crt', certificate, {immutable: true, mode: 0o444});
     });
     info += 'n:' + mac + '\nm: .wasmenv\n';
     info += 'env: SSL_CERT_FILE=/.wasmenv/proxy.crt\n';
@@ -281,22 +301,32 @@ async function boot(message) {
     throw Error('An explicit network transport must be selected');
   }
   config.onRuntimeInitialized = () => {
+    // Native filesystem construction runs at initRuntime, after preRun.
+    // Populate all host/9p shares here before QEMU's main pthread starts.
+    for (const initialize of initializeFiles) initialize(config);
+    config.stingFS.writeFile('/disk.img', disk);
+    config.stingFS.mkdir('/hot');
+    const executables = new Set(['hot/entry', 'hot/boot', 'hot/save', 'hot/smoke', 'hot/callback-forwarder', 'hot/sting-go', 'hot/sting-c', 'hot/sting-auth']);
+    for (const {name, bytes} of hot) {
+      config.stingFS.writeFile('/' + name, bytes,
+        {immutable: true, mode: executables.has(name) ? 0o555 : 0o444});
+    }
+    config.stingFS.mkdir('/runtime-bindings', 0o700);
+    config.stingFS.writeFile('/runtime-bindings/info', info, {mode: 0o600});
+    config.stingFS.writeFile('/runtime-bindings/runtime-seed', preboot.seed, {mode: 0o600});
+    preboot.seed.fill(0);
     if (message.transport === 'relay') {
       config.websocket.on('error', networkFailure);
       config.websocket.on('close', networkFailure);
     }
+    // Drop startup-only source buffers once native storage owns their bytes.
+    hot.length = 0;
+    initializeFiles.length = 0;
+    config.onRuntimeInitialized = undefined;
   };
-  config.preRun.push(module => {
-    module.FS.writeFile('/disk.img', disk, {canOwn: true});
-    module.FS.mkdir('/hot');
-    const executables = new Set(['hot/entry', 'hot/boot', 'hot/save', 'hot/smoke', 'hot/callback-forwarder', 'hot/sting-go', 'hot/sting-c', 'hot/sting-auth']);
-    for (const {name, bytes} of hot) {
-      module.FS.writeFile('/' + name, bytes, {canOwn: true});
-      module.FS.chmod('/' + name, executables.has(name) ? 0o755 : 0o644);
-    }
-    module.FS.writeFile('/pack/info', info);
-  });
+  // Boot files above are native, not queued legacy FS preloads.
   runtime = await init(config);
+  notify('startup', {mode: preboot.mode});
   term.focus();
 }
 window.addEventListener('message', async event => {

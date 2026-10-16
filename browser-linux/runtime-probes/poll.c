@@ -1,10 +1,13 @@
 #define _GNU_SOURCE 1
 #include <emscripten.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
+#include <string.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -39,6 +42,29 @@ int main(void)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
     signal(SIGPIPE, SIG_IGN);
+    CHECK(mkdir("/sting-native-fs", 0700) == 0);
+    int directory = open("/sting-native-fs", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK);
+    CHECK(directory >= 0);
+    int file = openat(directory, "payload", O_CREAT | O_EXCL | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0600);
+    CHECK(file >= 0);
+    CHECK(write(file, "base", 4) == 4);
+    int original_flags = fcntl(file, F_GETFL);
+    CHECK(original_flags >= 0);
+    CHECK(fcntl(file, F_SETFL, original_flags | O_APPEND | O_NONBLOCK) == 0);
+    CHECK((fcntl(file, F_GETFL) & (O_ACCMODE | O_APPEND | O_NONBLOCK)) == (O_RDWR | O_APPEND | O_NONBLOCK));
+    CHECK(lseek(file, 0, SEEK_SET) == 0 && write(file, "+append", 7) == 7);
+    char contents[11];
+    CHECK(pread(file, contents, sizeof(contents), 0) == sizeof(contents));
+    CHECK(memcmp(contents, "base+append", sizeof(contents)) == 0);
+    CHECK(symlink("payload", "/sting-native-fs/link") == 0);
+    errno = 0;
+    CHECK(openat(directory, "link", O_RDONLY | O_NOFOLLOW) == -1 && errno == ELOOP);
+    CHECK(unlinkat(directory, "link", 0) == 0 && unlinkat(directory, "payload", 0) == 0);
+    errno = 0;
+    CHECK(openat(directory, "payload", O_RDONLY) == -1 && errno == ENOENT);
+    CHECK(close(file) == 0 && close(directory) == 0 && rmdir("/sting-native-fs") == 0);
+    printf("STING_NATIVE_FS_PROBE_OK\n");
+
     int pipefd[2];
     CHECK(pipe(pipefd) == 0);
     struct pollfd set[2] = {{ .fd = STDIN_FILENO, .events = POLLIN }, { .fd = pipefd[0], .events = POLLIN }};

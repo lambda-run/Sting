@@ -164,8 +164,18 @@ async function persistSnapshot(directory, transaction, bytes, previous) {
 function send(owner, type, fields = {}, transfer = []) {
   if (vm === owner) owner.frame.contentWindow?.postMessage({type, vmId: owner.id, ...fields}, location.origin, transfer);
 }
+function revokeSession(owner) {
+  if (!owner?.session?.capability || owner.sessionRevoked) return;
+  owner.sessionRevoked = true;
+  void fetch('/session?vmId=' + encodeURIComponent(owner.id), {
+    method: 'DELETE',
+    headers: {Authorization: 'Bearer ' + owner.session.capability},
+    keepalive: true,
+  }).catch(() => { /* Disconnect and pending-grant expiry also revoke server ownership. */ });
+}
 function destroyVM(owner, message) {
   if (!owner || vm !== owner) return;
+  revokeSession(owner);
   clearTimeout(owner.bootDeadline);
   const serial = owner.frame.contentWindow?.stingVM?.transcript()
     || owner.frame.contentDocument?.querySelector('.xterm-rows')?.innerText;
@@ -203,10 +213,14 @@ async function stopVM(message) {
 element('start').onclick = async () => {
   if (vm || action || stopPending) return;
   const operation = claim('starting');
+  const launch = {id: crypto.randomUUID(), session: null};
+  operation.launch = launch;
   status('Booting Linux: preparing transport and inspecting saved ext4 state…');
   let owner;
   try {
     if (!crossOriginIsolated) throw Error('COOP/COEP isolation required');
+    const startupMode = new URL(location.href).searchParams.get('startup') || 'auto';
+    if (!['auto', 'cold', 'resume'].includes(startupMode)) throw Error('startup must be auto, cold, or resume');
     const transport = element('transport').value;
     const authMode = element('auth-mode').value;
     const callbackPort = element('callback-port').value;
@@ -214,9 +228,11 @@ element('start').onclick = async () => {
     if (authMode === 'host' && callbackPort) throw Error('Callback forwarding is for guest-local login. Host-bridged login owns its listener on the host already.');
     let session;
     if (transport === 'relay') {
-      const response = await fetch('/session', {signal: AbortSignal.any([operation.controller.signal, AbortSignal.timeout(30000)])});
+      const response = await fetch('/session?vmId=' + encodeURIComponent(launch.id), {signal: AbortSignal.any([operation.controller.signal, AbortSignal.timeout(30000)])});
       if (!response.ok) throw Error('Host session unavailable');
-      session = await response.json();
+      launch.session = session = await response.json();
+      if (session.vmId !== launch.id) throw Error('Host session belongs to another VM');
+      checkSignal(operation.controller.signal);
     }
     const restored = await diskLock(operation, async directory => {
       const state = await committedDisk(directory);
@@ -226,13 +242,13 @@ element('start').onclick = async () => {
     checkSignal(operation.controller.signal);
     const frame = document.createElement('iframe');
     frame.title = 'Real Linux terminal';
-    owner = {id: crypto.randomUUID(), frame, loadedToken: restored.token, ready: false, idle: false, bootAt: performance.now()};
+    owner = Object.assign(launch, {frame, loadedToken: restored.token, ready: false, idle: false, bootAt: performance.now()});
     const shellNonce = crypto.randomUUID().replaceAll('-', '') + crypto.randomUUID().replaceAll('-', '');
     vm = owner;
     frame.onload = () => {
       if (vm !== owner || owner.bootSent) return;
       owner.bootSent = true;
-      send(owner, 'boot', {disk: restored.disk, transport, authMode, callbackPort, session, shellNonce}, restored.disk ? [restored.disk] : []);
+      send(owner, 'boot', {disk: restored.disk, transport, authMode, callbackPort, session, shellNonce, startupMode}, restored.disk ? [restored.disk] : []);
     };
     frame.src = 'vm.html';
     element('vm').replaceChildren(frame);
@@ -245,6 +261,7 @@ element('start').onclick = async () => {
       if (vm === owner) void stopVM('Linux boot deadline exceeded. Inspect the serial console before restarting.');
     }, 300000);
   } catch (error) {
+    revokeSession(launch);
     if (owner) destroyVM(owner, error.message);
     else status(error.message);
     if (error.recovery) {
@@ -407,12 +424,19 @@ window.addEventListener('message', event => {
   } else if (message.type === 'activity') {
     owner.idle = false;
     controls();
+  } else if (message.type === 'startup') {
+    owner.startupMode = message.mode;
+    if (!owner.ready) status((message.mode === 'resume' ? 'Resuming immutable native Linux preboot' : 'Cold-booting Linux')
+      + '; writable ext4 and this runtime’s entropy, clock and transport are bound independently…');
   } else if (message.type === 'ready') {
     clearTimeout(owner.bootDeadline);
     owner.ready = true;
     controls();
-    status('Linux ready. Interactive terminal and Ctrl-C are live; Save becomes available only at an observed idle top-level Bash prompt.');
-    element('metrics').textContent = 'Boot-to-Bash ' + ((performance.now() - owner.bootAt) / 1000).toFixed(3) + ' s (this run); ' + message.detail;
+    const resumed = /(?:^| )startup=resume(?: |$)/.test(message.detail);
+    status((resumed ? 'Native-preboot Linux resumed.' : 'Cold-booted Linux ready.')
+      + ' Interactive terminal and Ctrl-C are live; Save becomes available only at an observed idle top-level Bash prompt.');
+    element('metrics').textContent = (resumed ? 'Resume-to-Bash ' : 'Cold-boot-to-Bash ')
+      + ((performance.now() - owner.bootAt) / 1000).toFixed(3) + ' s (this run; includes browser setup); ' + message.detail;
   } else if (['snapshot', 'snapshot-result', 'snapshot-cancelled'].includes(message.type)) {
     const transaction = snapshot;
     if (!transaction || transaction.owner !== owner || message.requestId !== transaction.id || !transaction.sent) return;
@@ -444,8 +468,10 @@ window.addEventListener('beforeunload', event => {
   }
 });
 window.addEventListener('pagehide', () => {
+  revokeSession(action?.launch);
   action?.controller.abort(Error('Page closed during disk operation'));
   if (vm) {
+    revokeSession(vm);
     clearTimeout(vm.bootDeadline);
     vm.frame.remove();
     vm = null;

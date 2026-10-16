@@ -1,0 +1,120 @@
+diff --git a/src/wasm32/ffi.c b/src/wasm32/ffi.c
+index 399a06e..bb974ca 100644
+--- a/src/wasm32/ffi.c
++++ b/src/wasm32/ffi.c
+@@ -57,6 +57,25 @@ EM_JS_DEPS(libffi, "$getWasmTableEntry,$setWasmTableEntry,$getEmptyTableSlot,$co
+ #define JS_FUNCTION_TO_WASM createLegalizerWrapper
+ #endif
+ 
++/* JSPI may not suspend across an ordinary JavaScript FFI activation. Both
++ * directions need an explicit suspending import and a promising Wasm entry.
++ * Keep all upstream ABI marshalling, including structs, varargs and i64. */
++#if defined(STING_JSPI)
++#if !WASM_BIGINT
++#error Sting JSPI requires the pinned WASM_BIGINT ABI
++#endif
++EM_JS_DEPS(libffi_jspi, "$StingJspi");
++#undef CALL_FUNCTION_POINTER
++#define CALL_FUNCTION_POINTER(ptr, args...) (await StingJspi.call(ptr, args))
++#undef JS_FUNCTION_TO_WASM
++#define JS_FUNCTION_TO_WASM(trampoline, signature) StingJspi.closure(trampoline, signature)
++#define EM_JS_CALL_MACROS(ret, name, args, body...) EM_ASYNC_JS(ret, name, args, body)
++#define JSPI_ASYNC async
++#else
++#define EM_JS_CALL_MACROS EM_JS_MACROS
++#define JSPI_ASYNC
++#endif
++
+ // Signature calculations are not needed if WASM_BIGINT is present.
+ #if WASM_BIGINT
+ #define SIG(sig)
+@@ -64,19 +83,19 @@ EM_JS_DEPS(libffi, "$getWasmTableEntry,$setWasmTableEntry,$getEmptyTableSlot,$co
+ #define SIG(sig) sig
+ #endif
+ 
+-#define DEREF_U8(addr, offset) HEAPU8[addr + offset]
+-#define DEREF_S8(addr, offset) HEAP8[addr + offset]
+-#define DEREF_U16(addr, offset) HEAPU16[(addr >> 1) + offset]
+-#define DEREF_S16(addr, offset) HEAP16[(addr >> 1) + offset]
+-#define DEREF_U32(addr, offset) HEAPU32[(addr >> 2) + offset]
+-#define DEREF_S32(addr, offset) HEAP32[(addr >> 2) + offset]
++#define DEREF_U8(addr, offset) HEAPU8[((addr) + (offset)) >>> 0]
++#define DEREF_S8(addr, offset) HEAP8[((addr) + (offset)) >>> 0]
++#define DEREF_U16(addr, offset) HEAPU16[((addr) >>> 1) + (offset)]
++#define DEREF_S16(addr, offset) HEAP16[((addr) >>> 1) + (offset)]
++#define DEREF_U32(addr, offset) HEAPU32[((addr) >>> 2) + (offset)]
++#define DEREF_S32(addr, offset) HEAP32[((addr) >>> 2) + (offset)]
+ 
+-#define DEREF_F32(addr, offset) HEAPF32[(addr >> 2) + offset]
+-#define DEREF_F64(addr, offset) HEAPF64[(addr >> 3) + offset]
++#define DEREF_F32(addr, offset) HEAPF32[((addr) >>> 2) + (offset)]
++#define DEREF_F64(addr, offset) HEAPF64[((addr) >>> 3) + (offset)]
+ 
+ #if WASM_BIGINT
+ // We have HEAPU64 in this case.
+-#define DEREF_U64(addr, offset) HEAPU64[(addr >> 3) + offset]
++#define DEREF_U64(addr, offset) HEAPU64[((addr) >>> 3) + (offset)]
+ #endif
+ 
+ 
+@@ -187,7 +206,7 @@ unbox_small_structs, (ffi_type type_ptr), {
+   return [type_ptr, type_id];
+ })
+ 
+-EM_JS_MACROS(
++EM_JS_CALL_MACROS(
+ void,
+ ffi_call_js, (ffi_cif *cif, ffi_fp fn, void *rvalue, void **avalue),
+ {
+@@ -421,10 +440,19 @@ ffi_call_js, (ffi_cif *cif, ffi_fp fn, void *rvalue, void **avalue),
+   }
+   stackRestore(cur_stack_ptr);
+   stackAlloc(0); // stackAlloc enforces alignment invariants on the stack pointer
++#if defined(STING_JSPI)
++  var result;
++  try {
++    result = CALL_FUNCTION_POINTER(fn, args);
++  } finally {
++    stackRestore(orig_stack_ptr);
++  }
++#else
+   var result = CALL_FUNCTION_POINTER(fn, args);
+   // Put the stack pointer back (we moved it if there were any struct args or we
+   // made a varargs call)
+   stackRestore(orig_stack_ptr);
++#endif
+ 
+   // We need to return by argument. If return value was a nontrivial struct or
+   // long double, the onwards call already put the return value in rvalue
+@@ -749,7 +777,7 @@ ffi_prep_closure_loc_js,
+     sig += "i";
+   }
+   LOG_DEBUG("CREATE_CLOSURE",  "sig:", sig);
+-  function trampoline() {
++  JSPI_ASYNC function trampoline() {
+     var args = Array.prototype.slice.call(arguments);
+     var size = 0;
+     var orig_stack_ptr = stackSave();
+@@ -883,11 +911,22 @@ ffi_prep_closure_loc_js,
+     stackRestore(cur_ptr);
+     stackAlloc(0); // stackAlloc enforces alignment invariants on the stack pointer
+     LOG_DEBUG("CALL_CLOSURE",  "closure:", closure, "fptr", CLOSURE__fun(closure), "cif",  CLOSURE__cif(closure));
++#if defined(STING_JSPI)
++    try {
++      await StingJspi.call(CLOSURE__fun(closure), [
++          CLOSURE__cif(closure), ret_ptr, args_ptr,
++          CLOSURE__user_data(closure)
++      ]);
++    } finally {
++      stackRestore(orig_stack_ptr);
++    }
++#else
+     getWasmTableEntry(CLOSURE__fun(closure))(
+         CLOSURE__cif(closure), ret_ptr, args_ptr,
+         CLOSURE__user_data(closure)
+     );
+     stackRestore(orig_stack_ptr);
++#endif
+ 
+     // If we aren't supposed to return by argument, figure out what to return.
+     if (!ret_by_arg) {

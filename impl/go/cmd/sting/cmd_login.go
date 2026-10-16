@@ -1,11 +1,6 @@
 package main
 
-import (
-	"fmt"
-	"os"
-
-	"github.com/lambda-run/Sting/auth"
-)
+import "github.com/lambda-run/Sting/auth"
 
 func init() {
 	register("login", "log in using any bundled provider; no provider lists interactive choices", runLogin)
@@ -18,9 +13,7 @@ func init() {
 
 func authCommand(name string) func([]string) int {
 	return func(args []string) int {
-		err := auth.NewResolver().Exec(append([]string{name}, args...))
-		fmt.Fprintf(os.Stderr, "sting %s: %v\n", name, err)
-		return 1
+		return auth.NewResolver().CLI(append([]string{name}, args...))
 	}
 }
 

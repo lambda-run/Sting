@@ -1,5 +1,20 @@
 #!/bin/bash
 set -euo pipefail
+if [[ ! ${STING_BROWSER_RUNTIME_ID:-} =~ ^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$ || ! ${STING_BROWSER_STARTUP_MODE:-} =~ ^(cold|resume)$ ]]; then
+  printf 'Missing fresh browser runtime binding\n' >&2
+  exit 1
+fi
+# The immutable lower image is not an OS identity. A new writable root gets its
+# machine-id only after the bootstrap has reseeded Linux from this browser.
+# Once created in the ext4 upper, that OS identity survives every disk restore.
+if [[ ! -e /vmstate/rootfs-upper/etc/machine-id || ! -s /etc/machine-id ]]; then
+  IFS= read -r machine_uuid < /proc/sys/kernel/random/uuid
+  machine_id=${machine_uuid//-/}
+  [[ $machine_id =~ ^[a-f0-9]{32}$ ]] || { printf 'Kernel machine identity unavailable\n' >&2; exit 1; }
+  printf '%s\n' "$machine_id" > /etc/machine-id
+fi
+machine_id=$(< /etc/machine-id)
+[[ $machine_id =~ ^[a-f0-9]{32}$ && $machine_id != 00000000000000000000000000000000 ]] || { printf 'Invalid persisted machine identity\n' >&2; exit 1; }
 # /hot is a read-only 9p mapping of separately hashed final artifacts. Kernel
 # and JIT builds need not be repeated when the native implementations change.
 ln -sfn /hot/sting-go /hot/sting-c /hot/sting-auth /usr/local/bin/

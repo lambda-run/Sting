@@ -5,6 +5,10 @@ import {chromium} from 'playwright-core';
 import {mkdir} from 'node:fs/promises';
 import path from 'node:path';
 const origin = process.env.STING_BROWSER_URL || 'http://127.0.0.1:8788';
+const requestedStartupMode = process.env.STING_BOOT_MODE || 'auto';
+if (!['auto', 'cold', 'resume'].includes(requestedStartupMode)) throw Error('Invalid explicit Linux startup mode');
+const launchUrl = new URL(origin);
+launchUrl.searchParams.set('startup', requestedStartupMode);
 const executablePath = process.env.CHROMIUM || '/usr/bin/chromium';
 const output = path.join(import.meta.dir, '.deps/proof');
 await mkdir(output, {recursive: true});
@@ -13,10 +17,11 @@ const context = await browser.newContext({viewport: {width: 1280, height: 1000}}
 const page = await context.newPage();
 page.on('dialog', dialog => dialog.accept());
 const errors = [];
-page.on('pageerror', error => errors.push(String(error)));
+page.on('pageerror', error => errors.push(error.stack || String(error)));
 const bootStarted = performance.now();
+const runtimeBindings = [];
 try {
-  const response = await page.goto(origin);
+  const response = await page.goto(launchUrl.href);
   if (response.headers()['cross-origin-opener-policy'] !== 'same-origin' ||
       response.headers()['cross-origin-embedder-policy'] !== 'require-corp') {
     throw Error('Server did not provide COOP/COEP isolation');
@@ -54,6 +59,24 @@ try {
   async function wait(marker, timeout = 180000) {
     await frame.waitForFunction(marker => stingVM.transcript().replaceAll('\r', '').includes(marker), marker.replaceAll('\r', ''), {timeout});
   }
+  async function observeRuntimeBinding(role) {
+    const before = Date.now();
+    const readyTranscript = await frame.evaluate(() => stingVM.transcript().replaceAll('\r', ''));
+    const ready = readyTranscript.match(/^STING_LINUX_READY .* startup=(cold|resume) runtime=([a-f0-9-]{36})$/m);
+    if (!ready || !readyTranscript.includes('STING_PREBOOT_REBOUND entropy=platform-512 rtc=utc')) throw Error('Linux did not consume fresh destination entropy/RTC bindings');
+    if (requestedStartupMode !== 'auto' && ready[1] !== requestedStartupMode) throw Error('Requested startup mode was not actually observed');
+    await input("printf '\\nSTING_RUNTIME_BINDING runtime=%s machine=%s entropy=%s epoch=%s\\n' \"$(cat /run/sting-browser/runtime-id)\" \"$(cat /etc/machine-id)\" \"$(od -An -N16 -tx1 /dev/urandom | tr -d '[:space:]')\" \"$(date +%s)\" && printf 'STING_RUNTIME_BINDING_DONE\\n'\r");
+    await wait('STING_RUNTIME_BINDING_DONE\r\n', 60000);
+    const transcript = await frame.evaluate(() => stingVM.transcript().replaceAll('\r', ''));
+    const observed = transcript.match(/^STING_RUNTIME_BINDING runtime=([a-f0-9-]{36}) machine=([a-f0-9]{32}) entropy=([a-f0-9]{32}) epoch=([0-9]+)$/m);
+    if (!observed || observed[1] !== ready[2]) throw Error('Guest runtime identity disagrees with its fresh launch binding');
+    const epoch = Number(observed[4]);
+    if (epoch < Math.floor(before / 1000) - 5 || epoch > Math.ceil(Date.now() / 1000) + 5) throw Error('Guest wall clock did not rebind to the destination real clock');
+    if (runtimeBindings.some(binding => binding.runtimeId === observed[1] || binding.entropy === observed[3])) throw Error('VM restart reused runtime identity or kernel random output');
+    if (runtimeBindings.length && observed[2] !== runtimeBindings[0].machineId) throw Error('Full-root restore replaced the persisted OS machine identity');
+    runtimeBindings.push({role, startup: ready[1], runtimeId: observed[1], machineId: observed[2], entropy: observed[3], epoch});
+  }
+  await observeRuntimeBinding('initial-relay');
   const commandStarted = performance.now();
   await input('sting-browser-smoke\r');
   // Exhaustive guest MMU/REP/SMC probes do not change the 300-second boot deadline.
@@ -76,6 +99,7 @@ try {
   await page.selectOption('#transport', 'relay');
   await page.click('#start');
   frame = await vm();
+  await observeRuntimeBinding('saved-root-relay');
   await input('sha256sum -c /workspace/save-proof.sha256 && printf "RESTORE_OK\\n"\r');
   await wait('RESTORE_OK\r\n');
   await Bun.write(path.join(output, 'restored-serial.txt'), await frame.evaluate(() => stingVM.transcript()));
@@ -86,6 +110,7 @@ try {
   await page.selectOption('#transport', 'browser');
   await page.click('#start');
   frame = await vm();
+  await observeRuntimeBinding('browser-fetch');
   await input('curl --fail --max-time 30 '+origin+'/network-proof | grep STING_FETCH_ENDPOINT && printf "BROWSER_FETCH_OK\\n"\r');
   await wait('BROWSER_FETCH_OK\r\n', 60000);
   await input('env -u CURL_CA_BUNDLE -u SSL_CERT_FILE curl --fail --max-time 30 https://httpbingo.org/get > /workspace/fetch-https.json && jq -e \'.url == "https://httpbingo.org/get"\' /workspace/fetch-https.json && cp /.wasmenv/proxy.crt /workspace/prior-fetch-ca.pem && printf "BROWSER_FETCH_TLS_DIRECTORY_OK\\n"\r');
@@ -99,6 +124,7 @@ try {
   await page.selectOption('#auth-mode', 'host');
   await page.click('#start');
   frame = await vm();
+  await observeRuntimeBinding('host-auth-relay');
   await input('sha256sum -c /workspace/trust-bundle.sha256 && openssl x509 -in /workspace/prior-fetch-ca.pem -noout && { openssl verify -no-CAfile -no-CAstore -CApath /etc/ssl/certs /workspace/prior-fetch-ca.pem >/tmp/prior-fetch-trust 2>&1; trust_status=$?; test "$trust_status" = 2; } && printf "PRIOR_FETCH_CA_REJECTED\\n"\r');
   await wait('PRIOR_FETCH_CA_REJECTED\r\n', 60000);
   await input("bridge_denied=1; for binary in sting-go sting-c; do if STING_AUTH_BRIDGE_TOKEN=proof-rejected-capability-00000000 \"$binary\" providers --json >/tmp/bridge-rejection 2>&1; then bridge_denied=0; fi; done; test \"$bridge_denied\" = 1 && printf 'HOST_AUTH_CAPABILITY_REJECTED\\n'\r");
@@ -120,7 +146,7 @@ try {
   }
   await Bun.write(path.join(output, 'host-auth-bridge-serial.txt'), await frame.evaluate(() => stingVM.transcript()));
   await page.screenshot({path: path.join(output, 'linux-host-auth-bridge.png'), fullPage: true});
-  const evidence = {bootMs, smokeMs, hostRegistrySha256, hostAuthCliMs, browserErrors: errors, origin, output};
+  const evidence = {bootMs, startupMode: runtimeBindings[0].startup, requestedStartupMode, runtimeBindings, smokeMs, hostRegistrySha256, hostAuthCliMs, browserErrors: errors, origin, output};
   await Bun.write(path.join(output, 'measurements.json'), JSON.stringify(evidence, null, 2));
   console.log(JSON.stringify(evidence, null, 2));
   if (errors.length) throw Error('Browser reported errors; inspect captured evidence');

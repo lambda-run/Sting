@@ -95,3 +95,20 @@ boundaries remain independently pinned and exercised in Chromium.
 The source-build manifest hashes the canonical shared `spec` tree as well as
 both native implementation trees.
 
+Explicit browser host-auth mode now uses native Go/C public WebSocket clients.
+The complete helper remains installed for guest-owned credential lifecycle,
+refresh and gateway behavior; the optimization removes only unused guest Bun
+transport startup. `Resolver.CLI`/`st_auth_cli` own the mode selection and exit
+status. Go bridge `Resolver.Run` accepts files or bounded `Len() int` memory
+readers, rejecting uninterruptible generic readers rather than closing a
+caller's input or leaving a blocked reader goroutine behind.
+
+Run `bun impl/go/auth/bridge-proof.ts bin/sting-auth impl/go/bin/sting impl/c/bin/sting`
+for the actual isolated host server/engine, both native frontends, complete
+provider equality, fake device/PKCE flows and fresh relay-bound capability
+mint/bind/revoke checks. It deliberately supplies a nonexistent guest helper
+path. `make check` also covers the ordinary complete-engine path and both
+implementations' shared contracts. These consumers do not authorize paid calls
+or importing any real user's credential store.
+
+

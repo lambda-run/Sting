@@ -11,6 +11,8 @@ const relayCapability = crypto.randomUUID() + crypto.randomUUID();
 const relayPort = 18889;
 const children = new Set();
 const sockets = new Set();
+const managementGrant = {kind: 'management', revoked: false};
+const vmGrants = new Map();
 let relayOwner;
 let relayTeardown = Promise.resolve();
 let gateway;
@@ -106,16 +108,20 @@ await providerRegistry();
 }
 function releaseRelay(owner) {
   if (owner.release) return owner.release;
+  const completion = Promise.withResolvers();
+  owner.release = completion.promise;
   owner.cancelled = true;
+  if (owner.grant) revokeVmGrant(owner.grant);
   if (owner.child?.exitCode === null) owner.child.kill();
   for (const connection of owner.callbackConnections) connection.destroy();
   const callbackClosed = new Promise(resolve => {
     if (!owner.callback6?.listening) { resolve(); return; }
     owner.callback6.close(resolve);
   });
-  owner.release = Promise.all([owner.child?.exited, callbackClosed]).then(() => {
+  Promise.all([owner.child?.exited, callbackClosed]).then(() => {
     if (relayOwner === owner) relayOwner = undefined;
-  });
+    completion.resolve();
+  }, completion.reject);
   relayTeardown = owner.release;
   return owner.release;
 }
@@ -190,8 +196,26 @@ function safeOrigin(request) {
   const supplied = request.headers.get('origin');
   return !supplied || supplied === origin;
 }
-function bearer(request) {
-  return request.headers.get('authorization') === `Bearer ${capability}`;
+function requestGrant(request) {
+  const authorization = request.headers.get('authorization');
+  if (authorization === `Bearer ${capability}`) return managementGrant;
+  if (!authorization?.startsWith('Bearer ')) return null;
+  const grant = vmGrants.get(authorization.slice(7));
+  if (!grant || grant.revoked || !grant.owner || grant.owner.cancelled) return null;
+  return grant;
+}
+function revokeVmGrant(grant) {
+  if (grant.revoked) return;
+  grant.revoked = true;
+  clearTimeout(grant.expiry);
+  vmGrants.delete(grant.capability);
+  grant.controller.abort(Error('VM capability ownership ended'));
+  for (const socket of grant.sockets) {
+    socket.data.closed = true;
+    socket.data.child?.kill();
+    socket.data.child?.terminal?.close();
+    socket.close(1001, 'VM capability ownership ended');
+  }
 }
 function allowedAuthArguments(argv) {
   if (!Array.isArray(argv) || !argv.length || argv.length > 12 || argv.some(arg => typeof arg !== 'string' || /[\x00-\x1f\x7f]/.test(arg))) return false;
@@ -224,6 +248,7 @@ function allowedAuthArguments(argv) {
 }
 function authMessage(socket, message) {
   const frame = JSON.parse(String(message));
+  if (socket.data.grant?.revoked) throw Error('VM auth capability has been revoked');
   if (frame.type === 'start') {
     if (socket.data.child || !allowedAuthArguments(frame.argv)) throw Error('Auth command rejected');
     const cols = Math.min(240, Math.max(20, Number(frame.cols) || 80));
@@ -258,20 +283,52 @@ const publicGatewayRoutes = new Map([
 ]);
 const server = Bun.serve({hostname: host, port, idleTimeout: 255,
   async fetch(request, server) {
+    let requestCapability;
     try {
       const url = new URL(request.url);
-      const guestRequest = url.pathname.startsWith('/auth/') && url.host === `192.168.127.254:${port}` && bearer(request);
+      requestCapability = request.headers.get('authorization')?.replace(/^Bearer /, '') || url.searchParams.get('cap');
+      const access = requestGrant(request);
+      const guestRequest = url.pathname.startsWith('/auth/') && url.host === `192.168.127.254:${port}` && access;
       if ((url.host !== new URL(origin).host && !guestRequest) || !safeOrigin(request)) return new Response('Origin rejected', {status: 403, headers});
-      if (url.pathname === '/session') return Response.json({capability, authAvailable: true, gatewayUrl: `http://192.168.127.254:${port}/auth`, bridgeUrl: `ws://192.168.127.254:${port}/auth/terminal`}, {headers});
+      if (url.pathname === '/session') {
+        const vmId = url.searchParams.get('vmId');
+        if (request.method === 'DELETE') {
+          const token = request.headers.get('authorization')?.replace(/^Bearer /, '');
+          const grant = vmGrants.get(token);
+          if (!grant || grant.vmId !== vmId) return new Response('VM capability rejected', {status: 403, headers});
+          if (grant.owner) await releaseRelay(grant.owner);
+          else revokeVmGrant(grant);
+          return new Response(null, {status: 204, headers});
+        }
+        if (request.method !== 'GET') return new Response('Session requires GET or DELETE', {status: 405, headers});
+        let token = capability;
+        if (vmId !== null) {
+          if (!/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(vmId)) return new Response('Invalid VM identity', {status: 400, headers});
+          for (const grant of vmGrants.values()) {
+            if (grant.vmId !== vmId) continue;
+            if (grant.owner && !grant.revoked) return new Response('VM identity already owns a relay', {status: 409, headers});
+            revokeVmGrant(grant);
+          }
+          if (vmGrants.size >= 32) return new Response('Pending VM session limit reached', {status: 429, headers});
+          token = crypto.randomUUID() + crypto.randomUUID();
+          const grant = {kind: 'vm', vmId, capability: token, owner: null, revoked: false, sockets: new Set(), controller: new AbortController(), expiry: null};
+          grant.expiry = setTimeout(() => revokeVmGrant(grant), 300000);
+          vmGrants.set(token, grant);
+        }
+        return Response.json({capability: token, vmId, authAvailable: true, gatewayUrl: `http://192.168.127.254:${port}/auth`, bridgeUrl: `ws://192.168.127.254:${port}/auth/terminal`}, {headers});
+      }
       if (url.pathname === '/network-proof') return new Response('STING_FETCH_ENDPOINT\n', {headers: {...headers, 'Content-Type': 'text/plain', 'Access-Control-Allow-Origin': '*'}});
       if (url.pathname === '/relay') {
-        if (url.searchParams.get('cap') !== capability || request.headers.get('origin') !== origin) return new Response('Relay capability rejected', {status: 403, headers});
+        const grant = vmGrants.get(url.searchParams.get('cap'));
+        if (!grant || grant.revoked || grant.owner || grant.vmId !== url.searchParams.get('vmId') || request.headers.get('origin') !== origin) return new Response('Relay capability rejected', {status: 403, headers});
         const callback = url.searchParams.get('callback');
         const callbackPort = callback ? Number(callback) : null;
         if (callback && (!/^[1-9]\d{3,4}$/.test(callback) || !callbackPorts.has(callbackPort))) return new Response('Only a selected provider registry callback port may be forwarded', {status: 400, headers});
         if (!websocketIntent(request)) return new Response('WebSocket upgrade required', {status: 426, headers});
         if (relayOwner) return new Response('This host relay already has an active or starting VM; stop it before another boot', {status: 409, headers});
-        const owner = {callbackPort, child: null, callback6: null, callbackConnections: new Set(), socket: null, cancelled: false, release: null};
+        const owner = {grant, callbackPort, child: null, callback6: null, callbackConnections: new Set(), socket: null, cancelled: false, release: null};
+        grant.owner = owner;
+        clearTimeout(grant.expiry);
         relayOwner = owner;
         try {
           await startRelay(owner, request.signal);
@@ -288,12 +345,12 @@ const server = Bun.serve({hostname: host, port, idleTimeout: 255,
       }
       if (url.pathname === '/auth/terminal' || url.pathname === '/auth-terminal') {
         const browserAuth = url.pathname === '/auth-terminal' && request.headers.get('origin') === origin && url.searchParams.get('cap') === capability;
-        if (!bearer(request) && !browserAuth) return new Response('Auth capability rejected', {status: 403, headers});
-        if (server.upgrade(request, {data: {kind: 'auth', child: null, closed: false}})) return;
+        if (!access && !browserAuth) return new Response('Auth capability rejected', {status: 403, headers});
+        if (server.upgrade(request, {data: {kind: 'auth', grant: access || managementGrant, child: null, closed: false}})) return;
         return new Response('WebSocket upgrade required', {status: 426, headers});
       }
       if (url.pathname.startsWith('/auth/')) {
-        if (!bearer(request)) return new Response('Bridge capability rejected', {status: 401, headers});
+        if (!access) return new Response('Bridge capability rejected', {status: 401, headers});
         const upstreamPath = url.pathname.slice('/auth'.length);
         if (publicGatewayRoutes.get(upstreamPath) !== request.method) {
           return new Response('Host credential RPC is not exposed to browser guests', {status: 403, headers});
@@ -302,7 +359,8 @@ const server = Bun.serve({hostname: host, port, idleTimeout: 255,
         const upstreamHeaders = new Headers(request.headers);
         for (const name of ['host', 'origin', 'cookie']) upstreamHeaders.delete(name);
         upstreamHeaders.set('authorization', `Bearer ${gateway.token}`);
-        const response = await fetch(target, {method: request.method, headers: upstreamHeaders, body: ['GET', 'HEAD'].includes(request.method) ? undefined : request.body, redirect: 'manual', signal: request.signal});
+        const signal = access.kind === 'vm' ? AbortSignal.any([request.signal, access.controller.signal]) : request.signal;
+        const response = await fetch(target, {method: request.method, headers: upstreamHeaders, body: ['GET', 'HEAD'].includes(request.method) ? undefined : request.body, redirect: 'manual', signal});
         const resultHeaders = new Headers(response.headers);
         for (const [name, value] of Object.entries(headers)) resultHeaders.set(name, value);
         resultHeaders.delete('set-cookie');
@@ -313,7 +371,7 @@ const server = Bun.serve({hostname: host, port, idleTimeout: 255,
       }
       if (url.pathname === '/api/auth/check') {
         if (request.method !== 'GET') return new Response('Credential check requires GET', {status: 405, headers: {...headers, Allow: 'GET'}});
-        if (!bearer(request)) return new Response('Auth capability rejected', {status: 401, headers});
+        if (!access) return new Response('Auth capability rejected', {status: 401, headers});
         const response = await fetch(new URL('/v1/credentials/check', gateway.url), {headers: {authorization: `Bearer ${gateway.token}`}, signal: request.signal});
         return new Response(response.body, {status: response.status, headers: {...headers, 'Content-Type': 'application/json'}});
       }
@@ -328,7 +386,9 @@ const server = Bun.serve({hostname: host, port, idleTimeout: 255,
       }
       return new Response(file, {headers});
     } catch (error) {
-      console.error(String(error));
+      let message = String(error).replaceAll(capability, '[redacted]').replaceAll(relayCapability, '[redacted]');
+      if (requestCapability) message = message.replaceAll(requestCapability, '[redacted]');
+      console.error(message);
       return new Response('Runtime request failed', {status: 500, headers});
     }
   },
@@ -336,10 +396,15 @@ const server = Bun.serve({hostname: host, port, idleTimeout: 255,
     maxPayloadLength: 1024 * 1024,
     open(socket) {
       sockets.add(socket);
+      if (socket.data.grant?.kind === 'vm') {
+        if (socket.data.grant.revoked) { socket.close(1008, 'VM capability ownership ended'); return; }
+        socket.data.grant.sockets.add(socket);
+      }
       if (socket.data.kind !== 'relay') return;
       const owner = socket.data.owner;
       if (owner !== relayOwner || owner.cancelled) { socket.close(1011, 'Relay ownership ended'); return; }
       owner.socket = socket;
+      owner.grant.sockets.add(socket);
       let upstream;
       try { upstream = new WebSocket(`ws://${host}:${relayPort}`, {headers: {Authorization: `Bearer ${relayCapability}`, Origin: ''}}); }
       catch { socket.close(1011, 'Host network relay failed'); return; }
@@ -382,6 +447,8 @@ const server = Bun.serve({hostname: host, port, idleTimeout: 255,
       socket.data.child?.kill();
       socket.data.child?.terminal?.close();
       sockets.delete(socket);
+      socket.data.grant?.sockets?.delete(socket);
+      socket.data.owner?.grant?.sockets.delete(socket);
       if (socket.data.kind === 'relay') void releaseRelay(socket.data.owner);
     },
   },

@@ -13,6 +13,16 @@
 int st_auth_helper_json(size_t count, const char *const args[], char **out);
 int st_auth_helper_exec(size_t count, const char *const args[]);
 
+/* Public lifecycle frontend: explicit STING_AUTH_BRIDGE_URL/TOKEN selects the
+ * native ws(s) terminal client and returns its exit code; otherwise execs the
+ * bundled helper exactly as above. Bridge transport errors print a diagnostic
+ * and return 1; local exec errors retain -1 with st_err.
+ * CLI-only: owns signal handlers and raw terminal until return. No private
+ * resolver operation or guest credential store is reachable through it. */
+int st_auth_cli(size_t count, const char *const args[]);
+/* Low-level native bridge: transport errors instead return -1 with st_err. */
+int st_auth_bridge_cli(size_t count, const char *const args[]);
+
 /* Multithread-safe child creation. All argv, environment and file actions are
  * prepared before posix_spawn; child is its own process-group leader.
  * Optional private_name/value replace one child-only environment entry.

@@ -1,0 +1,59 @@
+diff --git a/glib/glist.c b/glib/glist.c
+index 754a3ec..db032ff 100644
+--- a/glib/glist.c
++++ b/glib/glist.c
+@@ -243,7 +243,8 @@ void
+ g_list_free_full (GList          *list,
+                   GDestroyNotify  free_func)
+ {
+-  g_list_foreach (list, (GFunc) free_func, NULL);
++  for (GList *node = list; node != NULL; node = node->next)
++    free_func (node->data);
+   g_list_free (list);
+ }
+ 
+diff --git a/glib/gslist.c b/glib/gslist.c
+index 7d4051c..eb20511 100644
+--- a/glib/gslist.c
++++ b/glib/gslist.c
+@@ -197,7 +197,8 @@ void
+ g_slist_free_full (GSList         *list,
+ 		   GDestroyNotify  free_func)
+ {
+-  g_slist_foreach (list, (GFunc) free_func, NULL);
++  for (GSList *node = list; node != NULL; node = node->next)
++    free_func (node->data);
+   g_slist_free (list);
+ }
+ 
+diff --git a/glib/gqueue.c b/glib/gqueue.c
+index a5c4f18..19aeecd 100644
+--- a/glib/gqueue.c
++++ b/glib/gqueue.c
+@@ -110,8 +110,10 @@ void
+ g_queue_free_full (GQueue        *queue,
+                   GDestroyNotify  free_func)
+ {
+-  g_queue_foreach (queue, (GFunc) free_func, NULL);
+-  g_queue_free (queue);
++  g_return_if_fail (queue != NULL);
++
++  g_list_free_full (queue->head, free_func);
++  g_slice_free (GQueue, queue);
+ }
+ 
+ /**
+@@ -169,9 +171,11 @@ g_queue_clear_full (GQueue          *queue,
+   g_return_if_fail (queue != NULL);
+ 
+   if (free_func != NULL)
+-    g_queue_foreach (queue, (GFunc) free_func, NULL);
++    g_list_free_full (queue->head, free_func);
++  else
++    g_list_free (queue->head);
+ 
+-  g_queue_clear (queue);
++  g_queue_init (queue);
+ }
+ 
+ /**

@@ -142,19 +142,29 @@ func (r *Resolver) command(ctx context.Context, args []string, extra ...string) 
 	return cmd, nil
 }
 
-// Exec replaces a CLI frontend with its bundled lifecycle engine, preserving
-// terminal ownership, provider callback UX, exit statuses and Unix signals.
-func (r *Resolver) Exec(args []string) error {
-	path, err := r.HelperPath()
-	if err != nil {
-		return err
+// CLI retains exec ownership for local helpers and runs the explicit host bridge
+// natively. A bridge status is returned only after restoring terminal state and
+// closing its connection; no guest helper is started in bridge mode.
+func (r *Resolver) CLI(args []string) int {
+	if r.getenv("STING_AUTH_BRIDGE_URL") != "" || r.getenv("STING_AUTH_BRIDGE_TOKEN") != "" {
+		return r.runBridge(context.Background(), args, os.Stdin, os.Stdout, os.Stderr)
 	}
-	return syscall.Exec(path, append([]string{path}, args...), r.environment())
+	path, err := r.HelperPath()
+	if err == nil {
+		err = syscall.Exec(path, append([]string{path}, args...), r.environment())
+	}
+	fmt.Fprintln(os.Stderr, "sting-auth:", err)
+	return 1
 }
 
 // Run forwards lifecycle commands, preserving the engine's interactive prompts,
 // device-flow registry selection, exit status and cancellation behavior.
+// Explicit bridge input must be a file, nil, or a bounded in-memory reader
+// exposing Len: cancellation never closes caller IO or abandons a blocked read.
 func (r *Resolver) Run(ctx context.Context, args []string, in io.Reader, out, diagnostic io.Writer) int {
+	if r.getenv("STING_AUTH_BRIDGE_URL") != "" || r.getenv("STING_AUTH_BRIDGE_TOKEN") != "" {
+		return r.runBridge(ctx, args, in, out, diagnostic)
+	}
 	cmd, err := r.command(ctx, args)
 	if err != nil {
 		fmt.Fprintln(diagnostic, err)

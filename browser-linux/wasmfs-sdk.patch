@@ -1,0 +1,554 @@
+diff --git a/system/lib/libc/emscripten_syscall_stubs.c b/system/lib/libc/emscripten_syscall_stubs.c
+index ba86570..b54cee2 100644
+--- a/system/lib/libc/emscripten_syscall_stubs.c
++++ b/system/lib/libc/emscripten_syscall_stubs.c
+@@ -260,6 +260,5 @@ UNIMPLEMENTED(pipe2, (intptr_t fds, int flags))
+ UNIMPLEMENTED(pselect6, (int nfds, intptr_t readfds, intptr_t writefds, intptr_t exceptfds, intptr_t timeout, intptr_t sigmaks))
+ UNIMPLEMENTED(recvmmsg, (int sockfd, intptr_t msgvec, size_t vlen, int flags, ...))
+ UNIMPLEMENTED(sendmmsg, (int sockfd, intptr_t msgvec, size_t vlen, int flags, ...))
+-UNIMPLEMENTED(shutdown, (int sockfd, int how, int dummy, int dummy2, int dummy3, int dummy4))
+ UNIMPLEMENTED(socketpair, (int domain, int type, int protocol, intptr_t fds, int dummy, int dummy2))
+ UNIMPLEMENTED(wait4,(int pid, intptr_t wstatus, int options, int rusage))
+diff --git a/system/lib/wasmfs/file.h b/system/lib/wasmfs/file.h
+index 039d265..cd2a7e3 100644
+--- a/system/lib/wasmfs/file.h
++++ b/system/lib/wasmfs/file.h
+@@ -9,6 +9,7 @@
+ 
+ #include "support.h"
+ #include <assert.h>
++#include <cerrno>
+ #include <emscripten.h>
+ #include <emscripten/html5.h>
+ #include <map>
+@@ -89,6 +90,12 @@ public:
+ 
+   bool isSeekable() const { return seekable; }
+ 
++  // Sting native descriptor hooks; regular files are ready even at EOF.
++  virtual int poll(oflags_t) { return 1 | 4; }
++  virtual int ioctl(int, uintptr_t) { return -ENOTTY; }
++  virtual int socketId() { return -ENOTSOCK; }
++  virtual void descriptorFlags(oflags_t) {}
++
+   class Handle;
+   Handle locked();
+ 
+@@ -306,6 +313,7 @@ public:
+   Handle(std::shared_ptr<File> file) : lock(file->mutex), file(file) {}
+   Handle(std::shared_ptr<File> file, std::defer_lock_t)
+     : lock(file->mutex, std::defer_lock), file(file) {}
++  void unlock() { lock.unlock(); }
+   off_t getSize() { return file->getSize(); }
+   mode_t getMode() { return file->mode; }
+   void setMode(mode_t mode) {
+diff --git a/system/lib/wasmfs/file_table.h b/system/lib/wasmfs/file_table.h
+index e85d9b3..9b08162 100644
+--- a/system/lib/wasmfs/file_table.h
++++ b/system/lib/wasmfs/file_table.h
+@@ -87,6 +87,7 @@ public:
+     Handle(std::shared_ptr<OpenFileState> openFileState)
+       : openFileState(openFileState), lock(openFileState->mutex) {}
+ 
++    void unlock() { lock.unlock(); }
+     std::shared_ptr<File>& getFile() { return openFileState->file; };
+ 
+     off_t getPosition() const { return openFileState->position; };
+diff --git a/system/lib/wasmfs/special_files.cpp b/system/lib/wasmfs/special_files.cpp
+index 62cff29..60c6981 100644
+--- a/system/lib/wasmfs/special_files.cpp
++++ b/system/lib/wasmfs/special_files.cpp
+@@ -36,111 +36,6 @@ public:
+   NullFile() : DataFile(S_IRUGO | S_IWUGO, NullBackend, S_IFCHR) {}
+ };
+ 
+-class StdinFile : public DataFile {
+-  int open(oflags_t) override { return 0; }
+-  int close() override { return 0; }
+-
+-  ssize_t write(const uint8_t* buf, size_t len, off_t offset) override {
+-    return -__WASI_ERRNO_INVAL;
+-  }
+-
+-  ssize_t read(uint8_t* buf, size_t len, off_t offset) override {
+-    for (size_t i = 0; i < len; i++) {
+-      auto c = _wasmfs_stdin_get_char();
+-      if (c < 0) {
+-        // No more input can be read, return what we did read.
+-        return i;
+-      }
+-      buf[i] = c;
+-    }
+-    return len;
+-  };
+-
+-  int flush() override { return 0; }
+-  off_t getSize() override { return 0; }
+-  int setSize(off_t size) override { return -EPERM; }
+-
+-public:
+-  StdinFile() : DataFile(S_IRUGO, NullBackend, S_IFCHR) { seekable = false; }
+-};
+-
+-// A standard stream that writes: stdout or stderr.
+-class WritingStdFile : public DataFile {
+-protected:
+-  std::vector<char> writeBuffer;
+-
+-  int open(oflags_t) override { return 0; }
+-  int close() override { return 0; }
+-
+-  ssize_t read(uint8_t* buf, size_t len, off_t offset) override {
+-    return -__WASI_ERRNO_INVAL;
+-  };
+-
+-  int flush() override {
+-    // Write a null to flush the output if we have content.
+-    if (!writeBuffer.empty()) {
+-      const uint8_t nothing = '\0';
+-      write(&nothing, 1, 0);
+-    }
+-    return 0;
+-  }
+-
+-  off_t getSize() override { return 0; }
+-  int setSize(off_t size) override { return -EPERM; }
+-
+-  ssize_t writeToJS(const uint8_t* buf,
+-                    size_t len,
+-                    void (*console_write)(const char*),
+-                    std::vector<char>& fd_write_buffer) {
+-    for (size_t j = 0; j < len; j++) {
+-      uint8_t current = buf[j];
+-      // Flush on either a null or a newline.
+-      if (current == '\0' || current == '\n') {
+-        fd_write_buffer.push_back('\0'); // for null-terminated C strings
+-        console_write(fd_write_buffer.data());
+-        fd_write_buffer.clear();
+-      } else {
+-        fd_write_buffer.push_back(current);
+-      }
+-    }
+-    return len;
+-  }
+-
+-public:
+-  WritingStdFile() : DataFile(S_IWUGO, NullBackend, S_IFCHR) {
+-    seekable = false;
+-  }
+-};
+-
+-class StdoutFile : public WritingStdFile {
+-  ssize_t write(const uint8_t* buf, size_t len, off_t offset) override {
+-    // Node and worker threads issue in Emscripten:
+-    // https://github.com/emscripten-core/emscripten/issues/14804.
+-    // Issue filed in Node: https://github.com/nodejs/node/issues/40961
+-    // This is confirmed to occur when running with EXIT_RUNTIME and
+-    // PROXY_TO_PTHREAD. This results in only a single console.log statement
+-    // being outputted. The solution for now is to use out() and err() instead.
+-    return writeToJS(buf, len, &emscripten_out, writeBuffer);
+-  }
+-
+-public:
+-  StdoutFile() {}
+-};
+-
+-class StderrFile : public WritingStdFile {
+-  ssize_t write(const uint8_t* buf, size_t len, off_t offset) override {
+-    // Similar issue with Node and worker threads as emscripten_out.
+-    // TODO: May not want to proxy stderr (fd == 2) to the main thread, as
+-    //       emscripten_err does.
+-    //       This will not show in HTML - a console.warn in a worker is
+-    //       sufficient. This would be a change from the current FS.
+-    return writeToJS(buf, len, &emscripten_err, writeBuffer);
+-  }
+-
+-public:
+-  StderrFile() {}
+-};
+-
+ class RandomFile : public DataFile {
+   int open(oflags_t) override { return 0; }
+   int close() override { return 0; }
+@@ -173,21 +68,6 @@ std::shared_ptr<DataFile> getNull() {
+   return null;
+ }
+ 
+-std::shared_ptr<DataFile> getStdin() {
+-  static auto stdin = std::make_shared<StdinFile>();
+-  return stdin;
+-}
+-
+-std::shared_ptr<DataFile> getStdout() {
+-  static auto stdout = std::make_shared<StdoutFile>();
+-  return stdout;
+-}
+-
+-std::shared_ptr<DataFile> getStderr() {
+-  static auto stderr = std::make_shared<StderrFile>();
+-  return stderr;
+-}
+-
+ std::shared_ptr<DataFile> getRandom() {
+   static auto random = std::make_shared<RandomFile>();
+   return random;
+diff --git a/system/lib/wasmfs/syscalls.cpp b/system/lib/wasmfs/syscalls.cpp
+index 6493212..f87a444 100644
+--- a/system/lib/wasmfs/syscalls.cpp
++++ b/system/lib/wasmfs/syscalls.cpp
+@@ -30,8 +30,6 @@
+ #include "file.h"
+ #include "file_table.h"
+ #include "paths.h"
+-#include "pipe_backend.h"
+-#include "special_files.h"
+ #include "wasmfs.h"
+ 
+ // File permission macros for wasmfs.
+@@ -48,28 +46,21 @@
+ extern "C" {
+ 
+ using namespace wasmfs;
++void sting_fs_notify();
+ 
+ int __syscall_dup3(int oldfd, int newfd, int flags) {
+-  if (flags & !O_CLOEXEC) {
+-    // TODO: Test this case.
+-    return -EINVAL;
+-  }
+-
+-  auto fileTable = wasmFS.getFileTable().locked();
+-  auto oldOpenFile = fileTable.getEntry(oldfd);
+-  if (!oldOpenFile) {
+-    return -EBADF;
+-  }
+-  if (newfd < 0 || newfd >= WASMFS_FD_MAX) {
+-    return -EBADF;
+-  }
+-  if (oldfd == newfd) {
+-    return -EINVAL;
++  if (flags & ~O_CLOEXEC) return -EINVAL;
++  if (newfd < 0 || newfd >= WASMFS_FD_MAX) return -EBADF;
++  if (oldfd == newfd) return -EINVAL;
++  std::shared_ptr<DataFile> closee;
++  {
++    auto table = wasmFS.getFileTable().locked();
++    auto state = table.getEntry(oldfd);
++    if (!state) return -EBADF;
++    closee = table.setEntry(newfd, state);
+   }
+-
+-  // If the file descriptor newfd was previously open, it will just be
+-  // overwritten silently.
+-  (void)fileTable.setEntry(newfd, oldOpenFile);
++  if (closee) (void)closee->locked().close();
++  sting_fs_notify();
+   return newfd;
+ }
+ 
+@@ -112,6 +103,7 @@ static __wasi_errno_t writeAtOffset(OffsetHandling setOffset,
+     return __WASI_ERRNO_ISDIR;
+   }
+ 
++  file->descriptorFlags(lockedOpenFile.getFlags());
+   auto lockedFile = file->locked();
+ 
+   if (setOffset == OffsetHandling::OpenFileState) {
+@@ -128,6 +120,10 @@ static __wasi_errno_t writeAtOffset(OffsetHandling setOffset,
+     }
+   }
+ 
++  // Nonseekable devices synchronize their own data. Never suspend while
++  // retaining a descriptor/file mutex needed by browser-thread readiness.
++  if (!file->isSeekable()) { lockedFile.unlock(); lockedOpenFile.unlock(); }
++
+   // TODO: Check open file access mode for write permissions.
+ 
+   size_t bytesWritten = 0;
+@@ -163,11 +159,10 @@ static __wasi_errno_t writeAtOffset(OffsetHandling setOffset,
+     }
+   }
+   *nwritten = bytesWritten;
+-  if (setOffset == OffsetHandling::OpenFileState &&
+-      lockedOpenFile.getFile()->isSeekable()) {
++  if (file->isSeekable() && setOffset == OffsetHandling::OpenFileState) {
+     lockedOpenFile.setPosition(offset + bytesWritten);
+   }
+-  if (bytesWritten) {
++  if (bytesWritten && file->isSeekable()) {
+     lockedFile.updateMTime();
+   }
+   return __WASI_ERRNO_SUCCESS;
+@@ -207,10 +202,16 @@ static __wasi_errno_t readAtOffset(OffsetHandling setOffset,
+     return __WASI_ERRNO_ISDIR;
+   }
+ 
++  file->descriptorFlags(lockedOpenFile.getFlags());
+   auto lockedFile = file->locked();
+ 
++  if (!file->isSeekable()) { lockedFile.unlock(); lockedOpenFile.unlock(); }
++
+   size_t bytesRead = 0;
+   for (size_t i = 0; i < iovs_len; i++) {
++    // readv must return available stream bytes rather than block on another
++    // iovec after successfully consuming the previous one.
++    if (bytesRead && !file->isSeekable() && !(file->poll(0) & POLLIN)) break;
+     uint8_t* buf = iovs[i].buf;
+     size_t len = iovs[i].buf_len;
+ 
+@@ -241,8 +242,7 @@ static __wasi_errno_t readAtOffset(OffsetHandling setOffset,
+     }
+   }
+   *nread = bytesRead;
+-  if (setOffset == OffsetHandling::OpenFileState &&
+-      lockedOpenFile.getFile()->isSeekable()) {
++  if (file->isSeekable() && setOffset == OffsetHandling::OpenFileState) {
+     lockedOpenFile.setPosition(offset + bytesRead);
+   }
+   return __WASI_ERRNO_SUCCESS;
+@@ -292,6 +292,7 @@ __wasi_errno_t __wasi_fd_close(__wasi_fd_t fd) {
+     }
+     closee = fileTable.setEntry(fd, nullptr);
+   }
++  sting_fs_notify();
+   if (closee) {
+     // Translate to WASI standard of positive return codes.
+     int ret = -closee->locked().close();
+@@ -1295,116 +1296,6 @@ int __syscall_ftruncate64(int fd, off_t size) {
+   return ret;
+ }
+ 
+-static bool isTTY(std::shared_ptr<File>& file) {
+-  // TODO: Full TTY support. For now, just see stdin/out/err as terminals and
+-  //       nothing else.
+-  return file == SpecialFiles::getStdin() ||
+-         file == SpecialFiles::getStdout() || file == SpecialFiles::getStderr();
+-}
+-
+-int __syscall_ioctl(int fd, int request, ...) {
+-  auto openFile = wasmFS.getFileTable().locked().getEntry(fd);
+-  if (!openFile) {
+-    return -EBADF;
+-  }
+-  if (!isTTY(openFile->locked().getFile())) {
+-    return -ENOTTY;
+-  }
+-  // TODO: Full TTY support. For now this is limited, and matches the old FS.
+-  switch (request) {
+-    case TCGETA:
+-    case TCGETS:
+-    case TCSETA:
+-    case TCSETAW:
+-    case TCSETAF:
+-    case TCSETS:
+-    case TCSETSW:
+-    case TCSETSF:
+-    case TIOCGWINSZ:
+-    case TIOCSWINSZ: {
+-      // TTY operations that we do nothing for anyhow can just be ignored.
+-      return 0;
+-    }
+-    default: {
+-      return -EINVAL; // not supported
+-    }
+-  }
+-}
+-
+-int __syscall_pipe(intptr_t fd) {
+-  auto* fds = (__wasi_fd_t*)fd;
+-
+-  // Make a pipe: Two PipeFiles that share a single data source between them, so
+-  // that writing to one can be read in the other.
+-  //
+-  // No backend is needed here, so pass in nullptr for that.
+-  auto data = std::make_shared<PipeData>();
+-  auto reader = std::make_shared<PipeFile>(S_IRUGO, data);
+-  auto writer = std::make_shared<PipeFile>(S_IWUGO, data);
+-
+-  std::shared_ptr<OpenFileState> openReader, openWriter;
+-  (void)OpenFileState::create(reader, O_RDONLY, openReader);
+-  (void)OpenFileState::create(writer, O_WRONLY, openWriter);
+-
+-  auto fileTable = wasmFS.getFileTable().locked();
+-  fds[0] = fileTable.addEntry(openReader);
+-  fds[1] = fileTable.addEntry(openWriter);
+-
+-  return 0;
+-}
+-
+-// int poll(struct pollfd* fds, nfds_t nfds, int timeout);
+-int __syscall_poll(intptr_t fds_, int nfds, int timeout) {
+-  struct pollfd* fds = (struct pollfd*)fds_;
+-  auto fileTable = wasmFS.getFileTable().locked();
+-
+-  // Process the list of FDs and compute their revents masks. Count the number
+-  // of nonzero such masks, which is our return value.
+-  int nonzero = 0;
+-  for (nfds_t i = 0; i < nfds; i++) {
+-    auto* pollfd = &fds[i];
+-    auto fd = pollfd->fd;
+-    if (fd < 0) {
+-      // Negative FDs are ignored in poll().
+-      pollfd->revents = 0;
+-      continue;
+-    }
+-    // Assume invalid, unless there is an open file.
+-    auto mask = POLLNVAL;
+-    auto openFile = fileTable.getEntry(fd);
+-    if (openFile) {
+-      mask = 0;
+-      auto flags = openFile->locked().getFlags();
+-      auto accessMode = flags & O_ACCMODE;
+-      auto readBit = pollfd->events & POLLOUT;
+-      if (readBit && (accessMode == O_WRONLY || accessMode == O_RDWR)) {
+-        mask |= readBit;
+-      }
+-      auto writeBit = pollfd->events & POLLIN;
+-      if (writeBit && (accessMode == O_RDONLY || accessMode == O_RDWR)) {
+-        // If there is data in the file, then there is also the ability to read.
+-        // TODO: Does this need to consider the position as well? That is, if
+-        // the position is at the end, we can't read from the current position
+-        // at least. If we update this, make sure the size isn't an error!
+-        if (openFile->locked().getFile()->locked().getSize() > 0) {
+-          mask |= writeBit;
+-        }
+-      }
+-      // TODO: get mask from File dynamically using a poll() hook?
+-    }
+-    // TODO: set the state based on the state of the other end of the pipe, for
+-    //       pipes (POLLERR | POLLHUP)
+-    if (mask) {
+-      nonzero++;
+-    }
+-    pollfd->revents = mask;
+-  }
+-  // TODO: This should block based on the timeout. The old FS did not do so due
+-  //       to web limitations, which we should perhaps revisit (especially with
+-  //       pthreads and asyncify).
+-  return nonzero;
+-}
+-
+ int __syscall_fallocate(int fd, int mode, off_t offset, off_t len) {
+   assert(mode == 0); // TODO, but other modes were never supported in the old FS
+ 
+@@ -1489,17 +1380,21 @@ int __syscall_fcntl64(int fd, int cmd, ...) {
+       va_end(v1);
+       // This syscall should ignore most flags.
+       flags = flags & ~(O_RDONLY | O_WRONLY | O_RDWR | O_CREAT | O_EXCL |
+-                        O_NOCTTY | O_TRUNC);
++                        O_NOCTTY | O_TRUNC | O_DIRECTORY | O_NOFOLLOW |
++                        O_CLOEXEC);
+       // Also ignore this flag which musl always adds constantly, but does not
+       // matter for us.
+       flags = flags & ~O_LARGEFILE;
+       // On linux only a few flags can be modified, and we support only a subset
+       // of those. Error on anything else.
+-      auto supportedFlags = flags & O_APPEND;
++      auto supportedFlags = flags & (O_APPEND | O_NONBLOCK);
+       if (flags != supportedFlags) {
+         return -EINVAL;
+       }
+-      openFile->locked().setFlags(flags);
++      auto locked = openFile->locked();
++      flags |= locked.getFlags() & ~(O_APPEND | O_NONBLOCK);
++      locked.setFlags(flags);
++      locked.getFile()->descriptorFlags(flags);
+       return 0;
+     }
+     case F_GETLK: {
+@@ -1689,95 +1584,10 @@ int _munmap_js(
+   return _msync_js(addr, length, prot, flags, fd, offset);
+ }
+ 
+-// Stubs (at least for now)
+-
+-int __syscall_accept4(int sockfd,
+-                      intptr_t addr,
+-                      intptr_t addrlen,
+-                      int flags,
+-                      int dummy1,
+-                      int dummy2) {
+-  return -ENOSYS;
+-}
+-
+-int __syscall_bind(
+-  int sockfd, intptr_t addr, size_t alen, int dummy, int dummy2, int dummy3) {
+-  return -ENOSYS;
+-}
+-
+-int __syscall_connect(
+-  int sockfd, intptr_t addr, size_t len, int dummy, int dummy2, int dummy3) {
+-  return -ENOSYS;
+-}
+-
+-int __syscall_socket(
+-  int domain, int type, int protocol, int dummy1, int dummy2, int dummy3) {
+-  return -ENOSYS;
+-}
+-
+-int __syscall_listen(
+-  int sockfd, int backlock, int dummy1, int dummy2, int dummy3, int dummy4) {
+-  return -ENOSYS;
+-}
+-
+-int __syscall_getsockopt(int sockfd,
+-                         int level,
+-                         int optname,
+-                         intptr_t optval,
+-                         intptr_t optlen,
+-                         int dummy) {
+-  return -ENOSYS;
+-}
+-
+-int __syscall_getsockname(
+-  int sockfd, intptr_t addr, intptr_t len, int dummy, int dummy2, int dummy3) {
+-  return -ENOSYS;
+-}
+-
+-int __syscall_getpeername(
+-  int sockfd, intptr_t addr, intptr_t len, int dummy, int dummy2, int dummy3) {
+-  return -ENOSYS;
+-}
+-
+-int __syscall_sendto(
+-  int sockfd, intptr_t msg, size_t len, int flags, intptr_t addr, size_t alen) {
+-  return -ENOSYS;
+-}
+-
+-int __syscall_sendmsg(
+-  int sockfd, intptr_t msg, int flags, intptr_t addr, size_t alen, int dummy) {
+-  return -ENOSYS;
+-}
+-
+-int __syscall_recvfrom(int sockfd,
+-                       intptr_t msg,
+-                       size_t len,
+-                       int flags,
+-                       intptr_t addr,
+-                       intptr_t alen) {
+-  return -ENOSYS;
+-}
+-
+-int __syscall_recvmsg(
+-  int sockfd, intptr_t msg, int flags, int dummy, int dummy2, int dummy3) {
+-  return -ENOSYS;
+-}
+ 
+ int __syscall_fadvise64(int fd, off_t offset, off_t length, int advice) {
+   // Advice is currently ignored. TODO some backends might use it
+   return 0;
+ }
+ 
+-int __syscall__newselect(int nfds,
+-                         intptr_t readfds_,
+-                         intptr_t writefds_,
+-                         intptr_t exceptfds_,
+-                         intptr_t timeout_) {
+-  // TODO: Implement this syscall. For now, we return an error code,
+-  //       specifically ENOMEM which is valid per the docs:
+-  //          ENOMEM Unable to allocate memory for internal tables
+-  //          https://man7.org/linux/man-pages/man2/select.2.html
+-  return -ENOMEM;
+-}
+-
+ } // extern "C"

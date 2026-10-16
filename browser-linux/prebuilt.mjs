@@ -94,7 +94,7 @@ export async function installPrebuilt(manifestPath) {
     for (const name of ['entry', 'boot', 'save', 'smoke', 'sting-console.service', 'callback-forwarder', 'sting-callback.service']) await cp(path.join(root, 'guest', name), path.join(hot, name));
     await cp(path.join(root, 'runtime-probes/popcnt.c'), path.join(hot, 'popcnt.c'));
     await cp(path.join(root, 'runtime-probes/memory.c'), path.join(hot, 'memory.c'));
-    for (const name of ['strings.c', 'code-cache.c']) await cp(path.join(root, 'runtime-probes', name), path.join(hot, name));
+    for (const name of ['strings.c','code-cache.c','smp.c']) await cp(path.join(root,'runtime-probes',name),path.join(hot,name));
     await Bun.write(path.join(deps, 'prebuilt-installed.json'), JSON.stringify({purpose: manifest.purpose || 'candidate-runtime-proof', inputManifest: path.resolve(manifestPath), manifest_sha256: sha(manifestBytes), artifacts: evidence, authProvenance: {...pin, content: provenance}}, null, 2) + '\n');
   } finally { await rm(stage, {recursive: true, force: true}); }
 }

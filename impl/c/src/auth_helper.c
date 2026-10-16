@@ -257,6 +257,21 @@ int st_auth_helper_exec(size_t count, const char *const args[])
 	st_seterr("auth helper %s: %s", path, strerror(errno)); free(argv); return -1;
 }
 
+int st_auth_cli(size_t count, const char *const args[])
+{
+	const char *url = getenv("STING_AUTH_BRIDGE_URL");
+	const char *token = getenv("STING_AUTH_BRIDGE_TOKEN");
+	if ((url && *url) || (token && *token)) {
+		int code = st_auth_bridge_cli(count, args);
+		if (code < 0) {
+			fprintf(stderr, "sting auth: %s\n", st_errmsg());
+			return 1;
+		}
+		return code;
+	}
+	return st_auth_helper_exec(count, args);
+}
+
 /* Explicit remote endpoints may use TLS or private numeric HTTP addresses;
  * never resolve an attacker-controlled public hostname before sending a capability. */
 static bool private_gateway(const st_url *url)
