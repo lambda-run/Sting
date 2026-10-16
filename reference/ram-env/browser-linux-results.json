@@ -9576,6 +9576,16 @@
         "behaviour_vectors_run": 5,
         "shared_bash_default_configuration_parity": "PASS"
       }
+    },
+    "publication": {
+      "implementation_commit": "c7bf355fb3e4df465f01a354b922c00b406892ad",
+      "branches": [
+        "main",
+        "browser"
+      ],
+      "previous_published_commit": "dd0ece0a2b2ce468bf0a52b83bd3dba0d8288c85",
+      "method": "Observed normal atomic fast-forward push; no history rewriting.",
+      "historical_implementation_branches": "go/c untouched; earlier source tags and retained Golden/official Harbor stopped containers were not removed."
     }
   },
   "schema": 1,
