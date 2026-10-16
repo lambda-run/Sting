@@ -20115,6 +20115,20 @@
         "remainingBoundary": "This is actual startup/regression evidence only, not a completed full Linux/auth/persistence proof. Rebuilt source and complete consumer proof remain required."
       }
     },
-    "lifecycle": "All actual cohort browsers/servers closed. Managed UI stopped normally and tab released; service stopped; one-shot checks found no owned custom-profile process or listeners on18991/18889. Historical branches/tags, retained Golden disk and Harbor roots untouched."
+    "lifecycle": "All actual cohort browsers/servers closed. Managed UI stopped normally and tab released; service stopped; one-shot checks found no owned custom-profile process or listeners on18991/18889. Historical branches/tags, retained Golden disk and Harbor roots untouched.",
+    "publication": {
+      "implementationCommit": "ac7bd779dadf9649d26fe320ea36dce95477f3a0",
+      "branches": [
+        "main",
+        "browser"
+      ],
+      "push": "Atomic ordinary fast-forward from0f61c27; no force/history rewrite",
+      "implementationCI": {
+        "id": 38964663005,
+        "url": "https://github.com/lambda-run/Sting/actions/runs/38964663005",
+        "conclusion": "success"
+      },
+      "scope": "Publication metadata follows the verified code/evidence commit; all actual source/artifact/timing cohorts remain unchanged."
+    }
   }
 }
