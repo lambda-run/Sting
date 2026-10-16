@@ -330,6 +330,70 @@ The rebuilt root's runtime and core kernel/Wasm/data/native artifacts matched th
 Post-publication CI exposed a Go HTTPS-proxy header-cancellation race: a response could be parsed while the context-close callback was already running, returning success for a canceled request. The client now checks the request context at the header-success boundary and uses the existing connection-cleanup/error path. The unchanged three-phase consumer passed 100 repetitions, and a real CONNECT/TLS public-client smoke canceled 100 header waits. CI for code commit `9477393` passed. The selected root's refreshed Go/helper package then passed the complete Linux proof again, with four fresh runtime bindings, preserved committed machine identity, both transports and no browser page errors. The earlier performance cohorts retain their actual Go/helper hashes; the follow-up proof is recorded separately rather than relabeled as those measurements.
 
 
+#### Follow-on Wasm Linux optimization candidates
+
+The follow-on candidates use frozen published source `0f61c27` and the same separately captured native package. These isolated observations are not the final combined-loader cohort. All use installed Chrome 149; the cache and Linux-profile observers use Playwright 1.51.1, while the JIT/compiler comparisons use the canonical pinned 1.56.1. Shared host/page caches, small cohorts and serial scheduling do not establish a globally cold-machine SLA or universal speedup.
+
+**Immutable assets.** Version prefixes keep relative scripts/workers coherent; separate content-addressed resource URLs keep unchanged payload identity across bundle changes. Thirty-one actual HTTP/upgrade checks covered cache/isolation, gzip/HEAD, stale URLs after producer mutation, private APIs and authorization boundaries. Main Wasm, helper and the complete addon were disk-cached on both repeat launches, even after a CSS-only bundle change.
+
+| Isolated cache arm | Mean repeat VM-frame transfer MB | Cold readiness median seconds, n=3 | Bash 250-loop median seconds, n=3 |
+|---|---:|---:|---:|
+| Previous no-store assets | 303.324 | 137.304 | 9.225 |
+| Immutable stable resources | 198.730 | 136.822 | 9.299 |
+
+This experiment explicitly gave both fresh persistent profiles a 2 GiB disk cache. The large data package still transferred on both repeats; immutable headers do not override browser entry-size/eviction heuristics. Transfer savings are demonstrated, not a material boot or guest-CPU speedup. The table uses VM-frame Resource Timing: the first baseline CDP `loadingFinished` subtotal missed the main data completion and is not a cache-saving result. [INFERENCE] Stable streaming URLs permit compiled-module cache reuse; actual compiled-code-cache hits were not separately measured.
+
+**TCG promotion.** Retain `wasmJitPromotionEntries=1500`. These are matched unprofiled native-preboot-resume observations, three fresh contexts per candidate:
+
+| Promotion threshold | Bash-ready median seconds | Go version median ms | C version median ms | Persistent 1 MiB workload median ms |
+|---|---:|---:|---:|---:|
+| 1500 | 107.048 | 2071.186 | 715.812 | 3116.880 |
+| 512 | 125.032 | 2511.229 | 982.494 | 3749.888 |
+
+The I/O workload includes real `dd`, `sync`, SHA-256, copy and comparison processes; it is not physical-storage throughput or the earlier 8 MiB phase benchmark. Private diagnostics, excluded from these timings, showed much greater compilation/eviction churn at lower thresholds while preserving the 15,000 retained-reference bound. The instrumented `256` startup exceeded its unchanged observer; its successful unprofiled readiness/version results remain separate, not a fabricated three-pass cohort. Guest-provider 120-second timeouts also occurred in the `1500` control, so they are not a `256`-specific regression. The separate completed cold-code controls straddle that limit; new guest-owned final checks use the existing generic 180-second guest-command observer, not a relabeling of those failures.
+
+**Selective cold code.** Generated QAPI commands/types/visitors/introspection use `-Os -fno-lto`; handwritten visitor/event cores, TCG/interpreter/helpers/FFI/I/O and dependencies remain hot-optimized. Final linking and whole-module Binaryen optimization remain unchanged. Captured compiler arguments and 125 actual machine-Wasm cold objects prove that LLVM link-time `-O3` did not override the selected per-file policy.
+
+| Isolated compiler policy | Raw Wasm bytes | Canonical gzip bytes |
+|---|---:|---:|
+| Whole-build `-O3 -flto` | 9993894 | 2961112 |
+| Generated QAPI `-O2 -fno-lto` | 8897031 | 2841552 |
+| Selected QAPI `-Os -fno-lto` | 8894315 | 2839588 |
+
+Each policy completed three actual cold boots and seven sequential native workloads, including complete guest-owned Go/C provider commands and real sandboxes. Select `-Os` as a measured size tradeoff, not a boot/compilation-speed win. Original O2 observations and the first Os observation used a private gzip output with stale trailing bytes; reconstructed original and corrected canonical streams decoded to the exact compiled Wasm hashes. Their transport pins and loading observations remain separate from the two corrected Os cases. No mixed-transport boot median is claimed.
+
+**Linux userspace.** Retain the current services and ordering. The actual chain goes through journald/flush, tmpfiles/sysinit, D-Bus, the user runtime directory and required user manager before console activation. `Type=simple` activation is not Bash readiness, and blame durations overlap. Removing already-completed user-session ordering had no demonstrated benefit. A real saved-root `/etc/sysusers.d` addition created its user/group on restore while `/usr` mtime stayed fixed; a blanket image `.updated` stamp would suppress that supported consumer. No service masks or speculative invalidation scheme shipped.
+
+**Observer correction.** A frozen browser proof's substring wait could accept the negative bad-capability marker from command echo. That marker alone is not independent rejection evidence; no product rejection defect is inferred. The final observer uses opaque encoded `eval` in the same persistent Bash, strips terminal controls for whole-line results, and requires actual nonzero exit records from both native clients. Historical positive runtime/source/artifact observations remain distinct.
+
+##### Combined selected-runtime acceptance
+
+The final source-bound combined runtime passed the complete real Linux proof, actual compiled file/poll/FFI/coroutine consumers, and root `make check VERSION=followup-hyper-aggressive`. Twelve additional starts interleaved the frozen published baseline and selected runtime, three observations per profile/mode with a fresh Chrome 149 process/context each time and pinned Playwright 1.56.1.
+
+| Combined cohort | Cold-to-Bash median seconds, n=3 | Resume-to-Bash median seconds, n=3 |
+|---|---:|---:|
+| Published baseline `0f61c27` | 139.637 | 112.934 |
+| Selected combined runtime | 140.092 | 120.099 |
+
+Observed ranges overlap. These data do not establish a combined boot-speed improvement; browser/host caches and uncontrolled host variability remain explicit. This cohort is not the isolated cache experiment or the earlier profile matrix.
+
+The separate complete functional proof observed a 103.582-second first resume and 332.251-second unchanged exhaustive smoke. Its metadata pipelines include the echo-resistant command protocol:
+
+| Credential engine location | Go provider pipeline seconds | C provider pipeline seconds |
+|---|---:|---:|
+| Complete guest-owned engine | 122.831 | 126.125 |
+| Explicit native host bridge | 10.133 | 7.880 |
+
+These are distinct full-engine/startup paths, not an isolated CPU-throughput comparison.
+
+All starts deferred SDK bodies before actual Bash readiness. Cold starts skipped the checkpoint package; resumed starts removed its native file after incoming migration, with exact `ENOENT` observed through the public async filesystem API. Full guest-owned Go/C inventories matched the complete host registry; guest checksums and the main-thread async reader matched the unchanged native addon. Explicit host mode did not fetch guest SDK bodies. Released checkpoint bytes are reusable in fixed Wasm linear memory, not a promise that browser RSS shrinks.
+
+Actual browser quota enforcement rejected a new disk generation while preserving the old committed pointer, thawing the guest and excluding the failed generation's mutation after restore. Throttling a real in-flight base fetch, pressing Stop and restarting the same page recovered to actual cold Bash. Both native bad-capability operations produced independently parsed exit status 1. Four runtime IDs/entropy samples were fresh, the saved machine identity stayed stable, and real OOM/swap, cancellation, TLS/CA transitions and full-state persistence consumers passed with no browser page errors.
+
+The allocation cutover exposed a signed host TLS/JIT pointer above 2 GiB. The canonical bridge now normalizes the address and reads the stored pointer as unsigned; the failing real startup scenario passed afterward without lowering memory, growing the code cache, changing fairness or extending the boot deadline. Other retained setup failures include the pinned packager's explicit-path requirement, Chrome's main-thread synchronous-instantiation limit, a deep observer temporary-path socket limit and a retained proof-output permission conflict. They were corrected at their actual producer/API boundary, not relabeled as optimization results.
+
+An actual managed-browser cold surface also reached Bash, executed both native versions, showed the selected CPU and a host-window clock, and stopped normally. Its visual/serial evidence qualifies the custom-app and helper/protocol wait failures separately from the successful page state; it is not a clean automation timing cohort. Exact source/artifact pins, samples, observer boundaries, workload source and corrections are in `followup_aggressive_optimization` in [the browser JSON evidence](browser-linux-results.json). Historical Golden/Harbor state and source/history branches were not rewritten; no paid model evaluation or human-provider authorization is claimed.
+
 ## Implemented design, compared with Puppy
 
 The normative contract is [spec/env.md](../../spec/env.md). `impl/go` and `impl/c` implement it together on `main`, alongside this research and the shared contract. Historical measurements above retain the implementation-branch names and commands that actually produced their cohorts.

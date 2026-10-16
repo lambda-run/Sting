@@ -31,6 +31,23 @@ export async function applyPrebootMigration({source, replace, lock}) {
   await replace(dockerfile,
     '--enable ACPI --enable X86_PM_TIMER --enable HW_RANDOM_VIRTIO',
     '--enable ACPI --enable X86_PM_TIMER --enable HW_RANDOM_VIRTIO --enable VMGENID --enable RTC_CLASS --enable RTC_INTF_DEV --enable RTC_DRV_CMOS');
+  const packager = '/emsdk/upstream/emscripten/tools/file_packager.py';
+  const checkpoint = lock.prebootMigration?.enabled === true;
+  await replace(dockerfile,
+    packager + ' qemu-system-x86_64.data --preload /pack > load.js ;',
+    packager + ' qemu-base.data --preload /pack --exclude /pack/vm.state /pack/preboot.json --separate-metadata --js-output=/tmp/sting-base.js && cp /tmp/sting-base.js.metadata qemu-base.json'
+      + (checkpoint ? ' && ' + packager + ' qemu-checkpoint.data --preload /pack/vm.state@/pack/vm.state --separate-metadata --js-output=/tmp/sting-checkpoint.js && cp /tmp/sting-checkpoint.js.metadata qemu-checkpoint.json' : '')
+      + ' ;');
+  await replace(dockerfile,
+    `COPY --link --from=qemu-emscripten-dev-amd64 /qemu/build/qemu-system-x86_64.data /
+COPY --link --from=qemu-emscripten-dev-amd64 /qemu/build/load.js /`,
+    'COPY --link --from=qemu-emscripten-dev-amd64 /qemu/build/qemu-base.data /qemu/build/qemu-base.json /'
+      + (checkpoint ? `
+COPY --link --from=qemu-emscripten-dev-amd64 /qemu/build/qemu-checkpoint.data /qemu/build/qemu-checkpoint.json /` : ''));
+  const argumentHeader = `WASI1_PATH=/runtime-bindings WASI_HOT_PATH=/hot envsubst > /out/args.json
+RUN echo "Module['arguments'] =" > /out/arg-module.js`;
+  await replace(dockerfile, argumentHeader,
+    argumentHeader.replace('RUN echo "Module', 'RUN echo "var Module = {}; Module'));
   if (lock.prebootMigration?.enabled !== true) return;
   await replace(dockerfile,
     'FROM '+lock.buildImages.ubuntu+' AS qemu-x86_64-pack\nCOPY --from=qemu-repo / /qemu\nRUN mkdir -p /qemu/build',

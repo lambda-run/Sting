@@ -8,6 +8,7 @@ export async function prepareRuntimeBackends({root, source, replace, lock, advis
   if (lock.filesystemBackend !== 'wasmfs') throw Error('This runtime requires the complete native WasmFS backend');
   if (typeof lock.nativeLongjmp !== 'boolean' || lock.nativeLongjmp !== (lock.asyncExecution === 'jspi')) throw Error('Pinned Emscripten 4.0.10 requires native Wasm longjmp with JSPI, never with Asyncify');
   if (advise && lock.asyncExecution !== 'asyncify') throw Error('Asyncify advice is only a diagnostic Asyncify build');
+  if (lock.qemuColdCodePolicy !== 'generated-qapi-os-no-lto' || !lock.emulatorLto) throw Error('Pinned generated-QAPI -Os policy requires the whole-build -O3 LTO baseline');
   const dockerfile = path.join(source, 'Dockerfile');
   const inputs = [
     ['qemu-jspi.patch', 'qemuJspiPatchSha256'],
@@ -17,6 +18,7 @@ export async function prepareRuntimeBackends({root, source, replace, lock, advis
     ['runtime-execution.js', 'runtimeExecutionLibrarySha256'],
     ['runtime-wasmfs.js', 'runtimeWasmFsLibrarySha256'],
     ['runtime-wasmfs.cpp', 'runtimeWasmFsNativeSha256'],
+    ['qemu-cold-cc.py', 'qemuColdCompilerSha256'],
   ];
   for (const [name, pin] of inputs) {
     const bytes = await Bun.file(path.join(root, name)).arrayBuffer();
@@ -59,7 +61,7 @@ export async function prepareRuntimeBackends({root, source, replace, lock, advis
     await replace(dockerfile, '--with-coroutine=fiber', '--with-coroutine=jspi', 3);
   }
   await replace(dockerfile, '-sFORCE_FILESYSTEM -sALLOW_TABLE_GROWTH', '-sFORCE_FILESYSTEM -sWASMFS=1 -sALLOW_TABLE_GROWTH', 4);
-  await replace(dockerfile, 'addFunction,removeFunction,TTY,FS', 'addFunction,removeFunction,FS', 4);
+  await replace(dockerfile, 'addFunction,removeFunction,TTY,FS', 'addFunction,removeFunction', 4);
   await replace(dockerfile, 'RUN npm i xterm-pty@v0.10.1\n', '');
   await replace(dockerfile, 'RUN cp /qemu/build/node_modules/xterm-pty/emscripten-pty.js /glib-emscripten/target/lib/libemscripten-pty.js\n', '');
   await replace(dockerfile, 'ENV XTERM_PTY_CFLAGS="-lemscripten-pty.js -Wno-unused-command-line-argument"\n', '');
@@ -75,18 +77,21 @@ export async function prepareRuntimeBackends({root, source, replace, lock, advis
     + 'COPY --link --from=assets /config/qemu/runtime-wasmfs.js /glib-emscripten/target/lib/libsting-runtime-wasmfs.js\n'
     + 'COPY --link --from=assets /config/qemu/runtime-wasmfs.cpp /sting-runtime-wasmfs.cpp\n'
     + 'COPY --link --from=assets /config/qemu/sting-execution-probe.c /sting-execution-probe.c\n'
+    + 'COPY --link --chmod=0555 --from=assets /config/qemu/qemu-cold-cc.py /sting-qemu-cold-cc.py\n'
     + 'RUN em++ -std=c++17 ' + compileFlags + ' -I/emsdk/upstream/emscripten/system/lib/wasmfs -c /sting-runtime-wasmfs.cpp -o ' + nativeObject + '\n');
   const libraries = '-lsting-runtime-poll.js -lsting-runtime-execution.js -lsting-runtime-wasmfs.js';
   await replace(dockerfile, '-lsting-runtime-poll.js ', libraries + ' ', 4);
   await replace(dockerfile, '--extra-ldflags="', '--extra-ldflags="' + nativeObject + ' ' + mode + ' -sWASMFS=1 -sEXIT_RUNTIME=1 ', 3);
   await replace(dockerfile, ' -sPTHREAD_POOL_SIZE=4 -sMODULARIZE=1', ' ' + nativeObject + ' -sPTHREAD_POOL_SIZE=4 -sMODULARIZE=1');
+  await replace(dockerfile, 'emconfigure ../configure --static --target-list=x86_64-softmmu --cpu=wasm32 --cross-prefix=',
+    'emconfigure ../configure --cc=/sting-qemu-cold-cc.py --static --target-list=x86_64-softmmu --cpu=wasm32 --cross-prefix=');
   const script = await Bun.file(dockerfile).text();
   const pollCommand = script.match(/^RUN mkdir -p \/poll-proof && (.+)$/m)?.[1];
   if (!pollCommand) throw Error('Pinned real poll consumer command missing');
   const executionCommand = 'emcc -m32 -g2 ' + compileFlags
     + ' -sPROXY_TO_PTHREAD=1 -sPTHREAD_POOL_SIZE=4 -sALLOW_TABLE_GROWTH=1 -sMODULARIZE=1 -sEXPORT_ES6=1 -sEXIT_RUNTIME=1'
     + ' -sINITIAL_MEMORY=' + lock.wasmMemoryMiB + 'MB -sMAXIMUM_MEMORY=' + lock.wasmMemoryMiB + 'MB'
-    + ' -sEXPORTED_RUNTIME_METHODS=addFunction,removeFunction,FS -L$TARGET/lib '
+    + ' -sEXPORTED_RUNTIME_METHODS=addFunction,removeFunction -L$TARGET/lib '
     + libraries + ' ' + nativeObject + ' /sting-execution-probe.c $TARGET/lib/libffi.a -I$TARGET/include'
     + ' -o /execution-proof/execution-probe.js';
   const runtimeStage = script.indexOf('FROM sting-poll-probe-build AS qemu-emscripten-dev-amd64\n');

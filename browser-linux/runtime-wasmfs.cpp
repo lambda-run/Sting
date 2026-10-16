@@ -12,6 +12,7 @@
 #include <cstdlib>
 #include <cstdarg>
 #include <cstring>
+#include <mutex>
 #include <fcntl.h>
 #include <poll.h>
 #include <sys/ioctl.h>
@@ -26,10 +27,12 @@ int sting_file_wait(uintptr_t, int);
 void sting_fs_notify();
 int sting_socket_op(int, int, uintptr_t, size_t);
 int sting_tty_op(int, uintptr_t, size_t);
+int sting_lazy_request(int, uintptr_t);
 }
 
 namespace {
-class BufferFile final : public DataFile {
+class BufferFile : public DataFile {
+protected:
   uint8_t* bytes;
   size_t size;
   bool immutable;
@@ -90,6 +93,76 @@ public:
 };
 BufferBackend* bufferBackend() {
   static auto* backend = static_cast<BufferBackend*>(wasmFS.addBackend(std::make_unique<BufferBackend>()));
+  return backend;
+}
+
+class LazyFile final : public BufferFile {
+  enum { Unloaded = 0, Loading = 1, Loaded = 2 };
+  std::atomic<int> state{Unloaded};
+  int source;
+  // A single in-flight fetch keeps this node alive even after unlink. Moving
+  // the lease into finish avoids a registry allocation or a completion lock.
+  std::shared_ptr<LazyFile> pending;
+  int open(oflags_t flags) override {
+    if ((flags & O_ACCMODE) != O_RDONLY || (flags & O_TRUNC)) return -EROFS;
+    if (!armed) return 0; // The factory's temporary creation descriptor.
+    if (int error = begin()) return error;
+    for (;;) {
+      int value = state.load(std::memory_order_acquire);
+      if (value != Loading) return value == Loaded ? 0 : value;
+      int result = sting_file_wait(uintptr_t(this), POLLIN);
+      if (result < 0) return result;
+    }
+  }
+public:
+  bool armed = false;
+  // JS metadata owns this native token until close, even after guest unlink.
+  std::shared_ptr<LazyFile> owner;
+  LazyFile(mode_t mode, wasmfs::backend_t backend, size_t size, int source)
+    : BufferFile(mode, backend, nullptr, size, true), source(source) {}
+  int begin() {
+    int previous = Unloaded;
+    if (!state.compare_exchange_strong(previous, Loading, std::memory_order_acq_rel)) {
+      return previous < 0 ? previous : 0;
+    }
+    pending = std::static_pointer_cast<LazyFile>(shared_from_this());
+    int error = sting_lazy_request(source, uintptr_t(this));
+    if (error < 0) return finish(nullptr, 0, error);
+    return 0;
+  }
+  int finish(uint8_t* data, size_t length, int error) {
+    auto lease = std::move(pending);
+    if (!lease) { free(data); return -EALREADY; }
+    // The opener holds WasmFS's file mutex until descriptor publication.
+    // Completion publishes bytes without taking that mutex or an OFD lock.
+    if (!error && length != size) error = -EIO;
+    if (error < 0) free(data);
+    else bytes = data;
+    state.store(error < 0 ? error : Loaded, std::memory_order_release);
+    sting_fs_notify();
+    return error;
+  }
+  int poll(oflags_t) override {
+    int value = state.load(std::memory_order_acquire);
+    return value == Loaded ? POLLIN | POLLOUT : value < 0 ? POLLERR : 0;
+  }
+};
+
+
+class LazyBackend final : public wasmfs::Backend {
+public:
+  size_t length = 0;
+  int source = 0;
+  std::shared_ptr<LazyFile> created;
+  std::shared_ptr<DataFile> createFile(mode_t mode) override {
+    created = std::make_shared<LazyFile>(mode, this, length, source);
+    return created;
+  }
+  std::shared_ptr<Directory> createDirectory(mode_t) override { return nullptr; }
+  std::shared_ptr<Symlink> createSymlink(std::string) override { return nullptr; }
+};
+LazyBackend* lazyBackend() {
+  static auto* backend = static_cast<LazyBackend*>(wasmFS.addBackend(std::make_unique<LazyBackend>()));
   return backend;
 }
 
@@ -356,16 +429,40 @@ EMSCRIPTEN_KEEPALIVE int sting_fs_install(const char* path, uint8_t* bytes, size
   if (fd < 0) return fd;
   return close(fd) ? -errno : 0;
 }
+EMSCRIPTEN_KEEPALIVE uintptr_t sting_fs_lazy_install(const char* path, size_t length, int mode, int source) {
+  if (unlink(path) && errno != ENOENT) return 0;
+  auto* backend = lazyBackend();
+  backend->length = length;
+  backend->source = source;
+  int fd = wasmfs_create_file(path, mode, reinterpret_cast<::backend_t>(backend));
+  auto file = std::move(backend->created);
+  if (fd < 0 || !file) return 0;
+  if (close(fd)) return 0;
+  file->owner = file;
+  file->armed = true;
+  return uintptr_t(file.get());
+}
+EMSCRIPTEN_KEEPALIVE int sting_fs_lazy_begin(uintptr_t token) {
+  return reinterpret_cast<LazyFile*>(token)->begin();
+}
+EMSCRIPTEN_KEEPALIVE void sting_fs_lazy_release(uintptr_t token) {
+  auto owner = std::move(reinterpret_cast<LazyFile*>(token)->owner);
+}
+EMSCRIPTEN_KEEPALIVE int sting_fs_lazy_complete(uintptr_t token, uint8_t* bytes, size_t length, int error) {
+  return reinterpret_cast<LazyFile*>(token)->finish(bytes, length, error);
+}
 EMSCRIPTEN_KEEPALIVE int sting_fs_open(const char* path) { int fd = open(path, O_RDONLY); return fd < 0 ? -errno : fd; }
 EMSCRIPTEN_KEEPALIVE int sting_fs_close(int fd) { return close(fd) ? -errno : 0; }
 EMSCRIPTEN_KEEPALIVE int sting_fs_mkdir(const char* path, int mode) { return mkdir(path, mode) ? -errno : 0; }
 EMSCRIPTEN_KEEPALIVE int sting_fs_chmod(const char* path, int mode) { return chmod(path, mode) ? -errno : 0; }
+EMSCRIPTEN_KEEPALIVE int sting_fs_unlink(const char* path) { return unlink(path) ? -errno : 0; }
 EMSCRIPTEN_KEEPALIVE int sting_fs_size(int fd) { struct stat st; return fstat(fd, &st) ? -errno : st.st_size > INT32_MAX ? -EFBIG : int(st.st_size); }
 EMSCRIPTEN_KEEPALIVE uintptr_t sting_fs_buffer(int fd) {
   auto state = wasmFS.getFileTable().locked().getEntry(fd);
   if (!state) return 0;
   auto file = state->locked().getFile();
-  if (file->getBackend() != bufferBackend()) return 0;
+  auto* backend = file->getBackend();
+  if (backend != bufferBackend() && backend != lazyBackend()) return 0;
   return uintptr_t(static_cast<BufferFile*>(file.get())->data());
 }
 EMSCRIPTEN_KEEPALIVE int sting_fs_read(int fd, void* p, size_t n) { ssize_t got = read(fd, p, n); return got < 0 ? -errno : got; }

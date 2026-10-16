@@ -32,7 +32,7 @@ await Bun.write(path.join(out,'c2w-net-proxy.wasm.gzip'),await new Response(comp
 if(await compressed.exited!==0) throw new Error('Network stack compression failed');
 await run(['truncate','-s',lock.persistentDiskMiB+'M',path.join(out,'blank-disk.img')]);
 await run(['mkfs.ext4','-F','-O','^metadata_csum_seed','-E','lazy_itable_init=0,lazy_journal_init=0,hash_seed=87654321-4321-1234-9876-123456789abc','-U','12345678-1234-4321-9876-123456789abc',path.join(out,'blank-disk.img')],root,{env:{...process.env,E2FSPROGS_FAKE_TIME:String(lock.buildEpoch)}});
-for(const name of ['index.html','vm.html','vm.mjs','migration.mjs','app.mjs','auth.mjs','style.css']) await cp(path.join(root,'web',name),path.join(out,name));
+for(const name of ['index.html','vm.html','vm.mjs','migration.mjs','packages.mjs','app.mjs','auth.mjs','style.css']) await cp(path.join(root,'web',name),path.join(out,name));
 await mkdir(path.join(out,'licenses'),{recursive:true});
 await cp(path.join(source,'LICENSE'),path.join(out,'licenses/container2wasm.txt'));
 for(const [name,filename] of [['@xterm/xterm','xterm.txt'],['xterm-pty','xterm-pty.txt']]) {

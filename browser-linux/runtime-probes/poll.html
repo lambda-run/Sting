@@ -26,13 +26,35 @@ terminal.write = (data, callback) => {
   original(data, callback);
 };
 terminal.loadAddon(master);
+const payload = Uint8Array.from({length: 65539}, (_, index) => (index * 37 + 13) & 255);
+const payloadURL = URL.createObjectURL(new Blob([payload], {type: 'application/octet-stream'}));
+const missingURL = new URL('missing-lazy-sdk-fixture', location.href).href;
+const fetches = {payload: 0, missing: 0};
+const originalFetch = globalThis.fetch.bind(globalThis);
+globalThis.fetch = (resource, options) => {
+  const url = typeof resource === 'string' ? resource : resource.url || resource.href;
+  if (url === payloadURL) ++fetches.payload;
+  if (url === missingURL) ++fetches.missing;
+  return originalFetch(resource, options);
+};
+const configuration = {
+  onRuntimeInitialized() {
+    configuration.lazyProbeFetches = fetches;
+    configuration.stingFS.mkdir('/sting-lazy-fs');
+    configuration.stingFS.lazyFile('/sting-lazy-fs/payload',
+      {url: payloadURL, bytes: payload.length}, {mode: 0o444});
+    configuration.stingFS.lazyFile('/sting-lazy-fs/missing',
+      {url: missingURL, bytes: 7}, {mode: 0o444});
+  },
+};
 try {
-  runtime = await initialize({
+  runtime = await initialize(Object.assign(configuration, {
     pty: slave,
     mainScriptUrlOrBlob: new URL('poll-probe.js', location.href).href,
     onExit(code) {
       clearTimeout(deadline);
       pollProbe.exitCode = code;
+      URL.revokeObjectURL(payloadURL);
       document.getElementById('status').textContent = code === 0 && !pollProbe.error
         ? 'PASS: real C poll consumer exited 0'
         : 'FAIL: real C poll consumer exited ' + code;
@@ -42,7 +64,7 @@ try {
       pollProbe.error = String(reason);
       document.getElementById('status').textContent = 'ABORT: ' + reason;
     },
-  });
+  }));
 } catch (error) {
   clearTimeout(deadline);
   pollProbe.error = String(error.stack || error);

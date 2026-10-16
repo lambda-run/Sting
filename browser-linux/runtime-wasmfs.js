@@ -834,12 +834,110 @@ const StingWasmLibrary = {
     return bytesRead;
   },
 
-  $StingFS__deps: ['$UTF8ToString', '$stringToUTF8', '$lengthBytesUTF8', 'malloc', 'free',
+  $StingLazyFiles__deps: ['$StingPoll', 'malloc', 'free',
+    'sting_fs_lazy_begin', 'sting_fs_lazy_complete', 'sting_fs_lazy_release'],
+  $StingLazyFiles: {
+    files: null,
+    paths: null,
+    closed: false,
+    register: function(path, descriptor) {
+      if (this.closed) throw new Error('WasmFS runtime closed');
+      if (!this.files) { this.files = []; this.paths = new Map(); }
+      if (this.paths.has(path)) throw new Error('Duplicate lazy file: ' + path);
+      const record = {
+        id: this.files.length, token: 0, path: path, url: descriptor.url,
+        bytes: descriptor.bytes, started: false, finished: false, leased: false,
+        controller: null, resolve: null, promise: null,
+      };
+      record.promise = new Promise(function(resolve) { record.resolve = resolve; });
+      this.files.push(record);
+      this.paths.set(path, record);
+      return record;
+    },
+    finish: function(record, pointer, length, error) {
+      if (record.finished) { if (pointer) _free(pointer); return; }
+      record.finished = true;
+      const result = _sting_fs_lazy_complete(record.token, pointer, length, error);
+      record.resolve(result);
+      record.resolve = null;
+    },
+    fetchFile: async function(record) {
+      try {
+        let bytes;
+        let error = -{{{ cDefs.EIO }}};
+        try {
+          const response = await fetch(record.url, {
+            credentials: 'same-origin', signal: record.controller.signal,
+          });
+          if (response.ok) bytes = new Uint8Array(await response.arrayBuffer());
+        } catch (cause) {
+          // File I/O reports transport failure through libc, never partial data.
+          error = cause.name === 'AbortError' ? -{{{ cDefs.EINTR }}} : -{{{ cDefs.EIO }}};
+        }
+        if (record.finished) return;
+        let pointer = 0;
+        if (bytes?.byteLength === record.bytes) {
+          pointer = _malloc(Math.max(1, bytes.length)) >>> 0;
+          if (pointer) { HEAPU8.set(bytes, pointer); error = 0; }
+          else error = -{{{ cDefs.ENOMEM }}};
+        }
+        StingLazyFiles.finish(record, pointer, bytes?.length || 0, error);
+      } finally {
+        record.controller = null;
+        {{{ runtimeKeepalivePop() }}}
+      }
+    },
+    request: function(id, token) {
+      if (this.closed) return -{{{ cDefs.EINTR }}};
+      const record = this.files?.[id];
+      if (!record || record.token !== (token >>> 0)) return -{{{ cDefs.EINVAL }}};
+      record.started = true;
+      record.controller = new AbortController();
+      {{{ runtimeKeepalivePush() }}}
+      this.fetchFile(record);
+      return 0;
+    },
+    prepare: async function(path) {
+      if (this.closed) return -{{{ cDefs.EINTR }}};
+      const record = this.paths?.get(path);
+      if (!record) return 0;
+      const error = _sting_fs_lazy_begin(record.token);
+      return error < 0 ? error : await record.promise;
+    },
+    close: function() {
+      if (this.closed) return;
+      this.closed = true;
+      if (!this.files) return;
+      for (const record of this.files) {
+        if (!record.finished) {
+          record.controller?.abort();
+          if (record.started) this.finish(record, 0, 0, -{{{ cDefs.EINTR }}});
+          else {
+            record.finished = true;
+            record.resolve(-{{{ cDefs.EINTR }}});
+            record.resolve = null;
+          }
+        }
+        if (record.leased) {
+          record.leased = false;
+          _sting_fs_lazy_release(record.token);
+        }
+      }
+    },
+  },
+  sting_lazy_request__deps: ['$StingLazyFiles'],
+  sting_lazy_request__proxy: 'sync',
+  sting_lazy_request: function(id, token) { return StingLazyFiles.request(id, token); },
+  $StingFS__deps: ['$UTF8ToString', '$stringToUTF8', '$lengthBytesUTF8', '$StingLazyFiles', 'malloc', 'free',
     'sting_fs_install', 'sting_fs_open', 'sting_fs_close', 'sting_fs_mkdir', 'sting_fs_chmod',
-    'sting_fs_size', 'sting_fs_buffer', 'sting_fs_read'],
+    'sting_fs_size', 'sting_fs_buffer', 'sting_fs_read', 'sting_fs_unlink', 'sting_fs_lazy_install'],
   $StingFS: {
     check: function(result) {
-      if (result < 0) throw new Error('WasmFS error ' + (-result));
+      if (result < 0) {
+        const error = new Error('WasmFS error ' + (-result));
+        error.errno = -result;
+        throw error;
+      }
       return result;
     },
     path: function(path, callback) {
@@ -866,7 +964,17 @@ const StingWasmLibrary = {
         });
       } finally { if (!adopted) _free(pointer); }
     },
-    readFile: function(path) {
+    lazyFile: function(path, descriptor, options) {
+      const record = StingLazyFiles.register(path, descriptor);
+      record.token = StingFS.path(path, function(name) {
+        return _sting_fs_lazy_install(name, descriptor.bytes, options?.mode ?? 0o444, record.id);
+      }) >>> 0;
+      if (!record.token) throw new Error('WasmFS lazy file installation failed: ' + path);
+      record.leased = true;
+    },
+    readFile: async function(path) {
+      StingFS.check(await StingLazyFiles.prepare(path));
+      if (StingLazyFiles.closed) StingFS.check(-{{{ cDefs.EINTR }}});
       return StingFS.path(path, function(name) {
         const fd = StingFS.check(_sting_fs_open(name));
         try {
@@ -904,6 +1012,10 @@ const StingWasmLibrary = {
     chmod: function(path, mode) {
       return StingFS.path(path, function(name) { StingFS.check(_sting_fs_chmod(name, mode)); });
     },
+    unlink: function(path) {
+      return StingFS.path(path, function(name) { StingFS.check(_sting_fs_unlink(name)); });
+    },
+    close: function() { StingLazyFiles.close(); },
   },
   $StingFS__postset: function() { addAtInit("if (!ENVIRONMENT_IS_PTHREAD) Module['stingFS'] = StingFS;"); },
   $StingTTY__deps: ['$StingPoll', 'raise'],

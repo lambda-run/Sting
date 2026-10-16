@@ -109,6 +109,7 @@ addToLibrary({
     close: function() {
       if (!this.initialized || this.closed) return;
       this.closed = true;
+      StingFS.close();
       this.cancelAll();
       StingTTY.close();
       for (const sock of StingSockets.sockets.values()) sock.sock_ops.close(sock);

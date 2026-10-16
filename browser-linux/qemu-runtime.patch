@@ -753,6 +753,15 @@ index d60ce4b5ee..81e9e7d760 100644
  #include <string.h>
  #include <emscripten.h>
  #include <emscripten/threading.h>
+@@ -42,7 +45,7 @@ EM_JS(int, instantiate_wasm, (), {
+         const memory_v = new DataView(HEAP8.buffer);
+ 
+-        const tb_ptr = memory_v.getInt32(Module.__wasm32_tb.tb_ptr_ptr, true);
++        const tb_ptr = memory_v.getUint32(Module.__wasm32_tb.tb_ptr_ptr >>> 0, true);
+         const export_vec_size = memory_v.getInt32(tb_ptr + 4, true);
+         const export_vec_begin = tb_ptr + 4 + 4;
+ 
+         const counter_vec_size = memory_v.getInt32(export_vec_begin + export_vec_size, true);
 @@ -57,7 +60,7 @@ EM_JS(int, instantiate_wasm, (), {
  
          // Create a full copy of the bytes instead of a subarray view to fix Firefox compatibility

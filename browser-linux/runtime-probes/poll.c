@@ -6,8 +6,10 @@
 #include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
+#include <stdint.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/mman.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -38,6 +40,77 @@ static void *wait_for_pipe(void *argument)
     return NULL;
 }
 
+#define LAZY_SIZE 65539
+struct lazy_reader { pthread_barrier_t *barrier; int mapped; };
+
+static int read_lazy_file(struct lazy_reader *reader)
+{
+    int wait = pthread_barrier_wait(reader->barrier);
+    CHECK(wait == 0 || wait == PTHREAD_BARRIER_SERIAL_THREAD);
+    int fd = open("/sting-lazy-fs/payload", O_RDONLY);
+    CHECK(fd >= 0);
+    if (reader->mapped) {
+        const unsigned char *bytes = mmap(NULL, LAZY_SIZE, PROT_READ, MAP_PRIVATE, fd, 0);
+        CHECK(bytes != MAP_FAILED);
+        for (size_t i = 0; i < LAZY_SIZE; ++i) CHECK(bytes[i] == (unsigned char)(i * 37 + 13));
+        CHECK(munmap((void *)bytes, LAZY_SIZE) == 0);
+    } else {
+        unsigned char bytes[257];
+        size_t offset = 0;
+        while (offset < LAZY_SIZE) {
+            ssize_t count = read(fd, bytes, sizeof(bytes));
+            CHECK(count > 0 && (size_t)count <= LAZY_SIZE - offset);
+            for (ssize_t i = 0; i < count; ++i) CHECK(bytes[i] == (unsigned char)((offset + i) * 37 + 13));
+            offset += count;
+        }
+        CHECK(read(fd, bytes, sizeof(bytes)) == 0);
+        CHECK(lseek(fd, -3, SEEK_END) == LAZY_SIZE - 3);
+        CHECK(read(fd, bytes, sizeof(bytes)) == 3);
+        for (size_t i = 0; i < 3; ++i) CHECK(bytes[i] == (unsigned char)((LAZY_SIZE - 3 + i) * 37 + 13));
+    }
+    CHECK(close(fd) == 0);
+    return 0;
+}
+
+static void *open_lazy_file(void *argument)
+{
+    return (void *)(intptr_t)read_lazy_file(argument);
+}
+
+static int exercise_lazy_files(void)
+{
+    struct stat metadata;
+    CHECK(stat("/sting-lazy-fs/payload", &metadata) == 0 && S_ISREG(metadata.st_mode) && metadata.st_size == LAZY_SIZE);
+    errno = 0;
+    CHECK(open("/sting-lazy-fs/payload", O_WRONLY) == -1 && (errno == EROFS || errno == EACCES));
+    CHECK(MAIN_THREAD_EM_ASM_INT({ return Module['lazyProbeFetches'].payload; }) == 0);
+    pthread_barrier_t barrier;
+    CHECK(pthread_barrier_init(&barrier, NULL, 3) == 0);
+    struct lazy_reader one = {&barrier, 0}, two = {&barrier, 1};
+    pthread_t first, second;
+    CHECK(pthread_create(&first, NULL, open_lazy_file, &one) == 0);
+    CHECK(pthread_create(&second, NULL, open_lazy_file, &two) == 0);
+    int wait = pthread_barrier_wait(&barrier);
+    CHECK(wait == 0 || wait == PTHREAD_BARRIER_SERIAL_THREAD);
+    void *first_result, *second_result;
+    CHECK(pthread_join(first, &first_result) == 0 && first_result == NULL);
+    CHECK(pthread_join(second, &second_result) == 0 && second_result == NULL);
+    CHECK(pthread_barrier_destroy(&barrier) == 0);
+    CHECK(MAIN_THREAD_EM_ASM_INT({ return Module['lazyProbeFetches'].payload; }) == 1);
+    int cached = open("/sting-lazy-fs/payload", O_RDONLY);
+    CHECK(cached >= 0 && close(cached) == 0);
+    CHECK(MAIN_THREAD_EM_ASM_INT({ return Module['lazyProbeFetches'].payload; }) == 1);
+    CHECK(stat("/sting-lazy-fs/missing", &metadata) == 0 && metadata.st_size == 7);
+    CHECK(MAIN_THREAD_EM_ASM_INT({ return Module['lazyProbeFetches'].missing; }) == 0);
+    errno = 0;
+    CHECK(open("/sting-lazy-fs/missing", O_RDONLY) == -1 && errno == EIO);
+    errno = 0;
+    CHECK(open("/sting-lazy-fs/missing", O_RDONLY) == -1 && errno == EIO);
+    CHECK(MAIN_THREAD_EM_ASM_INT({ return Module['lazyProbeFetches'].missing; }) == 1);
+    printf("STING_LAZY_FS_PROBE_OK metadata-readonly single-fetch concurrent-open read-mmap eof cached-error\n");
+    return 0;
+}
+
 int main(void)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -64,6 +137,7 @@ int main(void)
     CHECK(openat(directory, "payload", O_RDONLY) == -1 && errno == ENOENT);
     CHECK(close(file) == 0 && close(directory) == 0 && rmdir("/sting-native-fs") == 0);
     printf("STING_NATIVE_FS_PROBE_OK\n");
+    CHECK(exercise_lazy_files() == 0);
 
     int pipefd[2];
     CHECK(pipe(pipefd) == 0);

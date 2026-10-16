@@ -1,6 +1,7 @@
 #!/usr/bin/env bun
 import path from 'node:path';
 import net from 'node:net';
+import {assetBlobPath, readAssetBundle, readAssetResource} from './asset-store.mjs';
 
 const root = import.meta.dir;
 const host = '127.0.0.1';
@@ -25,6 +26,40 @@ const headers = {
   'X-Content-Type-Options': 'nosniff',
   'Referrer-Policy': 'no-referrer',
 };
+const publicDirectory = path.join(root, 'public');
+function acceptsGzip(request) {
+  const encodings = request.headers.get('accept-encoding')?.toLowerCase().split(',').map(value => {
+    const [name, ...parameters] = value.trim().split(';');
+    const quality = parameters.find(parameter => parameter.trim().startsWith('q='));
+    return {name, quality: quality === undefined ? 1 : Number(quality.trim().slice(2))};
+  }) ?? [];
+  return (encodings.find(value => value.name === 'gzip') ?? encodings.find(value => value.name === '*'))?.quality > 0;
+}
+async function immutableAsset(request, sha256, name) {
+  const bundle = await readAssetBundle(publicDirectory, sha256);
+  if (!bundle) return new Response('Asset version unavailable', {status: 404, headers});
+  name ||= 'index.html';
+  const immutableHeaders = {...headers, 'Cache-Control': 'public, max-age=31536000, immutable'};
+  if (name === 'artifacts.json') return new Response(request.method === 'HEAD' ? null : bundle.file, {headers: {...immutableHeaders, 'Content-Type': 'application/json;charset=utf-8', 'Content-Length': String(bundle.file.size)}});
+  if (!Object.hasOwn(bundle.manifest.artifacts, name)) return new Response('Asset unavailable in this version', {status: 404, headers});
+  return immutableFile(request, Bun.file(name).type, bundle.manifest.artifacts[name], bundle.manifest.artifacts[name + '.gzip']);
+}
+async function immutableResource(request, sha256, name) {
+  const resource = await readAssetResource(publicDirectory, sha256);
+  if (!resource || resource.name !== name) return new Response('Asset resource unavailable', {status: 404, headers});
+  return immutableFile(request, resource.type, resource.identity, resource.gzip);
+}
+async function immutableFile(request, type, artifact, compressed) {
+  const gzip = compressed && acceptsGzip(request);
+  const file = Bun.file(assetBlobPath(publicDirectory, (gzip ? compressed : artifact).sha256));
+  if (!await file.exists()) throw Error('Published asset blob unavailable');
+  return new Response(request.method === 'HEAD' ? null : file, {headers: {
+    ...headers, 'Cache-Control': 'public, max-age=31536000, immutable',
+    'Content-Type': type, 'Content-Length': String(file.size),
+    ...(compressed ? {'Vary': 'Accept-Encoding'} : {}),
+    ...(gzip ? {'Content-Encoding': 'gzip'} : {}),
+  }});
+}
 function spawn(args, options = {}) {
   const child = Bun.spawn(args, {stdout: 'inherit', stderr: 'inherit', ...options});
   children.add(child);
@@ -334,7 +369,7 @@ const server = Bun.serve({hostname: host, port, idleTimeout: 255,
           await startRelay(owner, request.signal);
           request.signal.throwIfAborted();
           if (owner.cancelled) throw Error('Host relay startup was cancelled');
-          if (server.upgrade(request, {data: {kind: 'relay', owner, upstream: null, pending: [], closed: false}})) return;
+          if (server.upgrade(request, {headers, data: {kind: 'relay', owner, upstream: null, pending: [], closed: false}})) return;
           await releaseRelay(owner);
           return new Response('WebSocket upgrade required', {status: 426, headers});
         } catch (error) {
@@ -346,7 +381,7 @@ const server = Bun.serve({hostname: host, port, idleTimeout: 255,
       if (url.pathname === '/auth/terminal' || url.pathname === '/auth-terminal') {
         const browserAuth = url.pathname === '/auth-terminal' && request.headers.get('origin') === origin && url.searchParams.get('cap') === capability;
         if (!access && !browserAuth) return new Response('Auth capability rejected', {status: 403, headers});
-        if (server.upgrade(request, {data: {kind: 'auth', grant: access || managementGrant, child: null, closed: false}})) return;
+        if (server.upgrade(request, {headers, data: {kind: 'auth', grant: access || managementGrant, child: null, closed: false}})) return;
         return new Response('WebSocket upgrade required', {status: 426, headers});
       }
       if (url.pathname.startsWith('/auth/')) {
@@ -375,16 +410,20 @@ const server = Bun.serve({hostname: host, port, idleTimeout: 255,
         const response = await fetch(new URL('/v1/credentials/check', gateway.url), {headers: {authorization: `Bearer ${gateway.token}`}, signal: request.signal});
         return new Response(response.body, {status: response.status, headers: {...headers, 'Content-Type': 'application/json'}});
       }
-      const pathname = url.pathname === '/' ? '/index.html' : decodeURIComponent(url.pathname);
-      const filename = path.resolve(root, 'public', '.' + pathname);
-      if (!filename.startsWith(path.join(root, 'public') + path.sep)) return new Response('Not found', {status: 404, headers});
-      const file = Bun.file(filename);
-      if (!await file.exists()) return new Response('Artifact unavailable. Run: bun browser-linux/build.mjs --serve', {status: 404, headers});
-      const compressed = Bun.file(filename + '.gzip');
-      if (request.headers.get('accept-encoding')?.split(',').some(value => value.trim().startsWith('gzip')) && await compressed.exists()) {
-        return new Response(compressed, {headers: {...headers, 'Content-Type': file.type, 'Content-Encoding': 'gzip', 'Vary': 'Accept-Encoding'}});
-      }
-      return new Response(file, {headers});
+      if (!['GET', 'HEAD'].includes(request.method)) return new Response('Static assets require GET or HEAD', {status: 405, headers: {...headers, Allow: 'GET, HEAD'}});
+      const pathname = decodeURIComponent(url.pathname);
+      const resource = /^\/assets\/resource\/([a-f0-9]{64})\/(.*)$/.exec(pathname);
+      if (resource) return await immutableResource(request, resource[1], resource[2]);
+      const versioned = /^\/assets\/([a-f0-9]{64})\/(.*)$/.exec(pathname);
+      if (versioned) return await immutableAsset(request, versioned[1], versioned[2]);
+      if (pathname.startsWith('/assets/') || pathname.startsWith('/api/')) return new Response('Not found', {status: 404, headers});
+      const current = Bun.file(path.join(publicDirectory, 'artifacts.json'));
+      if (!await current.exists()) return new Response('Artifact unavailable. Run: bun browser-linux/build.mjs --serve', {status: 404, headers});
+      if (pathname === '/artifacts.json') return new Response(request.method === 'HEAD' ? null : current, {headers: {...headers, 'Content-Type': 'application/json;charset=utf-8', 'Content-Length': String(current.size)}});
+      const manifest = await current.json();
+      const name = pathname === '/' ? 'index.html' : pathname.slice(1);
+      if (!manifest.assetBundle || !Object.hasOwn(manifest.artifacts, name)) return new Response('Not found', {status: 404, headers});
+      return new Response(null, {status: 302, headers: {...headers, Location: manifest.assetBundle.prefix + name + url.search}});
     } catch (error) {
       let message = String(error).replaceAll(capability, '[redacted]').replaceAll(relayCapability, '[redacted]');
       if (requestCapability) message = message.replaceAll(requestCapability, '[redacted]');

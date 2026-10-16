@@ -199,6 +199,18 @@ const prebuiltManifest = prebuiltIndex === -1 ? null : process.argv[prebuiltInde
 if (prebuiltIndex !== -1 && (!prebuiltManifest || prebuiltManifest.startsWith('--'))) throw Error('--prebuilt requires a pinned input manifest');
 const rebuildRuntime = process.argv.includes('--rebuild-runtime');
 if (rebuildRuntime && (!prebuiltManifest || process.argv.includes('--refresh-native'))) throw Error('--rebuild-runtime requires immutable --prebuilt inputs and cannot rebuild native sources');
+if (prebuiltManifest && !rebuildRuntime || process.argv.includes('--refresh-native')) {
+  const previousFile = Bun.file(path.join(out, 'artifacts.json'));
+  if (!await previousFile.exists()) throw Error('Native-only refresh requires an existing split-package runtime; build the complete runtime first.');
+  const previous = await previousFile.json();
+  const previousCore = {...previous.runtime}, expectedCore = {...lock};
+  delete previousCore.authEngine;
+  delete expectedCore.authEngine;
+  if (!previous.artifacts?.['qemu-base.data'] || !previous.artifacts?.['qemu-base.json']
+      || !Bun.deepEquals(previousCore, expectedCore)) {
+    throw Error('Native-only refresh cannot replace the emulator/package ABI; run a complete build or --prebuilt FILE --rebuild-runtime first.');
+  }
+}
 if (prebuiltManifest && !rebuildRuntime) {
   await run(['make','c2w-net','VERSION='+lock.container2wasm.commit,'REVISION='+lock.container2wasm.commit,'PREFIX='+path.join(deps,'bin')],source);
   const {installPrebuilt} = await import('./prebuilt.mjs');
@@ -277,7 +289,7 @@ if (prebuiltManifest) {
 if (process.argv.includes('--refresh-native')) {
   await run(['make','c2w-net','VERSION='+lock.container2wasm.commit,'REVISION='+lock.container2wasm.commit,'PREFIX='+path.join(deps,'bin')],source);
   await refreshNative();
-  for (const name of ['index.html','vm.html','vm.mjs','migration.mjs','app.mjs','auth.mjs','style.css']) await cp(path.join(root,'web',name),path.join(out,name));
+  for (const name of ['index.html','vm.html','vm.mjs','migration.mjs','packages.mjs','app.mjs','auth.mjs','style.css']) await cp(path.join(root,'web',name),path.join(out,name));
   await import('./compress.mjs');
   await import('./manifest.mjs');
   console.log('Final baseline native binaries/helper refreshed; kernel/QEMU unchanged.');
@@ -289,12 +301,13 @@ if (prebuiltManifest) await exportGuestArtifacts('sting-browser-runtime:locked',
 await run([path.join(deps,'bin/c2w'),'--to-js','--target-arch=amd64','--assets',source,'--dockerfile',dockerfile,'--build-arg','SOURCE_REPO_VERSION='+lock.container2wasm.commit,'--build-arg','VM_MEMORY_SIZE_MB='+lock.guestMemoryMiB,'--build-arg','VM_CORE_NUMS='+lock.guestCpuCount,'--build-arg','QEMU_MIGRATION='+lock.prebootMigration.enabled,'--build-arg','LOAD_MODE=single','--build-arg','NO_BINFMT=1','--build-arg','NO_VMTOUCH=1','--build-arg','INIT_DEBUG=false','--build-arg','LINUX_LOGLEVEL=5','sting-browser-runtime:locked',out+'/']);
 const {exportKernelDebug} = await import('./kernel-debug.mjs');
 await exportKernelDebug({source,dockerfile,context,compilerCommand:kernelLayoutCommand});
+for (const name of ['load.js', 'load.js.gzip', 'qemu-system-x86_64.data', 'qemu-system-x86_64.data.gzip']) await rm(path.join(out, name), {force: true});
 await Bun.write(path.join(out,'qemu-runtime.patch'),qemuPatch);
 await Bun.write(path.join(out,'runtime-poll.js'),pollLibrary);
 await Bun.write(path.join(out,'runtime-poll-probe.c'),pollProbe);
 await cp(path.join(root,'runtime-probes/poll.html'),path.join(out,'poll-proof.html'));
 await cp(path.join(root,'runtime-probes/execution.html'),path.join(out,'execution-proof.html'));
-for (const name of ['qemu-jspi.patch','libffi-runtime.patch','glib-wasm-abi.patch','wasmfs-sdk.patch','runtime-execution.js','runtime-wasmfs.js','runtime-wasmfs.cpp']) await cp(path.join(root,name),path.join(out,name));
+for (const name of ['qemu-jspi.patch','libffi-runtime.patch','glib-wasm-abi.patch','wasmfs-sdk.patch','runtime-execution.js','runtime-wasmfs.js','runtime-wasmfs.cpp','qemu-cold-cc.py']) await cp(path.join(root,name),path.join(out,name));
 for (const name of ['libffi-jspi.patch','asyncify-pthread.patch']) await rm(path.join(out,name),{force:true});
 await import('./frontend.mjs');
 if (!prebuiltManifest) await refreshNative();

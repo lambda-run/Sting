@@ -1,5 +1,6 @@
 import init from './out.js';
 import {preparePrebootRuntime} from './migration.mjs';
+import {artifactURL, fetchArtifact, loadRuntimePackages, installRuntimePackages} from './packages.mjs';
 
 const term = new Terminal({cols: 110, rows: 32, scrollback: 10000, fontSize: 14});
 term.open(document.getElementById('terminal'));
@@ -21,6 +22,12 @@ let promptSequence = 0;
 let controlText = '';
 let snapshot = null;
 let coldPrebootRelease = null;
+let bootController;
+
+function stopRuntime() {
+  runtime?.stingPollClose?.();
+  runtime?.PThread?.terminateAllThreads?.();
+}
 
 function notify(type, fields = {}) {
   parent.postMessage({type, vmId, ...fields}, location.origin);
@@ -124,11 +131,13 @@ function guestControl(control) {
       operation.phase = 'frozen';
       frozen = true;
       operation.deadline = setTimeout(() => abortSnapshot(operation, 'Host snapshot acknowledgement deadline exceeded.'), 100000);
-      queueMicrotask(() => {
+      queueMicrotask(async () => {
         if (snapshot !== operation || operation.phase !== 'frozen') return;
         try {
           // Native WasmFS makes one frozen-disk copy into a transferable buffer.
-          const bytes = runtime.stingFS.readFile('/disk.img').buffer;
+          const disk = await runtime.stingFS.readFile('/disk.img');
+          if (snapshot !== operation || operation.phase !== 'frozen') return;
+          const bytes = disk.buffer;
           parent.postMessage({type: 'snapshot', vmId, requestId: operation.id, bytes}, location.origin, [bytes]);
         } catch (error) {
           abortSnapshot(operation, 'Frozen disk copy failed: ' + error.message);
@@ -218,33 +227,43 @@ async function boot(message) {
   if (!/^[a-f0-9-]{36}$/.test(message.vmId || '') || !/^[a-f0-9]{64}$/.test(message.shellNonce || '')) throw Error('Invalid VM shell ownership');
   vmId = message.vmId;
   shellNonce = message.shellNonce;
-  const disk = message.disk
-    ? new Uint8Array(message.disk)
-    : new Uint8Array(await fetch('blank-disk.img').then(response => {
-      if (!response.ok) throw Error('Blank ext4 disk unavailable');
-      return response.arrayBuffer();
-    }));
-  const manifest = await fetch('artifacts.json').then(response => response.json());
-  const hot = await Promise.all(Object.entries(manifest.artifacts)
-    .filter(([name]) => name.startsWith('hot/') && !name.endsWith('.gzip'))
-    .map(async ([name, expected]) => {
-      const response = await fetch(name);
-      if (!response.ok) throw Error('Final native artifact unavailable: ' + name);
-      const bytes = new Uint8Array(await response.arrayBuffer());
-      if (bytes.byteLength !== expected.bytes) throw Error('Final native artifact length mismatch: ' + name);
-      return {name, bytes};
-    }));
+  bootController = new AbortController();
+  const signal = bootController.signal;
+  const manifest = await fetch('artifacts.json', {signal}).then(response => response.json());
   const config = globalThis.Module;
+  runtime = config;
   config.pty = slave;
   config.mainScriptUrlOrBlob = new URL('out.js', location.href).href;
   config.onAbort = sendError;
   config.printErr = line => console.error(line);
   const preboot = preparePrebootRuntime(config, message, manifest);
+  const nativeSdk = new Set(['hot/sting-auth', 'hot/pi_natives.linux-x64-baseline.node']);
+  const compilation = WebAssembly.compileStreaming(fetch(artifactURL('qemu-system-x86_64.wasm', manifest), {signal}));
+  let [disk, packages, hot, wasm] = await Promise.all([
+    message.disk ? new Uint8Array(message.disk) : fetchArtifact('blank-disk.img', manifest, signal),
+    loadRuntimePackages(preboot.mode, manifest, signal),
+    Promise.all(Object.keys(manifest.artifacts)
+      .filter(name => name.startsWith('hot/') && !name.endsWith('.gzip') && !nativeSdk.has(name))
+      .map(async name => ({name, bytes: await fetchArtifact(name, manifest, signal)}))),
+    compilation,
+  ]);
+  message.disk = null;
+  if (stopping) return;
+  const instantiation = new Promise((resolve, reject) => {
+    config.instantiateWasm = (imports, receiveInstance) => {
+      WebAssembly.instantiate(wasm, imports).then(instance => {
+        receiveInstance(instance, wasm);
+        resolve();
+      }).catch(reject);
+      return {};
+    };
+  });
   let releaseSent = false;
   const releasePreboot = () => {
     if (releaseSent) return;
     releaseSent = true;
     coldPrebootRelease = null;
+    if (preboot.mode === 'resume') config.stingFS.unlink('/pack/vm.state');
     queueMicrotask(() => controlInput(preboot.release));
   };
   if (preboot.mode === 'cold') coldPrebootRelease = releasePreboot;
@@ -281,7 +300,7 @@ async function boot(message) {
       Stack.Start(
         'http://localhost:9999/',
         new URL('dist/stack-worker.js', location.href).href,
-        new URL('c2w-net-proxy.wasm.gzip', location.href).href,
+        artifactURL('c2w-net-proxy.wasm.gzip', manifest),
         cert => { clearTimeout(deadline); resolve(cert); },
       );
     });
@@ -301,15 +320,28 @@ async function boot(message) {
     throw Error('An explicit network transport must be selected');
   }
   config.onRuntimeInitialized = () => {
+    if (stopping) {
+      stopRuntime();
+      throw new DOMException('VM startup cancelled', 'AbortError');
+    }
     // Native filesystem construction runs at initRuntime, after preRun.
     // Populate all host/9p shares here before QEMU's main pthread starts.
+    installRuntimePackages(config, packages);
     for (const initialize of initializeFiles) initialize(config);
     config.stingFS.writeFile('/disk.img', disk);
+    disk = null;
     config.stingFS.mkdir('/hot');
     const executables = new Set(['hot/entry', 'hot/boot', 'hot/save', 'hot/smoke', 'hot/callback-forwarder', 'hot/sting-go', 'hot/sting-c', 'hot/sting-auth']);
     for (const {name, bytes} of hot) {
       config.stingFS.writeFile('/' + name, bytes,
         {immutable: true, mode: executables.has(name) ? 0o555 : 0o444});
+    }
+    for (const name of nativeSdk) {
+      const expected = manifest.artifacts[name];
+      if (!expected) throw Error('Complete native SDK artifact missing: ' + name);
+      config.stingFS.lazyFile('/' + name,
+        {url: artifactURL(name, manifest), bytes: expected.bytes},
+        {mode: executables.has(name) ? 0o555 : 0o444});
     }
     config.stingFS.mkdir('/runtime-bindings', 0o700);
     config.stingFS.writeFile('/runtime-bindings/info', info, {mode: 0o600});
@@ -325,7 +357,13 @@ async function boot(message) {
     config.onRuntimeInitialized = undefined;
   };
   // Boot files above are native, not queued legacy FS preloads.
-  runtime = await init(config);
+  try {
+    [runtime] = await Promise.all([init(config), instantiation]);
+  } catch (error) {
+    stopRuntime();
+    throw error;
+  }
+  if (stopping) { stopRuntime(); return; }
   notify('startup', {mode: preboot.mode});
   term.focus();
 }
@@ -349,8 +387,8 @@ window.addEventListener('message', async event => {
 });
 window.addEventListener('pagehide', () => {
   stopping = true;
+  bootController?.abort();
   if (snapshot) clearTimeout(snapshot.deadline);
-  runtime?.stingPollClose();
-  runtime?.PThread?.terminateAllThreads?.();
+  stopRuntime();
   term.dispose();
 });
