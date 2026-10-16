@@ -327,6 +327,8 @@ Selected default: `dlmalloc`, one guest CPU, JSPI/native Wasm longjmp, whole-bui
 
 The rebuilt root's runtime and core kernel/Wasm/data/native artifacts matched the selected measured profile exactly. Its actual managed-Chromium UI reached Bash and executed both native ELF versions with the selected CPU count and an independently checked host-backed clock, then stopped normally. One package request was reported aborted and an automation helper wait failed; the separately retained UI record states those limits rather than claiming a clean no-network-error run. The five complete proofs and thirty timing runs are retained as distinct cohorts in `hyper_aggressive_optimization` in the JSON evidence.
 
+Post-publication CI exposed a Go HTTPS-proxy header-cancellation race: a response could be parsed while the context-close callback was already running, returning success for a canceled request. The client now checks the request context at the header-success boundary and uses the existing connection-cleanup/error path. The unchanged three-phase consumer passed 100 repetitions, and a real CONNECT/TLS public-client smoke canceled 100 header waits. The earlier performance cohorts retain their actual Go ELF hashes; this Go-only follow-up is not relabeled as those measurements.
+
 
 ## Implemented design, compared with Puppy
 

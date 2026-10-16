@@ -204,7 +204,7 @@
       "Guest file timings are RAM-backed virtual ext4 write+fsync and warm-page-cache read+memcmp, not physical storage or OPFS-commit throughput.",
       "Native ABI consumer elapsed times include page/module loading and are not Linux VM runtime timings.",
       "Immutable native preboot clones kernel boot layout. Fresh runtime UUID/capabilities, CRNG reseeding and RTC/TSC rebinding do not constitute fresh per-launch KASLR or a tenant-isolation reset.",
-      "The official Harbor native cohort used the earlier complete 789a2e... helper and c9f0ac... provenance; final browser proofs use the separately pinned 9a2f6d... helper and 46d845... provenance."
+      "The official Harbor native cohort used the earlier complete 789a2e... helper and c9f0ac... provenance; the five browser comparison proofs use 9a2f6d.../46d845.... The later CI follow-up carries its own refreshed native/helper artifact pins and is not relabeled as those performance measurements."
     ],
     "allocator_comparison": {
       "selection": "dlmalloc from the separately retained earlier frozen allocator cohorts; bounded memory and all full consumers preserved, not a universal performance claim",
@@ -9586,6 +9586,136 @@
       "previous_published_commit": "dd0ece0a2b2ce468bf0a52b83bd3dba0d8288c85",
       "method": "Observed normal atomic fast-forward push; no history rewriting.",
       "historical_implementation_branches": "go/c untouched; earlier source tags and retained Golden/official Harbor stopped containers were not removed."
+    },
+    "ci_header_cancellation_followup": {
+      "scope": "Later native Go HTTP/1 cancellation-precedence fix. The original five performance cohorts retain their original Go ELF hashes; they are not relabeled as this follow-up.",
+      "failed_ci_run": {
+        "id": 38900209720,
+        "url": "https://github.com/lambda-run/Sting/actions/runs/38900209720",
+        "step": "Go checks",
+        "test": "TestHTTPSProxyCancellationPhases/headers",
+        "observed_error": "headers cancellation = <nil>",
+        "conclusion": "failure"
+      },
+      "change": {
+        "file": "impl/go/llm/h1/h1.go",
+        "boundary": "After successful readHead, check ctx.Err() before returning a Response; preserve the existing stop/close/ctxErr path and non-ConnectError header classification.",
+        "tests_or_deadlines_relaxed": false
+      },
+      "focused_regression": {
+        "command": "go test -count=100 -run '^TestHTTPSProxyCancellationPhases$' ./llm/h1",
+        "exit_code": 0,
+        "observed_package_seconds": 2.356
+      },
+      "public_client_smoke": {
+        "scope": "Actual loopback CONNECT proxy and TLS origin, cancellation while headers are blocked; no external provider/model calls.",
+        "attempts": 100,
+        "exit_code": 0,
+        "observed_output": "H1_HEADER_CANCEL_SMOKE_OK attempts=100 real_connect_proxy=true real_tls=true",
+        "source_sha256": "22d0055919fdd41078e803011c2d912c3845131394d3ee2c4a575506290d90f5",
+        "source": "package main\n\nimport (\n\t\"bufio\"\n\t\"context\"\n\t\"crypto/tls\"\n\t\"crypto/x509\"\n\t\"errors\"\n\t\"fmt\"\n\t\"io\"\n\t\"net\"\n\t\"net/http\"\n\t\"net/http/httptest\"\n\t\"os\"\n\t\"time\"\n\n\t\"github.com/lambda-run/Sting/llm/h1\"\n)\n\nfunc main() {\n\tcancelAtHeaders := make(chan context.CancelFunc, 1)\n\torigin := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {\n\t\tcancel := <-cancelAtHeaders\n\t\tcancel()\n\t\t<-request.Context().Done()\n\t}))\n\tdefer origin.Close()\n\tlistener, err := net.Listen(\"tcp\", \"127.0.0.1:0\")\n\tif err != nil {\n\t\tpanic(err)\n\t}\n\tdefer listener.Close()\n\tgo func() {\n\t\tfor {\n\t\t\tconnection, acceptError := listener.Accept()\n\t\t\tif acceptError != nil {\n\t\t\t\treturn\n\t\t\t}\n\t\t\tgo func() {\n\t\t\t\tdefer connection.Close()\n\t\t\t\treader := bufio.NewReader(connection)\n\t\t\t\trequest, requestError := http.ReadRequest(reader)\n\t\t\t\tif requestError != nil || request.Method != \"CONNECT\" {\n\t\t\t\t\treturn\n\t\t\t\t}\n\t\t\t\tupstream, dialError := net.Dial(\"tcp\", origin.Listener.Addr().String())\n\t\t\t\tif dialError != nil {\n\t\t\t\t\treturn\n\t\t\t\t}\n\t\t\t\tdefer upstream.Close()\n\t\t\t\t_, writeError := io.WriteString(connection, \"HTTP/1.1 200 Connection established\\r\\n\\r\\n\")\n\t\t\t\tif writeError != nil {\n\t\t\t\t\treturn\n\t\t\t\t}\n\t\t\t\tgo func() {\n\t\t\t\t\tio.Copy(upstream, reader)\n\t\t\t\t\tupstream.Close()\n\t\t\t\t}()\n\t\t\t\tio.Copy(connection, upstream)\n\t\t\t}()\n\t\t}\n\t}()\n\tfor _, name := range []string{\"HTTP_PROXY\", \"http_proxy\", \"https_proxy\", \"ALL_PROXY\", \"all_proxy\", \"NO_PROXY\", \"no_proxy\", \"REQUEST_METHOD\"} {\n\t\tos.Unsetenv(name)\n\t}\n\tos.Setenv(\"HTTPS_PROXY\", \"http://\"+listener.Addr().String())\n\troots := x509.NewCertPool()\n\troots.AddCert(origin.Certificate())\n\tclient := &h1.Client{TLS: &tls.Config{RootCAs: roots}}\n\tconst attempts = 100\n\tfor attempt := 0; attempt < attempts; attempt++ {\n\t\tctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)\n\t\tcancelAtHeaders <- cancel\n\t\tresponse, requestError := client.Do(ctx, &h1.Request{Method: \"GET\", URL: \"https://example.com/\"})\n\t\tcancel()\n\t\tif response != nil {\n\t\t\tresponse.Body.Close()\n\t\t}\n\t\tif !errors.Is(requestError, context.Canceled) || response != nil {\n\t\t\tpanic(fmt.Sprintf(\"attempt %d returned response=%v error=%v\", attempt, response != nil, requestError))\n\t\t}\n\t}\n\tfmt.Printf(\"H1_HEADER_CANCEL_SMOKE_OK attempts=%d real_connect_proxy=true real_tls=true\\n\", attempts)\n}\n"
+      },
+      "unified_verification": {
+        "command": "make check VERSION=hyper-aggressive",
+        "exit_code": 0,
+        "observed_wall_seconds": 146.07,
+        "artifacts": {
+          "bin/sting-go": {
+            "bytes": 10657954,
+            "sha256": "506f402d7bcf5bfe7a87ea4568707fdc54c146d3d27439bde813de5cf5bdba6a"
+          },
+          "bin/sting-c": {
+            "bytes": 4814592,
+            "sha256": "ef5613b2ed1c047c7d7c22fdc397a52e88c9f7731985f1c22b5ef4ed78162c5e"
+          },
+          "bin/sting-auth": {
+            "bytes": 127747272,
+            "sha256": "87e5ec562dd89ab4a520b4d977425bfc33299d6d354d66977f0be0e81a03d1bc"
+          },
+          "bin/sting-auth.provenance.json": {
+            "bytes": 10088,
+            "sha256": "07acf757e670f6116a9a9a31d59d1ece3c0de8bdefa4f5fb517abea7c1c5c46b"
+          },
+          "bin/pi_natives.linux-x64-baseline.node": {
+            "bytes": 190979376,
+            "sha256": "df58f7138e32d06cae0f7ab6db0cb8fe7858542db9844493c4540e77b573a0c9"
+          }
+        },
+        "authengine_proof": {
+          "ok": true,
+          "provider_entries": 95,
+          "independent_refresh_processes": 12,
+          "refreshes": 2,
+          "fake_model_calls": 1,
+          "foreign_refreshes": 2,
+          "usage_ttl": true,
+          "gateway_stream": true,
+          "origin_protection": true,
+          "source_cas": true,
+          "public_health_refresh_secret_redaction": true,
+          "non_headless_http_prompt_cleanup": true,
+          "browser_lifetime_faults": [
+            "abort-opening",
+            "close-opening",
+            "abort-request",
+            "close-request",
+            "error-request"
+          ],
+          "remote_bridge_signal_phases": [
+            "opening",
+            "open"
+          ]
+        },
+        "conformance": {
+          "classify_vectors_passed": 82,
+          "classify_vectors_total": 82,
+          "bash_vectors_byte_identical": 303,
+          "bash_vectors_total": 303,
+          "config_vectors_passed": 43,
+          "config_vectors_total": 43,
+          "behaviour_vectors_run": 5,
+          "shared_bash_default_configuration_parity": "PASS"
+        }
+      },
+      "refreshed_root": {
+        "command": "bun browser-linux/build.mjs --refresh-native",
+        "artifact_integrity_command": "bun browser-linux/check-artifacts.mjs",
+        "artifacts_verified": 78,
+        "runtime_unchanged": true,
+        "changes_from_original_root": [
+          {
+            "name": "hot/sting-auth",
+            "before": "9a2f6d2570492cf2f130b192088aded96335444cea6b2f3639e10b7d86a08a96",
+            "after": "87e5ec562dd89ab4a520b4d977425bfc33299d6d354d66977f0be0e81a03d1bc"
+          },
+          {
+            "name": "hot/sting-auth.gzip",
+            "before": "3731f0a69c4e4c165890fbe991b6581faf0a3a0456c95e5c42a7e92293e9b6eb",
+            "after": "e7e73b93333cb9b875682c08c5e74097bb149612483e365e3dc0efdf33511863"
+          },
+          {
+            "name": "hot/sting-auth.provenance.json",
+            "before": "46d845cd2d6376cfd3a6b6fa670450543037fda66b1504d2507231029a106429",
+            "after": "07acf757e670f6116a9a9a31d59d1ece3c0de8bdefa4f5fb517abea7c1c5c46b"
+          },
+          {
+            "name": "hot/sting-go",
+            "before": "ace336778c676b700695860bf09f151cb5d1cee89320f7e77f5ad82cc029a6e9",
+            "after": "7b7fb0e6c928cb01cff3fa35ebb4089db0c8d066e4291d32fb20903f87955e2d"
+          },
+          {
+            "name": "hot/sting-go.gzip",
+            "before": "7e1290dc70a68aaf41782cebe4f8b7c2e59981134f1b770a7cb300c05da4a978",
+            "after": "7db207514719d56756ddeb254edb7cd69730a6adb93469dc14ee5bb663f06519"
+          }
+        ],
+        "source_trees": {
+          "go": "b37dc2fdf2895fc9698674199fb5dee7cb03d058b1e42ae9b9fc81abdf71604b",
+          "c": "1fc3692e8bfda1e391efd42452436b0299316c6cd281c144dd73c4c57aae0a28",
+          "spec": "d5f2880d43f004140e66a968dddbfb207597f5b965aff03577095eac6cd9a346"
+        },
+        "artifact_manifest_sha256": "1a8997b6951f5204c8a4386a34822f0c3f5dc98d74d1af8c622c54399b0d07c4"
+      }
     }
   },
   "schema": 1,

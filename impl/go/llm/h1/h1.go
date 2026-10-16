@@ -204,6 +204,9 @@ func (c *Client) Do(ctx context.Context, req *Request) (*Response, error) {
 	}
 	br := bufio.NewReaderSize(conn, readBuf)
 	resp, err := readHead(br)
+	if err == nil {
+		err = ctx.Err()
+	}
 	if err != nil {
 		stop()
 		conn.Close()
