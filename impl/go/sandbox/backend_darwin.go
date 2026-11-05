@@ -107,15 +107,22 @@ func Supported() error {
 }
 
 // Sandbox is one created guest sandbox bound to a host project directory.
+// It holds no connection: every operation opens a fresh serialized session
+// against the persistent target — the wire model admits non-channel ops
+// freely but an exec relinquishes its session for the data phase.
 type Sandbox struct {
 	mu     sync.Mutex
-	conn   *vmclient.Conn
 	cfg    vmclient.Config
 	target [16]byte
 	lower  string // host project dir; the guest workspace mirrors it
 	opts   Options
 	closed bool
 	atClose []func()
+}
+
+// conn opens one serialized session for an operation; callers close it.
+func (s *Sandbox) conn(ctx context.Context) (*vmclient.Conn, error) {
+	return vmclient.Connect(ctx, s.cfg)
 }
 
 var seq uint32
@@ -156,18 +163,18 @@ func New(lower string, opts Options) (*Sandbox, error) {
 		LeaseTTL: time.Hour,
 	}
 	ctx := context.Background()
-	conn, err := vmclient.Connect(ctx, vcfg)
+	sb := &Sandbox{cfg: vcfg, target: target, lower: abs, opts: opts}
+	conn, err := sb.conn(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("sandbox: %w", err)
 	}
-	sb := &Sandbox{conn: conn, cfg: vcfg, target: target, lower: abs, opts: opts}
-	if _, err := conn.Create(ctx, target, project, env); err != nil {
-		conn.Close()
-		return nil, fmt.Errorf("sandbox: %w", err)
+	_, cerr := conn.Create(ctx, target, project, env)
+	conn.Close()
+	if cerr != nil {
+		return nil, fmt.Errorf("sandbox: %w", cerr)
 	}
 	// Upload the host project's captured manifest into the workspace.
 	if err := sb.upload(ctx); err != nil {
-		conn.Close()
 		return nil, fmt.Errorf("sandbox: upload: %w", err)
 	}
 	return sb, nil
@@ -218,7 +225,12 @@ func (s *Sandbox) uploadFile(ctx context.Context, e vmupload.Entry) error {
 		return err
 	}
 	defer f.Close()
-	ed, err := s.conn.Exec(ctx, vmwire.BrokerRequest{Binding: s.conn.Binding(),
+	conn, err := s.conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	ed, err := conn.Exec(ctx, vmwire.BrokerRequest{Binding: s.cfg.Binding,
 		Target: s.target, Operation: vmwire.ExecSandbox,
 		Exec: &vmwire.ExecRequest{Stdin: 1, Stdout: 2, Stderr: 3,
 			Cwd:  "/var/sting/ws",
@@ -231,7 +243,7 @@ func (s *Sandbox) uploadFile(ctx context.Context, e vmupload.Entry) error {
 			{ID: 2, Capacity: 8192, Direction: vmwire.WindowReceive},
 			{ID: 3, Capacity: 16384, Direction: vmwire.WindowReceive},
 		},
-		vmwire.ChannelKey{Binding: s.conn.Binding(), Target: s.target, Request: 2})
+		vmwire.ChannelKey{Binding: s.cfg.Binding, Target: s.target, Request: 2})
 	if err != nil {
 		return err
 	}
@@ -266,7 +278,12 @@ func shellQ(s string) string { return "'" + strings.ReplaceAll(s, "'", "'\\''") 
 // execShell runs a busybox shell command inside the sandbox for
 // provisioning; it is not the contract's Spawn.
 func (s *Sandbox) execShell(ctx context.Context, cmd string) error {
-	ed, err := s.conn.Exec(ctx, vmwire.BrokerRequest{Binding: s.conn.Binding(),
+	conn, err := s.conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	ed, err := conn.Exec(ctx, vmwire.BrokerRequest{Binding: s.cfg.Binding,
 		Target: s.target, Operation: vmwire.ExecSandbox,
 		Exec: &vmwire.ExecRequest{Stdin: 1, Stdout: 2, Stderr: 3, Cwd: "",
 			Argv: []string{"/bin/sh", "-c", cmd},
@@ -276,7 +293,7 @@ func (s *Sandbox) execShell(ctx context.Context, cmd string) error {
 			{ID: 2, Capacity: 8192, Direction: vmwire.WindowReceive},
 			{ID: 3, Capacity: 16384, Direction: vmwire.WindowReceive},
 		},
-		vmwire.ChannelKey{Binding: s.conn.Binding(), Target: s.target, Request: 2})
+		vmwire.ChannelKey{Binding: s.cfg.Binding, Target: s.target, Request: 2})
 	if err != nil {
 		return err
 	}
@@ -345,8 +362,12 @@ func (s *Sandbox) Spawn(spec proc.Spec) (proc.Process, error) {
 		k, v, _ := strings.Cut(e, "=")
 		env = append(env, vmwire.EnvEntry{Name: k, Value: v})
 	}
-	ed, err := s.conn.Exec(context.Background(), vmwire.BrokerRequest{
-		Binding: s.conn.Binding(), Target: s.target, Operation: vmwire.ExecSandbox,
+	conn, err := s.conn(context.Background())
+	if err != nil {
+		return nil, err
+	}
+	ed, err := conn.Exec(context.Background(), vmwire.BrokerRequest{
+		Binding: s.cfg.Binding, Target: s.target, Operation: vmwire.ExecSandbox,
 		Exec: &vmwire.ExecRequest{Stdin: 1, Stdout: 2, Stderr: 3, Cwd: spec.Dir,
 			Argv: spec.Argv, Env: env}},
 		[]vmwire.WindowChannel{
@@ -354,11 +375,12 @@ func (s *Sandbox) Spawn(spec proc.Spec) (proc.Process, error) {
 			{ID: 2, Capacity: 8192, Direction: vmwire.WindowReceive},
 			{ID: 3, Capacity: 16384, Direction: vmwire.WindowReceive},
 		},
-		vmwire.ChannelKey{Binding: s.conn.Binding(), Target: s.target, Request: 2})
+		vmwire.ChannelKey{Binding: s.cfg.Binding, Target: s.target, Request: 2})
 	if err != nil {
+		conn.Close()
 		return nil, err
 	}
-	return newRemoteProcess(ed, spec)
+	return newRemoteProcess(ed, spec, conn)
 }
 
 func (s *Sandbox) Lower() string { return s.lower }
@@ -380,7 +402,12 @@ func (s *Sandbox) Diff() ([]types.Change, error) {
 	if s.closed {
 		return nil, ErrClosed
 	}
-	return s.conn.DiffEntries(context.Background(), s.target, s.cfg.Policy.Baseline)
+	conn, err := s.conn(context.Background())
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Close()
+	return conn.DiffEntries(context.Background(), s.target, s.cfg.Policy.Baseline)
 }
 
 // Apply publishes the guest's changes onto the host project after baseline
@@ -448,21 +475,27 @@ func (s *Sandbox) Close() error {
 	for _, fn := range s.atClose {
 		fn()
 	}
-	_, _ = s.conn.Destroy(context.Background(), s.target)
-	return s.conn.Close()
+	conn, err := s.conn(context.Background())
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	_, err = conn.Destroy(context.Background(), s.target)
+	return err
 }
 
 // remoteProcess is a proc.Process over exec channel lanes.
 type remoteProcess struct {
 	ed       *vmclient.ExecData
+	conn     *vmclient.Conn
 	done     chan struct{}
 	once     sync.Once
 	exitCode int
 	termErr  error
 }
 
-func newRemoteProcess(ed *vmclient.ExecData, spec proc.Spec) (*remoteProcess, error) {
-	p := &remoteProcess{ed: ed, done: make(chan struct{})}
+func newRemoteProcess(ed *vmclient.ExecData, spec proc.Spec, conn *vmclient.Conn) (*remoteProcess, error) {
+	p := &remoteProcess{ed: ed, conn: conn, done: make(chan struct{})}
 	ctx := context.Background()
 	_ = ed.GrantCredit(ctx, 2, 8192)
 	_ = ed.GrantCredit(ctx, 3, 16384)
@@ -474,6 +507,7 @@ func newRemoteProcess(ed *vmclient.ExecData, spec proc.Spec) (*remoteProcess, er
 // settlement plus the completion reply.
 func (p *remoteProcess) pump(spec proc.Spec) {
 	defer close(p.done)
+	defer p.conn.Close()
 	ctx := context.Background()
 	// stdin: stream the spec's fd 0, then End.
 	go func() {

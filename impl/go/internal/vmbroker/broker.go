@@ -99,7 +99,12 @@ func (b *Broker) Serve(ctx context.Context) error {
 	if b == nil {
 		return ErrDispatch
 	}
-	defer b.closeAll()
+	// Sandboxes persist across connections: an exec consumes its session's
+	// data phase, so a frontend drives a persistent sandbox over several
+	// serialized sessions — create on one, execs and Diff on others — and
+	// the target must still exist when the next session arrives. The conn
+	// ctx kills any in-flight dispatch on EOF; DestroySandbox and the
+	// lease TTL bound guest state.
 	for {
 		if ctx.Err() != nil {
 			return ctx.Err()
