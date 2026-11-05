@@ -13,6 +13,8 @@ package vmbroker
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"github.com/lambda-run/Sting/internal/vmupload"
@@ -257,6 +259,14 @@ func (b *Broker) controlDispatch(ctx context.Context, request uint64,
 		}
 		manifest = h.Sum(nil)
 		files = uint64(len(changes))
+		// Persist the entry list for the client's read-back: the reply
+		// carries only the digest, so a sidecar the sandbox can reach
+		// transports the serialized changes.
+		if data, err := json.Marshal(changes); err == nil {
+			sidecar := filepath.Join("/var/sting",
+				"diff-"+hex.EncodeToString(target[:])+".json")
+			_ = os.WriteFile(sidecar, data, 0o600)
+		}
 	}
 	return 0, 0, manifest, files, bytes, true, derr
 }

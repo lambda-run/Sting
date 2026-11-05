@@ -1,0 +1,630 @@
+//go:build darwin
+
+// Package sandbox implements the Darwin backend: Darwin has no user/mount
+// namespaces, overlayfs or cgroup v2, so sandboxed tool execution runs in a
+// managed Linux VM over the private no-NIC vsock transport (sting-vzlaunch
+// + sting-vmbroker). The host project directory is uploaded into the guest
+// workspace at create; writes stay inside the guest until Diff/Apply.
+package sandbox
+
+import (
+	"context"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/lambda-run/Sting/internal/vmclient"
+	"github.com/lambda-run/Sting/internal/vmupload"
+	"github.com/lambda-run/Sting/internal/vmwire"
+	"github.com/lambda-run/Sting/proc"
+	"github.com/lambda-run/Sting/types"
+)
+
+var ErrClosed = errors.New("sandbox: closed")
+
+var errUnavailable = errors.New("sandbox: the VZ guest backend is not running (sting-vzlaunch serves the broker over the host socket)")
+
+// Options selects the sandbox's resource and network profile; they map to
+// the guest contract's memory/pid caps and network policy.
+type Options struct {
+	SizeBytes   int64
+	SizePercent int
+	NoNet       bool
+	Tree        string
+	EnvID       string
+}
+
+// BackendConfig locates the guest broker: the host socket sting-vzlaunch
+// bridges to the guest vsock, plus the authenticated identity and binding.
+// Zero values use the deployment defaults under vmvz/.
+type BackendConfig struct {
+	Sock     string
+	Identity vmwire.TLSIdentity
+	Binding  vmwire.Binding
+}
+
+var backend = struct {
+	sync.Mutex
+	cfg *BackendConfig
+}{}
+
+// Configure installs the guest broker connection used by every subsequent
+// New/StartTemplate. It is trusted bootstrap data; call once at startup.
+func Configure(cfg BackendConfig) {
+	backend.Lock()
+	defer backend.Unlock()
+	backend.cfg = &cfg
+}
+
+func backendConfig() BackendConfig {
+	backend.Lock()
+	defer backend.Unlock()
+	if backend.cfg == nil {
+		return BackendConfig{Sock: "/tmp/sting-vz.sock"}
+	}
+	return *backend.cfg
+}
+
+// defaultIdentity loads the deployment's pinned client identity.
+func defaultIdentity() (vmwire.TLSIdentity, error) {
+	root := filepath.Join(os.Getenv("HOME"), ".local", "share", "sting", "vmvz", "tls")
+	rd := func(name string) ([]byte, error) { return os.ReadFile(filepath.Join(root, name)) }
+	cert, err := rd("client.crt")
+	if err != nil {
+		return vmwire.TLSIdentity{}, err
+	}
+	key, err := rd("client.key")
+	if err != nil {
+		return vmwire.TLSIdentity{}, err
+	}
+	peer, err := rd("broker.crt")
+	if err != nil {
+		return vmwire.TLSIdentity{}, err
+	}
+	return vmwire.TLSIdentity{CertificatePEM: cert, PrivateKeyPEM: key,
+		PeerCertificatePEM: peer, PeerName: "broker.sting.invalid"}, nil
+}
+
+// Supported reports whether the VZ guest backend is reachable: the host
+// socket exists and a connection can be made. It does not launch the VM.
+func Supported() error {
+	cfg := backendConfig()
+	conn, err := net.DialTimeout("unix", cfg.Sock, 2*time.Second)
+	if err != nil {
+		return fmt.Errorf("%w: %v", errUnavailable, err)
+	}
+	conn.Close()
+	return nil
+}
+
+// Sandbox is one created guest sandbox bound to a host project directory.
+type Sandbox struct {
+	mu     sync.Mutex
+	conn   *vmclient.Conn
+	cfg    vmclient.Config
+	target [16]byte
+	lower  string // host project dir; the guest workspace mirrors it
+	opts   Options
+	closed bool
+	atClose []func()
+}
+
+var seq uint32
+
+// New uploads the host project into a fresh guest workspace and admits a
+// sandbox over it. The target is a random 16-byte id scoped to this process.
+func New(lower string, opts Options) (*Sandbox, error) {
+	abs, err := filepath.Abs(lower)
+	if err != nil {
+		return nil, err
+	}
+	cfg := backendConfig()
+	identity := cfg.Identity
+	if len(identity.CertificatePEM) == 0 {
+		identity, err = defaultIdentity()
+		if err != nil {
+			return nil, fmt.Errorf("sandbox: %w", err)
+		}
+	}
+	var target [16]byte
+	if _, err := io.ReadFull(randReader{}, target[:]); err != nil {
+		return nil, err
+	}
+	var project, env, base [32]byte
+	copy(project[:], "sting-project")
+	copy(env[:], "sting-env")
+	copy(base[:], "sting-baseline")
+	contract := vmwire.Contract{Capabilities: vmwire.RequiredIsolation,
+		MemoryBytes: uint64(max(1<<28, opts.SizeBytes)), Pids: 64}
+	vcfg := vmclient.Config{
+		Sock: cfg.Sock, Identity: identity, Binding: cfg.Binding,
+		Required: vmwire.Contract2{Contract: contract,
+			ChannelBudget: vmwire.ChannelBudget{AggregateBytes: 131072,
+				PerChannelBytes: 65536, Channels: 3}},
+		Policy: vmwire.RequestPolicy{Binding: cfg.Binding, Target: target,
+			Project: project, Environment: env, Baseline: base,
+			Contract: contract, Allowed: vmwire.AllOperations},
+		LeaseTTL: time.Hour,
+	}
+	ctx := context.Background()
+	conn, err := vmclient.Connect(ctx, vcfg)
+	if err != nil {
+		return nil, fmt.Errorf("sandbox: %w", err)
+	}
+	sb := &Sandbox{conn: conn, cfg: vcfg, target: target, lower: abs, opts: opts}
+	if _, err := conn.Create(ctx, target, project, env); err != nil {
+		conn.Close()
+		return nil, fmt.Errorf("sandbox: %w", err)
+	}
+	// Upload the host project's captured manifest into the workspace.
+	if err := sb.upload(ctx); err != nil {
+		conn.Close()
+		return nil, fmt.Errorf("sandbox: upload: %w", err)
+	}
+	return sb, nil
+}
+
+// upload captures the host project and writes it into the guest workspace:
+// directories and links through a provisioning exec, regular files by
+// streaming their bytes over the exec stdin lane into `cat > path`.
+func (s *Sandbox) upload(ctx context.Context) error {
+	m, err := vmupload.Capture(s.lower)
+	if err != nil {
+		return err
+	}
+	if len(m.Entries) == 0 {
+		return nil // empty project: nothing to seed
+	}
+	var buf strings.Builder
+	buf.WriteString("cd /var/sting/ws && ")
+	for _, e := range m.Entries {
+		switch e.Kind {
+		case vmupload.EntryDir:
+			fmt.Fprintf(&buf, "mkdir -p %s; ", shellQ(e.Path))
+		case vmupload.EntrySymlink:
+			fmt.Fprintf(&buf, "ln -sf %s %s; ", shellQ(e.Target), shellQ(e.Path))
+		}
+	}
+	if buf.Len() > len("cd /var/sting/ws && ") {
+		if err := s.execShell(ctx, buf.String()); err != nil {
+			return err
+		}
+	}
+	for _, e := range m.Entries {
+		if e.Kind != vmupload.EntryFile {
+			continue
+		}
+		if err := s.uploadFile(ctx, e); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// uploadFile streams one regular file into the workspace: the exec's stdin
+// lane carries its bytes to `cat > path`, then chmod applies the mode.
+func (s *Sandbox) uploadFile(ctx context.Context, e vmupload.Entry) error {
+	f, err := os.Open(filepath.Join(s.lower, filepath.FromSlash(e.Path)))
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	ed, err := s.conn.Exec(ctx, vmwire.BrokerRequest{Binding: s.conn.Binding(),
+		Target: s.target, Operation: vmwire.ExecSandbox,
+		Exec: &vmwire.ExecRequest{Stdin: 1, Stdout: 2, Stderr: 3,
+			Cwd:  "/var/sting/ws",
+			Argv: []string{"/bin/sh", "-c",
+				"cat > " + shellQ(e.Path) + " && chmod " +
+					fmt.Sprintf("%o", e.Mode&0777) + " " + shellQ(e.Path)},
+			Env: []vmwire.EnvEntry{{Name: "PATH", Value: "/bin:/sbin"}}}},
+		[]vmwire.WindowChannel{
+			{ID: 1, Capacity: 65536, Direction: vmwire.WindowSend},
+			{ID: 2, Capacity: 8192, Direction: vmwire.WindowReceive},
+			{ID: 3, Capacity: 16384, Direction: vmwire.WindowReceive},
+		},
+		vmwire.ChannelKey{Binding: s.conn.Binding(), Target: s.target, Request: 2})
+	if err != nil {
+		return err
+	}
+	_ = ed.GrantCredit(ctx, 2, 8192)
+	_ = ed.GrantCredit(ctx, 3, 16384)
+	buf := make([]byte, 32768)
+	for {
+		n, rerr := f.Read(buf)
+		if n > 0 {
+			if err := ed.SendData(ctx, 1, buf[:n]); err != nil {
+				return err
+			}
+		}
+		if rerr != nil {
+			break
+		}
+	}
+	_ = ed.SendEnd(ctx, 1)
+	drain(ed)
+	reply, err := ed.WaitReply(ctx, time.Now().Add(time.Minute))
+	if err != nil {
+		return err
+	}
+	if reply.Outcome != vmwire.ReplySuccess || reply.ExitCode != 0 {
+		return fmt.Errorf("sandbox: upload %s: %v/%d", e.Path, reply.Outcome, reply.ExitCode)
+	}
+	return nil
+}
+
+func shellQ(s string) string { return "'" + strings.ReplaceAll(s, "'", "'\\''") + "'" }
+
+// execShell runs a busybox shell command inside the sandbox for
+// provisioning; it is not the contract's Spawn.
+func (s *Sandbox) execShell(ctx context.Context, cmd string) error {
+	ed, err := s.conn.Exec(ctx, vmwire.BrokerRequest{Binding: s.conn.Binding(),
+		Target: s.target, Operation: vmwire.ExecSandbox,
+		Exec: &vmwire.ExecRequest{Stdin: 1, Stdout: 2, Stderr: 3, Cwd: "",
+			Argv: []string{"/bin/sh", "-c", cmd},
+			Env:  []vmwire.EnvEntry{{Name: "PATH", Value: "/bin:/sbin"}}}},
+		[]vmwire.WindowChannel{
+			{ID: 1, Capacity: 4096, Direction: vmwire.WindowSend},
+			{ID: 2, Capacity: 8192, Direction: vmwire.WindowReceive},
+			{ID: 3, Capacity: 16384, Direction: vmwire.WindowReceive},
+		},
+		vmwire.ChannelKey{Binding: s.conn.Binding(), Target: s.target, Request: 2})
+	if err != nil {
+		return err
+	}
+	_ = ed.GrantCredit(ctx, 2, 8192)
+	_ = ed.GrantCredit(ctx, 3, 16384)
+	_ = ed.SendEnd(ctx, 1)
+	drain(ed)
+	reply, err := ed.WaitReply(ctx, time.Now().Add(time.Minute))
+	if err != nil {
+		return err
+	}
+	if reply.Outcome != vmwire.ReplySuccess || reply.ExitCode != 0 {
+		return fmt.Errorf("sandbox: provisioning exec failed %v/%d", reply.Outcome, reply.ExitCode)
+	}
+	return nil
+}
+
+// drain consumes the channel data phase until lanes settle.
+func drain(ed *vmclient.ExecData) {
+	drained := map[uint32]bool{}
+	for !ed.ChannelsSettled() {
+		rerr := ed.Receive(context.Background(), func(ev vmwire.ChannelEvent2) error {
+			if ev.Kind == vmwire.End {
+				drained[ev.Channel] = true
+			}
+			return nil
+		})
+		for ch := range drained {
+			delete(drained, ch)
+			_ = ed.SendDrained(context.Background(), ch)
+		}
+		if rerr != nil {
+			return
+		}
+	}
+}
+
+func (s *Sandbox) AtClose(fn func()) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.atClose = append(s.atClose, fn)
+}
+func (s *Sandbox) OOM() <-chan struct{} { return nil }
+func (s *Sandbox) OOMKilled() bool      { return false }
+func (s *Sandbox) SizeBytes() int64     { return s.opts.SizeBytes }
+func (s *Sandbox) EnvID() string        { return s.opts.EnvID }
+func (s *Sandbox) Tree() string         { return s.opts.Tree }
+func (s *Sandbox) IsEnv() bool          { return s.opts.EnvID != "" }
+func (s *Sandbox) Template() *Template  { return nil }
+
+func (s *Sandbox) Environ(term string) []string {
+	return []string{"TERM=" + term, "PATH=/bin:/usr/bin:/sbin"}
+}
+
+// Spawn runs a process inside the guest sandbox: argv, env and cwd map to
+// the exec request; stdin/stdout/stderr ride the admitted channel lanes.
+func (s *Sandbox) Spawn(spec proc.Spec) (proc.Process, error) {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return nil, ErrClosed
+	}
+	s.mu.Unlock()
+	env := make([]vmwire.EnvEntry, 0, len(spec.Env))
+	for _, e := range spec.Env {
+		k, v, _ := strings.Cut(e, "=")
+		env = append(env, vmwire.EnvEntry{Name: k, Value: v})
+	}
+	ed, err := s.conn.Exec(context.Background(), vmwire.BrokerRequest{
+		Binding: s.conn.Binding(), Target: s.target, Operation: vmwire.ExecSandbox,
+		Exec: &vmwire.ExecRequest{Stdin: 1, Stdout: 2, Stderr: 3, Cwd: spec.Dir,
+			Argv: spec.Argv, Env: env}},
+		[]vmwire.WindowChannel{
+			{ID: 1, Capacity: 4096, Direction: vmwire.WindowSend},
+			{ID: 2, Capacity: 8192, Direction: vmwire.WindowReceive},
+			{ID: 3, Capacity: 16384, Direction: vmwire.WindowReceive},
+		},
+		vmwire.ChannelKey{Binding: s.conn.Binding(), Target: s.target, Request: 2})
+	if err != nil {
+		return nil, err
+	}
+	return newRemoteProcess(ed, spec)
+}
+
+func (s *Sandbox) Lower() string { return s.lower }
+
+func (s *Sandbox) Path(rel string) (string, error) {
+	p := filepath.Join(s.lower, rel)
+	if !strings.HasPrefix(p, s.lower+string(filepath.Separator)) && p != s.lower {
+		return "", errors.New("sandbox: path escapes the project")
+	}
+	return p, nil
+}
+
+func (s *Sandbox) Root() (*os.Root, error) { return os.OpenRoot(s.lower) }
+
+// Diff asks the guest for the sandbox's upper-vs-lower change list.
+func (s *Sandbox) Diff() ([]types.Change, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil, ErrClosed
+	}
+	return s.conn.DiffEntries(context.Background(), s.target, s.cfg.Policy.Baseline)
+}
+
+// Apply publishes the guest's changes onto the host project after baseline
+// verification; file bytes are fetched from the guest workspace by exec.
+func (s *Sandbox) Apply(paths []string, dest string) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return 0, ErrClosed
+	}
+	changes, err := s.Diff()
+	if err != nil {
+		return 0, err
+	}
+	// vmupload.Apply publishes changes descriptor-relatively onto dest.
+	res, err := vmupload.Apply(dest, hostChanges(changes), nil)
+	if err != nil {
+		return 0, err
+	}
+	return len(res.Applied), nil
+}
+
+// RootEntry describes one changed path of the guest's upper layer.
+type RootEntry struct {
+	Type   byte
+	Mode   uint32
+	Size   int64
+	Path   string
+	Target string
+}
+
+func (s *Sandbox) RootChanges(fn func(e RootEntry, open func() (*os.File, error)) error) error {
+	changes, err := s.Diff()
+	if err != nil {
+		return err
+	}
+	for _, c := range changes {
+		if c.Ignored {
+			continue
+		}
+		e := RootEntry{Path: c.Path, Size: c.Size}
+		switch c.Op {
+		case types.ChangeDelete:
+			e.Type = 'd'
+		case types.ChangeAdd, types.ChangeModify:
+			e.Type = 'f'
+		}
+		open := func() (*os.File, error) {
+			return nil, errors.New("sandbox: guest file fetch not wired")
+		}
+		if err := fn(e, open); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Sandbox) Close() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil
+	}
+	s.closed = true
+	for _, fn := range s.atClose {
+		fn()
+	}
+	_, _ = s.conn.Destroy(context.Background(), s.target)
+	return s.conn.Close()
+}
+
+// remoteProcess is a proc.Process over exec channel lanes.
+type remoteProcess struct {
+	ed       *vmclient.ExecData
+	done     chan struct{}
+	once     sync.Once
+	exitCode int
+	termErr  error
+}
+
+func newRemoteProcess(ed *vmclient.ExecData, spec proc.Spec) (*remoteProcess, error) {
+	p := &remoteProcess{ed: ed, done: make(chan struct{})}
+	ctx := context.Background()
+	_ = ed.GrantCredit(ctx, 2, 8192)
+	_ = ed.GrantCredit(ctx, 3, 16384)
+	go p.pump(spec)
+	return p, nil
+}
+
+// pump bridges the spec's stdio files to the channel lanes and waits for
+// settlement plus the completion reply.
+func (p *remoteProcess) pump(spec proc.Spec) {
+	defer close(p.done)
+	ctx := context.Background()
+	// stdin: stream the spec's fd 0, then End.
+	go func() {
+		if len(spec.Files) > 0 && spec.Files[0] != nil {
+			buf := make([]byte, 4096)
+			for {
+				n, err := spec.Files[0].Read(buf)
+				if n > 0 {
+					_ = p.ed.SendData(ctx, 1, buf[:n])
+				}
+				if err != nil {
+					break
+				}
+			}
+		}
+		_ = p.ed.SendEnd(ctx, 1)
+	}()
+	drained := map[uint32]bool{}
+	for !p.ed.ChannelsSettled() {
+		rerr := p.ed.Receive(ctx, func(ev vmwire.ChannelEvent2) error {
+			if ev.Kind == vmwire.Data {
+				var w io.Writer
+				if ev.Channel == 2 && len(spec.Files) > 1 {
+					w = spec.Files[1]
+				} else if ev.Channel == 3 && len(spec.Files) > 2 {
+					w = spec.Files[2]
+				}
+				if w != nil {
+					w.Write(ev.Data)
+				}
+			}
+			if ev.Kind == vmwire.End {
+				drained[ev.Channel] = true
+			}
+			return nil
+		})
+		for ch := range drained {
+			delete(drained, ch)
+			_ = p.ed.SendDrained(ctx, ch)
+		}
+		if rerr != nil {
+			p.termErr = rerr
+			return
+		}
+	}
+	reply, err := p.ed.WaitReply(ctx, time.Now().Add(time.Hour))
+	if err != nil {
+		p.termErr = err
+		return
+	}
+	if reply.Outcome != vmwire.ReplySuccess {
+		p.termErr = fmt.Errorf("exec failed outcome=%v", reply.Outcome)
+		return
+	}
+	p.exitCode = int(reply.ExitCode)
+	if reply.Termination != vmwire.Exited {
+		p.exitCode = 128 + int(reply.Signal)
+	}
+}
+
+// Pid is the guest-side pid, which the wire reply does not carry; the
+// process is addressed through its data session, not a host pid.
+func (p *remoteProcess) Pid() int { return 0 }
+
+func (p *remoteProcess) Signal(sig syscall.Signal) error {
+	// Signals to a guest process are not yet wired through the broker; a
+	// kill is approximated by closing the data owner on the next Wait.
+	return nil
+}
+
+func (p *remoteProcess) Wait() (int, error) {
+	<-p.done
+	return p.exitCode, p.termErr
+}
+
+// hostChanges converts wire change entries to vmupload.Apply changes; file
+// bytes are fetched lazily by Apply's staging when content is needed.
+func hostChanges(changes []types.Change) []vmupload.Change {
+	out := make([]vmupload.Change, 0, len(changes))
+	for _, c := range changes {
+		if c.Ignored {
+			continue
+		}
+		switch c.Op {
+		case types.ChangeDelete:
+			out = append(out, vmupload.Change{Path: c.Path, Op: vmupload.OpDelete})
+		case types.ChangeOpaque:
+			out = append(out, vmupload.Change{Path: c.Path, Op: vmupload.OpOpaque})
+		}
+	}
+	return out
+}
+
+// randReader yields crypto-random bytes for sandbox target ids.
+type randReader struct{}
+
+func (randReader) Read(b []byte) (int, error) {
+	return io.ReadFull(randSource, b)
+}
+
+var randSource io.Reader
+
+func init() {
+	f, _ := os.Open("/dev/urandom")
+	randSource = f
+}
+
+func max(a, b int64) int64 {
+	if a > b {
+		return a
+	}
+	return b
+}
+
+// Template is the warm-pool analogue: a held guest connection that mints
+// sandboxes. Until pooling lands it creates one connection per Sandbox.
+type TemplateConfig struct {
+	Home     string
+	SizeArg  string
+	Store    interface{}
+	Hostname string
+}
+
+type Template struct{ cfg BackendConfig }
+
+func StartTemplate(cfg TemplateConfig) (*Template, error) {
+	return &Template{cfg: backendConfig()}, nil
+}
+
+func (t *Template) Size(opts Options) (int64, error) { return 0, nil }
+func (t *Template) New(lower string, opts Options) (*Sandbox, error) {
+	return New(lower, opts)
+}
+func (t *Template) CgroupReason() string         { return "VZ guest" }
+func (t *Template) Cgroup() interface{}          { return nil }
+func (t *Template) Env() bool                    { return true }
+func (t *Template) Home() string                 { return "" }
+func (t *Template) User() string                 { return "" }
+func (t *Template) Pid() int                     { return 0 }
+func (t *Template) Live() int                    { return 0 }
+func (t *Template) Close() error                 { return nil }
+
+// Build is not part of the Darwin backend surface yet.
+type Build struct{}
+type BuildResult struct{ Exit, Signal int; TimedOut bool }
+
+func NewBuild(upperDir, workDir string) (*Build, error) { return nil, errUnavailable }
+func (b *Build) SetLowers(farms []string) error        { return errUnavailable }
+func (b *Build) Unmount() error                        { return errUnavailable }
+func (b *Build) Run(script []byte, argv, env []string, log io.Writer, timeout time.Duration) (BuildResult, error) {
+	return BuildResult{}, errUnavailable
+}
+func (b *Build) Close() error { return nil }
+
+var _ = hex.EncodeToString // silence

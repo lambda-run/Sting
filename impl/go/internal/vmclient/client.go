@@ -7,12 +7,16 @@ package vmclient
 
 import (
 	"context"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
+	"strings"
 	"time"
 
 	"github.com/lambda-run/Sting/internal/vmwire"
+	"github.com/lambda-run/Sting/types"
 )
 
 // Config binds one serialized session: the host unix socket bridged to the
@@ -98,10 +102,78 @@ func (c *Conn) Create(ctx context.Context, target [16]byte, project, env [32]byt
 			Project: project, Environment: env}})
 }
 
+// Binding returns the session's authenticated binding.
+func (c *Conn) Binding() vmwire.Binding { return c.binding }
+
 // Diff admits a diff of target's sandbox bound to the baseline digest.
 func (c *Conn) Diff(ctx context.Context, target [16]byte, baseline [32]byte) (vmwire.BrokerReply, error) {
 	return c.Admit(ctx, vmwire.BrokerRequest{Binding: c.binding, Target: target,
 		Operation: vmwire.DiffSandbox, Baseline: baseline})
+}
+
+// DiffEntries returns the sandbox's guest-side change list: the daemon
+// persists each computed diff to a sidecar in the guest's /var/sting, which
+// this reads back through a provisioning exec.
+func (c *Conn) DiffEntries(ctx context.Context, target [16]byte, baseline [32]byte) ([]types.Change, error) {
+	if _, err := c.Diff(ctx, target, baseline); err != nil {
+		return nil, err
+	}
+	path := "/var/sting/diff-" + hex.EncodeToString(target[:]) + ".json"
+	out, err := c.execCapture(ctx, target,
+		[]string{"/bin/cat", path})
+	if err != nil {
+		return nil, err
+	}
+	var changes []types.Change
+	if err := json.Unmarshal(out, &changes); err != nil {
+		return nil, fmt.Errorf("vmclient: diff entries: %w", err)
+	}
+	return changes, nil
+}
+
+// execCapture runs a command in the sandbox and returns its stdout — the
+// provisioning read path used for diff entries and file fetch.
+func (c *Conn) execCapture(ctx context.Context, target [16]byte, argv []string) ([]byte, error) {
+	ed, err := c.Exec(ctx, vmwire.BrokerRequest{Binding: c.binding, Target: target,
+		Operation: vmwire.ExecSandbox,
+		Exec: &vmwire.ExecRequest{Stdin: 1, Stdout: 2, Stderr: 3, Cwd: "",
+			Argv: argv, Env: []vmwire.EnvEntry{{Name: "PATH", Value: "/bin:/sbin"}}}},
+		[]vmwire.WindowChannel{
+			{ID: 1, Capacity: 4096, Direction: vmwire.WindowSend},
+			{ID: 2, Capacity: 65536, Direction: vmwire.WindowReceive},
+			{ID: 3, Capacity: 16384, Direction: vmwire.WindowReceive},
+		},
+		vmwire.ChannelKey{Binding: c.binding, Target: target, Request: 2})
+	if err != nil {
+		return nil, err
+	}
+	var stdout strings.Builder
+	_ = ed.GrantCredit(ctx, 2, 65536)
+	_ = ed.GrantCredit(ctx, 3, 16384)
+	_ = ed.SendEnd(ctx, 1)
+	drained := map[uint32]bool{}
+	for !ed.ChannelsSettled() {
+		rerr := ed.Receive(ctx, func(ev vmwire.ChannelEvent2) error {
+			if ev.Kind == vmwire.Data && ev.Channel == 2 {
+				stdout.Write(ev.Data)
+			}
+			if ev.Kind == vmwire.End {
+				drained[ev.Channel] = true
+			}
+			return nil
+		})
+		for ch := range drained {
+			delete(drained, ch)
+			_ = ed.SendDrained(ctx, ch)
+		}
+		if rerr != nil {
+			return nil, rerr
+		}
+	}
+	if _, err := ed.WaitReply(ctx, time.Now().Add(time.Minute)); err != nil {
+		return nil, err
+	}
+	return []byte(stdout.String()), nil
 }
 
 // Destroy admits a destroy of target's sandbox.
