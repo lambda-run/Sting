@@ -146,21 +146,18 @@ struct VZLaunch {
         let delegate = Delegate()
         machine.delegate = delegate
 
-        let sem = DispatchSemaphore(value: 0)
-        var startErr: Error?
-        DispatchQueue.global().async {
-            machine.start { r in
-                if case .failure(let e) = r { startErr = e }
-                sem.signal()
+        // VZVirtualMachine.start's completion is a GCD main-queue block —
+        // dispatchMain() must pump it; on failure exit with the error.
+        machine.start { r in
+            switch r {
+            case .success:
+                FileHandle.standardError.write("vm running\n".data(using: .utf8)!)
+            case .failure(let e):
+                FileHandle.standardError.write("start: \(e.localizedDescription)\n"
+                    .data(using: .utf8)!)
+                exit(1)
             }
         }
-        // run the main loop so VZ's completion/delegate callbacks can fire
-        for _ in 0..<600 {
-            if sem.wait(timeout: .now() + 0.1) == .success { break }
-            RunLoop.current.run(mode: .default, before: .now + 0.05)
-        }
-        if let e = startErr { throw Err.vm("start: \(e.localizedDescription)") }
-        FileHandle.standardError.write("vm running\n".data(using:.utf8)!)
 
         // vsock bridge: the guest listens on c.vsockPort; the host dials
         // per-operation connections on demand through socketDevice.
@@ -169,10 +166,10 @@ struct VZLaunch {
                             device: machine.socketDevices[0] as! VZVirtioSocketDevice).serve()
         }
 
-        // Own the VM until a stop signal.
+        // Own the VM until a stop signal; dispatchMain pumps VZ callbacks.
         signal(SIGTERM) { _ in exit(0) }
         signal(SIGINT) { _ in exit(0) }
-        while true { RunLoop.current.run(mode: .default, before: .now + 1) }
+        dispatchMain()
     }
 
     final class Delegate: NSObject, VZVirtualMachineDelegate {}
