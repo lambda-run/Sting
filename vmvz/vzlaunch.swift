@@ -148,11 +148,17 @@ struct VZLaunch {
 
         let sem = DispatchSemaphore(value: 0)
         var startErr: Error?
-        machine.start { r in
-            if case .failure(let e) = r { startErr = e }
-            sem.signal()
+        DispatchQueue.global().async {
+            machine.start { r in
+                if case .failure(let e) = r { startErr = e }
+                sem.signal()
+            }
         }
-        sem.wait()
+        // run the main loop so VZ's completion/delegate callbacks can fire
+        for _ in 0..<600 {
+            if sem.wait(timeout: .now() + 0.1) == .success { break }
+            RunLoop.current.run(mode: .default, before: .now + 0.05)
+        }
         if let e = startErr { throw Err.vm("start: \(e.localizedDescription)") }
         FileHandle.standardError.write("vm running\n".data(using:.utf8)!)
 
@@ -166,7 +172,7 @@ struct VZLaunch {
         // Own the VM until a stop signal.
         signal(SIGTERM) { _ in exit(0) }
         signal(SIGINT) { _ in exit(0) }
-        dispatchMain()
+        while true { RunLoop.current.run(mode: .default, before: .now + 1) }
     }
 
     final class Delegate: NSObject, VZVirtualMachineDelegate {}
