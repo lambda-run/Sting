@@ -1,0 +1,547 @@
+// Package vmbroker composes the v2 connection owners into real dispatch
+// against the guest sandbox primitives: it admits operations through
+// AdmissionServer2, binds them to a target/content lease through
+// LeaseRegistry2, executes them against real Sandbox/Spawn/Diff/Close, and
+// completes them through ReplyServer2. It runs inside the Linux guest;
+// every admitted op is independently authorized before any sandbox effect.
+//
+// A reply is always a claim — sandbox dispatch and its postconditions are
+// established here before the completion reply is emitted. Exec dispatch
+// additionally requires whole-plan channel settlement before completion.
+package vmbroker
+
+import (
+	"context"
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"github.com/lambda-run/Sting/internal/vmupload"
+	"github.com/lambda-run/Sting/internal/vmwire"
+	"github.com/lambda-run/Sting/proc"
+	"github.com/lambda-run/Sting/sandbox"
+	"os"
+	"path/filepath"
+	"sync"
+	"syscall"
+	"time"
+)
+
+var ErrDispatch = errors.New("vmbroker: dispatch failed")
+
+// Broker owns one serialized v2 connection and the sandboxes it creates,
+// keyed by their immutable target binding. One serialized caller drives
+// Serve; there is no concurrent admission or shared sandbox table across
+// connections. The broker holds the connection's single live lease.
+type Broker struct {
+	server        *vmwire.AdmissionServer2
+	registry      *vmwire.LeaseRegistry2
+	lease         *vmwire.Lease2
+	binding       vmwire.Binding
+	workspaces    map[[16]byte]string
+	sandboxes     map[[16]byte]*sandbox.Sandbox
+	workspaceRoot string
+	pendingReply  *vmwire.ReplyServer2
+}
+
+// New takes the admitted-request server, the lease registry and the
+// connection's live lease for binding. Every grant the server consumes is
+// produced by the registry — a request admitted outside this lease cannot
+// produce a sandbox effect.
+func New(server *vmwire.AdmissionServer2, registry *vmwire.LeaseRegistry2,
+	lease *vmwire.Lease2, binding vmwire.Binding, workspaceRoot string) *Broker {
+	if server == nil || registry == nil || lease == nil || workspaceRoot == "" {
+		return nil
+	}
+	return &Broker{server: server, registry: registry, lease: lease,
+		binding: binding, workspaceRoot: workspaceRoot,
+		workspaces: map[[16]byte]string{},
+		sandboxes:  map[[16]byte]*sandbox.Sandbox{}}
+}
+
+// Upload applies a captured host manifest into the target's private
+// workspace beneath the broker's workspace root. The sandbox for that
+// target then overlays this directory as its lower. Applying over an
+// existing workspace is refused: workspaces are single-use content, like
+// the lease content digest they bind.
+func (b *Broker) Upload(target [16]byte, m *vmupload.Manifest,
+	read func(vmupload.Entry) (vmupload.Content, error)) error {
+	if b == nil || b.workspaces == nil {
+		return ErrDispatch
+	}
+	_, exists := b.workspaces[target]
+	if exists {
+		return ErrDispatch
+	}
+	dir, err := os.MkdirTemp(b.workspaceRoot, "ws-")
+	if err != nil {
+		return err
+	}
+	err = vmupload.ApplyManifest(dir, m, read)
+	if err != nil {
+		os.RemoveAll(dir)
+		return err
+	}
+	b.workspaces[target] = dir
+	return nil
+}
+
+// Serve admits and dispatches serialized requests until the caller context
+// ends or the transport/lease state fences. Each admitted op is authorized,
+// dispatched, and completed in order; any dispatch failure completes the op
+// Failed and closes the transport.
+func (b *Broker) Serve(ctx context.Context) error {
+	if b == nil {
+		return ErrDispatch
+	}
+	defer b.closeAll()
+	for {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		grant, err := b.registry.Grant(b.binding)
+		if err != nil {
+			return err
+		}
+		receipt, err := b.server.Next(ctx, grant)
+		if err != nil {
+			return err
+		}
+		err = b.serveOne(ctx, receipt, grant.Expires)
+		if err != nil {
+			return err
+		}
+	}
+}
+
+func (b *Broker) serveOne(ctx context.Context, receipt *vmwire.ReceivedRequest2,
+	expires time.Time) error {
+	req2, err := receipt.Request()
+	if err != nil {
+		return err
+	}
+	req := req2.Operation
+	op := req.Operation
+	target := req.Target
+	if op != vmwire.CreateSandbox && op != vmwire.DestroySandbox &&
+		op != vmwire.ExecSandbox && op != vmwire.DiffSandbox {
+		_, err := b.server.Respond(ctx, false)
+		return err
+	}
+	// Record the outstanding op against the live lease before exposing the
+	// operation's channels; a dead/expired lease cannot admit new ops even
+	// though the admission exchange accepted the wire request.
+	err = b.lease.Admitted(req2.Request, op)
+	if err != nil {
+		return err
+	}
+	_, err = b.server.Respond(ctx, true)
+	if err != nil {
+		return err
+	}
+	agreement := b.server.Agreement()
+	if agreement == nil {
+		return ErrDispatch
+	}
+	// Dispatch the operation against the real sandbox boundary.
+	var code uint8
+	var term vmwire.Termination
+	var manifest []byte
+	var files, bytes uint64
+	var derr error
+	var reply vmwire.BrokerReply
+	if op == vmwire.ExecSandbox {
+		var ok bool
+		var signal uint8
+		code, signal, term, ok, derr = b.execDispatch(ctx, req2, agreement, expires)
+		if !ok && derr == nil {
+			derr = ErrDispatch
+		}
+		reply = vmwire.BrokerReply{Binding: req.Binding, Target: req.Target,
+			Operation: op, Phase: vmwire.ReplyCompleted}
+		if derr != nil {
+			reply.Outcome = vmwire.ReplyFailed
+		} else {
+			reply.Outcome = vmwire.ReplySuccess
+			reply.Termination, reply.ExitCode, reply.Signal = term, code, uint16(signal)
+		}
+		// exec completion goes through the settled channel-data owner
+		return b.execReply(ctx, req2, agreement, expires, reply, derr)
+	}
+	_, _, manifest, files, bytes, _, derr = b.controlDispatch(ctx, req2.Request, op, target, agreement, expires)
+	reply = vmwire.BrokerReply{Binding: req.Binding, Target: req.Target,
+		Operation: op, Phase: vmwire.ReplyCompleted}
+	if derr != nil {
+		reply.Outcome = vmwire.ReplyFailed
+	} else {
+		reply.Outcome = vmwire.ReplySuccess
+		reply.Termination, reply.ExitCode = term, code
+		copy(reply.Manifest[:], manifest)
+		reply.Files, reply.Bytes = files, bytes
+	}
+	// non-exec completion goes through the retained exchange session so the
+	// next serialized request proceeds on the same connection.
+	err = b.server.Reply(ctx, reply)
+	if err != nil {
+		return err
+	}
+	return b.lease.Settled(req2.Request)
+}
+
+// controlDispatch performs a non-exec sandbox effect (create/destroy/diff)
+// and builds its reply owner on the bound session.
+func (b *Broker) controlDispatch(ctx context.Context, request uint64,
+	op vmwire.Operation, target [16]byte, agreement *vmwire.AdmissionAgreement2,
+	expires time.Time) (
+	uint8, vmwire.Termination, []byte, uint64, uint64, bool, error) {
+	var manifest []byte
+	var files, bytes uint64
+	var derr error
+	switch op {
+	case vmwire.CreateSandbox:
+		lower, ok := b.workspaces[target]
+		if !ok {
+			// No uploaded workspace: the sandbox overlays a fresh private
+			// dir so a create without upload still gets an isolated lower.
+			dir, err := os.MkdirTemp(b.workspaceRoot, "ws-")
+			if err != nil {
+				derr = err
+				break
+			}
+			lower = dir
+			b.workspaces[target] = dir
+		}
+		sb, err := sandbox.New(lower, sandbox.Options{NoNet: true})
+		if err != nil {
+			derr = err
+			break
+		}
+		b.sandboxes[target] = sb
+	case vmwire.DestroySandbox:
+		if !b.closeTarget(target) {
+			derr = ErrDispatch
+		}
+	case vmwire.DiffSandbox:
+		sb, ok := b.sandboxes[target]
+		if !ok {
+			derr = ErrDispatch
+			break
+		}
+		changes, err := sb.Diff()
+		if err != nil {
+			derr = err
+			break
+		}
+		// The reply's manifest digest binds the diff: file bytes are fetched
+		// separately by the Apply path, never inside the reply.
+		h := sha256.New()
+		for _, c := range changes {
+			fmt.Fprintf(h, "%s:%s:%d\n", c.Path, c.Op, c.Size)
+		}
+		manifest = h.Sum(nil)
+		files = uint64(len(changes))
+	}
+	return 0, 0, manifest, files, bytes, true, derr
+}
+
+// execDispatch spawns the requested process inside its sandbox and bridges
+// the exec channel lanes to its stdio until every required lane settles and
+// the process exits. The reply owner consumes the settled data owner; the
+// returned termination/exit code come from the real reaped process. Any
+// spawn, pipe, or settlement failure kills the process group and closes the
+// transport rather than guessing the remote child state.
+func (b *Broker) execDispatch(ctx context.Context, req2 vmwire.BrokerRequest2,
+	agreement *vmwire.AdmissionAgreement2, expires time.Time) (uint8, uint8, vmwire.Termination, bool, error) {
+	req := req2.Operation
+	session, err := b.server.TakeSession()
+	if err != nil {
+		return 0, 0, 0, false, err
+	}
+	sb := b.sandboxes[req.Target]
+	if sb == nil {
+		session.Close()
+		return 0, 0, 0, false, ErrDispatch
+	}
+	key := vmwire.ChannelKey{Binding: req.Binding, Target: req.Target, Request: req2.Request}
+	d, err := vmwire.NewChannelData2(session, key)
+	if err != nil {
+		return 0, 0, 0, false, err
+	}
+	status, derr := b.runExec(ctx, d, sb, req.Exec, agreement)
+	if derr != nil {
+		return 0, 0, 0, false, derr
+	}
+	code, signal, term := execStatus(status)
+	rs, err := vmwire.NewReplyServer2(d, agreement, expires)
+	if err != nil {
+		return 0, 0, 0, false, err
+	}
+	b.pendingReply = rs
+	return code, signal, term, true, nil
+}
+
+// execReply sends the exec completion through the settled data owner and
+// settles the lease op.
+func (b *Broker) execReply(ctx context.Context, req2 vmwire.BrokerRequest2,
+	agreement *vmwire.AdmissionAgreement2, expires time.Time,
+	reply vmwire.BrokerReply, derr error) error {
+	rs := b.pendingReply
+	b.pendingReply = nil
+	if rs == nil {
+		return ErrDispatch
+	}
+	err := rs.Send(ctx, reply)
+	if err != nil {
+		return err
+	}
+	return b.lease.Settled(req2.Request)
+}
+
+// runExec spawns the child, bridges its stdio to the channel lanes and
+// returns its reaped exit status after whole-plan settlement.
+func (b *Broker) runExec(ctx context.Context, d *vmwire.ChannelData2, sb *sandbox.Sandbox,
+	req *vmwire.ExecRequest, agreement *vmwire.AdmissionAgreement2) (int, error) {
+	bf, err := vmwire.NewChannelBuffered2(d, agreement)
+	if err != nil {
+		d.Close()
+		return -1, err
+	}
+	stdinR, stdinW, err := os.Pipe()
+	if err != nil {
+		d.Close()
+		return -1, err
+	}
+	stdoutR, stdoutW, err := os.Pipe()
+	if err != nil {
+		stdinR.Close()
+		stdinW.Close()
+		d.Close()
+		return -1, err
+	}
+	stderrR, stderrW, err := os.Pipe()
+	if err != nil {
+		stdinR.Close()
+		stdinW.Close()
+		stdoutR.Close()
+		stdoutW.Close()
+		d.Close()
+		return -1, err
+	}
+	// req.Cwd is root-relative; inside the sandbox the writable overlay is
+	// lower at its real path, so the child cwd is lower/cwd.
+	p, err := sb.Spawn(proc.Spec{Argv: req.Argv, Dir: filepath.Join(sb.Lower(), req.Cwd), Env: procEnv(req),
+		Files: []*os.File{stdinR, stdoutW, stderrW}})
+	stdinR.Close()
+	stdoutW.Close()
+	stderrW.Close()
+	if err != nil {
+		stdinW.Close()
+		stdoutR.Close()
+		stderrR.Close()
+		d.Close()
+		return -1, err
+	}
+	// The wire owner serializes every frame operation on this goroutine;
+	// the pipe pumps only touch the buffered queues.
+	var wg sync.WaitGroup
+	errs := make(chan error, 4)
+	var stdinCap uint32
+	for _, lane := range agreement.Lanes() {
+		if lane.ID == req.Stdin {
+			stdinCap = lane.Capacity
+		}
+	}
+	endFlag := make(chan uint32, 2)
+	pumpOut := func(channel uint32, r *os.File) {
+		defer wg.Done()
+		defer r.Close()
+		buf := make([]byte, 1<<15)
+		for {
+			n, rerr := r.Read(buf)
+			if n > 0 {
+				err := bf.Enqueue(channel, append([]byte(nil), buf[:n]...))
+				if err != nil {
+					errs <- err
+					return
+				}
+			}
+			if rerr != nil {
+				endFlag <- channel
+				return
+			}
+		}
+	}
+	wg.Add(2)
+	go pumpOut(req.Stdout, stdoutR)
+	go pumpOut(req.Stderr, stderrR)
+	// Serialized wire loop: pump credited outbound frames, drain inbound
+	// stdin into the child, then receive one inbound frame. The peer drives
+	// the phase with data, credit, EOF and drained frames.
+	drainStdin := func() error {
+		for {
+			n := bf.Buffered(req.Stdin)
+			if n == 0 {
+				return nil
+			}
+			if n > 1<<15 {
+				n = 1 << 15
+			}
+			data, err := bf.Read(req.Stdin, n)
+			if err != nil {
+				return err
+			}
+			if len(data) == 0 {
+				return nil
+			}
+			_, err = stdinW.Write(data)
+			if err != nil {
+				// The child may have exited: a closed stdin pipe is not a
+				// wire fault — stop draining rather than killing the exec.
+				return nil
+			}
+		}
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		defer stdinW.Close()
+		ended := map[uint32]bool{}
+		endSent := map[uint32]bool{}
+		stdinEOF := false
+		credited := false
+		for !bf.ChannelsSettled() {
+			// Grant stdin credit once so the client can stream input.
+			if !credited && stdinCap != 0 {
+				err := bf.Grant(ctx, req.Stdin, stdinCap)
+				if err != nil {
+					errs <- err
+					return
+				}
+				credited = true
+			}
+			// Surface pipe EOFs and drain-acks as lane frames, and pump any
+			// credited outbound bytes — all before blocking on receive.
+			for {
+				done := true
+				select {
+				case ch := <-endFlag:
+					ended[ch] = true
+				default:
+				}
+				pumped, err := bf.Pump(ctx)
+				if err != nil {
+					errs <- err
+					return
+				}
+				if pumped {
+					done = false
+				}
+				// EOF publishes only after the lane's backlog fully sent —
+				// End before data fences the send window.
+				for _, ch := range []uint32{req.Stdout, req.Stderr} {
+					if ended[ch] && !endSent[ch] && bf.Queued(ch) == 0 {
+						endSent[ch] = true
+						err := bf.End(ctx, ch)
+						if err != nil {
+							errs <- err
+							return
+						}
+						done = false
+					}
+				}
+				if stdinEOF {
+					err := drainStdin()
+					if err != nil {
+						errs <- err
+						return
+					}
+					err = bf.Drained(ctx, req.Stdin)
+					if err != nil {
+						errs <- err
+						return
+					}
+					stdinEOF = false
+					done = false
+				}
+				if done {
+					break
+				}
+			}
+			if bf.ChannelsSettled() {
+				return
+			}
+			// Poll: a short-deadline receive returns ErrIdle instead of
+			// fencing the owner, so outbound output/EOF/drain work produced
+			// by the process pipes can interleave with inbound frames.
+			pollCtx, cancel := context.WithTimeout(ctx, execPollInterval)
+			err := bf.Poll(pollCtx, func(ev vmwire.ChannelEvent2) error {
+				if ev.Kind == vmwire.End && ev.Channel == req.Stdin {
+					stdinEOF = true
+				}
+				return nil
+			})
+			cancel()
+			if err != nil && !errors.Is(err, vmwire.ErrIdle) {
+				errs <- err
+				return
+			}
+		}
+	}()
+	status, werr := p.Wait()
+	wg.Wait()
+	close(errs)
+	stdoutR.Close()
+	stderrR.Close()
+	for err := range errs {
+		if err != nil {
+			p.Signal(syscall.SIGKILL)
+			d.Close()
+			return -1, err
+		}
+	}
+	if werr != nil {
+		d.Close()
+		return -1, werr
+	}
+	if !bf.ChannelsSettled() {
+		p.Signal(syscall.SIGKILL)
+		d.Close()
+		return -1, ErrDispatch
+	}
+	return status, nil
+}
+
+// execStatus maps a reaped wait status to the reply's termination/exit code.
+// Signals use Linux guest numbers per the reply codec contract.
+func execStatus(status int) (uint8, uint8, vmwire.Termination) {
+	if status >= 128 {
+		return 0, uint8(status - 128), vmwire.Signaled
+	}
+	return uint8(status), 0, vmwire.Exited
+}
+
+const execPollInterval = 20 * time.Millisecond
+
+func procEnv(req *vmwire.ExecRequest) []string {
+	env := make([]string, 0, len(req.Env))
+	for _, e := range req.Env {
+		env = append(env, e.Name+"="+e.Value)
+	}
+	return env
+}
+
+func (b *Broker) closeTarget(target [16]byte) bool {
+	sb, ok := b.sandboxes[target]
+	delete(b.sandboxes, target)
+	dir, has := b.workspaces[target]
+	delete(b.workspaces, target)
+	if has {
+		os.RemoveAll(dir)
+	}
+	return ok && sb.Close() == nil
+}
+
+func (b *Broker) closeAll() {
+	for target := range b.sandboxes {
+		b.closeTarget(target)
+	}
+}
