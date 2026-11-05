@@ -32,7 +32,9 @@ var (
 	peerName   = flag.String("peer-name", "", "client TLS expected name")
 	port       = flag.Uint("port", 1024, "AF_VSOCK listen port")
 	workspace  = flag.String("workspace", "/var/sting/workspaces", "workspace root")
+	seedDir    = flag.String("seed", "", "toolchain dir copied into fresh workspaces")
 	sessionHex = flag.String("session", "", "16-byte session id hex")
+	targetHex  = flag.String("target", "", "16-byte policy target id hex")
 	incHex     = flag.String("incarnation", "", "16-byte incarnation id hex")
 	projectHex = flag.String("project", "", "32-byte project digest hex")
 	envHex     = flag.String("environment", "", "32-byte environment digest hex")
@@ -76,6 +78,11 @@ func main() {
 		fmt.Fprintln(os.Stderr, "incarnation:", err)
 		os.Exit(2)
 	}
+	var target [16]byte
+	if err := fixed16(*targetHex, &target); err != nil {
+		fmt.Fprintln(os.Stderr, "target:", err)
+		os.Exit(2)
+	}
 
 	cert, err := os.ReadFile(*certPath)
 	if err != nil {
@@ -101,10 +108,14 @@ func main() {
 	_ = fixed32(*baseHex, &base)
 	contract := vmwire.Contract{Capabilities: vmwire.RequiredIsolation,
 		MemoryBytes: *memory, Pids: uint32(*pids)}
-	policy := vmwire.RequestPolicy{Binding: binding, Project: project,
+	policy := vmwire.RequestPolicy{Binding: binding, Target: target, Project: project,
 		Environment: env, Baseline: base, Contract: contract,
 		Allowed: uint8(*allowed)}
 
+	if err := os.MkdirAll(*workspace, 0o755); err != nil {
+		fmt.Fprintln(os.Stderr, "workspace:", err)
+		os.Exit(1)
+	}
 	fd, err := unix.Socket(unix.AF_VSOCK, unix.SOCK_STREAM, 0)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "vsock socket:", err)
@@ -131,16 +142,35 @@ func main() {
 	}
 }
 
+// vsockAddr is a placeholder net.Addr — the wire layer never inspects
+// addresses, it only needs Read/Write and deadlines.
+type vsockAddr struct{}
+
+func (vsockAddr) Network() string { return "vsock" }
+func (vsockAddr) String() string  { return "vsock" }
+
+// fileConn adapts *os.File — which already supports Read, Write and
+// Set(Read|Write)Deadline on pollable sockets — to net.Conn. net.FileConn
+// cannot be used: it resolves the family via getsockname and rejects
+// AF_VSOCK.
+type fileConn struct{ *os.File }
+
+func (c *fileConn) LocalAddr() net.Addr  { return vsockAddr{} }
+func (c *fileConn) RemoteAddr() net.Addr { return vsockAddr{} }
+
 func serve(connFD int, identity vmwire.TLSIdentity, binding vmwire.Binding,
 	policy vmwire.RequestPolicy, registry *vmwire.LeaseRegistry2) {
-	f := os.NewFile(uintptr(connFD), "vsock")
-	conn, err := net.FileConn(f)
-	f.Close()
-	if err != nil {
+	// os.NewFile marks the poll.FD deadline-capable only when the fd is
+	// already nonblocking; without it SetDeadline fails and every hello
+	// times out as ErrHello.
+	if err := unix.SetNonblock(connFD, true); err != nil {
+		fmt.Fprintln(os.Stderr, "nonblock:", err)
 		unix.Close(connFD)
 		return
 	}
+	conn := &fileConn{os.NewFile(uintptr(connFD), "vsock")}
 	defer conn.Close()
+	fmt.Fprintln(os.Stderr, "sting-vmbroker: accepted vsock connection")
 
 	contract := vmwire.Contract2{Contract: policy.Contract,
 		ChannelBudget: vmwire.ChannelBudget{AggregateBytes: vmwire.MaxWindowAggregate,
@@ -152,19 +182,26 @@ func serve(connFD int, identity vmwire.TLSIdentity, binding vmwire.Binding,
 	}
 	session, err := vmwire.NewChannelSession2(stream, binding, true)
 	if err != nil {
+		fmt.Fprintln(os.Stderr, "session:", err)
 		return
 	}
 	as, err := vmwire.NewAdmissionServer2(session)
 	if err != nil {
+		fmt.Fprintln(os.Stderr, "admission:", err)
 		return
 	}
 	lease, err := registry.Issue(policy, time.Duration(*leaseTTL)*time.Second)
 	if err != nil {
+		fmt.Fprintln(os.Stderr, "lease:", err)
 		return
 	}
 	brk := vmbroker.New(as, registry, lease, binding, *workspace)
 	if brk == nil {
+		fmt.Fprintln(os.Stderr, "broker: nil")
 		return
 	}
-	_ = brk.Serve(context.Background())
+	brk.SeedDir = *seedDir
+	if err := brk.Serve(context.Background()); err != nil {
+		fmt.Fprintln(os.Stderr, "serve:", err)
+	}
 }

@@ -63,6 +63,10 @@ struct VZLaunch {
                     let fd = Int32(try val()) ?? -1
                     guard fd >= 0 else { throw Err.arg(a) }
                     c.consoleOut = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
+                case "--console-file":
+                    let path = try val()
+                    FileManager.default.createFile(atPath: path, contents: nil)
+                    c.consoleOut = try FileHandle(forWritingTo: URL(fileURLWithPath: path))
                 case "--cmdline": c.cmdline = try val()
                 case "--efi": c.efi = true
                 case "--nvram": c.nvram = URL(fileURLWithPath: try val())
@@ -169,10 +173,25 @@ struct VZLaunch {
         // Own the VM until a stop signal; dispatchMain pumps VZ callbacks.
         signal(SIGTERM) { _ in exit(0) }
         signal(SIGINT) { _ in exit(0) }
+        func poll() {
+            FileHandle.standardError.write("vm state=\(machine.state.rawValue)\n".data(using: .utf8)!)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 5) { poll() }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5) { poll() }
         dispatchMain()
     }
 
-    final class Delegate: NSObject, VZVirtualMachineDelegate {}
+    final class Delegate: NSObject, VZVirtualMachineDelegate {
+        func guestDidStop(_ virtualMachine: VZVirtualMachine) {
+            FileHandle.standardError.write("guest stopped\n".data(using: .utf8)!)
+        }
+        func virtualMachine(_ virtualMachine: VZVirtualMachine, didStopWithError error: Error) {
+            FileHandle.standardError.write("vm stopped: \(error)\n".data(using: .utf8)!)
+        }
+        func virtualMachine(_ virtualMachine: VZVirtualMachine, networkDevice: VZNetworkDevice, attachmentWasDisconnectedWithError error: Error) {
+            FileHandle.standardError.write("net detach: \(error)\n".data(using: .utf8)!)
+        }
+    }
 }
 
 // VsockBridge accepts a Unix socket and pipes it to the guest vsock port.
@@ -197,7 +216,7 @@ final class VsockBridge {
         }
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else { throw VZLaunch.Err.vm("socket: \(errno)") }
-        defer { close(fd) }
+        // fd is owned by the accept loop for the process lifetime — do not close.
         let len = socklen_t(MemoryLayout<sockaddr_un>.size)
         let bound = withUnsafeBytes(of: &addr) { aptr in
             bind(fd, aptr.baseAddress!.assumingMemoryBound(to: sockaddr.self), len)
@@ -218,29 +237,56 @@ final class VsockBridge {
     // connection is a plain fd — read/write it directly; a DispatchSource
     // drives both directions until either side closes.
     func bridge(_ unixFD: Int32) {
-        device.connect(toPort: port) { result in
-            guard case .success(let conn) = result else { close(unixFD); return }
-            let vfd = conn.fileDescriptor
-            DispatchQueue.global().async {
-                var buf = [UInt8](repeating: 0, count: 1 << 15)
-                var fds = [pollfd(), pollfd()]
-                while true {
-                    fds[0] = pollfd(fd: unixFD, events: Int16(POLLIN), revents: 0)
-                    fds[1] = pollfd(fd: vfd, events: Int16(POLLIN), revents: 0)
-                    if poll(&fds, 2, -1) <= 0 { break }
-                    if fds[0].revents & Int16(POLLIN) != 0 {
-                        let n = read(unixFD, &buf, buf.count)
-                        if n <= 0 { break }
-                        if write(vfd, buf, n) != n { break }
+        FileHandle.standardError.write("vsock connect issued port=\(port)\n".data(using: .utf8)!)
+        // VZ requires every device call on the VM's dispatch queue — the
+        // main queue for the default init. Called off-queue, connect's
+        // completion never fires.
+        DispatchQueue.main.async { [self] in
+            device.connect(toPort: port) { result in
+                switch result {
+                case .failure(let err):
+                    FileHandle.standardError.write("vsock connect: \(err)\n".data(using: .utf8)!)
+                    close(unixFD)
+                case .success(let conn):
+                    FileHandle.standardError.write("vsock connected port=\(self.port)\n".data(using: .utf8)!)
+                    let vfd = conn.fileDescriptor
+                    // conn owns vfd; keep the object alive for the bridge lifetime.
+                    DispatchQueue.global().async {
+                        defer { _ = conn }
+                        // vsock and unix writes can both return short — a
+                        // partial write must resume, never drop the pipe.
+                        func writeAll(_ fd: Int32, _ bytes: [UInt8], _ n: Int) -> Bool {
+                            var off = 0
+                            while off < n {
+                                let w = bytes.withUnsafeBufferPointer { bp in
+                                    write(fd, bp.baseAddress! + off, n - off)
+                                }
+                                if w <= 0 { return false }
+                                off += w
+                            }
+                            return true
+                        }
+                        var buf = [UInt8](repeating: 0, count: 1 << 15)
+                        var fds = [pollfd(), pollfd()]
+                        while true {
+                            fds[0] = pollfd(fd: unixFD, events: Int16(POLLIN), revents: 0)
+                            fds[1] = pollfd(fd: vfd, events: Int16(POLLIN), revents: 0)
+                            if poll(&fds, 2, -1) <= 0 { break }
+                            if fds[0].revents & Int16(POLLIN) != 0 {
+                                let n = read(unixFD, &buf, buf.count)
+                                if n <= 0 { break }
+                                if !writeAll(vfd, buf, n) { break }
+                            }
+                            if fds[1].revents & Int16(POLLIN) != 0 {
+                                let n = read(vfd, &buf, buf.count)
+                                if n <= 0 { break }
+                                if !writeAll(unixFD, buf, n) { break }
+                            }
+                            if (fds[0].revents | fds[1].revents) & Int16(POLLHUP | POLLERR) != 0 { break }
+                        }
+                        close(unixFD)
                     }
-                    if fds[1].revents & Int16(POLLIN) != 0 {
-                        let n = read(vfd, &buf, buf.count)
-                        if n <= 0 { break }
-                        if write(unixFD, buf, n) != n { break }
-                    }
-                    if fds[0].revents|fds[1].revents & Int16(POLLHUP|POLLERR) != 0 { break }
                 }
-                close(unixFD)
             }
         }
     }

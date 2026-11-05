@@ -41,6 +41,10 @@ type Broker struct {
 	sandboxes     map[[16]byte]*sandbox.Sandbox
 	workspaceRoot string
 	pendingReply  *vmwire.ReplyServer2
+	// SeedDir, when set, is copied into each fresh workspace at create —
+	// the guest image carries the toolchain (busybox, loader, libc) the
+	// host upload would otherwise supply.
+	SeedDir string
 }
 
 // New takes the admitted-request server, the lease registry and the
@@ -153,6 +157,9 @@ func (b *Broker) serveOne(ctx context.Context, receipt *vmwire.ReceivedRequest2,
 		var ok bool
 		var signal uint8
 		code, signal, term, ok, derr = b.execDispatch(ctx, req2, agreement, expires)
+		if derr != nil {
+			fmt.Fprintf(os.Stderr, "vmbroker: exec dispatch: %v\n", derr)
+		}
 		if !ok && derr == nil {
 			derr = ErrDispatch
 		}
@@ -168,6 +175,9 @@ func (b *Broker) serveOne(ctx context.Context, receipt *vmwire.ReceivedRequest2,
 		return b.execReply(ctx, req2, agreement, expires, reply, derr)
 	}
 	_, _, manifest, files, bytes, _, derr = b.controlDispatch(ctx, req2.Request, op, target, agreement, expires)
+	if derr != nil {
+		fmt.Fprintf(os.Stderr, "vmbroker: dispatch %d: %v\n", op, derr)
+	}
 	reply = vmwire.BrokerReply{Binding: req.Binding, Target: req.Target,
 		Operation: op, Phase: vmwire.ReplyCompleted}
 	if derr != nil {
@@ -206,6 +216,13 @@ func (b *Broker) controlDispatch(ctx context.Context, request uint64,
 			if err != nil {
 				derr = err
 				break
+			}
+			if b.SeedDir != "" {
+				if err := copyTree(b.SeedDir, dir); err != nil {
+					os.RemoveAll(dir)
+					derr = err
+					break
+				}
 			}
 			lower = dir
 			b.workspaces[target] = dir
@@ -527,6 +544,39 @@ func procEnv(req *vmwire.ExecRequest) []string {
 		env = append(env, e.Name+"="+e.Value)
 	}
 	return env
+}
+
+// copyTree recursively copies src into dst, preserving directories, regular
+// files, permissions and symlinks.
+func copyTree(src, dst string) error {
+	return filepath.Walk(src, func(path string, info os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(src, path)
+		if err != nil {
+			return err
+		}
+		to := filepath.Join(dst, rel)
+		if info.IsDir() {
+			return os.MkdirAll(to, info.Mode().Perm())
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			link, err := os.Readlink(path)
+			if err != nil {
+				return err
+			}
+			return os.Symlink(link, to)
+		}
+		if !info.Mode().IsRegular() {
+			return nil
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		return os.WriteFile(to, data, info.Mode().Perm())
+	})
 }
 
 func (b *Broker) closeTarget(target [16]byte) bool {

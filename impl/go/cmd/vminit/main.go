@@ -1,3 +1,5 @@
+//go:build linux
+
 // vminit — the production no-NIC guest's initramfs /init. It brings up the
 // minimal mount table, hands off to the broker daemon on the host-private
 // vsock port and reports fatal boots on the console. It is the only process;
@@ -10,6 +12,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"strings"
 	"path/filepath"
 	"syscall"
 	"unsafe"
@@ -33,14 +36,37 @@ func main() {
 
 	// Load the virtio-vsock modules — AF_VSOCK is the only host↔guest
 	// transport; the modules are gzip'd .ko images in the initramfs.
-	for _, m := range []string{"vsock", "vmw_vsock_virtio_transport_common",
-		"vmw_vsock_virtio_transport"} {
+	// virtio_mmio first: arm64 VZ exposes the socket device on the
+	// device-tree virtio-mmio transport, and the vsock transport driver
+	// only binds once the device is registered.
+	for _, m := range []string{"virtio_mmio", "vsock", "vmw_vsock_virtio_transport_common",
+		"vmw_vsock_virtio_transport", "overlay"} {
 		loadModule("/modules/" + m + ".ko.gz")
 	}
+	devs, _ := filepath.Glob("/sys/bus/virtio/devices/*/device")
+	for _, dev := range devs {
+		if id, err := os.ReadFile(dev); err == nil {
+			drv, _ := os.Readlink(filepath.Join(filepath.Dir(dev), "driver"))
+			fmt.Fprintf(os.Stderr, "vminit: virtio device %s id=%s driver=%s\n",
+				dev, id[:len(id)-1], filepath.Base(drv))
+		}
+	}
+	if mods, err := os.ReadFile("/proc/modules"); err == nil {
+		fmt.Fprintf(os.Stderr, "vminit: modules:\n%s", mods)
+	}
 
-	// The kernel delivers everything after the "--" cmdline separator to
-	// init as os.Args[1:] — the daemon's flags verbatim. Pass them through.
-	cmd := exec.Command("/sbin/sting-vmbroker", os.Args[1:]...)
+	// Daemon args come from /etc/sting/daemon.args (baked into the
+	// initramfs): one flag per whitespace token, "#" comments ignored.
+	// The kernel's "--" argv splitting can't carry the full flag set.
+	args := os.Args[1:]
+	if data, err := os.ReadFile("/etc/sting/daemon.args"); err == nil {
+		for _, tok := range strings.Fields(string(data)) {
+			if !strings.HasPrefix(tok, "#") {
+				args = append(args, tok)
+			}
+		}
+	}
+	cmd := exec.Command("/sbin/sting-vmbroker", args...)
 	cmd.Stdout, cmd.Stderr, cmd.Stdin = os.Stdout, os.Stderr, os.Stdin
 	cmd.Env = os.Environ()
 	if err := cmd.Run(); err != nil {
