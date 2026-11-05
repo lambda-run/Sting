@@ -157,6 +157,7 @@ func (b *Broker) serveOne(ctx context.Context, receipt *vmwire.ReceivedRequest2,
 		var ok bool
 		var signal uint8
 		code, signal, term, ok, derr = b.execDispatch(ctx, req2, agreement, expires)
+		fmt.Fprintf(os.Stderr, "vmbroker: execDispatch returned ok=%v derr=%v\n", ok, derr)
 		if derr != nil {
 			fmt.Fprintf(os.Stderr, "vmbroker: exec dispatch: %v\n", derr)
 		}
@@ -290,6 +291,7 @@ func (b *Broker) execDispatch(ctx context.Context, req2 vmwire.BrokerRequest2,
 	code, signal, term := execStatus(status)
 	rs, err := vmwire.NewReplyServer2(d, agreement, expires)
 	if err != nil {
+		fmt.Fprintf(os.Stderr, "vmbroker: reply server: %v\n", err)
 		return 0, 0, 0, false, err
 	}
 	b.pendingReply = rs
@@ -304,9 +306,12 @@ func (b *Broker) execReply(ctx context.Context, req2 vmwire.BrokerRequest2,
 	rs := b.pendingReply
 	b.pendingReply = nil
 	if rs == nil {
+		fmt.Fprintln(os.Stderr, "vmbroker: execReply: no pending reply")
 		return ErrDispatch
 	}
+	fmt.Fprintln(os.Stderr, "vmbroker: execReply sending")
 	err := rs.Send(ctx, reply)
+	fmt.Fprintf(os.Stderr, "vmbroker: exec reply sent err=%v\n", err)
 	if err != nil {
 		return err
 	}
@@ -425,10 +430,17 @@ func (b *Broker) runExec(ctx context.Context, d *vmwire.ChannelData2, sb *sandbo
 		endSent := map[uint32]bool{}
 		stdinEOF := false
 		credited := false
+		settleDeadline := time.Now().Add(settleTimeout)
+		sendCtx, cancelSends := context.WithDeadline(ctx, settleDeadline)
+		defer cancelSends()
 		for !bf.ChannelsSettled() {
+			if !time.Now().Before(settleDeadline) {
+				errs <- ErrDispatch
+				return
+			}
 			// Grant stdin credit once so the client can stream input.
 			if !credited && stdinCap != 0 {
-				err := bf.Grant(ctx, req.Stdin, stdinCap)
+				err := bf.Grant(sendCtx, req.Stdin, stdinCap)
 				if err != nil {
 					errs <- err
 					return
@@ -444,7 +456,7 @@ func (b *Broker) runExec(ctx context.Context, d *vmwire.ChannelData2, sb *sandbo
 					ended[ch] = true
 				default:
 				}
-				pumped, err := bf.Pump(ctx)
+				pumped, err := bf.Pump(sendCtx)
 				if err != nil {
 					errs <- err
 					return
@@ -457,7 +469,7 @@ func (b *Broker) runExec(ctx context.Context, d *vmwire.ChannelData2, sb *sandbo
 				for _, ch := range []uint32{req.Stdout, req.Stderr} {
 					if ended[ch] && !endSent[ch] && bf.Queued(ch) == 0 {
 						endSent[ch] = true
-						err := bf.End(ctx, ch)
+						err := bf.End(sendCtx, ch)
 						if err != nil {
 							errs <- err
 							return
@@ -471,7 +483,7 @@ func (b *Broker) runExec(ctx context.Context, d *vmwire.ChannelData2, sb *sandbo
 						errs <- err
 						return
 					}
-					err = bf.Drained(ctx, req.Stdin)
+					err = bf.Drained(sendCtx, req.Stdin)
 					if err != nil {
 						errs <- err
 						return
@@ -505,12 +517,21 @@ func (b *Broker) runExec(ctx context.Context, d *vmwire.ChannelData2, sb *sandbo
 	}()
 	status, werr := p.Wait()
 	fmt.Fprintf(os.Stderr, "vmbroker: child exited status=%d werr=%v settled=%v\n", status, werr, bf.ChannelsSettled())
+	wgDone := make(chan struct{})
+	go func() { wg.Wait(); close(wgDone) }()
+	select {
+	case <-wgDone:
+	case <-time.After(35 * time.Second):
+		fmt.Fprintf(os.Stderr, "vmbroker: wire goroutine still running after settle timeout\n")
+	}
 	wg.Wait()
+	fmt.Fprintf(os.Stderr, "vmbroker: runExec wg done settled=%v\n", bf.ChannelsSettled())
 	close(errs)
 	stdoutR.Close()
 	stderrR.Close()
 	for err := range errs {
 		if err != nil {
+			fmt.Fprintf(os.Stderr, "vmbroker: wire error: %v\n", err)
 			p.Signal(syscall.SIGKILL)
 			d.Close()
 			return -1, err
@@ -538,6 +559,11 @@ func execStatus(status int) (uint8, uint8, vmwire.Termination) {
 }
 
 const execPollInterval = 20 * time.Millisecond
+
+// settleTimeout bounds whole-plan channel settlement after the child
+// exits: a lane that never completes must fence the dispatch, not hold
+// the connection's lease forever.
+const settleTimeout = 30 * time.Second
 
 func procEnv(req *vmwire.ExecRequest) []string {
 	env := make([]string, 0, len(req.Env))

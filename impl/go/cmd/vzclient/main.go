@@ -155,8 +155,10 @@ func main() {
 	_ = cd.GrantCredit(ctx, 3, 16384)
 	_ = cd.SendEnd(ctx, 1)
 	drained := map[uint32]bool{}
+	var rerr error
 	for !cd.ChannelsSettled() {
-		rerr := cd.Receive(ctx, func(ev vmwire.ChannelEvent2) error {
+		rerr = cd.Receive(ctx, func(ev vmwire.ChannelEvent2) error {
+			fmt.Fprintf(os.Stderr, "ev kind=%v ch=%d len=%d\n", ev.Kind, ev.Channel, len(ev.Data))
 			if ev.Kind == vmwire.Data {
 				switch ev.Channel {
 				case 2:
@@ -173,14 +175,16 @@ func main() {
 		for ch := range drained {
 			delete(drained, ch)
 			if e := cd.SendDrained(ctx, ch); e != nil {
+				fmt.Fprintf(os.Stderr, "senddrained %d: %v\n", ch, e)
 				rerr = e
 			}
 		}
 		if rerr != nil {
+			fmt.Fprintf(os.Stderr, "receive: %v\n", rerr)
 			break
 		}
 	}
-	fmt.Fprintf(os.Stderr, "exec stdout=%q stderr=%q\n", stdout.String(), stderr.String())
+	fmt.Fprintf(os.Stderr, "exec stdout=%q stderr=%q settled=%v\n", stdout.String(), stderr.String(), cd.ChannelsSettled())
 	rc, err := vmwire.NewReplyClient2(cd, ac.Agreement(), time.Now().Add(time.Minute))
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "replyclient:", err)

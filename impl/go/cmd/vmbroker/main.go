@@ -155,6 +155,12 @@ func (vsockAddr) String() string  { return "vsock" }
 // AF_VSOCK.
 type fileConn struct{ *os.File }
 
+func (c *fileConn) Read(b []byte) (int, error) {
+	n, err := c.File.Read(b)
+	fmt.Fprintf(os.Stderr, "vsock read n=%d err=%v\n", n, err)
+	return n, err
+}
+
 func (c *fileConn) LocalAddr() net.Addr  { return vsockAddr{} }
 func (c *fileConn) RemoteAddr() net.Addr { return vsockAddr{} }
 

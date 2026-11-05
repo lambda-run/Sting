@@ -3,6 +3,11 @@ package vmwire
 import (
 	"context"
 	"errors"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"sync/atomic"
 	"time"
 )
 
@@ -115,11 +120,16 @@ func (d *ChannelData2) begin(ctx context.Context, poll bool) (time.Time, error) 
 	return deadline, nil
 }
 
-func (d *ChannelData2) end(final time.Time, ctx context.Context, disarm func()) error {
+func (d *ChannelData2) end(final time.Time, ctx context.Context, disarm func(), poll bool) error {
 	disarm()
 	now := time.Now()
 	d.busy = false
 	d.idle = false
+	if poll && ctx.Err() != nil {
+		// A poll-context expiry is routine: the frame was delivered whole
+		// and the transport stays live for the next poll.
+		return nil
+	}
 	if ctx.Err() != nil {
 		d.fail()
 		return ctx.Err()
@@ -143,6 +153,27 @@ func (d *ChannelData2) failNow(final time.Time, ctx context.Context, disarm func
 		return context.DeadlineExceeded
 	}
 	return err
+}
+
+// pollReader arms a full frame-completion budget once a poll read's first
+// byte arrives, so a short idle deadline cannot expire mid-frame and fence
+// the decoder on a partial read.
+type pollReader struct {
+	r    io.Reader
+	conn net.Conn
+	full time.Time
+	seen atomic.Bool
+}
+
+func (p *pollReader) Read(b []byte) (int, error) {
+	if p.seen.Load() {
+		p.conn.SetReadDeadline(p.full)
+	}
+	n, err := p.r.Read(b)
+	if n > 0 && p.seen.CompareAndSwap(false, true) {
+		p.conn.SetReadDeadline(p.full)
+	}
+	return n, err
 }
 
 // Poll is Receive's ctx-bounded-poll variant: a parent-ctx deadline strictly
@@ -174,7 +205,25 @@ func (d *ChannelData2) receive(ctx context.Context, deliver func(ChannelEvent2) 
 	}
 	o := d.session.owner
 	callbackDone := make(chan struct{})
-	stop := context.AfterFunc(ctx, func() { o.raw.Close(); close(callbackDone) })
+	var pr *pollReader
+	if poll {
+		// The idle deadline must bound only the wait for a frame's first
+		// byte: an expiry mid-frame fences the decoder on a partial read.
+		// Extend to a full frame budget once any byte lands.
+		pr = &pollReader{r: o.decoder.decoder.r, conn: o.conn,
+			full: time.Now().Add(DataTimeout)}
+	}
+	stop := context.AfterFunc(ctx, func() {
+		// A poll-context expiry is routine, not an abort: wake the read
+		// through its deadline rather than destroying the transport, and
+		// leave an in-flight frame its full completion budget.
+		if pr == nil {
+			o.raw.Close()
+		} else if !pr.seen.Load() {
+			o.conn.SetReadDeadline(time.Now())
+		}
+		close(callbackDone)
+	})
 	disarmed := false
 	disarm := func() {
 		if !disarmed {
@@ -187,6 +236,10 @@ func (d *ChannelData2) receive(ctx context.Context, deliver func(ChannelEvent2) 
 	err = o.conn.SetReadDeadline(final)
 	if err != nil {
 		return d.failNow(final, ctx, disarm, ErrWindow)
+	}
+	if pr != nil {
+		o.decoder.decoder.r = pr
+		defer func() { o.decoder.decoder.r = pr.r }()
 	}
 	frame, err := o.decoder.decoder.readFrameVersion(DecodeHeader2, func(h Header) error {
 		if h.Request != d.key.Request {
@@ -213,6 +266,7 @@ func (d *ChannelData2) receive(ctx context.Context, deliver func(ChannelEvent2) 
 			}
 			return nil
 		case Drained2:
+			fmt.Fprintf(os.Stderr, "recv Drained2 ch=%d dir=%v\n", h.Channel, dir)
 			if dir != WindowSend || h.Length != 0 {
 				return ErrWindow
 			}
@@ -259,7 +313,7 @@ func (d *ChannelData2) receive(ctx context.Context, deliver func(ChannelEvent2) 
 	if err != nil {
 		return d.failNow(final, ctx, disarm, ErrWindow)
 	}
-	return d.end(final, ctx, disarm)
+	return d.end(final, ctx, disarm, poll)
 }
 
 type dataSend2 uint8
@@ -390,7 +444,7 @@ func (d *ChannelData2) send(ctx context.Context, channel uint32, kind dataSend2,
 	if err != nil {
 		return d.failNow(final, ctx, disarm, ErrWindow)
 	}
-	return d.end(final, ctx, disarm)
+	return d.end(final, ctx, disarm, false)
 }
 
 // SendData writes one bounded Data frame for a local Send lane using currently

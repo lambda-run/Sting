@@ -268,22 +268,30 @@ final class VsockBridge {
                         }
                         var buf = [UInt8](repeating: 0, count: 1 << 15)
                         var fds = [pollfd(), pollfd()]
+                        var reason = "loop"
+                        var up = 0, down = 0
                         while true {
                             fds[0] = pollfd(fd: unixFD, events: Int16(POLLIN), revents: 0)
                             fds[1] = pollfd(fd: vfd, events: Int16(POLLIN), revents: 0)
-                            if poll(&fds, 2, -1) <= 0 { break }
+                            if poll(&fds, 2, -1) <= 0 { reason = "poll \(errno)"; break }
                             if fds[0].revents & Int16(POLLIN) != 0 {
                                 let n = read(unixFD, &buf, buf.count)
-                                if n <= 0 { break }
-                                if !writeAll(vfd, buf, n) { break }
+                                if n <= 0 { reason = "unix read \(n) e=\(errno)"; break }
+                                if !writeAll(vfd, buf, n) { reason = "vsock write e=\(errno)"; break }
+                                up += n
                             }
                             if fds[1].revents & Int16(POLLIN) != 0 {
                                 let n = read(vfd, &buf, buf.count)
-                                if n <= 0 { break }
-                                if !writeAll(unixFD, buf, n) { break }
+                                if n <= 0 { reason = "vsock read \(n) e=\(errno)"; break }
+                                if !writeAll(unixFD, buf, n) { reason = "unix write e=\(errno)"; break }
+                                down += n
                             }
-                            if (fds[0].revents | fds[1].revents) & Int16(POLLHUP | POLLERR) != 0 { break }
+                            if (fds[0].revents | fds[1].revents) & Int16(POLLHUP | POLLERR) != 0 {
+                                reason = "hup u=\(fds[0].revents) v=\(fds[1].revents)"
+                                break
+                            }
                         }
+                        FileHandle.standardError.write("vsock pump end: \(reason) up=\(up) down=\(down)\n".data(using: .utf8)!)
                         close(unixFD)
                     }
                 }

@@ -67,7 +67,16 @@ func main() {
 		}
 	}
 	cmd := exec.Command("/sbin/sting-vmbroker", args...)
-	cmd.Stdout, cmd.Stderr, cmd.Stdin = os.Stdout, os.Stderr, os.Stdin
+	// The virtio-console can backpressure-block the daemon's stderr once
+	// the ring fills; keep its log on tmpfs and dump it on exit instead.
+	brokerLog, lerr := os.OpenFile("/var/log/vmbroker.log",
+		os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	cmd.Stdout, cmd.Stdin = os.Stdout, os.Stdin
+	if lerr == nil {
+		cmd.Stderr = brokerLog
+	} else {
+		cmd.Stderr = os.Stderr
+	}
 	cmd.Env = os.Environ()
 	if err := cmd.Run(); err != nil {
 		fmt.Fprintf(os.Stderr, "vminit: broker exited: %v\n", err)
