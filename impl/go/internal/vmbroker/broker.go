@@ -504,6 +504,7 @@ func (b *Broker) runExec(ctx context.Context, d *vmwire.ChannelData2, sb *sandbo
 		}
 	}()
 	status, werr := p.Wait()
+	fmt.Fprintf(os.Stderr, "vmbroker: child exited status=%d werr=%v settled=%v\n", status, werr, bf.ChannelsSettled())
 	wg.Wait()
 	close(errs)
 	stdoutR.Close()

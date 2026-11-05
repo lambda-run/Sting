@@ -195,6 +195,10 @@ func serve(connFD int, identity vmwire.TLSIdentity, binding vmwire.Binding,
 		fmt.Fprintln(os.Stderr, "lease:", err)
 		return
 	}
+	// A dead connection must free the target/content lease: the registry
+	// admits only one live lease per binding, and the next serialized
+	// session cannot Issue while this one is held.
+	defer lease.Revoke()
 	brk := vmbroker.New(as, registry, lease, binding, *workspace)
 	if brk == nil {
 		fmt.Fprintln(os.Stderr, "broker: nil")

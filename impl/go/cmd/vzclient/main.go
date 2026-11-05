@@ -33,6 +33,30 @@ var (
 	argv       = flag.String("argv", "/bin/busybox sh -c 'echo hello-from-guest && echo done > out.txt'", "exec argv (sh -c string)")
 )
 
+func admitConn(identity vmwire.TLSIdentity, binding vmwire.Binding,
+	required vmwire.Contract2) (*vmwire.AdmissionClient2, net.Conn, error) {
+	conn, err := net.Dial("unix", *sock)
+	if err != nil {
+		return nil, nil, err
+	}
+	stream, err := vmwire.Establish2(context.Background(), conn, false, identity, binding, required)
+	if err != nil {
+		conn.Close()
+		return nil, nil, err
+	}
+	session, err := vmwire.NewChannelSession2(stream, binding, false)
+	if err != nil {
+		conn.Close()
+		return nil, nil, err
+	}
+	ac, err := vmwire.NewAdmissionClient2(session)
+	if err != nil {
+		conn.Close()
+		return nil, nil, err
+	}
+	return ac, conn, nil
+}
+
 func fixed16(hexs string, out *[16]byte) {
 	b, _ := hex.DecodeString(hexs)
 	copy(out[:], b)
@@ -71,29 +95,13 @@ func main() {
 		Environment: env, Baseline: base, Contract: contract,
 		Allowed: vmwire.AllOperations}
 
-	conn, err := net.Dial("unix", *sock)
+	ctx := context.Background()
+	ac, conn, err := admitConn(identity, binding, required)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "dial:", err)
+		fmt.Fprintln(os.Stderr, "connect:", err)
 		os.Exit(1)
 	}
 	defer conn.Close()
-
-	ctx := context.Background()
-	stream, err := vmwire.Establish2(ctx, conn, false, identity, binding, required)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "establish:", err)
-		os.Exit(1)
-	}
-	session, err := vmwire.NewChannelSession2(stream, binding, false)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "session:", err)
-		os.Exit(1)
-	}
-	ac, err := vmwire.NewAdmissionClient2(session)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "admission:", err)
-		os.Exit(1)
-	}
 	grant := vmwire.RequestGrant{Policy: policy, Expires: time.Now().Add(time.Hour)}
 
 
@@ -145,19 +153,88 @@ func main() {
 	var stdout, stderr strings.Builder
 	_ = cd.GrantCredit(ctx, 2, 8192)
 	_ = cd.GrantCredit(ctx, 3, 16384)
-	for {
+	_ = cd.SendEnd(ctx, 1)
+	drained := map[uint32]bool{}
+	for !cd.ChannelsSettled() {
 		rerr := cd.Receive(ctx, func(ev vmwire.ChannelEvent2) error {
-			switch ev.Channel {
-			case 2:
-				stdout.Write(ev.Data)
-			case 3:
-				stderr.Write(ev.Data)
+			if ev.Kind == vmwire.Data {
+				switch ev.Channel {
+				case 2:
+					stdout.Write(ev.Data)
+				case 3:
+					stderr.Write(ev.Data)
+				}
+			}
+			if ev.Kind == vmwire.End {
+				drained[ev.Channel] = true
 			}
 			return nil
 		})
-		if rerr != nil || cd.ChannelsSettled() {
+		for ch := range drained {
+			delete(drained, ch)
+			if e := cd.SendDrained(ctx, ch); e != nil {
+				rerr = e
+			}
+		}
+		if rerr != nil {
 			break
 		}
 	}
 	fmt.Fprintf(os.Stderr, "exec stdout=%q stderr=%q\n", stdout.String(), stderr.String())
+	rc, err := vmwire.NewReplyClient2(cd, ac.Agreement(), time.Now().Add(time.Minute))
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "replyclient:", err)
+		os.Exit(1)
+	}
+	execReply, err := rc.Receive(ctx)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "exec reply:", err)
+		os.Exit(1)
+	}
+	fmt.Fprintf(os.Stderr, "exec outcome=%v term=%v code=%d\n", execReply.Outcome, execReply.Termination, execReply.ExitCode)
+
+	// The registry admits one live lease per binding; closing conn1 lets
+	// the daemon revoke it before the second session issues its own.
+	conn.Close()
+	ac2, conn2, err := admitConn(identity, binding, required)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "conn2:", err)
+		os.Exit(1)
+	}
+	defer conn2.Close()
+	d, err = ac2.Admit(ctx, grant, create, nil)
+	if err != nil || d != vmwire.AdmissionAccept2 {
+		fmt.Fprintln(os.Stderr, "create2 admit:", d, err)
+		os.Exit(1)
+	}
+	if _, err := ac2.ReceiveReply(ctx); err != nil {
+		fmt.Fprintln(os.Stderr, "create2 reply:", err)
+		os.Exit(1)
+	}
+	diff := vmwire.BrokerRequest{Binding: binding, Target: target,
+		Operation: vmwire.DiffSandbox, Baseline: base}
+	d, err = ac2.Admit(ctx, grant, diff, nil)
+	if err != nil || d != vmwire.AdmissionAccept2 {
+		fmt.Fprintln(os.Stderr, "diff admit:", d, err)
+		os.Exit(1)
+	}
+	diffReply, err := ac2.ReceiveReply(ctx)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "diff reply:", err)
+		os.Exit(1)
+	}
+	fmt.Fprintf(os.Stderr, "diff: outcome=%v files=%d bytes=%d\n", diffReply.Outcome, diffReply.Files, diffReply.Bytes)
+	destroy := vmwire.BrokerRequest{Binding: binding, Target: target,
+		Operation: vmwire.DestroySandbox}
+	d, err = ac2.Admit(ctx, grant, destroy, nil)
+	if err != nil || d != vmwire.AdmissionAccept2 {
+		fmt.Fprintln(os.Stderr, "destroy admit:", d, err)
+		os.Exit(1)
+	}
+	destroyReply, err := ac2.ReceiveReply(ctx)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "destroy reply:", err)
+		os.Exit(1)
+	}
+	fmt.Fprintf(os.Stderr, "destroy: outcome=%v\n", destroyReply.Outcome)
 }
