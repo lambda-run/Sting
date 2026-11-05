@@ -43,13 +43,17 @@ type Options struct {
 	EnvID       string
 }
 
-// BackendConfig locates the guest broker: the host socket sting-vzlaunch
-// bridges to the guest vsock, plus the authenticated identity and binding.
-// Zero values use the deployment defaults under vmvz/.
+// BackendConfig locates the guest broker and pins the deployment's request
+// policy: the daemon's --target/--project/--environment/--baseline are the
+// lease's bound digests, which the admission's policy must match.
 type BackendConfig struct {
-	Sock     string
-	Identity vmwire.TLSIdentity
-	Binding  vmwire.Binding
+	Sock        string
+	Identity    vmwire.TLSIdentity
+	Binding     vmwire.Binding
+	Target      [16]byte
+	Project     [32]byte
+	Environment [32]byte
+	Baseline    [32]byte
 }
 
 var backend = struct {
@@ -125,6 +129,12 @@ func (s *Sandbox) conn(ctx context.Context) (*vmclient.Conn, error) {
 	return vmclient.Connect(ctx, s.cfg)
 }
 
+// wsPath is the sandbox's workspace mount inside the guest — the daemon
+// materializes it as /var/sting/ws/ws-<target>.
+func (s *Sandbox) wsPath() string {
+	return "/var/sting/ws/ws-" + hex.EncodeToString(s.target[:])
+}
+
 var seq uint32
 
 // New uploads the host project into a fresh guest workspace and admits a
@@ -142,16 +152,10 @@ func New(lower string, opts Options) (*Sandbox, error) {
 			return nil, fmt.Errorf("sandbox: %w", err)
 		}
 	}
-	var target [16]byte
-	if _, err := io.ReadFull(randReader{}, target[:]); err != nil {
-		return nil, err
-	}
-	var project, env, base [32]byte
-	copy(project[:], "sting-project")
-	copy(env[:], "sting-env")
-	copy(base[:], "sting-baseline")
+	target := cfg.Target
+	project, env, base := cfg.Project, cfg.Environment, cfg.Baseline
 	contract := vmwire.Contract{Capabilities: vmwire.RequiredIsolation,
-		MemoryBytes: uint64(max(1<<28, opts.SizeBytes)), Pids: 64}
+		MemoryBytes: uint64(max(1<<30, opts.SizeBytes)), Pids: 64}
 	vcfg := vmclient.Config{
 		Sock: cfg.Sock, Identity: identity, Binding: cfg.Binding,
 		Required: vmwire.Contract2{Contract: contract,
@@ -192,7 +196,7 @@ func (s *Sandbox) upload(ctx context.Context) error {
 		return nil // empty project: nothing to seed
 	}
 	var buf strings.Builder
-	buf.WriteString("cd /var/sting/ws && ")
+	buf.WriteString("cd " + s.wsPath() + " && ")
 	for _, e := range m.Entries {
 		switch e.Kind {
 		case vmupload.EntryDir:
@@ -233,7 +237,7 @@ func (s *Sandbox) uploadFile(ctx context.Context, e vmupload.Entry) error {
 	ed, err := conn.Exec(ctx, vmwire.BrokerRequest{Binding: s.cfg.Binding,
 		Target: s.target, Operation: vmwire.ExecSandbox,
 		Exec: &vmwire.ExecRequest{Stdin: 1, Stdout: 2, Stderr: 3,
-			Cwd:  "/var/sting/ws",
+			Cwd:  s.wsPath(),
 			Argv: []string{"/bin/sh", "-c",
 				"cat > " + shellQ(e.Path) + " && chmod " +
 					fmt.Sprintf("%o", e.Mode&0777) + " " + shellQ(e.Path)},
@@ -243,7 +247,7 @@ func (s *Sandbox) uploadFile(ctx context.Context, e vmupload.Entry) error {
 			{ID: 2, Capacity: 8192, Direction: vmwire.WindowReceive},
 			{ID: 3, Capacity: 16384, Direction: vmwire.WindowReceive},
 		},
-		vmwire.ChannelKey{Binding: s.cfg.Binding, Target: s.target, Request: 2})
+		vmwire.ChannelKey{Binding: s.cfg.Binding, Target: s.target, Request: 1})
 	if err != nil {
 		return err
 	}
@@ -262,7 +266,9 @@ func (s *Sandbox) uploadFile(ctx context.Context, e vmupload.Entry) error {
 		}
 	}
 	_ = ed.SendEnd(ctx, 1)
-	drain(ed)
+	if err := drain(ed); err != nil {
+		return fmt.Errorf("sandbox: drain: %w", err)
+	}
 	reply, err := ed.WaitReply(ctx, time.Now().Add(time.Minute))
 	if err != nil {
 		return err
@@ -293,14 +299,16 @@ func (s *Sandbox) execShell(ctx context.Context, cmd string) error {
 			{ID: 2, Capacity: 8192, Direction: vmwire.WindowReceive},
 			{ID: 3, Capacity: 16384, Direction: vmwire.WindowReceive},
 		},
-		vmwire.ChannelKey{Binding: s.cfg.Binding, Target: s.target, Request: 2})
+		vmwire.ChannelKey{Binding: s.cfg.Binding, Target: s.target, Request: 1})
 	if err != nil {
 		return err
 	}
 	_ = ed.GrantCredit(ctx, 2, 8192)
 	_ = ed.GrantCredit(ctx, 3, 16384)
 	_ = ed.SendEnd(ctx, 1)
-	drain(ed)
+	if err := drain(ed); err != nil {
+		return fmt.Errorf("sandbox: drain: %w", err)
+	}
 	reply, err := ed.WaitReply(ctx, time.Now().Add(time.Minute))
 	if err != nil {
 		return err
@@ -311,8 +319,10 @@ func (s *Sandbox) execShell(ctx context.Context, cmd string) error {
 	return nil
 }
 
-// drain consumes the channel data phase until lanes settle.
-func drain(ed *vmclient.ExecData) {
+// drain consumes the channel data phase until lanes settle; a transport or
+// protocol error is returned rather than swallowed so callers never read a
+// reply from an unsettled data owner.
+func drain(ed *vmclient.ExecData) error {
 	drained := map[uint32]bool{}
 	for !ed.ChannelsSettled() {
 		rerr := ed.Receive(context.Background(), func(ev vmwire.ChannelEvent2) error {
@@ -326,9 +336,10 @@ func drain(ed *vmclient.ExecData) {
 			_ = ed.SendDrained(context.Background(), ch)
 		}
 		if rerr != nil {
-			return
+			return rerr
 		}
 	}
+	return nil
 }
 
 func (s *Sandbox) AtClose(fn func()) {
@@ -375,7 +386,7 @@ func (s *Sandbox) Spawn(spec proc.Spec) (proc.Process, error) {
 			{ID: 2, Capacity: 8192, Direction: vmwire.WindowReceive},
 			{ID: 3, Capacity: 16384, Direction: vmwire.WindowReceive},
 		},
-		vmwire.ChannelKey{Binding: s.cfg.Binding, Target: s.target, Request: 2})
+		vmwire.ChannelKey{Binding: s.cfg.Binding, Target: s.target, Request: 1})
 	if err != nil {
 		conn.Close()
 		return nil, err
@@ -601,20 +612,6 @@ func hostChanges(changes []types.Change) []vmupload.Change {
 	return out
 }
 
-// randReader yields crypto-random bytes for sandbox target ids.
-type randReader struct{}
-
-func (randReader) Read(b []byte) (int, error) {
-	return io.ReadFull(randSource, b)
-}
-
-var randSource io.Reader
-
-func init() {
-	f, _ := os.Open("/dev/urandom")
-	randSource = f
-}
-
 func max(a, b int64) int64 {
 	if a > b {
 		return a
@@ -682,4 +679,3 @@ func (b *Build) Run(script []byte, argv, env []string, log io.Writer, timeout ti
 }
 func (b *Build) Close() error { return nil }
 
-var _ = hex.EncodeToString // silence

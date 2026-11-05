@@ -143,7 +143,7 @@ func (c *Conn) execCapture(ctx context.Context, target [16]byte, argv []string) 
 			{ID: 2, Capacity: 65536, Direction: vmwire.WindowReceive},
 			{ID: 3, Capacity: 16384, Direction: vmwire.WindowReceive},
 		},
-		vmwire.ChannelKey{Binding: c.binding, Target: target, Request: 2})
+		vmwire.ChannelKey{Binding: c.binding, Target: target, Request: 1})
 	if err != nil {
 		return nil, err
 	}

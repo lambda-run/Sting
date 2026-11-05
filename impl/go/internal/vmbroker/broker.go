@@ -78,11 +78,11 @@ func (b *Broker) Upload(target [16]byte, m *vmupload.Manifest,
 	if exists {
 		return ErrDispatch
 	}
-	dir, err := os.MkdirTemp(b.workspaceRoot, "ws-")
-	if err != nil {
+	dir := b.workspaceDir(target)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	err = vmupload.ApplyManifest(dir, m, read)
+	err := vmupload.ApplyManifest(dir, m, read)
 	if err != nil {
 		os.RemoveAll(dir)
 		return err
@@ -216,22 +216,31 @@ func (b *Broker) controlDispatch(ctx context.Context, request uint64,
 	var derr error
 	switch op {
 	case vmwire.CreateSandbox:
+		if _, live := b.sandboxes[target]; live {
+			// Idempotent: a second create on a live target returns
+			// success — the sandbox persists across sessions and a
+			// re-create after a failed run must not wedge the target.
+			break
+		}
 		lower, ok := b.workspaces[target]
 		if !ok {
-			// No uploaded workspace: the sandbox overlays a fresh private
-			// dir so a create without upload still gets an isolated lower.
-			dir, err := os.MkdirTemp(b.workspaceRoot, "ws-")
-			if err != nil {
-				derr = err
-				break
-			}
-			if b.SeedDir != "" {
-				if err := copyTree(b.SeedDir, dir); err != nil {
-					os.RemoveAll(dir)
+			dir := b.workspaceDir(target)
+			if _, err := os.Stat(dir); os.IsNotExist(err) {
+				// Fresh workspace: create and seed the toolchain.
+				if err := os.MkdirAll(dir, 0o700); err != nil {
 					derr = err
 					break
 				}
+				if b.SeedDir != "" {
+					if err := copyTree(b.SeedDir, dir); err != nil {
+						os.RemoveAll(dir)
+						derr = err
+						break
+					}
+				}
 			}
+			// An existing ws-<target> is reused: workspaces persist across
+			// sessions, and a re-create must not re-seed or wipe state.
 			lower = dir
 			b.workspaces[target] = dir
 		}
@@ -619,6 +628,12 @@ func copyTree(src, dst string) error {
 		}
 		return os.WriteFile(to, data, info.Mode().Perm())
 	})
+}
+
+// workspaceDir names a target's workspace deterministically so the frontend
+// can address it inside the sandbox: /var/sting/ws/ws-<target-hex>.
+func (b *Broker) workspaceDir(target [16]byte) string {
+	return filepath.Join(b.workspaceRoot, "ws-"+hex.EncodeToString(target[:]))
 }
 
 func (b *Broker) closeTarget(target [16]byte) bool {
