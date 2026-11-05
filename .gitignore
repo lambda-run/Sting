@@ -42,3 +42,5 @@ __pycache__/
 /impl/c/bin/
 /impl/c/build/
 vmvz/vzlaunch
+vmvz/image/
+vmvz/vzlaunch
