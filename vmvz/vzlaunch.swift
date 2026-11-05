@@ -128,7 +128,11 @@ struct VZLaunch {
             vm.storageDevices = [store]
         }
 
-        try vm.validate()
+        do { try vm.validate() } catch {
+            FileHandle.standardError.write("validate: \(error)\n".data(using:.utf8)!)
+            throw Err.vm("config rejected")
+        }
+        FileHandle.standardError.write("config ok; starting\n".data(using:.utf8)!)
 
         let machine = VZVirtualMachine(configuration: vm)
         let delegate = Delegate()
@@ -142,6 +146,7 @@ struct VZLaunch {
         }
         sem.wait()
         if let e = startErr { throw Err.vm("start: \(e.localizedDescription)") }
+        FileHandle.standardError.write("vm running\n".data(using:.utf8)!)
 
         // vsock bridge: the guest listens on c.vsockPort; the host dials
         // per-operation connections on demand through socketDevice.
