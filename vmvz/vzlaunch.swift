@@ -36,6 +36,8 @@ struct VZLaunch {
         var memoryMiB: UInt64 = 4096
         var vsockPort: UInt32 = 1024
         var vsockUnix: String?
+        var efi = false
+        var nvram: URL?
         var cmdline: String =
             "console=ttyS0 panic=1 oops=panic printk.devkmsg=on quiet"
 
@@ -62,6 +64,8 @@ struct VZLaunch {
                     guard fd >= 0 else { throw Err.arg(a) }
                     c.consoleOut = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
                 case "--cmdline": c.cmdline = try val()
+                case "--efi": c.efi = true
+                case "--nvram": c.nvram = URL(fileURLWithPath: try val())
                 default: throw Err.arg(a)
                 }
                 i += 1
@@ -84,12 +88,25 @@ struct VZLaunch {
     }
 
     static func run(_ c: Config) throws {
-        let boot = VZLinuxBootLoader(kernelURL: c.kernel!)
-        boot.initialRamdiskURL = c.initramfs!
-        boot.commandLine = c.cmdline
-
         let vm = VZVirtualMachineConfiguration()
-        vm.bootLoader = boot
+        if c.efi {
+            // PE32 EFI-stub kernel: boot via VZEFIBootLoader; the NVRAM store
+            // persists boot state. The ESP (kernel+initrd) is a vfat dir on
+            // the disk image the stub reads by its own path resolution.
+            let eb = VZEFIBootLoader()
+            let nv = c.nvram ?? c.kernel!
+                .deletingLastPathComponent().appendingPathComponent("nvram.bin")
+            if !FileManager.default.fileExists(atPath: nv.path) {
+                _ = try VZEFIVariableStore(creatingVariableStoreAt: nv)
+            }
+            eb.variableStore = VZEFIVariableStore(url: nv)
+            vm.bootLoader = eb
+        } else {
+            let boot = VZLinuxBootLoader(kernelURL: c.kernel!)
+            boot.initialRamdiskURL = c.initramfs!
+            boot.commandLine = c.cmdline
+            vm.bootLoader = boot
+        }
         vm.cpuCount = c.cpus
         vm.memorySize = c.memoryMiB * 1024 * 1024
         // NO VZNetworkDevice — the guest has no network by construction.
