@@ -101,6 +101,14 @@ struct VZLaunch {
             }
             eb.variableStore = VZEFIVariableStore(url: nv)
             vm.bootLoader = eb
+            // The ESP holds BOOTAA64.EFI + initramfs; attach it as the
+            // EFI boot disk so the firmware loads the kernel stub.
+            if let d = c.disk {
+                let st = VZVirtioBlockDeviceConfiguration(
+                    attachment: try VZDiskImageStorageDeviceAttachment(
+                        url: d, readOnly: false))
+                vm.storageDevices = [st]
+            }
         } else {
             let boot = VZLinuxBootLoader(kernelURL: c.kernel!)
             boot.initialRamdiskURL = c.initramfs!
@@ -121,7 +129,7 @@ struct VZLaunch {
         let sock = VZVirtioSocketDeviceConfiguration()
         vm.socketDevices = [sock]
 
-        if let disk = c.disk {
+        if let disk = c.disk, !c.efi {
             let store = VZVirtioBlockDeviceConfiguration(
                 attachment: try VZDiskImageStorageDeviceAttachment(
                     url: disk, readOnly: false))
