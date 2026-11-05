@@ -21,6 +21,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/lambda-run/Sting/cgroup"
 	"github.com/lambda-run/Sting/internal/vmclient"
 	"github.com/lambda-run/Sting/internal/vmupload"
 	"github.com/lambda-run/Sting/internal/vmwire"
@@ -587,33 +588,53 @@ func max(a, b int64) int64 {
 	return b
 }
 
-// Template is the warm-pool analogue: a held guest connection that mints
-// sandboxes. Until pooling lands it creates one connection per Sandbox.
+// Template is the warm-pool analogue: it carries the frontend's resource
+// and env policy into the guest contract. Until pooling lands it creates
+// one serialized session per Sandbox.
 type TemplateConfig struct {
-	Home     string
-	SizeArg  string
-	Store    interface{}
-	Hostname string
+	Env       bool
+	Self      bool
+	HostPaths []string
+	HomeFiles []string
+	RAMTier   string
+	DiskTier  string
+	RootDir   string
+	Budget    int64
 }
 
-type Template struct{ cfg BackendConfig }
+type Template struct {
+	cfg    BackendConfig
+	budget int64
+	env    bool
+}
 
 func StartTemplate(cfg TemplateConfig) (*Template, error) {
-	return &Template{cfg: backendConfig()}, nil
+	if err := Supported(); err != nil {
+		return nil, err
+	}
+	return &Template{cfg: backendConfig(), budget: cfg.Budget, env: cfg.Env}, nil
 }
 
-func (t *Template) Size(opts Options) (int64, error) { return 0, nil }
+func (t *Template) Size(opts Options) (int64, error) {
+	if t.budget == 0 {
+		return opts.SizeBytes, nil
+	}
+	if opts.SizeBytes == 0 || opts.SizeBytes > t.budget {
+		return t.budget, nil
+	}
+	return opts.SizeBytes, nil
+}
 func (t *Template) New(lower string, opts Options) (*Sandbox, error) {
 	return New(lower, opts)
 }
-func (t *Template) CgroupReason() string         { return "VZ guest" }
-func (t *Template) Cgroup() interface{}          { return nil }
-func (t *Template) Env() bool                    { return true }
-func (t *Template) Home() string                 { return "" }
-func (t *Template) User() string                 { return "" }
-func (t *Template) Pid() int                     { return 0 }
-func (t *Template) Live() int                    { return 0 }
-func (t *Template) Close() error                 { return nil }
+func (t *Template) CgroupReason() string { return "VZ guest" }
+func (t *Template) Cgroup() *cgroup.Tree { return nil }
+func (t *Template) Env() bool            { return t.env }
+func (t *Template) Home() string         { return "" }
+func (t *Template) User() string         { return "" }
+func (t *Template) Pid() int             { return 0 }
+func (t *Template) Live() int            { return 0 }
+func (t *Template) Close() error         { return nil }
 
 // Build is not part of the Darwin backend surface yet.
 type Build struct{}
