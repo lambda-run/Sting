@@ -9,6 +9,7 @@ package sandbox
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -16,17 +17,20 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
 
 	"github.com/lambda-run/Sting/cgroup"
+	"github.com/lambda-run/Sting/internal/fsat"
 	"github.com/lambda-run/Sting/internal/vmclient"
 	"github.com/lambda-run/Sting/internal/vmupload"
 	"github.com/lambda-run/Sting/internal/vmwire"
 	"github.com/lambda-run/Sting/proc"
 	"github.com/lambda-run/Sting/types"
+	"golang.org/x/sys/unix"
 )
 
 var ErrClosed = errors.New("sandbox: closed")
@@ -115,13 +119,14 @@ func Supported() error {
 // against the persistent target — the wire model admits non-channel ops
 // freely but an exec relinquishes its session for the data phase.
 type Sandbox struct {
-	mu      sync.Mutex
-	cfg     vmclient.Config
-	target  [16]byte
-	lower   string // host project dir; the guest workspace mirrors it
-	opts    Options
-	closed  bool
-	atClose []func()
+	mu       sync.Mutex
+	cfg      vmclient.Config
+	target   [16]byte
+	lower    string // host project dir; the guest workspace mirrors it
+	opts     Options
+	manifest *vmupload.Manifest // upload-time snapshot; Apply's baseline
+	closed   bool
+	atClose  []func()
 }
 
 // conn opens one serialized session for an operation; callers close it.
@@ -192,6 +197,7 @@ func (s *Sandbox) upload(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	s.manifest = m
 	if len(m.Entries) == 0 {
 		return nil // empty project: nothing to seed
 	}
@@ -455,11 +461,33 @@ func (s *Sandbox) diff() ([]types.Change, error) {
 // Apply publishes the guest's changes onto the host project after baseline
 // verification; file bytes are fetched from the guest workspace by exec.
 func (s *Sandbox) Apply(paths []string, dest string) (int, error) {
+	if dest == "" {
+		dest = s.lower
+	}
+	sel := make([]string, 0, len(paths))
+	for _, p := range paths {
+		c := filepath.ToSlash(filepath.Clean(p))
+		if !filepath.IsLocal(c) {
+			return 0, fmt.Errorf("sandbox: apply: path %q is not inside the sandbox", p)
+		}
+		sel = append(sel, c)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	changes, err := s.diff()
+	all, err := s.diff()
 	if err != nil {
 		return 0, err
+	}
+	var changes []types.Change
+	for _, c := range all {
+		if selected(c.Path, sel) && (len(sel) > 0 || !c.Ignored) {
+			changes = append(changes, c)
+		}
+	}
+	for _, q := range sel {
+		if !slices.ContainsFunc(changes, func(c types.Change) bool { return selected(c.Path, []string{q}) }) {
+			return 0, fmt.Errorf("sandbox: apply: %s: no such change", q)
+		}
 	}
 	ctx := context.Background()
 	// FetchChanges pulls each add/modify entry's content over the wire so
@@ -473,12 +501,97 @@ func (s *Sandbox) Apply(paths []string, dest string) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	// vmupload.Apply publishes changes descriptor-relatively onto dest.
-	res, err := vmupload.Apply(dest, full, nil)
+	// vmupload.Apply publishes changes descriptor-relatively onto dest;
+	// the upload-time snapshot refuses host paths that diverged since.
+	res, err := vmupload.Apply(dest, full, &hostBaseline{root: dest, manifest: s.manifest})
 	if err != nil {
 		return 0, err
 	}
 	return len(res.Applied), nil
+}
+
+// hostBaseline verifies a host destination against the upload-time manifest:
+// a path diverged when its kind, mode, size, digest or link target no longer
+// matches the snapshot the sandbox was seeded from.
+type hostBaseline struct {
+	root     string
+	manifest *vmupload.Manifest
+	byPath   map[string]vmupload.Entry
+}
+
+func (b *hostBaseline) entry(path string) (vmupload.Entry, bool) {
+	if b.manifest == nil {
+		return vmupload.Entry{}, false
+	}
+	if b.byPath == nil {
+		b.byPath = make(map[string]vmupload.Entry, len(b.manifest.Entries))
+		for _, e := range b.manifest.Entries {
+			b.byPath[e.Path] = e
+		}
+	}
+	e, ok := b.byPath[path]
+	return e, ok
+}
+
+func (b *hostBaseline) digest(path string) ([32]byte, bool) {
+	fd, err := fsat.Open(unix.AT_FDCWD, b.root, unix.O_RDONLY|unix.O_DIRECTORY, 0)
+	if err != nil {
+		return [32]byte{}, false
+	}
+	defer unix.Close(fd)
+	f, err := fsat.OpenBeneath(fd, path, unix.O_RDONLY, 0)
+	if err != nil {
+		return [32]byte{}, false
+	}
+	defer unix.Close(f)
+	h := sha256.New()
+	buf := make([]byte, 1<<16)
+	for {
+		n, rerr := unix.Read(f, buf)
+		if n > 0 {
+			h.Write(buf[:n])
+		}
+		if rerr != nil || n <= 0 {
+			break
+		}
+	}
+	var sum [32]byte
+	copy(sum[:], h.Sum(nil))
+	return sum, true
+}
+
+func (b *hostBaseline) Conflict(path string, st fsat.Stat) bool {
+	if b.manifest == nil {
+		return false // nothing captured → nothing to conflict with
+	}
+	e, ok := b.entry(path)
+	if !ok {
+		return true // not in the upload snapshot → host-side foreign path
+	}
+	switch e.Kind {
+	case vmupload.EntryFile:
+		if st.Mode&unix.S_IFMT != unix.S_IFREG || st.Size != e.Size ||
+			uint32(st.Mode)&0o777 != e.Mode {
+			return true
+		}
+		d, ok := b.digest(path)
+		return !ok || d != e.Digest
+	case vmupload.EntrySymlink:
+		if st.Mode&unix.S_IFMT != unix.S_IFLNK {
+			return true
+		}
+		fd, err := fsat.Open(unix.AT_FDCWD, b.root, unix.O_RDONLY|unix.O_DIRECTORY, 0)
+		if err != nil {
+			return true
+		}
+		buf := make([]byte, unix.PathMax)
+		n, rerr := unix.Readlinkat(fd, path, buf)
+		unix.Close(fd)
+		return rerr != nil || n < 0 || string(buf[:n]) != e.Target
+	case vmupload.EntryDir:
+		return st.Mode&unix.S_IFMT != unix.S_IFDIR
+	}
+	return true
 }
 
 // fetchEntry fetches one workspace-relative path through a fresh serialized
@@ -702,6 +815,20 @@ func max(a, b int64) int64 {
 		return a
 	}
 	return b
+}
+
+// selected reports whether change path p is covered by the apply path
+// selection sel; an empty selection covers everything.
+func selected(p string, sel []string) bool {
+	if len(sel) == 0 {
+		return true
+	}
+	for _, q := range sel {
+		if q == "." || p == q || strings.HasPrefix(p, q+"/") {
+			return true
+		}
+	}
+	return false
 }
 
 // Template is the warm-pool analogue: it carries the frontend's resource
