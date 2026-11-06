@@ -436,6 +436,11 @@ func (s *Sandbox) Root() (*os.Root, error) { return os.OpenRoot(s.lower) }
 func (s *Sandbox) Diff() ([]types.Change, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.diff()
+}
+
+// diff runs the guest-side change diff; s.mu must be held across it.
+func (s *Sandbox) diff() ([]types.Change, error) {
 	if s.closed {
 		return nil, ErrClosed
 	}
@@ -452,19 +457,39 @@ func (s *Sandbox) Diff() ([]types.Change, error) {
 func (s *Sandbox) Apply(paths []string, dest string) (int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.closed {
-		return 0, ErrClosed
+	changes, err := s.diff()
+	if err != nil {
+		return 0, err
 	}
-	changes, err := s.Diff()
+	ctx := context.Background()
+	// FetchChanges pulls each add/modify entry's content over the wire so
+	// Apply stages real bytes, not just delete/opaque markers. Each fetch
+	// is one serialized session: an exec consumes its session's data
+	// phase, so a single Conn admits at most one channel exec.
+	full, err := vmupload.FetchChanges(changes, func(p string) ([]byte, uint32, string, error) {
+		b, mode, link, _, ferr := s.fetchEntry(ctx, p)
+		return b, mode, link, ferr
+	})
 	if err != nil {
 		return 0, err
 	}
 	// vmupload.Apply publishes changes descriptor-relatively onto dest.
-	res, err := vmupload.Apply(dest, hostChanges(changes), nil)
+	res, err := vmupload.Apply(dest, full, nil)
 	if err != nil {
 		return 0, err
 	}
 	return len(res.Applied), nil
+}
+
+// fetchEntry fetches one workspace-relative path through a fresh serialized
+// session — each exec's channel data phase consumes its session.
+func (s *Sandbox) fetchEntry(ctx context.Context, rel string) ([]byte, uint32, string, bool, error) {
+	conn, err := s.conn(ctx)
+	if err != nil {
+		return nil, 0, "", false, err
+	}
+	defer conn.Close()
+	return conn.Fetch(ctx, s.target, s.wsPath()+"/"+rel)
 }
 
 // RootEntry describes one changed path of the guest's upper layer.
@@ -477,23 +502,58 @@ type RootEntry struct {
 }
 
 func (s *Sandbox) RootChanges(fn func(e RootEntry, open func() (*os.File, error)) error) error {
-	changes, err := s.Diff()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	changes, err := s.diff()
 	if err != nil {
 		return err
 	}
+	ctx := context.Background()
 	for _, c := range changes {
 		if c.Ignored {
 			continue
 		}
 		e := RootEntry{Path: c.Path, Size: c.Size}
+		var content []byte
 		switch c.Op {
 		case types.ChangeDelete:
-			e.Type = 'd'
+			e.Type = 'w'
+		case types.ChangeOpaque:
+			e.Type = 'o'
 		case types.ChangeAdd, types.ChangeModify:
-			e.Type = 'f'
+			b, mode, link, isDir, ferr := s.fetchEntry(ctx, c.Path)
+			if ferr != nil {
+				return ferr
+			}
+			switch {
+			case isDir:
+				e.Type, e.Mode = 'd', mode
+			case link != "":
+				e.Type, e.Mode, e.Target = 'l', 0o777, link
+			default:
+				e.Type, e.Mode, e.Size = 'f', mode, int64(len(b))
+				content = b
+			}
 		}
 		open := func() (*os.File, error) {
-			return nil, errors.New("sandbox: guest file fetch not wired")
+			if content == nil {
+				return nil, errors.New("sandbox: entry has no content")
+			}
+			tmp, err := os.CreateTemp("", "sting-guest-")
+			if err != nil {
+				return nil, err
+			}
+			if _, err := tmp.Write(content); err != nil {
+				tmp.Close()
+				os.Remove(tmp.Name())
+				return nil, err
+			}
+			if _, err := tmp.Seek(0, io.SeekStart); err != nil {
+				tmp.Close()
+				os.Remove(tmp.Name())
+				return nil, err
+			}
+			return tmp, nil
 		}
 		if err := fn(e, open); err != nil {
 			return err
@@ -635,24 +695,6 @@ func (p *remoteProcess) Signal(sig syscall.Signal) error {
 func (p *remoteProcess) Wait() (int, error) {
 	<-p.done
 	return p.exitCode, p.termErr
-}
-
-// hostChanges converts wire change entries to vmupload.Apply changes; file
-// bytes are fetched lazily by Apply's staging when content is needed.
-func hostChanges(changes []types.Change) []vmupload.Change {
-	out := make([]vmupload.Change, 0, len(changes))
-	for _, c := range changes {
-		if c.Ignored {
-			continue
-		}
-		switch c.Op {
-		case types.ChangeDelete:
-			out = append(out, vmupload.Change{Path: c.Path, Op: vmupload.OpDelete})
-		case types.ChangeOpaque:
-			out = append(out, vmupload.Change{Path: c.Path, Op: vmupload.OpOpaque})
-		}
-	}
-	return out
 }
 
 func max(a, b int64) int64 {

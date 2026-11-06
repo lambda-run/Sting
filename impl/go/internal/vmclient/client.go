@@ -6,12 +6,14 @@
 package vmclient
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
+	"strconv"
 	"strings"
 	"time"
 
@@ -173,6 +175,41 @@ func (c *Conn) execCapture(ctx context.Context, target [16]byte, argv []string) 
 		return nil, err
 	}
 	return []byte(stdout.String()), nil
+}
+
+// Fetch streams one workspace entry back through an exec: a one-line header
+// carries the kind and metadata ("L <target>" for a symlink, "D <octal mode>"
+// for a directory, "F <octal mode>" for a regular file); a regular file's
+// bytes follow verbatim. It returns the content, permission bits and symlink
+// target — for a symlink the content is nil and the target is set instead.
+func (c *Conn) Fetch(ctx context.Context, target [16]byte, path string) (content []byte, mode uint32, link string, isDir bool, err error) {
+	q := "'" + strings.ReplaceAll(path, "'", "'\\''") + "'"
+	out, err := c.execCapture(ctx, target, []string{"/bin/sh", "-c",
+		"p=" + q + "; if [ -L \"$p\" ]; then printf 'L %s\\n' \"$(readlink -- \"$p\")\"; " +
+			"elif [ -d \"$p\" ]; then printf 'D %s\\n' \"$(stat -c %a -- \"$p\")\"; " +
+			"else printf 'F %s\\n' \"$(stat -c %a -- \"$p\")\"; cat -- \"$p\"; fi"})
+	if err != nil {
+		return nil, 0, "", false, err
+	}
+	i := bytes.IndexByte(out, '\n')
+	if i < 0 {
+		return nil, 0, "", false, errors.New("vmclient: fetch: short response")
+	}
+	head, rest := string(out[:i]), out[i+1:]
+	if strings.HasPrefix(head, "L ") {
+		return nil, 0, head[2:], false, nil
+	}
+	if strings.HasPrefix(head, "D ") || strings.HasPrefix(head, "F ") {
+		m, merr := strconv.ParseUint(head[2:], 8, 32)
+		if merr != nil {
+			return nil, 0, "", false, fmt.Errorf("vmclient: fetch mode: %w", merr)
+		}
+		if head[0] == 'D' {
+			return nil, uint32(m), "", true, nil
+		}
+		return rest, uint32(m), "", false, nil
+	}
+	return nil, 0, "", false, errors.New("vmclient: fetch: bad response header")
 }
 
 // Destroy admits a destroy of target's sandbox.

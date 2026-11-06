@@ -70,6 +70,34 @@ func main() {
 	changes, err := sb.Diff()
 	fmt.Fprintf(os.Stderr, "diff: %v err=%v\n", changes, err)
 
+	dest, err := os.MkdirTemp("", "sbtest-apply-")
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "mktemp:", err)
+		os.Exit(1)
+	}
+	defer os.RemoveAll(dest)
+	n, err := sb.Apply(nil, dest)
+	fmt.Fprintf(os.Stderr, "apply: n=%d err=%v\n", n, err)
+	rcErr := sb.RootChanges(func(e sandbox.RootEntry, open func() (*os.File, error)) error {
+		var sz int64
+		if e.Type == 'f' {
+			f, err := open()
+			if err != nil {
+				return err
+			}
+			st, _ := f.Stat()
+			sz = st.Size()
+			f.Close()
+			os.Remove(f.Name())
+		}
+		fmt.Fprintf(os.Stderr, "rootchange: %c %o %s %q sz=%d\n", e.Type, e.Mode, e.Path, e.Target, sz)
+		return nil
+	})
+	fmt.Fprintf(os.Stderr, "rootchanges: err=%v\n", rcErr)
+	if data, err := os.ReadFile(dest + "/out.txt"); err == nil {
+		fmt.Fprintf(os.Stderr, "applied out.txt=%q\n", string(data))
+	}
+
 	if err := sb.Close(); err != nil {
 		fmt.Fprintln(os.Stderr, "close:", err)
 		os.Exit(1)
