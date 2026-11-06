@@ -254,40 +254,74 @@ final class VsockBridge {
                     DispatchQueue.global().async {
                         defer { _ = conn }
                         // vsock and unix writes can both return short — a
-                        // partial write must resume, never drop the pipe.
+                        // partial write must resume, never drop the pipe. On a
+                        // nonblocking conn.fileDescriptor a full send buffer
+                        // reports EAGAIN: wait for POLLOUT and retry rather
+                        // than dropping the frame and tearing down the pipe.
                         func writeAll(_ fd: Int32, _ bytes: [UInt8], _ n: Int) -> Bool {
                             var off = 0
                             while off < n {
                                 let w = bytes.withUnsafeBufferPointer { bp in
                                     write(fd, bp.baseAddress! + off, n - off)
                                 }
-                                if w <= 0 { return false }
-                                off += w
+                                if w > 0 { off += w; continue }
+                                if w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) {
+                                    var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+                                    if poll(&pfd, 1, 5000) > 0 && pfd.revents & Int16(POLLOUT) != 0 { continue }
+                                }
+                                return false
                             }
                             return true
                         }
+                        // The client end is made nonblocking so a stalled
+                        // reader cannot wedge the whole pump inside write;
+                        // reads then report EAGAIN and writes take writeAll's
+                        // POLLOUT wait like the vsock side.
+                        let flags = fcntl(unixFD, F_GETFL)
+                        _ = fcntl(unixFD, F_SETFL, flags | O_NONBLOCK)
                         var buf = [UInt8](repeating: 0, count: 1 << 15)
                         var fds = [pollfd(), pollfd()]
                         var reason = "loop"
                         var up = 0, down = 0
+                        // conn.fileDescriptor is nonblocking: a POLLIN that
+                        // carries no payload (transport bookkeeping) reads
+                        // EAGAIN and must not tear down the pipe. Each side's
+                        // EOF propagates as a half-close — shutdown the peer's
+                        // write side — so in-flight frames still drain and the
+                        // guest sees a clean EOF that ends its request loop
+                        // and revokes the op lease. Once either side has
+                        // EOF'd the drain is bounded so a peer that never
+                        // closes back cannot pin the pump open.
+                        var uEOF = false, vEOF = false
                         while true {
-                            fds[0] = pollfd(fd: unixFD, events: Int16(POLLIN), revents: 0)
-                            fds[1] = pollfd(fd: vfd, events: Int16(POLLIN), revents: 0)
-                            if poll(&fds, 2, -1) <= 0 { reason = "poll \(errno)"; break }
-                            if fds[0].revents & Int16(POLLIN) != 0 {
+                            fds[0] = pollfd(fd: unixFD, events: uEOF ? 0 : Int16(POLLIN), revents: 0)
+                            fds[1] = pollfd(fd: vfd, events: vEOF ? 0 : Int16(POLLIN), revents: 0)
+                            let pr = poll(&fds, 2, (uEOF || vEOF) ? 2000 : -1)
+                            if pr < 0 { reason = "poll \(errno)"; break }
+                            if pr == 0 { reason = "drained"; break }
+                            if !uEOF && fds[0].revents & Int16(POLLIN | POLLHUP) != 0 {
                                 let n = read(unixFD, &buf, buf.count)
-                                if n <= 0 { reason = "unix read \(n) e=\(errno)"; break }
-                                if !writeAll(vfd, buf, n) { reason = "vsock write e=\(errno)"; break }
-                                up += n
+                                if n > 0 {
+                                    if !writeAll(vfd, buf, n) { reason = "vsock write e=\(errno)"; break }
+                                    up += n
+                                } else if n == 0 || errno != EAGAIN && errno != EWOULDBLOCK {
+                                    uEOF = true
+                                    if shutdown(vfd, SHUT_WR) != 0 { reason = "vsock shutdown e=\(errno)"; break }
+                                }
                             }
-                            if fds[1].revents & Int16(POLLIN) != 0 {
+                            if !vEOF && fds[1].revents & Int16(POLLIN | POLLHUP) != 0 {
                                 let n = read(vfd, &buf, buf.count)
-                                if n <= 0 { reason = "vsock read \(n) e=\(errno)"; break }
-                                if !writeAll(unixFD, buf, n) { reason = "unix write e=\(errno)"; break }
-                                down += n
+                                if n > 0 {
+                                    if !writeAll(unixFD, buf, n) { reason = "unix write e=\(errno)"; break }
+                                    down += n
+                                } else if n == 0 || errno != EAGAIN && errno != EWOULDBLOCK {
+                                    vEOF = true
+                                    if shutdown(unixFD, SHUT_WR) != 0 { reason = "unix shutdown e=\(errno)"; break }
+                                }
                             }
-                            if (fds[0].revents | fds[1].revents) & Int16(POLLHUP | POLLERR) != 0 {
-                                reason = "hup u=\(fds[0].revents) v=\(fds[1].revents)"
+                            if uEOF && vEOF { reason = "eof"; break }
+                            if (fds[0].revents | fds[1].revents) & Int16(POLLERR | POLLNVAL) != 0 {
+                                reason = "err u=\(fds[0].revents) v=\(fds[1].revents)"
                                 break
                             }
                         }
