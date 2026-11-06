@@ -377,6 +377,54 @@ int st_vmexec_reply(st_vmexec *ex, st_vmreply *out)
 	return 0;
 }
 
+/* A non-channel admit plus its operation reply: admit() leaves the
+ * admission client holding the session; take it, run st_vmreply2 for the
+ * completed reply, then relinquish the session for any serialized next op. */
+int st_vmclient_admit(st_vmclient *c, const st_vmrequest *op, st_vmreply *out)
+{
+	if (admit(c, op, NULL, 0, NULL) < 0)
+		return -1;
+	if (!c->ac) {
+		st_seterr("vmclient: admit left no session for the reply");
+		return -1;
+	}
+	/* st_vmreply2 wants the admitted agreement for association; take_session
+	 * frees the client shell but leaves its records — including the
+	 * agreement — owned by the caller. Pass it to the reply owner and free
+	 * it ourselves after. */
+	const st_vmagreement2 *ag = st_vmadmission_client2_agreement(c->ac);
+	st_vmchannels2 *sess = st_vmadmission_client2_take_session(c->ac);
+	c->ac = NULL;
+	c->sess = NULL;
+	if (!sess || !ag) {
+		if (sess)
+			st_vmchannels2_free(sess);
+		return -1;
+	}
+	st_vmreply2 *r = st_vmreply2_new_session(sess, ag, 0);
+	if (!r) {
+		st_vmchannels2_free(sess);
+		st_vmagreement2_free((st_vmagreement2 *)ag);
+		return -1;
+	}
+	reply_job j = {0};
+	st_vmreply2_pending *p = st_vmreply2_receive(c->loop, r, 0, reply_done, &j);
+	if (!p || drive(c->loop) < 0 || j.calls != 1) {
+		st_vmreply2_pending_free(p);
+		st_vmreply2_free(r);
+		st_vmagreement2_free((st_vmagreement2 *)ag);
+		return -1;
+	}
+	st_vmreply2_pending_free(p);
+	st_vmreply2_free(r);
+	st_vmagreement2_free((st_vmagreement2 *)ag);
+	if (j.result != ST_VMREPLY2_RECEIVED)
+		return -1;
+	if (out)
+		*out = j.reply;
+	return 0;
+}
+
 void st_vmexec_close(st_vmexec *ex)
 {
 	if (!ex)
