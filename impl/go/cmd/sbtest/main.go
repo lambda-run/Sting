@@ -28,7 +28,7 @@ func main() {
 		binding.Incarnation[i] = 0x22
 	}
 	cfg := sandbox.BackendConfig{
-		Sock:     "/tmp/sting-vz.sock",
+		Sock: "/tmp/sting-vz.sock",
 		Identity: vmwire.TLSIdentity{CertificatePEM: rd("client.crt"),
 			PrivateKeyPEM: rd("client.key"), PeerCertificatePEM: rd("broker.crt"),
 			PeerName: "broker.sting.invalid"},
@@ -52,7 +52,7 @@ func main() {
 	fmt.Fprintln(os.Stderr, "sandbox created + uploaded")
 
 	spawn := func(argv ...string) {
-		p, err := sb.Spawn(proc.Spec{Argv: argv, Dir: "/var/sting/ws",
+		p, err := sb.Spawn(proc.Spec{Argv: argv, Dir: "",
 			Env: []string{"PATH=/bin:/sbin"}})
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "spawn:", err)

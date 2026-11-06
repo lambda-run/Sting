@@ -334,9 +334,10 @@ func (c *AdmissionClient2) Admit(parent context.Context, grant RequestGrant, ope
 	if ctx.Err() != nil {
 		return 0, ctx.Err()
 	}
-	if o.conn.SetDeadline(deadline) != nil {
+	if o.conn.SetWriteDeadline(deadline) != nil {
 		return 0, ErrExchange
 	}
+	o.reader.setDeadline(deadline)
 	if writeControl(o.conn, append(header[:], payload...)) != nil {
 		return 0, ErrExchange
 	}
@@ -363,9 +364,10 @@ func (c *AdmissionClient2) Admit(parent context.Context, grant RequestGrant, ope
 			return 0, ErrExchange
 		}
 	}
-	if o.conn.SetDeadline(time.Time{}) != nil {
+	if o.conn.SetWriteDeadline(time.Time{}) != nil {
 		return 0, ErrExchange
 	}
+	o.reader.setDeadline(time.Time{})
 	disarm()
 	// The reply is fully read and verified before the record publishes:
 	// the outstanding registry binds each committed request to its exact
@@ -517,10 +519,7 @@ func (c *AdmissionClient2) ReceiveReply(parent context.Context) (reply BrokerRep
 		}
 	}
 	defer disarm()
-	err := o.conn.SetReadDeadline(deadline)
-	if err != nil {
-		return BrokerReply{}, ErrExchange
-	}
+	o.reader.setDeadline(deadline)
 	frame, err := o.decoder.decoder.readFrameVersion(DecodeHeader2, func(h Header) error {
 		if h.Kind != Reply || h.Request != agreement.key.Request {
 			return ErrExchange
@@ -541,9 +540,6 @@ func (c *AdmissionClient2) ReceiveReply(parent context.Context) (reply BrokerRep
 	if err != nil || reply.Phase != ReplyCompleted {
 		return BrokerReply{}, ErrExchange
 	}
-	err = o.conn.SetReadDeadline(time.Time{})
-	if err != nil {
-		return BrokerReply{}, ErrExchange
-	}
+	o.reader.setDeadline(time.Time{})
 	return reply, nil
 }

@@ -31,6 +31,7 @@ var (
 	peerPath   = flag.String("peer-cert", "", "client TLS certificate PEM")
 	peerName   = flag.String("peer-name", "", "client TLS expected name")
 	port       = flag.Uint("port", 1024, "AF_VSOCK listen port")
+	sockPath   = flag.String("sock", "", "AF_UNIX listen path (overrides --port; for non-VZ hosts)")
 	workspace  = flag.String("workspace", "/var/sting/workspaces", "workspace root")
 	seedDir    = flag.String("seed", "", "toolchain dir copied into fresh workspaces")
 	sessionHex = flag.String("session", "", "16-byte session id hex")
@@ -116,29 +117,47 @@ func main() {
 		fmt.Fprintln(os.Stderr, "workspace:", err)
 		os.Exit(1)
 	}
-	fd, err := unix.Socket(unix.AF_VSOCK, unix.SOCK_STREAM, 0)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "vsock socket:", err)
-		os.Exit(1)
+	var fd int
+	if *sockPath != "" {
+		_ = os.Remove(*sockPath)
+		var serr error
+		fd, serr = unix.Socket(unix.AF_UNIX, unix.SOCK_STREAM, 0)
+		if serr == nil {
+			serr = unix.Bind(fd, &unix.SockaddrUnix{Name: *sockPath})
+		}
+		if serr == nil {
+			serr = unix.Listen(fd, 8)
+		}
+		if serr != nil {
+			fmt.Fprintln(os.Stderr, "unix listen:", serr)
+			os.Exit(1)
+		}
+		fmt.Fprintf(os.Stderr, "sting-vmbroker: listening on unix %s\n", *sockPath)
+	} else {
+		var serr error
+		fd, serr = unix.Socket(unix.AF_VSOCK, unix.SOCK_STREAM, 0)
+		if serr == nil {
+			serr = unix.Bind(fd, &unix.SockaddrVM{CID: unix.VMADDR_CID_ANY, Port: uint32(*port)})
+		}
+		if serr == nil {
+			serr = unix.Listen(fd, 8)
+		}
+		if serr != nil {
+			fmt.Fprintln(os.Stderr, "vsock listen:", serr)
+			os.Exit(1)
+		}
+		fmt.Fprintf(os.Stderr, "sting-vmbroker: listening on vsock :%d\n", *port)
 	}
-	sa := &unix.SockaddrVM{CID: unix.VMADDR_CID_ANY, Port: uint32(*port)}
-	if err := unix.Bind(fd, sa); err != nil {
-		fmt.Fprintln(os.Stderr, "vsock bind:", err)
-		os.Exit(1)
-	}
-	if err := unix.Listen(fd, 8); err != nil {
-		fmt.Fprintln(os.Stderr, "vsock listen:", err)
-		os.Exit(1)
-	}
-	fmt.Fprintf(os.Stderr, "sting-vmbroker: listening on vsock :%d\n", *port)
 
 	registry := vmwire.NewLeaseRegistry2()
+	store := vmbroker.NewStore(*workspace)
+	store.SeedDir = *seedDir
 	for {
 		connFD, _, err := unix.Accept(fd)
 		if err != nil {
 			continue
 		}
-		go serve(connFD, identity, binding, policy, registry)
+		go serve(connFD, identity, binding, policy, registry, store)
 	}
 }
 
@@ -155,17 +174,14 @@ func (vsockAddr) String() string  { return "vsock" }
 // AF_VSOCK.
 type fileConn struct{ *os.File }
 
-func (c *fileConn) Read(b []byte) (int, error) {
-	n, err := c.File.Read(b)
-	fmt.Fprintf(os.Stderr, "vsock read n=%d err=%v\n", n, err)
-	return n, err
-}
+func (c *fileConn) Read(b []byte) (int, error)  { return c.File.Read(b) }
+func (c *fileConn) Write(b []byte) (int, error) { return c.File.Write(b) }
 
 func (c *fileConn) LocalAddr() net.Addr  { return vsockAddr{} }
 func (c *fileConn) RemoteAddr() net.Addr { return vsockAddr{} }
 
 func serve(connFD int, identity vmwire.TLSIdentity, binding vmwire.Binding,
-	policy vmwire.RequestPolicy, registry *vmwire.LeaseRegistry2) {
+	policy vmwire.RequestPolicy, registry *vmwire.LeaseRegistry2, store *vmbroker.Store) {
 	// os.NewFile marks the poll.FD deadline-capable only when the fd is
 	// already nonblocking; without it SetDeadline fails and every hello
 	// times out as ErrHello.
@@ -205,12 +221,11 @@ func serve(connFD int, identity vmwire.TLSIdentity, binding vmwire.Binding,
 	// admits only one live lease per binding, and the next serialized
 	// session cannot Issue while this one is held.
 	defer lease.Revoke()
-	brk := vmbroker.New(as, registry, lease, binding, *workspace)
+	brk := vmbroker.New(as, registry, lease, binding, store)
 	if brk == nil {
 		fmt.Fprintln(os.Stderr, "broker: nil")
 		return
 	}
-	brk.SeedDir = *seedDir
 	if err := brk.Serve(context.Background()); err != nil {
 		fmt.Fprintln(os.Stderr, "serve:", err)
 	}

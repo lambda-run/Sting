@@ -1,6 +1,8 @@
 package vmwire
 
-import "context"
+import (
+	"context"
+)
 
 // laneQueue is one owned bounded byte queue. Every chunk is independently
 // owned; the aggregate never exceeds the lane's immutable capacity.
@@ -238,7 +240,10 @@ func (b *ChannelBuffered2) Poll(ctx context.Context, control func(ChannelEvent2)
 	return b.data.Poll(ctx, func(e ChannelEvent2) error {
 		if e.Kind == Data {
 			q, ok := b.in[e.Channel]
-			if !ok || !q.push(e.Data) {
+			if !ok {
+				return ErrWindow
+			}
+			if !q.push(e.Data) {
 				return ErrWindow
 			}
 			return nil
@@ -283,6 +288,14 @@ func (b *ChannelBuffered2) LocallyEnded() bool {
 }
 func (b *ChannelBuffered2) ChannelsSettled() bool {
 	return b.live() && b.data.ChannelsSettled()
+}
+
+// SettleState forwards the ledger's per-lane settle flags for diagnostics.
+func (b *ChannelBuffered2) SettleState() string {
+	if !b.live() {
+		return " <dead>"
+	}
+	return b.data.windows.SettleState()
 }
 
 // Idle reports whether every owned buffer is empty.

@@ -30,38 +30,60 @@ import (
 
 var ErrDispatch = errors.New("vmbroker: dispatch failed")
 
-// Broker owns one serialized v2 connection and the sandboxes it creates,
-// keyed by their immutable target binding. One serialized caller drives
-// Serve; there is no concurrent admission or shared sandbox table across
-// connections. The broker holds the connection's single live lease.
-type Broker struct {
-	server        *vmwire.AdmissionServer2
-	registry      *vmwire.LeaseRegistry2
-	lease         *vmwire.Lease2
-	binding       vmwire.Binding
+// Store is the guest sandbox table shared across serialized connections.
+// A sandbox lives for its target's lease, not one connection: an exec
+// consumes its session's data phase, so a frontend drives a persistent
+// sandbox over several serialized sessions — create on one, execs and
+// Diff on others. DestroySandbox and the lease bound guest state.
+type Store struct {
+	mu            sync.Mutex
 	workspaces    map[[16]byte]string
 	sandboxes     map[[16]byte]*sandbox.Sandbox
 	workspaceRoot string
-	pendingReply  *vmwire.ReplyServer2
 	// SeedDir, when set, is copied into each fresh workspace at create —
 	// the guest image carries the toolchain (busybox, loader, libc) the
 	// host upload would otherwise supply.
 	SeedDir string
 }
 
-// New takes the admitted-request server, the lease registry and the
-// connection's live lease for binding. Every grant the server consumes is
+// NewStore creates the shared table under workspaceRoot.
+func NewStore(workspaceRoot string) *Store {
+	if workspaceRoot == "" {
+		return nil
+	}
+	return &Store{workspaceRoot: workspaceRoot,
+		workspaces: map[[16]byte]string{},
+		sandboxes:  map[[16]byte]*sandbox.Sandbox{}}
+}
+
+// workspaceDir names a target's workspace deterministically so the frontend
+// can address it inside the sandbox: <root>/ws-<target-hex>.
+func (st *Store) workspaceDir(target [16]byte) string {
+	return filepath.Join(st.workspaceRoot, "ws-"+hex.EncodeToString(target[:]))
+}
+
+// Broker owns one serialized v2 connection and binds the shared sandbox
+// table to the connection's live lease. Every grant the server consumes is
 // produced by the registry — a request admitted outside this lease cannot
 // produce a sandbox effect.
+type Broker struct {
+	server       *vmwire.AdmissionServer2
+	registry     *vmwire.LeaseRegistry2
+	lease        *vmwire.Lease2
+	binding      vmwire.Binding
+	store        *Store
+	pendingReply *vmwire.ReplyServer2
+}
+
+// New takes the admitted-request server, the lease registry, the
+// connection's live lease and the shared sandbox store.
 func New(server *vmwire.AdmissionServer2, registry *vmwire.LeaseRegistry2,
-	lease *vmwire.Lease2, binding vmwire.Binding, workspaceRoot string) *Broker {
-	if server == nil || registry == nil || lease == nil || workspaceRoot == "" {
+	lease *vmwire.Lease2, binding vmwire.Binding, store *Store) *Broker {
+	if server == nil || registry == nil || lease == nil || store == nil {
 		return nil
 	}
 	return &Broker{server: server, registry: registry, lease: lease,
-		binding: binding, workspaceRoot: workspaceRoot,
-		workspaces: map[[16]byte]string{},
-		sandboxes:  map[[16]byte]*sandbox.Sandbox{}}
+		binding: binding, store: store}
 }
 
 // Upload applies a captured host manifest into the target's private
@@ -71,14 +93,17 @@ func New(server *vmwire.AdmissionServer2, registry *vmwire.LeaseRegistry2,
 // the lease content digest they bind.
 func (b *Broker) Upload(target [16]byte, m *vmupload.Manifest,
 	read func(vmupload.Entry) (vmupload.Content, error)) error {
-	if b == nil || b.workspaces == nil {
+	if b == nil || b.store == nil {
 		return ErrDispatch
 	}
-	_, exists := b.workspaces[target]
+	st := b.store
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	_, exists := st.workspaces[target]
 	if exists {
 		return ErrDispatch
 	}
-	dir := b.workspaceDir(target)
+	dir := st.workspaceDir(target)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
@@ -87,7 +112,7 @@ func (b *Broker) Upload(target [16]byte, m *vmupload.Manifest,
 		os.RemoveAll(dir)
 		return err
 	}
-	b.workspaces[target] = dir
+	st.workspaces[target] = dir
 	return nil
 }
 
@@ -164,9 +189,7 @@ func (b *Broker) serveOne(ctx context.Context, receipt *vmwire.ReceivedRequest2,
 		var ok bool
 		var signal uint8
 		code, signal, term, ok, derr = b.execDispatch(ctx, req2, agreement, expires)
-		fmt.Fprintf(os.Stderr, "vmbroker: execDispatch returned ok=%v derr=%v\n", ok, derr)
 		if derr != nil {
-			fmt.Fprintf(os.Stderr, "vmbroker: exec dispatch: %v\n", derr)
 		}
 		if !ok && derr == nil {
 			derr = ErrDispatch
@@ -184,7 +207,6 @@ func (b *Broker) serveOne(ctx context.Context, receipt *vmwire.ReceivedRequest2,
 	}
 	_, _, manifest, files, bytes, _, derr = b.controlDispatch(ctx, req2.Request, op, target, agreement, expires)
 	if derr != nil {
-		fmt.Fprintf(os.Stderr, "vmbroker: dispatch %d: %v\n", op, derr)
 	}
 	reply = vmwire.BrokerReply{Binding: req.Binding, Target: req.Target,
 		Operation: op, Phase: vmwire.ReplyCompleted}
@@ -202,7 +224,10 @@ func (b *Broker) serveOne(ctx context.Context, receipt *vmwire.ReceivedRequest2,
 	if err != nil {
 		return err
 	}
-	return b.lease.Settled(req2.Request)
+	err = b.lease.Settled(req2.Request)
+	if err != nil {
+	}
+	return err
 }
 
 // controlDispatch performs a non-exec sandbox effect (create/destroy/diff)
@@ -216,24 +241,28 @@ func (b *Broker) controlDispatch(ctx context.Context, request uint64,
 	var derr error
 	switch op {
 	case vmwire.CreateSandbox:
-		if _, live := b.sandboxes[target]; live {
+		b.store.mu.Lock()
+		if _, live := b.store.sandboxes[target]; live {
 			// Idempotent: a second create on a live target returns
 			// success — the sandbox persists across sessions and a
 			// re-create after a failed run must not wedge the target.
+			b.store.mu.Unlock()
 			break
 		}
-		lower, ok := b.workspaces[target]
+		lower, ok := b.store.workspaces[target]
 		if !ok {
-			dir := b.workspaceDir(target)
+			dir := b.store.workspaceDir(target)
 			if _, err := os.Stat(dir); os.IsNotExist(err) {
 				// Fresh workspace: create and seed the toolchain.
 				if err := os.MkdirAll(dir, 0o700); err != nil {
+					b.store.mu.Unlock()
 					derr = err
 					break
 				}
-				if b.SeedDir != "" {
-					if err := copyTree(b.SeedDir, dir); err != nil {
+				if b.store.SeedDir != "" {
+					if err := copyTree(b.store.SeedDir, dir); err != nil {
 						os.RemoveAll(dir)
+						b.store.mu.Unlock()
 						derr = err
 						break
 					}
@@ -242,24 +271,29 @@ func (b *Broker) controlDispatch(ctx context.Context, request uint64,
 			// An existing ws-<target> is reused: workspaces persist across
 			// sessions, and a re-create must not re-seed or wipe state.
 			lower = dir
-			b.workspaces[target] = dir
+			b.store.workspaces[target] = dir
 		}
 		sb, err := sandbox.New(lower, sandbox.Options{NoNet: true})
 		if err != nil {
+			b.store.mu.Unlock()
 			derr = err
 			break
 		}
-		b.sandboxes[target] = sb
+		b.store.sandboxes[target] = sb
+		b.store.mu.Unlock()
 	case vmwire.DestroySandbox:
 		if !b.closeTarget(target) {
 			derr = ErrDispatch
 		}
 	case vmwire.DiffSandbox:
-		sb, ok := b.sandboxes[target]
+		b.store.mu.Lock()
+		sb, ok := b.store.sandboxes[target]
 		if !ok {
+			b.store.mu.Unlock()
 			derr = ErrDispatch
 			break
 		}
+		b.store.mu.Unlock()
 		changes, err := sb.Diff()
 		if err != nil {
 			derr = err
@@ -298,7 +332,9 @@ func (b *Broker) execDispatch(ctx context.Context, req2 vmwire.BrokerRequest2,
 	if err != nil {
 		return 0, 0, 0, false, err
 	}
-	sb := b.sandboxes[req.Target]
+	b.store.mu.Lock()
+	sb := b.store.sandboxes[req.Target]
+	b.store.mu.Unlock()
 	if sb == nil {
 		session.Close()
 		return 0, 0, 0, false, ErrDispatch
@@ -315,7 +351,6 @@ func (b *Broker) execDispatch(ctx context.Context, req2 vmwire.BrokerRequest2,
 	code, signal, term := execStatus(status)
 	rs, err := vmwire.NewReplyServer2(d, agreement, expires)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "vmbroker: reply server: %v\n", err)
 		return 0, 0, 0, false, err
 	}
 	b.pendingReply = rs
@@ -333,9 +368,7 @@ func (b *Broker) execReply(ctx context.Context, req2 vmwire.BrokerRequest2,
 		fmt.Fprintln(os.Stderr, "vmbroker: execReply: no pending reply")
 		return ErrDispatch
 	}
-	fmt.Fprintln(os.Stderr, "vmbroker: execReply sending")
 	err := rs.Send(ctx, reply)
-	fmt.Fprintf(os.Stderr, "vmbroker: exec reply sent err=%v\n", err)
 	if err != nil {
 		return err
 	}
@@ -397,6 +430,11 @@ func (b *Broker) runExec(ctx context.Context, d *vmwire.ChannelData2, sb *sandbo
 		}
 	}
 	endFlag := make(chan uint32, 2)
+	type outChunk struct {
+		ch   uint32
+		data []byte
+	}
+	outChan := make(chan outChunk, 64)
 	pumpOut := func(channel uint32, r *os.File) {
 		defer wg.Done()
 		defer r.Close()
@@ -404,11 +442,9 @@ func (b *Broker) runExec(ctx context.Context, d *vmwire.ChannelData2, sb *sandbo
 		for {
 			n, rerr := r.Read(buf)
 			if n > 0 {
-				err := bf.Enqueue(channel, append([]byte(nil), buf[:n]...))
-				if err != nil {
-					errs <- err
-					return
-				}
+				// All ChannelBuffered2 access is serialized in the wire
+				// loop: Enqueue here would race Pump/Poll/End/Drained.
+				outChan <- outChunk{channel, append([]byte(nil), buf[:n]...)}
 			}
 			if rerr != nil {
 				endFlag <- channel
@@ -480,6 +516,19 @@ func (b *Broker) runExec(ctx context.Context, d *vmwire.ChannelData2, sb *sandbo
 					ended[ch] = true
 				default:
 				}
+				for {
+					select {
+					case oc := <-outChan:
+						if err := bf.Enqueue(oc.ch, oc.data); err != nil {
+							errs <- err
+							return
+						}
+						done = false
+					default:
+						goto drained
+					}
+				}
+			drained:
 				pumped, err := bf.Pump(sendCtx)
 				if err != nil {
 					errs <- err
@@ -512,6 +561,10 @@ func (b *Broker) runExec(ctx context.Context, d *vmwire.ChannelData2, sb *sandbo
 						errs <- err
 						return
 					}
+					// All inbound stdin is drained into the child's pipe:
+					// close it so the child observes EOF and can exit —
+					// a stdin-reading child never finishes otherwise.
+					stdinW.Close()
 					stdinEOF = false
 					done = false
 				}
@@ -540,22 +593,18 @@ func (b *Broker) runExec(ctx context.Context, d *vmwire.ChannelData2, sb *sandbo
 		}
 	}()
 	status, werr := p.Wait()
-	fmt.Fprintf(os.Stderr, "vmbroker: child exited status=%d werr=%v settled=%v\n", status, werr, bf.ChannelsSettled())
 	wgDone := make(chan struct{})
 	go func() { wg.Wait(); close(wgDone) }()
 	select {
 	case <-wgDone:
-	case <-time.After(35 * time.Second):
-		fmt.Fprintf(os.Stderr, "vmbroker: wire goroutine still running after settle timeout\n")
+	case <-time.After(settleTimeout + 5*time.Second):
 	}
 	wg.Wait()
-	fmt.Fprintf(os.Stderr, "vmbroker: runExec wg done settled=%v\n", bf.ChannelsSettled())
 	close(errs)
 	stdoutR.Close()
 	stderrR.Close()
 	for err := range errs {
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "vmbroker: wire error: %v\n", err)
 			p.Signal(syscall.SIGKILL)
 			d.Close()
 			return -1, err
@@ -630,17 +679,13 @@ func copyTree(src, dst string) error {
 	})
 }
 
-// workspaceDir names a target's workspace deterministically so the frontend
-// can address it inside the sandbox: /var/sting/ws/ws-<target-hex>.
-func (b *Broker) workspaceDir(target [16]byte) string {
-	return filepath.Join(b.workspaceRoot, "ws-"+hex.EncodeToString(target[:]))
-}
-
 func (b *Broker) closeTarget(target [16]byte) bool {
-	sb, ok := b.sandboxes[target]
-	delete(b.sandboxes, target)
-	dir, has := b.workspaces[target]
-	delete(b.workspaces, target)
+	b.store.mu.Lock()
+	defer b.store.mu.Unlock()
+	sb, ok := b.store.sandboxes[target]
+	delete(b.store.sandboxes, target)
+	dir, has := b.store.workspaces[target]
+	delete(b.store.workspaces, target)
 	if has {
 		os.RemoveAll(dir)
 	}
@@ -648,7 +693,13 @@ func (b *Broker) closeTarget(target [16]byte) bool {
 }
 
 func (b *Broker) closeAll() {
-	for target := range b.sandboxes {
+	b.store.mu.Lock()
+	targets := make([][16]byte, 0, len(b.store.sandboxes))
+	for target := range b.store.sandboxes {
+		targets = append(targets, target)
+	}
+	b.store.mu.Unlock()
+	for _, target := range targets {
 		b.closeTarget(target)
 	}
 }

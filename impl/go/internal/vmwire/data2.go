@@ -3,11 +3,6 @@ package vmwire
 import (
 	"context"
 	"errors"
-	"fmt"
-	"io"
-	"net"
-	"os"
-	"sync/atomic"
 	"time"
 )
 
@@ -112,7 +107,20 @@ func (d *ChannelData2) begin(ctx context.Context, poll bool) (time.Time, error) 
 	if ok && limit.Before(deadline) {
 		deadline = limit.Add(-pollEpsilon)
 	}
-	if ctx.Err() != nil || !time.Now().Before(deadline) {
+	if err := ctx.Err(); err != nil {
+		// A routine poll-interval expiry is idle; a real cancel or a non-poll
+		// ctx error fences via ErrWindow without consuming the owner.
+		if idle && errors.Is(err, context.DeadlineExceeded) {
+			return time.Time{}, ErrIdle
+		}
+		return time.Time{}, ErrWindow
+	}
+	if !time.Now().Before(deadline) {
+		// The computed idle deadline already passed for a poll — routine idle,
+		// never a transport fence. A real (non-poll) expiry still fences.
+		if idle {
+			return time.Time{}, ErrIdle
+		}
 		return time.Time{}, ErrWindow
 	}
 	d.busy = true
@@ -155,27 +163,6 @@ func (d *ChannelData2) failNow(final time.Time, ctx context.Context, disarm func
 	return err
 }
 
-// pollReader arms a full frame-completion budget once a poll read's first
-// byte arrives, so a short idle deadline cannot expire mid-frame and fence
-// the decoder on a partial read.
-type pollReader struct {
-	r    io.Reader
-	conn net.Conn
-	full time.Time
-	seen atomic.Bool
-}
-
-func (p *pollReader) Read(b []byte) (int, error) {
-	if p.seen.Load() {
-		p.conn.SetReadDeadline(p.full)
-	}
-	n, err := p.r.Read(b)
-	if n > 0 && p.seen.CompareAndSwap(false, true) {
-		p.conn.SetReadDeadline(p.full)
-	}
-	return n, err
-}
-
 // Poll is Receive's ctx-bounded-poll variant: a parent-ctx deadline strictly
 // inside the channel cap returns ErrIdle without fencing the owner. Receive
 // is strict — its deadline always fences. Data and credit accounting are
@@ -205,22 +192,12 @@ func (d *ChannelData2) receive(ctx context.Context, deliver func(ChannelEvent2) 
 	}
 	o := d.session.owner
 	callbackDone := make(chan struct{})
-	var pr *pollReader
-	if poll {
-		// The idle deadline must bound only the wait for a frame's first
-		// byte: an expiry mid-frame fences the decoder on a partial read.
-		// Extend to a full frame budget once any byte lands.
-		pr = &pollReader{r: o.decoder.decoder.r, conn: o.conn,
-			full: time.Now().Add(DataTimeout)}
-	}
 	stop := context.AfterFunc(ctx, func() {
-		// A poll-context expiry is routine, not an abort: wake the read
-		// through its deadline rather than destroying the transport, and
-		// leave an in-flight frame its full completion budget.
-		if pr == nil {
+		// A strict receive's cancel closes the transport; a poll's ctx is
+		// bounded by the raw-fd wait below, which must never put a deadline
+		// on the TLS conn — a mid-record expiry poisons it permanently.
+		if !poll {
 			o.raw.Close()
-		} else if !pr.seen.Load() {
-			o.conn.SetReadDeadline(time.Now())
 		}
 		close(callbackDone)
 	})
@@ -233,14 +210,30 @@ func (d *ChannelData2) receive(ctx context.Context, deliver func(ChannelEvent2) 
 			}
 		}
 	}
-	err = o.conn.SetReadDeadline(final)
-	if err != nil {
-		return d.failNow(final, ctx, disarm, ErrWindow)
+	if poll {
+		// Idle checks run over the session's stream queue, never the
+		// socket: plaintext already drained into TLS buffers is invisible
+		// to fd polling, and a short deadline on tls.Conn poisons it.
+		readable, rerr := o.reader.waitReadable(ctx, final)
+		if rerr != nil {
+			// A routine poll-interval expiry is idle; a real cancel fences.
+			if errors.Is(rerr, context.DeadlineExceeded) {
+				disarm()
+				d.busy = false
+				d.idle = false
+				return ErrIdle
+			}
+			return d.failNow(final, ctx, disarm, rerr)
+		}
+		if !readable {
+			disarm()
+			d.busy = false
+			d.idle = false
+			return ErrIdle
+		}
+		final = time.Now().Add(DataTimeout)
 	}
-	if pr != nil {
-		o.decoder.decoder.r = pr
-		defer func() { o.decoder.decoder.r = pr.r }()
-	}
+	o.reader.setDeadline(final)
 	frame, err := o.decoder.decoder.readFrameVersion(DecodeHeader2, func(h Header) error {
 		if h.Request != d.key.Request {
 			return ErrWindow
@@ -266,7 +259,6 @@ func (d *ChannelData2) receive(ctx context.Context, deliver func(ChannelEvent2) 
 			}
 			return nil
 		case Drained2:
-			fmt.Fprintf(os.Stderr, "recv Drained2 ch=%d dir=%v\n", h.Channel, dir)
 			if dir != WindowSend || h.Length != 0 {
 				return ErrWindow
 			}
@@ -309,10 +301,7 @@ func (d *ChannelData2) receive(ctx context.Context, deliver func(ChannelEvent2) 
 			return d.failNow(final, ctx, disarm, ErrWindow)
 		}
 	}
-	err = o.conn.SetReadDeadline(time.Time{})
-	if err != nil {
-		return d.failNow(final, ctx, disarm, ErrWindow)
-	}
+	o.reader.setDeadline(time.Time{})
 	return d.end(final, ctx, disarm, poll)
 }
 

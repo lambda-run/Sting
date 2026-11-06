@@ -115,12 +115,12 @@ func Supported() error {
 // against the persistent target — the wire model admits non-channel ops
 // freely but an exec relinquishes its session for the data phase.
 type Sandbox struct {
-	mu     sync.Mutex
-	cfg    vmclient.Config
-	target [16]byte
-	lower  string // host project dir; the guest workspace mirrors it
-	opts   Options
-	closed bool
+	mu      sync.Mutex
+	cfg     vmclient.Config
+	target  [16]byte
+	lower   string // host project dir; the guest workspace mirrors it
+	opts    Options
+	closed  bool
 	atClose []func()
 }
 
@@ -196,7 +196,6 @@ func (s *Sandbox) upload(ctx context.Context) error {
 		return nil // empty project: nothing to seed
 	}
 	var buf strings.Builder
-	buf.WriteString("cd " + s.wsPath() + " && ")
 	for _, e := range m.Entries {
 		switch e.Kind {
 		case vmupload.EntryDir:
@@ -205,8 +204,8 @@ func (s *Sandbox) upload(ctx context.Context) error {
 			fmt.Fprintf(&buf, "ln -sf %s %s; ", shellQ(e.Target), shellQ(e.Path))
 		}
 	}
-	if buf.Len() > len("cd /var/sting/ws && ") {
-		if err := s.execShell(ctx, buf.String()); err != nil {
+	if buf.Len() > 0 {
+		if err := s.execShell(ctx, "cd "+s.wsPath()+" && "+buf.String()); err != nil {
 			return err
 		}
 	}
@@ -237,22 +236,24 @@ func (s *Sandbox) uploadFile(ctx context.Context, e vmupload.Entry) error {
 	ed, err := conn.Exec(ctx, vmwire.BrokerRequest{Binding: s.cfg.Binding,
 		Target: s.target, Operation: vmwire.ExecSandbox,
 		Exec: &vmwire.ExecRequest{Stdin: 1, Stdout: 2, Stderr: 3,
-			Cwd:  s.wsPath(),
+			Cwd: "",
 			Argv: []string{"/bin/sh", "-c",
-				"cat > " + shellQ(e.Path) + " && chmod " +
+				"cd " + s.wsPath() + " && cat > " + shellQ(e.Path) + " && chmod " +
 					fmt.Sprintf("%o", e.Mode&0777) + " " + shellQ(e.Path)},
 			Env: []vmwire.EnvEntry{{Name: "PATH", Value: "/bin:/sbin"}}}},
 		[]vmwire.WindowChannel{
 			{ID: 1, Capacity: 65536, Direction: vmwire.WindowSend},
 			{ID: 2, Capacity: 8192, Direction: vmwire.WindowReceive},
 			{ID: 3, Capacity: 16384, Direction: vmwire.WindowReceive},
-		},
-		vmwire.ChannelKey{Binding: s.cfg.Binding, Target: s.target, Request: 1})
+		})
 	if err != nil {
 		return err
 	}
 	_ = ed.GrantCredit(ctx, 2, 8192)
 	_ = ed.GrantCredit(ctx, 3, 16384)
+	if err := waitCredit(ed, 1); err != nil {
+		return err
+	}
 	buf := make([]byte, 32768)
 	for {
 		n, rerr := f.Read(buf)
@@ -298,8 +299,7 @@ func (s *Sandbox) execShell(ctx context.Context, cmd string) error {
 			{ID: 1, Capacity: 4096, Direction: vmwire.WindowSend},
 			{ID: 2, Capacity: 8192, Direction: vmwire.WindowReceive},
 			{ID: 3, Capacity: 16384, Direction: vmwire.WindowReceive},
-		},
-		vmwire.ChannelKey{Binding: s.cfg.Binding, Target: s.target, Request: 1})
+		})
 	if err != nil {
 		return err
 	}
@@ -319,23 +319,50 @@ func (s *Sandbox) execShell(ctx context.Context, cmd string) error {
 	return nil
 }
 
+// waitCredit polls until the peer grants send credit on channel — the
+// wire forbids a Data frame before the peer's Credit2 grants window.
+func waitCredit(ed *vmclient.ExecData, ch uint32) error {
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		got := false
+		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+		rerr := ed.Poll(ctx, func(ev vmwire.ChannelEvent2) error {
+			if ev.Kind == vmwire.Credit2 && ev.Channel == ch {
+				got = true
+			}
+			return nil
+		})
+		cancel()
+		if got {
+			return nil
+		}
+		if rerr != nil && !errors.Is(rerr, vmwire.ErrIdle) {
+			return rerr
+		}
+	}
+	return errors.New("sandbox: peer credit not granted")
+}
+
 // drain consumes the channel data phase until lanes settle; a transport or
 // protocol error is returned rather than swallowed so callers never read a
-// reply from an unsettled data owner.
+// reply from an unsettled data owner. It polls idle-tolerantly: a quiet gap
+// while the peer finishes work is ErrIdle, not a fence.
 func drain(ed *vmclient.ExecData) error {
 	drained := map[uint32]bool{}
 	for !ed.ChannelsSettled() {
-		rerr := ed.Receive(context.Background(), func(ev vmwire.ChannelEvent2) error {
+		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		rerr := ed.Poll(ctx, func(ev vmwire.ChannelEvent2) error {
 			if ev.Kind == vmwire.End {
 				drained[ev.Channel] = true
 			}
 			return nil
 		})
+		cancel()
 		for ch := range drained {
 			delete(drained, ch)
 			_ = ed.SendDrained(context.Background(), ch)
 		}
-		if rerr != nil {
+		if rerr != nil && !errors.Is(rerr, vmwire.ErrIdle) {
 			return rerr
 		}
 	}
@@ -385,8 +412,7 @@ func (s *Sandbox) Spawn(spec proc.Spec) (proc.Process, error) {
 			{ID: 1, Capacity: 4096, Direction: vmwire.WindowSend},
 			{ID: 2, Capacity: 8192, Direction: vmwire.WindowReceive},
 			{ID: 3, Capacity: 16384, Direction: vmwire.WindowReceive},
-		},
-		vmwire.ChannelKey{Binding: s.cfg.Binding, Target: s.target, Request: 1})
+		})
 	if err != nil {
 		conn.Close()
 		return nil, err
@@ -501,8 +527,17 @@ type remoteProcess struct {
 	conn     *vmclient.Conn
 	done     chan struct{}
 	once     sync.Once
+	mu       sync.Mutex // serializes single-owner channel ops
 	exitCode int
 	termErr  error
+}
+
+// edCall runs one channel-owner op under the process mutex; the wire owner
+// permits exactly one in-flight frame op at a time.
+func (p *remoteProcess) edCall(f func() error) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return f()
 }
 
 func newRemoteProcess(ed *vmclient.ExecData, spec proc.Spec, conn *vmclient.Conn) (*remoteProcess, error) {
@@ -527,39 +562,47 @@ func (p *remoteProcess) pump(spec proc.Spec) {
 			for {
 				n, err := spec.Files[0].Read(buf)
 				if n > 0 {
-					_ = p.ed.SendData(ctx, 1, buf[:n])
+					b := append([]byte(nil), buf[:n]...)
+					if p.edCall(func() error { return p.ed.SendData(ctx, 1, b) }) != nil {
+						break
+					}
 				}
 				if err != nil {
 					break
 				}
 			}
 		}
-		_ = p.ed.SendEnd(ctx, 1)
+		_ = p.edCall(func() error { return p.ed.SendEnd(ctx, 1) })
 	}()
 	drained := map[uint32]bool{}
 	for !p.ed.ChannelsSettled() {
-		rerr := p.ed.Receive(ctx, func(ev vmwire.ChannelEvent2) error {
-			if ev.Kind == vmwire.Data {
-				var w io.Writer
-				if ev.Channel == 2 && len(spec.Files) > 1 {
-					w = spec.Files[1]
-				} else if ev.Channel == 3 && len(spec.Files) > 2 {
-					w = spec.Files[2]
+		pollCtx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+		rerr := p.edCall(func() error {
+			return p.ed.Poll(pollCtx, func(ev vmwire.ChannelEvent2) error {
+				if ev.Kind == vmwire.Data {
+					var w io.Writer
+					if ev.Channel == 2 && len(spec.Files) > 1 {
+						w = spec.Files[1]
+					} else if ev.Channel == 3 && len(spec.Files) > 2 {
+						w = spec.Files[2]
+					}
+					if w != nil {
+						w.Write(ev.Data)
+					}
 				}
-				if w != nil {
-					w.Write(ev.Data)
+				if ev.Kind == vmwire.End {
+					drained[ev.Channel] = true
 				}
-			}
-			if ev.Kind == vmwire.End {
-				drained[ev.Channel] = true
-			}
-			return nil
+				return nil
+			})
 		})
+		cancel()
 		for ch := range drained {
 			delete(drained, ch)
-			_ = p.ed.SendDrained(ctx, ch)
+			ch := ch
+			_ = p.edCall(func() error { return p.ed.SendDrained(ctx, ch) })
 		}
-		if rerr != nil {
+		if rerr != nil && !errors.Is(rerr, vmwire.ErrIdle) {
 			p.termErr = rerr
 			return
 		}
@@ -669,13 +712,15 @@ func (t *Template) Close() error         { return nil }
 
 // Build is not part of the Darwin backend surface yet.
 type Build struct{}
-type BuildResult struct{ Exit, Signal int; TimedOut bool }
+type BuildResult struct {
+	Exit, Signal int
+	TimedOut     bool
+}
 
 func NewBuild(upperDir, workDir string) (*Build, error) { return nil, errUnavailable }
-func (b *Build) SetLowers(farms []string) error        { return errUnavailable }
-func (b *Build) Unmount() error                        { return errUnavailable }
+func (b *Build) SetLowers(farms []string) error         { return errUnavailable }
+func (b *Build) Unmount() error                         { return errUnavailable }
 func (b *Build) Run(script []byte, argv, env []string, log io.Writer, timeout time.Duration) (BuildResult, error) {
 	return BuildResult{}, errUnavailable
 }
 func (b *Build) Close() error { return nil }
-

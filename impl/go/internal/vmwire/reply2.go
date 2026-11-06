@@ -303,10 +303,7 @@ func (c *ReplyClient2) Receive(ctx context.Context) (reply BrokerReply, result e
 		}
 	}
 	defer disarm()
-	err := o.conn.SetReadDeadline(deadline)
-	if err != nil {
-		return BrokerReply{}, c.failWith(err)
-	}
+	o.reader.setDeadline(deadline)
 	frame, err := o.decoder.decoder.readFrameVersion(DecodeHeader2, func(h Header) error {
 		if h.Kind != Reply || h.Request != c.expect.Request {
 			return ErrExchange
@@ -324,10 +321,7 @@ func (c *ReplyClient2) Receive(ctx context.Context) (reply BrokerReply, result e
 	if err != nil || reply.Phase != ReplyCompleted {
 		return BrokerReply{}, c.failWith(err)
 	}
-	err = o.conn.SetReadDeadline(time.Time{})
-	if err != nil {
-		return BrokerReply{}, c.failWith(err)
-	}
+	o.reader.setDeadline(time.Time{})
 	c.completed = true
 	return reply, nil
 }

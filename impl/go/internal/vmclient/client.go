@@ -142,8 +142,7 @@ func (c *Conn) execCapture(ctx context.Context, target [16]byte, argv []string) 
 			{ID: 1, Capacity: 4096, Direction: vmwire.WindowSend},
 			{ID: 2, Capacity: 65536, Direction: vmwire.WindowReceive},
 			{ID: 3, Capacity: 16384, Direction: vmwire.WindowReceive},
-		},
-		vmwire.ChannelKey{Binding: c.binding, Target: target, Request: 1})
+		})
 	if err != nil {
 		return nil, err
 	}
@@ -194,7 +193,7 @@ type ExecData struct {
 // session for the data phase. key binds the channel plan to the admitted
 // request (Request must equal the request's own sequence position).
 func (c *Conn) Exec(ctx context.Context, req vmwire.BrokerRequest,
-	lanes []vmwire.WindowChannel, key vmwire.ChannelKey) (*ExecData, error) {
+	lanes []vmwire.WindowChannel) (*ExecData, error) {
 	d, err := c.ac.Admit(ctx, c.grant, req, lanes)
 	if err != nil {
 		return nil, fmt.Errorf("vmclient: exec admit: %w", err)
@@ -206,11 +205,12 @@ func (c *Conn) Exec(ctx context.Context, req vmwire.BrokerRequest,
 	if err != nil {
 		return nil, fmt.Errorf("vmclient: take session: %w", err)
 	}
-	cd, err := vmwire.NewChannelData2(ds, key)
+	agreement := c.ac.Agreement()
+	cd, err := vmwire.NewChannelData2(ds, agreement.Key())
 	if err != nil {
 		return nil, fmt.Errorf("vmclient: channel data: %w", err)
 	}
-	return &ExecData{d: cd, agreement: c.ac.Agreement()}, nil
+	return &ExecData{d: cd, agreement: agreement}, nil
 }
 
 func (e *ExecData) GrantCredit(ctx context.Context, ch uint32, n uint32) error {
@@ -227,6 +227,13 @@ func (e *ExecData) SendData(ctx context.Context, ch uint32, b []byte) error {
 }
 func (e *ExecData) Receive(ctx context.Context, deliver func(vmwire.ChannelEvent2) error) error {
 	return e.d.Receive(ctx, deliver)
+}
+
+// Poll performs one idle-tolerant receive bounded by ctx's deadline: an
+// empty wait returns ErrIdle without fencing, so a caller can interleave
+// outbound work while lanes settle.
+func (e *ExecData) Poll(ctx context.Context, deliver func(vmwire.ChannelEvent2) error) error {
+	return e.d.Poll(ctx, deliver)
 }
 func (e *ExecData) ChannelsSettled() bool { return e.d.ChannelsSettled() }
 

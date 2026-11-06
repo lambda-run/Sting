@@ -103,8 +103,7 @@ func main() {
 			{ID: 1, Capacity: 4096, Direction: vmwire.WindowSend},
 			{ID: 2, Capacity: 8192, Direction: vmwire.WindowReceive},
 			{ID: 3, Capacity: 16384, Direction: vmwire.WindowReceive},
-		},
-		vmwire.ChannelKey{Binding: binding, Target: target16, Request: 2})
+		})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "exec:", err)
 		os.Exit(1)
