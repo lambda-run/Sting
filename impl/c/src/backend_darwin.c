@@ -17,6 +17,7 @@
 #include "sting/base.h"
 #include "sting/rt.h"
 #include "sting/sandbox.h"
+#include "sting/json.h"
 #include "sting/vmclient.h"
 #include "sting/vmrequest.h"
 #include "sting/vmreply.h"
@@ -550,11 +551,22 @@ pid_t st_sandbox_spawn(void *ud, char *const argv[], char *const envp[], const c
 	st_vmexec_reply(ex, &reply);
 	st_vmexec_close(ex);
 	st_vmclient_close(c);
-	/* The guest child already ran to completion here (a synchronous
-	 * exec). Return a synthetic pid; the caller's wait is a no-op. */
-	return reply.outcome == 0 ? 1 : -1;
+	/* The guest child already ran to completion (a synchronous exec);
+	 * callers waitpid on the returned pid. Fork a proxy child that exits
+	 * with the exec's outcome so waitpid reports it truthfully. */
+	pid_t pid = fork();
+	if (pid < 0)
+		return -1;
+	if (pid == 0) {
+		int code = reply.outcome == 0 ? reply.exit_code : 255;
+		_exit(code < 0 ? 255 : (code > 127 ? 127 : code));
+	}
+	return pid;
 }
 
+/* The broker's diff op writes /var/sting/diff-<target>.json in the guest;
+ * the entries come back over a second session cat-ing the sidecar, then
+ * parse into st_change[]. */
 int st_sandbox_diff(st_sandbox *sb, st_change **out, size_t *n_out)
 {
 	*out = NULL;
@@ -570,22 +582,158 @@ int st_sandbox_diff(st_sandbox *sb, st_change **out, size_t *n_out)
 		st_vmclient_close(c);
 		return -1;
 	}
-	/* The diff entries come over an exec capture (the sidecar JSON).
-	 * Parse minimal: report no changes until the diff exec is wired. */
 	st_vmclient_close(c);
+	/* Read the sidecar over a fresh session. */
+	char cmd[700];
+	snprintf(cmd, sizeof cmd, "cat /var/sting/diff-%s.json", sb->target_hex);
+	c = sandbox_conn(sb);
+	if (!c)
+		return -1;
+	st_vmrequest req2 = mkreq(sb, 2 /* exec */);
+	sh_exec(&req2, cmd);
+	st_buf json = {0};
+	int rc = st_vmclient_exec_capture(c, &req2, exec_lanes, 3, &json);
+	st_vmclient_close(c);
+	if (rc != 0 || !json.n)
+		return -1;
+	st_arena *a = st_arena_new(4096);
+	if (!a) {
+		st_buf_free(&json);
+		return -1;
+	}
+	st_json *root = st_json_parse(a, json.p, json.n);
+	if (!root || root->type != ST_JSON_OBJECT) {
+		st_buf_free(&json);
+		st_arena_free(a);
+		return -1;
+	}
+	st_json *entries = st_json_get(root, "entries");
+	size_t cap = 0;
+	st_change *ch = NULL;
+	if (entries && entries->type == ST_JSON_ARRAY) {
+		for (st_json *e = entries->child; e; e = e->next) {
+			const char *path = st_json_get_str(e, "path");
+			const char *op = st_json_get_str(e, "op");
+			if (!path || !op)
+				continue;
+			int64_t size = 0;
+			st_json_get_int(e, "size", &size);
+			st_change *n = realloc(ch, (cap + 1) * sizeof *n);
+			if (!n) {
+				st_changes_free(ch, cap);
+				st_arena_free(a);
+				st_buf_free(&json);
+				return -1;
+			}
+			ch = n;
+			ch[cap].path.p = st_xstrndup(path, strlen(path));
+			ch[cap].path.n = strlen(path);
+			ch[cap].op.p = st_xstrndup(op, strlen(op));
+			ch[cap].op.n = strlen(op);
+			ch[cap].size = size;
+			ch[cap].ignored = st_json_true(st_json_get(e, "ignored"));
+			cap++;
+		}
+	}
+	*out = ch;
+	*n_out = cap;
+	st_arena_free(a);
+	st_buf_free(&json);
 	return 0;
 }
 /* st_changes_free is defined by ignore.c for the shared st_change type. */
+/* Fetch one workspace file's bytes over a session exec. */
+static int fetch_file(st_sandbox *sb, const char *rel, st_buf *out)
+{
+	char ws[600], cmd[1400];
+	ws_path(sb, ws, sizeof ws);
+	snprintf(cmd, sizeof cmd, "cat '%s/%s'", ws, rel);
+	st_vmclient *c = sandbox_conn(sb);
+	if (!c)
+		return -1;
+	st_vmrequest req = mkreq(sb, 2);
+	sh_exec(&req, cmd);
+	int rc = st_vmclient_exec_capture(c, &req, exec_lanes, 3, out);
+	st_vmclient_close(c);
+	return rc == 0 ? 0 : -1;
+}
+
 long st_sandbox_apply(st_sandbox *sb, const char *const *paths, size_t n_paths, const char *dest)
 {
-	(void)paths; (void)n_paths;
 	if (sb->closed)
 		return -1;
-	/* Apply stages guest changes onto dest; needs diff + fetch wired.
-	 * Report the boundary until the apply path is complete. */
-	(void)dest;
-	st_seterr("sandbox: apply is not yet wired");
-	return -1;
+	if (!dest || !*dest)
+		dest = sb->lower;
+	st_change *changes = NULL;
+	size_t n_changes = 0;
+	if (st_sandbox_diff(sb, &changes, &n_changes) < 0)
+		return -1;
+	long applied = 0;
+	for (size_t i = 0; i < n_changes; i++) {
+		const st_change *ch = &changes[i];
+		if (ch->ignored)
+			continue;
+		char rel[600];
+		snprintf(rel, sizeof rel, "%.*s", (int)ch->path.n, ch->path.p);
+		/* Selection filter: paths[] limits which changes publish. */
+		if (n_paths) {
+			bool sel = false;
+			for (size_t k = 0; k < n_paths; k++) {
+				if (!paths[k] || !*paths[k])
+					continue;
+				if (!strcmp(paths[k], ".") || !strcmp(paths[k], rel) ||
+				    (strncmp(rel, paths[k], strlen(paths[k])) == 0 &&
+				     rel[strlen(paths[k])] == '/'))
+					sel = true;
+			}
+			if (!sel)
+				continue;
+		}
+		char dpath[1200];
+		snprintf(dpath, sizeof dpath, "%s/%s", dest, rel);
+		/* Canonical-path guard: stay inside dest. */
+		char rd[1200], rr[1200];
+		if (!realpath(dest, rd))
+			continue;
+		if (realpath(dpath, rr) && strncmp(rr, rd, strlen(rd)) != 0)
+			continue;
+		if (!strncmp(ch->op.p, "delete", ch->op.n) ||
+		    !strncmp(ch->op.p, "opaque", ch->op.n)) {
+			remove(dpath);
+			applied++;
+			continue;
+		}
+		/* add/modify: fetch content and write it back. */
+		st_buf content = {0};
+		if (fetch_file(sb, rel, &content) < 0) {
+			st_buf_free(&content);
+			continue;
+		}
+		/* Ensure parent dirs exist. */
+		char *slash = strrchr(dpath, '/');
+		if (slash && slash != dpath) {
+			*slash = 0;
+			for (char *q = dpath + 1; *q; q++) {
+				if (*q == '/') {
+					*q = 0;
+					mkdir(dpath, 0755);
+					*q = '/';
+				}
+			}
+			mkdir(dpath, 0755);
+			*slash = '/';
+		}
+		int fd = open(dpath, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+		if (fd >= 0) {
+			ssize_t w = write(fd, content.p, content.n);
+			close(fd);
+			if (w == (ssize_t)content.n)
+				applied++;
+		}
+		st_buf_free(&content);
+	}
+	st_changes_free(changes, n_changes);
+	return applied;
 }
 void st_sandbox_free(st_sandbox *sb)
 {
