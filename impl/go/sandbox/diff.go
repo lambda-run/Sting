@@ -1,3 +1,5 @@
+//go:build linux
+
 package sandbox
 
 import (
@@ -82,6 +84,10 @@ func (s *Sandbox) walk(rel string, hidden bool, out *[]types.Change, dirs map[st
 	slices.Sort(names)
 	for _, name := range names {
 		p := path.Join(rel, name)
+		if rel == "" && name == ".sting-files" {
+			// Sting-internal materialized-fd staging: never a project change.
+			continue
+		}
 		var st syscall.Stat_t
 		err := syscall.Lstat(s.upperPath(p), &st)
 		if err != nil {

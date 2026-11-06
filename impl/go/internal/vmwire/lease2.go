@@ -35,6 +35,7 @@ type Lease2 struct {
 	policy      RequestPolicy
 	expires     time.Time
 	terminated  bool
+	parked      bool // admission handed its session to an exec: no longer admission-authority
 	reason      uint8 // 0 live, 1 revoked, 2 expired, 3 disconnected
 	outstanding map[uint64]Operation
 }
@@ -97,7 +98,10 @@ func NewLeaseRegistry2() *LeaseRegistry2 {
 // that live lease to terminate rather than failing a valid successor, then
 // refuses — a live lease that outlives the bound is a real conflict.
 func (r *LeaseRegistry2) Issue(policy RequestPolicy, ttl time.Duration) (*Lease2, error) {
-	if r == nil || !policy.Binding.valid() || !nonzero(policy.Target[:]) ||
+	// policy.Target is the deployment's namespace: its high half is the
+	// deployment ID, the low half the request's instance ID. Issue only
+	// requires a nonzero deployment namespace.
+	if r == nil || !policy.Binding.valid() || !nonzero(policy.Target[:8]) ||
 		!policy.Contract.valid() || policy.Allowed&^AllOperations != 0 || ttl < 0 {
 		return nil, ErrLease
 	}
@@ -113,7 +117,9 @@ func (r *LeaseRegistry2) Issue(policy RequestPolicy, ttl time.Duration) (*Lease2
 	for {
 		old, ok := r.leases[policy.Binding]
 		if !ok || !old.liveLocked() {
-			delete(r.dead, policy.Binding)
+			if d := r.dead[policy.Binding]; d == nil || len(d.outstanding) == 0 {
+				delete(r.dead, policy.Binding)
+			}
 			l := &Lease2{registry: r, binding: policy.Binding, policy: policy,
 				outstanding: map[uint64]Operation{}}
 			if ttl != 0 {
@@ -123,10 +129,35 @@ func (r *LeaseRegistry2) Issue(policy RequestPolicy, ttl time.Duration) (*Lease2
 			r.leases[policy.Binding] = l
 			return l, nil
 		}
+		if old.parked {
+			// The old lease's session is owned by a running exec: it is no
+			// longer admission-authority, so a new conn may take the
+			// binding while the exec's channels keep running. Its
+			// outstanding ops stay recorded for reconciliation.
+			old.terminated, old.reason = true, 1
+			delete(r.leases, policy.Binding)
+			r.dead[policy.Binding] = old
+			continue
+		}
 		if !time.Now().Before(deadline) {
 			return nil, ErrLease
 		}
 		r.freed.Wait()
+	}
+}
+
+// Park marks the lease admission-handed-over: its session now belongs to a
+// running exec, so a subsequent conn's Issue may take the binding while the
+// exec's channels keep running. Outstanding ops stay recorded for
+// reconciliation; the lease is only a handover hint, not a liveness signal.
+func (l *Lease2) Park() {
+	if !l.owned() {
+		return
+	}
+	l.registry.mu.Lock()
+	defer l.registry.mu.Unlock()
+	if !l.terminated {
+		l.parked = true
 	}
 }
 

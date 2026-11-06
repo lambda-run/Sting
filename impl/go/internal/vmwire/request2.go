@@ -130,7 +130,7 @@ func (r BrokerRequest2) Check(policy RequestPolicy, expectedRequest uint64, budg
 		return ErrRequest
 	}
 	if r.Operation.Operation == ExecSandbox {
-		_, err = r.Plan.LocalChannels(ChannelKey{Binding: policy.Binding, Target: policy.Target, Request: expectedRequest}, budget, false)
+		_, err = r.Plan.LocalChannels(ChannelKey{Binding: policy.Binding, Target: r.Operation.Target, Request: expectedRequest}, budget, false)
 		if err != nil {
 			return ErrRequest
 		}

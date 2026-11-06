@@ -8,9 +8,12 @@
 package sandbox
 
 import (
+	"bytes"
+	"crypto/rand"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -18,6 +21,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"sort"
 	"strings"
 	"sync"
 	"syscall"
@@ -77,9 +81,76 @@ func backendConfig() BackendConfig {
 	backend.Lock()
 	defer backend.Unlock()
 	if backend.cfg == nil {
-		return BackendConfig{Sock: "/tmp/sting-vz.sock"}
+		if cfg, err := loadDeployment(); err == nil {
+			backend.cfg = cfg
+		} else {
+			return BackendConfig{Sock: "/tmp/sting-vz.sock"}
+		}
 	}
 	return *backend.cfg
+}
+
+// deploymentFile is the bootstrap document vzlaunch publishes after
+// provisioning the guest: the broker socket plus the binding and the
+// create/diff digests the admission policy must match.
+const deploymentFile = "deployment.json"
+
+// loadDeployment reads the deployment written beside the TLS directory
+// (~/.local/share/sting/vmvz/deployment.json). Hex fields decode to their
+// fixed digests; absent files are not an error — the caller falls back to
+// the bare socket default.
+func loadDeployment() (*BackendConfig, error) {
+	root := filepath.Join(os.Getenv("HOME"), ".local", "share", "sting", "vmvz")
+	p := filepath.Join(root, deploymentFile)
+	data, err := os.ReadFile(p)
+	if err != nil {
+		return nil, err
+	}
+	var d struct {
+		Sock        string `json:"sock"`
+		Binding     struct {
+			Session     string `json:"session"`
+			Incarnation string `json:"incarnation"`
+		} `json:"binding"`
+		Target      string `json:"target"`
+		Project     string `json:"project"`
+		Environment string `json:"environment"`
+		Baseline    string `json:"baseline"`
+	}
+	if err := json.Unmarshal(data, &d); err != nil {
+		return nil, fmt.Errorf("sandbox: deployment: %w", err)
+	}
+	cfg := &BackendConfig{Sock: "/tmp/sting-vz.sock"}
+	if d.Sock != "" {
+		cfg.Sock = d.Sock
+	}
+	dec := func(dst []byte, s string) error {
+		b, err := hex.DecodeString(s)
+		if err != nil || len(b) != len(dst) {
+			return fmt.Errorf("sandbox: deployment: bad digest %q", s)
+		}
+		copy(dst, b)
+		return nil
+	}
+	if err := dec(cfg.Binding.Session[:], d.Binding.Session); err != nil {
+		return nil, err
+	}
+	if err := dec(cfg.Binding.Incarnation[:], d.Binding.Incarnation); err != nil {
+		return nil, err
+	}
+	if err := dec(cfg.Target[:], d.Target); err != nil {
+		return nil, err
+	}
+	if err := dec(cfg.Project[:], d.Project); err != nil {
+		return nil, err
+	}
+	if err := dec(cfg.Environment[:], d.Environment); err != nil {
+		return nil, err
+	}
+	if err := dec(cfg.Baseline[:], d.Baseline); err != nil {
+		return nil, err
+	}
+	return cfg, nil
 }
 
 // defaultIdentity loads the deployment's pinned client identity.
@@ -157,7 +228,18 @@ func New(lower string, opts Options) (*Sandbox, error) {
 			return nil, fmt.Errorf("sandbox: %w", err)
 		}
 	}
-	target := cfg.Target
+	// A pinned deployment (cfg.Target nonzero) gives every sandbox the
+	// deployment's single target; a wildcard one gives each sandbox a fresh
+	// target so concurrent agent and judge workspaces never share a ws.
+	// cfg.Target is the deployment's namespace: its high half is the
+	// deployment ID, the low half is this instance's ID. Every sandbox gets
+	// a distinct instance so concurrent agent/judge workspaces never share
+	// a guest ws, while staying inside the deployment's namespace.
+	var target [16]byte
+	copy(target[:8], cfg.Target[:8])
+	if _, err := rand.Read(target[8:]); err != nil {
+		return nil, fmt.Errorf("sandbox: target: %w", err)
+	}
 	project, env, base := cfg.Project, cfg.Environment, cfg.Baseline
 	contract := vmwire.Contract{Capabilities: vmwire.RequiredIsolation,
 		MemoryBytes: uint64(max(1<<30, opts.SizeBytes)), Pids: 64}
@@ -288,6 +370,96 @@ func (s *Sandbox) uploadFile(ctx context.Context, e vmupload.Entry) error {
 
 func shellQ(s string) string { return "'" + strings.ReplaceAll(s, "'", "'\\''") + "'" }
 
+// materializeFiles delivers spec.Files beyond stdio (fds 3+) to the guest:
+// the wire only carries the three channel lanes, so each extra descriptor's
+// content is streamed into the workspace and its fd-path references in argv
+// and env are rewritten to the guest-visible path. This is what lets a host
+// fd like the shell's memfd rcfile reach a remote child.
+func (s *Sandbox) materializeFiles(ctx context.Context, spec proc.Spec, argv []string, env []vmwire.EnvEntry) error {
+	if err := s.execShell(ctx, "mkdir -p "+shellQ(s.wsPath()+"/.sting-files")); err != nil {
+		return err
+	}
+	for i := 3; i < len(spec.Files); i++ {
+		f := spec.Files[i]
+		if f == nil {
+			continue
+		}
+		fi, serr := f.Stat()
+		if serr != nil || !fi.Mode().IsRegular() {
+			// Only regular files materialize: pipes are live shell
+			// channels that ride the wire through sting-sh, not bytes
+			// uploaded to a path.
+			continue
+		}
+		name := fmt.Sprintf("fd-%d", i)
+		gp := s.wsPath() + "/.sting-files/" + name
+		data, err := io.ReadAll(f)
+		if err != nil {
+			return fmt.Errorf("sandbox: materialize fd %d: %w", i, err)
+		}
+		conn, err := s.conn(ctx)
+		if err != nil {
+			return err
+		}
+		ed, err := conn.Exec(ctx, vmwire.BrokerRequest{Binding: s.cfg.Binding,
+			Target: s.target, Operation: vmwire.ExecSandbox,
+			Exec: &vmwire.ExecRequest{Stdin: 1, Stdout: 2, Stderr: 3, Cwd: "",
+				Argv: []string{"/bin/sh", "-c", "cat > " + shellQ(gp)},
+				Env:  []vmwire.EnvEntry{{Name: "PATH", Value: "/bin:/sbin"}}}},
+			[]vmwire.WindowChannel{
+				{ID: 1, Capacity: 65536, Direction: vmwire.WindowSend},
+				{ID: 2, Capacity: 8192, Direction: vmwire.WindowReceive},
+				{ID: 3, Capacity: 16384, Direction: vmwire.WindowReceive},
+			})
+		if err != nil {
+			conn.Close()
+			return err
+		}
+		_ = ed.GrantCredit(ctx, 2, 8192)
+		_ = ed.GrantCredit(ctx, 3, 16384)
+		rc := 0
+		if err := waitCredit(ed, 1); err != nil {
+			rc = 1
+		} else if len(data) > 0 {
+			if err := ed.SendData(ctx, 1, data); err != nil {
+				rc = 1
+			}
+		}
+		if rc == 0 {
+			_ = ed.SendEnd(ctx, 1)
+			if err := drain(ed); err != nil {
+				rc = 1
+			}
+		}
+		reply, rerr := ed.WaitReply(ctx, time.Now().Add(time.Minute))
+		conn.Close()
+		if rc != 0 || rerr != nil || reply.Outcome != vmwire.ReplySuccess || reply.ExitCode != 0 {
+			return fmt.Errorf("sandbox: materialize fd %d failed", i)
+		}
+		// Rewrite fd-path references ("/dev/fd/<i>", "/proc/self/fd/<i>")
+		// in argv and env to the guest-visible path.
+		for j, a := range argv {
+			for _, pre := range []string{"/dev/fd/", "/proc/self/fd/"} {
+				fdref := pre + fmt.Sprint(i)
+				if a == fdref {
+					argv[j] = gp
+				} else if strings.Contains(a, fdref) {
+					argv[j] = strings.ReplaceAll(a, fdref, gp)
+				}
+			}
+		}
+		for j := range env {
+			for _, pre := range []string{"/dev/fd/", "/proc/self/fd/"} {
+				fdref := pre + fmt.Sprint(i)
+				if strings.Contains(env[j].Value, fdref) {
+					env[j].Value = strings.ReplaceAll(env[j].Value, fdref, gp)
+				}
+			}
+		}
+	}
+	return nil
+}
+
 // execShell runs a busybox shell command inside the sandbox for
 // provisioning; it is not the contract's Spawn.
 func (s *Sandbox) execShell(ctx context.Context, cmd string) error {
@@ -406,14 +578,88 @@ func (s *Sandbox) Spawn(spec proc.Spec) (proc.Process, error) {
 		k, v, _ := strings.Cut(e, "=")
 		env = append(env, vmwire.EnvEntry{Name: k, Value: v})
 	}
-	conn, err := s.conn(context.Background())
+	// The wire requires env names strictly ascending and unique (canonical
+	// order): dedupe with the later occurrence winning, then sort — the
+	// shell deliberately appends ENV/PATH/HISTFILE over the inherited set.
+	sort.SliceStable(env, func(i, j int) bool { return env[i].Name < env[j].Name })
+	ded := env[:0]
+	for i, e := range env {
+		if i+1 < len(env) && env[i+1].Name == e.Name {
+			continue // an equal name follows: the later occurrence wins
+		}
+		ded = append(ded, e)
+	}
+	env = ded
+	// Cwd is workspace-relative on the wire: spec.Dir is a host path inside
+	// the project, so translate it ("" selects the workspace root).
+	cwd := ""
+	if spec.Dir != "" && spec.Dir != s.lower {
+		rel, rerr := filepath.Rel(s.lower, spec.Dir)
+		if rerr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+			return nil, errors.New("sandbox: spawn dir outside the project")
+		}
+		cwd = filepath.ToSlash(rel)
+	}
+	ctx := context.Background()
+	argv := spec.Argv
+	// Extra descriptors (fd3+) are a live shell channel pair (fd3 = command
+	// input, fd4 = state output, the agent-shell contract) plus regular
+	// files such as the rcfile: regular files are materialized into the
+	// workspace, pipe fds ride the wire through sting-sh's lane bridge.
+	shellMode := len(spec.Files) > 3
+	if shellMode {
+		if err := s.materializeFiles(ctx, spec, argv, env); err != nil {
+			return nil, err
+		}
+		argv = append([]string{"/var/sting/bin/sting-sh"}, argv...)
+	}
+	var stdinF, outF, errF *os.File
+	if len(spec.Files) > 0 {
+		stdinF = spec.Files[0]
+	}
+	if len(spec.Files) > 1 {
+		outF = spec.Files[1]
+	}
+	if len(spec.Files) > 2 {
+		errF = spec.Files[2]
+	}
+	if shellMode {
+		stdinF = spec.Files[3] // child's command source (fd3)
+		if len(spec.Files) > 4 && spec.Files[4] != nil {
+			errF = spec.Files[4] // child's state output sink (fd4)
+		}
+	}
+	// The caller closes its spec.Files copies once Spawn returns (the local
+	// contract); a remote child only exists through the channel bridge, so
+	// the pump needs its own duplicates that outlive that teardown.
+	dup := func(f *os.File) (*os.File, error) {
+		if f == nil {
+			return nil, nil
+		}
+		nfd, derr := syscall.Dup(int(f.Fd()))
+		if derr != nil {
+			return nil, derr
+		}
+		return os.NewFile(uintptr(nfd), f.Name()), nil
+	}
+	var derr error
+	if stdinF, derr = dup(stdinF); derr != nil {
+		return nil, fmt.Errorf("sandbox: dup stdin: %w", derr)
+	}
+	if outF, derr = dup(outF); derr != nil {
+		return nil, fmt.Errorf("sandbox: dup stdout: %w", derr)
+	}
+	if errF, derr = dup(errF); derr != nil {
+		return nil, fmt.Errorf("sandbox: dup stderr: %w", derr)
+	}
+	conn, err := s.conn(ctx)
 	if err != nil {
 		return nil, err
 	}
-	ed, err := conn.Exec(context.Background(), vmwire.BrokerRequest{
+	ed, err := conn.Exec(ctx, vmwire.BrokerRequest{
 		Binding: s.cfg.Binding, Target: s.target, Operation: vmwire.ExecSandbox,
-		Exec: &vmwire.ExecRequest{Stdin: 1, Stdout: 2, Stderr: 3, Cwd: spec.Dir,
-			Argv: spec.Argv, Env: env}},
+		Exec: &vmwire.ExecRequest{Stdin: 1, Stdout: 2, Stderr: 3, Cwd: cwd,
+			Argv: argv, Env: env}},
 		[]vmwire.WindowChannel{
 			{ID: 1, Capacity: 4096, Direction: vmwire.WindowSend},
 			{ID: 2, Capacity: 8192, Direction: vmwire.WindowReceive},
@@ -423,7 +669,7 @@ func (s *Sandbox) Spawn(spec proc.Spec) (proc.Process, error) {
 		conn.Close()
 		return nil, err
 	}
-	return newRemoteProcess(ed, spec, conn)
+	return newRemoteProcess(ed, spec, conn, stdinF, outF, errF)
 }
 
 func (s *Sandbox) Lower() string { return s.lower }
@@ -436,7 +682,75 @@ func (s *Sandbox) Path(rel string) (string, error) {
 	return p, nil
 }
 
-func (s *Sandbox) Root() (*os.Root, error) { return os.OpenRoot(s.lower) }
+// guestExec runs argv inside the guest workspace, feeds stdin over the
+// channel-1 lane, and returns the child's stdout bytes. A nonzero exit is
+// an error carrying stderr.
+func (s *Sandbox) guestExec(argv []string, stdin []byte) ([]byte, error) {
+	ctx := context.Background()
+	conn, err := s.conn(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Close()
+	ed, err := conn.Exec(ctx, vmwire.BrokerRequest{Binding: s.cfg.Binding,
+		Target: s.target, Operation: vmwire.ExecSandbox,
+		Exec: &vmwire.ExecRequest{Stdin: 1, Stdout: 2, Stderr: 3, Cwd: "",
+			Argv: argv, Env: []vmwire.EnvEntry{{Name: "PATH", Value: "/bin:/sbin:/usr/bin:/usr/sbin"}}}},
+		[]vmwire.WindowChannel{
+			{ID: 1, Capacity: 4096, Direction: vmwire.WindowSend},
+			{ID: 2, Capacity: 8192, Direction: vmwire.WindowReceive},
+			{ID: 3, Capacity: 16384, Direction: vmwire.WindowReceive},
+		})
+	if err != nil {
+		return nil, err
+	}
+	_ = ed.GrantCredit(ctx, 2, 8192)
+	_ = ed.GrantCredit(ctx, 3, 16384)
+	var outBuf, errBuf bytes.Buffer
+	if len(stdin) > 0 {
+		if err := waitCredit(ed, 1); err != nil {
+			return nil, err
+		}
+		if err := ed.SendData(ctx, 1, stdin); err != nil {
+			return nil, err
+		}
+	}
+	_ = ed.SendEnd(ctx, 1)
+	drained := map[uint32]bool{}
+	for !ed.ChannelsSettled() {
+		pollCtx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+		rerr := ed.Poll(pollCtx, func(ev vmwire.ChannelEvent2) error {
+			if ev.Kind == vmwire.Data {
+				if ev.Channel == 2 {
+					outBuf.Write(ev.Data)
+				} else if ev.Channel == 3 {
+					errBuf.Write(ev.Data)
+				}
+			}
+			if ev.Kind == vmwire.End {
+				drained[ev.Channel] = true
+			}
+			return nil
+		})
+		cancel()
+		for ch := range drained {
+			delete(drained, ch)
+			ch := ch
+			_ = ed.SendDrained(ctx, ch)
+		}
+		if rerr != nil && !errors.Is(rerr, vmwire.ErrIdle) {
+			return nil, rerr
+		}
+	}
+	reply, err := ed.WaitReply(ctx, time.Now().Add(time.Minute))
+	if err != nil {
+		return nil, err
+	}
+	if reply.Outcome != vmwire.ReplySuccess || reply.ExitCode != 0 {
+		return nil, fmt.Errorf("guest exec %s: %v/%d: %s", argv[0], reply.Outcome, reply.ExitCode, strings.TrimSpace(errBuf.String()))
+	}
+	return outBuf.Bytes(), nil
+}
 
 // Diff asks the guest for the sandbox's upper-vs-lower change list.
 func (s *Sandbox) Diff() ([]types.Change, error) {
@@ -713,27 +1027,34 @@ func (p *remoteProcess) edCall(f func() error) error {
 	return f()
 }
 
-func newRemoteProcess(ed *vmclient.ExecData, spec proc.Spec, conn *vmclient.Conn) (*remoteProcess, error) {
+func newRemoteProcess(ed *vmclient.ExecData, spec proc.Spec, conn *vmclient.Conn, stdinF, outF, errF *os.File) (*remoteProcess, error) {
 	p := &remoteProcess{ed: ed, conn: conn, done: make(chan struct{})}
 	ctx := context.Background()
 	_ = ed.GrantCredit(ctx, 2, 8192)
 	_ = ed.GrantCredit(ctx, 3, 16384)
-	go p.pump(spec)
+	go p.pump(stdinF, outF, errF)
 	return p, nil
 }
 
-// pump bridges the spec's stdio files to the channel lanes and waits for
-// settlement plus the completion reply.
-func (p *remoteProcess) pump(spec proc.Spec) {
+// pump bridges the child's stdio — stdinF feeds the stdin lane (the command
+// channel for a shell spawn), outF/errF receive the output/state lanes — and
+// waits for settlement plus the completion reply.
+func (p *remoteProcess) pump(stdinF, outF, errF *os.File) {
 	defer close(p.done)
 	defer p.conn.Close()
+	defer func() {
+		for _, f := range []*os.File{stdinF, outF, errF} {
+			if f != nil {
+				f.Close()
+			}
+		}
+	}()
 	ctx := context.Background()
-	// stdin: stream the spec's fd 0, then End.
 	go func() {
-		if len(spec.Files) > 0 && spec.Files[0] != nil {
+		if stdinF != nil {
 			buf := make([]byte, 4096)
 			for {
-				n, err := spec.Files[0].Read(buf)
+				n, err := stdinF.Read(buf)
 				if n > 0 {
 					b := append([]byte(nil), buf[:n]...)
 					if p.edCall(func() error { return p.ed.SendData(ctx, 1, b) }) != nil {
@@ -754,10 +1075,10 @@ func (p *remoteProcess) pump(spec proc.Spec) {
 			return p.ed.Poll(pollCtx, func(ev vmwire.ChannelEvent2) error {
 				if ev.Kind == vmwire.Data {
 					var w io.Writer
-					if ev.Channel == 2 && len(spec.Files) > 1 {
-						w = spec.Files[1]
-					} else if ev.Channel == 3 && len(spec.Files) > 2 {
-						w = spec.Files[2]
+					if ev.Channel == 2 {
+						w = outF
+					} else if ev.Channel == 3 {
+						w = errF
 					}
 					if w != nil {
 						w.Write(ev.Data)
@@ -799,9 +1120,13 @@ func (p *remoteProcess) pump(spec proc.Spec) {
 // process is addressed through its data session, not a host pid.
 func (p *remoteProcess) Pid() int { return 0 }
 
+// Signal terminates the guest process: closing the wire connection cancels
+// the exec's session, which makes the broker kill the child process group —
+// the only control path a remote pid space exposes is its session lifetime.
 func (p *remoteProcess) Signal(sig syscall.Signal) error {
-	// Signals to a guest process are not yet wired through the broker; a
-	// kill is approximated by closing the data owner on the next Wait.
+	if p.conn != nil {
+		p.conn.Close()
+	}
 	return nil
 }
 

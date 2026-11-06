@@ -52,7 +52,7 @@ type workspace struct {
 	name      string
 	sh        *shell.Shell
 	shellOpts shell.Options // how sh was started (restarts reuse it)
-	root      *os.Root
+	root      sandbox.Root
 	dir       string
 
 	mu      sync.Mutex
@@ -73,7 +73,7 @@ func newWorkspace(cfg Config) (*workspace, error) {
 	}
 	ws := &workspace{dir: abs, name: cfg.Name}
 	if noSandbox {
-		ws.root, err = os.OpenRoot(abs)
+		ws.root, err = sandbox.OpenRoot(abs)
 		if err != nil {
 			return nil, err
 		}
@@ -261,7 +261,7 @@ func (w *workspace) changes() ([]types.Change, judge.Files, error) {
 		return w.touched[p], nil
 	}
 	if w.sb != nil {
-		lower, err := os.OpenRoot(w.dir)
+		lower, err := sandbox.OpenRoot(w.dir)
 		if err != nil {
 			return nil, judge.Files{}, err
 		}
@@ -274,7 +274,7 @@ func (w *workspace) changes() ([]types.Change, judge.Files, error) {
 
 // regular reads up to maxScanFile bytes of a regular file; other types and
 // missing files yield nil.
-func regular(root *os.Root, p string) ([]byte, error) {
+func regular(root sandbox.Root, p string) ([]byte, error) {
 	st, err := root.Lstat(p)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, nil
@@ -288,7 +288,7 @@ func regular(root *os.Root, p string) ([]byte, error) {
 	return readLimited(root, p)
 }
 
-func readLimited(root *os.Root, p string) ([]byte, error) {
+func readLimited(root sandbox.Root, p string) ([]byte, error) {
 	f, err := root.Open(p)
 	if err != nil {
 		return nil, err

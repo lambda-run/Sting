@@ -140,7 +140,7 @@ var cloexecOnce sync.Once
 
 func cloexecInherited() {
 	cloexecOnce.Do(func() {
-		d, err := os.Open("/proc/self/fd")
+		d, err := os.Open(inheritedFDPath)
 		if err != nil {
 			return
 		}
@@ -219,13 +219,9 @@ func (s *Shell) launch(dir string) (*incarnation, error) {
 	}
 }
 
-// rcFd is where bash finds sting.bash: `--rcfile /proc/self/fd/5` works on
-// the host and inside a sandbox's namespaces alike, and the rc's first
-// line closes fd 5 so it never reaches a user command (spec/shell.md).
-const (
-	rcFd   = 5
-	rcPath = "/proc/self/fd/5"
-)
+// rcFd is where bash finds sting.bash through the platform's descriptor
+// filesystem. The bootstrap closes it before running user commands.
+const rcFd = 5
 
 // writeRC returns sting.bash in a memfd (close-on-exec here; the spawn
 // dup2s it to fd 5), or in an already unlinked 0600 temp file where
@@ -251,6 +247,11 @@ func writeRC() (*os.File, error) {
 	}
 	os.Remove(f.Name())
 	_, err = io.WriteString(f, spec.StingBash)
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+	_, err = f.Seek(0, io.SeekStart)
 	if err != nil {
 		f.Close()
 		return nil, err
@@ -460,7 +461,7 @@ func (s *Shell) prepareSlave(slave *os.File) error {
 	fd := int(slave.Fd())
 	if s.opts.Termios != nil {
 		t := *s.opts.Termios
-		_, _, e := syscall.Syscall(syscall.SYS_IOCTL, uintptr(fd), syscall.TCSETS, uintptr(unsafe.Pointer(&t)))
+		_, _, e := syscall.Syscall(syscall.SYS_IOCTL, uintptr(fd), setTermiosRequest, uintptr(unsafe.Pointer(&t)))
 		if e != 0 {
 			return e
 		}
@@ -647,8 +648,13 @@ func (s *Shell) finish(inc *incarnation) {
 	close(s.exited)
 }
 
+// signalGroup signals a host process group directly; a remote guest pid
+// (Pid 0) is reached through p.Signal, which terminates its exec session —
+// killing pid 0's group would signal this process's own group instead.
 func signalGroup(p proc.Process, sig syscall.Signal) {
-	syscall.Kill(-p.Pid(), sig)
+	if p.Pid() != 0 {
+		syscall.Kill(-p.Pid(), sig)
+	}
 	p.Signal(sig)
 }
 
@@ -775,46 +781,6 @@ func (s *Shell) Interrupt() error {
 		return syscall.Kill(-pg, syscall.SIGINT)
 	}
 	return interruptChildren(inc.p.Pid())
-}
-
-// interruptChildren signals every process whose process group is bash's,
-// except bash. Without job control (no tty) bash keeps children in its
-// own group, and a SIGINT to bash itself would unwind sting.bash's loop.
-func interruptChildren(pgid int) error {
-	d, err := os.Open("/proc")
-	if err != nil {
-		return err
-	}
-	names, err := d.Readdirnames(-1)
-	d.Close()
-	if err != nil {
-		return err
-	}
-	for _, n := range names {
-		pid, err := strconv.Atoi(n)
-		if err != nil || pid == pgid {
-			continue
-		}
-		b, err := os.ReadFile("/proc/" + n + "/stat")
-		if err != nil {
-			continue
-		}
-		// pid (comm) state ppid pgrp ...; comm may contain spaces and ')'.
-		i := strings.LastIndexByte(string(b), ')')
-		if i < 0 {
-
-			continue
-		}
-		f := strings.Fields(string(b[i+1:]))
-		if len(f) < 3 {
-			continue
-		}
-		pg, _ := strconv.Atoi(f[2])
-		if pg == pgid {
-			syscall.Kill(pid, syscall.SIGINT)
-		}
-	}
-	return nil
 }
 
 // Exec runs cmd and collects its output (agent use). Output beyond limit

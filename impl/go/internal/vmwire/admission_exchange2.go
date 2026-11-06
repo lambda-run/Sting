@@ -2,6 +2,7 @@ package vmwire
 
 import (
 	"context"
+	"fmt"
 	"math"
 	"time"
 )
@@ -276,7 +277,7 @@ func (c *AdmissionClient2) Admit(parent context.Context, grant RequestGrant, ope
 	}()
 	o := c.session.owner
 	if parent == nil || grant.Expires.IsZero() || grant.Policy.Binding != o.binding || grant.Policy.Contract != o.agreement.Contract ||
-		!nonzero(grant.Policy.Target[:]) || grant.Policy.Allowed&^AllOperations != 0 || c.last == math.MaxUint64 || c.sequence == 0 {
+		!nonzero(grant.Policy.Target[:8]) || grant.Policy.Allowed&^AllOperations != 0 || c.last == math.MaxUint64 || c.sequence == 0 {
 		return 0, ErrExchange
 	}
 	id := c.last + 1
@@ -290,12 +291,12 @@ func (c *AdmissionClient2) Admit(parent context.Context, grant RequestGrant, ope
 	} else if len(channels) != 0 {
 		return 0, ErrExchange
 	}
-	if r.Check(grant.Policy, id, o.agreement.ChannelBudget) != nil {
-		return 0, ErrExchange
+	if e := r.Check(grant.Policy, id, o.agreement.ChannelBudget); e != nil {
+		return 0, fmt.Errorf("admit: check: %w", e)
 	}
 	payload, err := r.Encode()
 	if err != nil {
-		return 0, ErrExchange
+		return 0, fmt.Errorf("admit: encode: %w", err)
 	}
 	ref, err := ReferenceRequest2(payload)
 	if err != nil {
@@ -350,11 +351,11 @@ func (c *AdmissionClient2) Admit(parent context.Context, grant RequestGrant, ope
 		return nil
 	})
 	if err != nil {
-		return 0, ErrExchange
+		return 0, fmt.Errorf("admit: rframe: %w", err)
 	}
 	reply, err := DecodeAdmissionReplyFrame2(frame.Header, frame.Payload, ref)
 	if err != nil {
-		return 0, ErrExchange
+		return 0, fmt.Errorf("admit: replydecode: %w", err)
 	}
 	var lanes []WindowChannel
 	if reply.Decision == AdmissionAccept2 && operation.Operation == ExecSandbox {

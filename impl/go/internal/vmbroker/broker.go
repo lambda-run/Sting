@@ -189,8 +189,6 @@ func (b *Broker) serveOne(ctx context.Context, receipt *vmwire.ReceivedRequest2,
 		var ok bool
 		var signal uint8
 		code, signal, term, ok, derr = b.execDispatch(ctx, req2, agreement, expires)
-		if derr != nil {
-		}
 		if !ok && derr == nil {
 			derr = ErrDispatch
 		}
@@ -206,8 +204,6 @@ func (b *Broker) serveOne(ctx context.Context, receipt *vmwire.ReceivedRequest2,
 		return b.execReply(ctx, req2, agreement, expires, reply, derr)
 	}
 	_, _, manifest, files, bytes, _, derr = b.controlDispatch(ctx, req2.Request, op, target, agreement, expires)
-	if derr != nil {
-	}
 	reply = vmwire.BrokerReply{Binding: req.Binding, Target: req.Target,
 		Operation: op, Phase: vmwire.ReplyCompleted}
 	if derr != nil {
@@ -332,6 +328,9 @@ func (b *Broker) execDispatch(ctx context.Context, req2 vmwire.BrokerRequest2,
 	if err != nil {
 		return 0, 0, 0, false, err
 	}
+	// The exec owns the session now; the admission lease's role is done, so
+	// park it — a later conn may Issue while this exec's channels run.
+	b.lease.Park()
 	b.store.mu.Lock()
 	sb := b.store.sandboxes[req.Target]
 	b.store.mu.Unlock()
@@ -365,7 +364,6 @@ func (b *Broker) execReply(ctx context.Context, req2 vmwire.BrokerRequest2,
 	rs := b.pendingReply
 	b.pendingReply = nil
 	if rs == nil {
-		fmt.Fprintln(os.Stderr, "vmbroker: execReply: no pending reply")
 		return ErrDispatch
 	}
 	err := rs.Send(ctx, reply)
@@ -550,12 +548,14 @@ func (b *Broker) runExec(ctx context.Context, d *vmwire.ChannelData2, sb *sandbo
 						done = false
 					}
 				}
+				// Drain inbound stdin into the child's pipe on every pass —
+				// interactive children consume it while still running; only
+				// the END frame (stdinEOF) closes it.
+				if err := drainStdin(); err != nil {
+					errs <- err
+					return
+				}
 				if stdinEOF {
-					err := drainStdin()
-					if err != nil {
-						errs <- err
-						return
-					}
 					err = bf.Drained(sendCtx, req.Stdin)
 					if err != nil {
 						errs <- err

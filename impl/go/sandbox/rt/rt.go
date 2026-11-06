@@ -1,3 +1,5 @@
+//go:build linux
+
 // Package rt is the sandbox runtime of a session or a one-shot command
 // (spec/env.md section 8): the env the sandboxes run on (built on demand
 // and loaded from the store), the template process they are cloned from,
@@ -6,13 +8,11 @@ package rt
 
 import (
 	"errors"
-	"io"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
-	"syscall"
 
 	"github.com/lambda-run/Sting/cgroup"
 	"github.com/lambda-run/Sting/config"
@@ -23,27 +23,6 @@ import (
 )
 
 // Options configure a Runtime.
-type Options struct {
-	// Env is ENV of spec/env.md section 9: a ref name or an env id prefix;
-	// "" is the ref default, which is built on demand (8.4).
-	Env string
-	// Project is the directory of the pool's key ("" = no pool).
-	Project string
-	// Report receives the section 7 report of an on-demand build (nil =
-	// no report).
-	Report io.Writer
-	// Warn shows a once-per-runtime warning line (nil = stderr).
-	Warn func(line string)
-	// ShellOptions returns how an agent shell is started in a sandbox;
-	// the pool parks sandboxes with that shell running (nil = no pool).
-	ShellOptions func(sb *sandbox.Sandbox) shell.Options
-}
-
-// EnvError is a failure to build or load the env (error{code:"env"}).
-type EnvError struct{ Msg string }
-
-func (e *EnvError) Error() string { return e.Msg }
-
 // Runtime is one template with its env and pool.
 type Runtime struct {
 	conf *config.Config
@@ -84,38 +63,6 @@ type key struct {
 	noNet bool
 	bytes int64
 	pct   int
-}
-
-// StoreOptions converts the [env] table into the store's options.
-func StoreOptions(c config.Env) store.Options {
-	b, p, _ := config.ParseSize(c.RAMStoreMax) // validated by config.Load
-	return store.Options{Store: c.Store, RAMStoreMaxBytes: b, RAMStoreMaxPercent: p, Keep: c.Keep, IndexTTL: c.IndexTTL, NixCache: c.NixCache, NixKeys: c.NixKeys}
-}
-
-// AlpineOptions converts the [env] table into a build's options.
-func AlpineOptions(c config.Env) (alpine.Options, error) {
-	arch, err := alpine.Arch(unameMachine())
-	if err != nil {
-		return alpine.Options{}, err
-	}
-	return alpine.Options{Arch: arch, Alpine: c.Alpine, Mirror: c.Mirror, Repositories: c.Repositories, Packages: c.Packages,
-		NixCache: c.NixCache, NixKeys: c.NixKeys, Scripts: c.Scripts, IndexTTL: int64(c.IndexTTL)}, nil
-}
-
-func unameMachine() string {
-	var u syscall.Utsname
-	err := syscall.Uname(&u)
-	if err != nil {
-		return ""
-	}
-	var b []byte
-	for _, c := range u.Machine {
-		if c == 0 {
-			break
-		}
-		b = append(b, byte(c))
-	}
-	return string(b)
 }
 
 // Start is New followed by Begin.

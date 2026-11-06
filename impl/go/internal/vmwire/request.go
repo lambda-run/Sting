@@ -1,6 +1,7 @@
 package vmwire
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"strings"
@@ -65,9 +66,9 @@ type RequestPolicy struct {
 
 func (r BrokerRequest) Check(policy RequestPolicy) error {
 	_, err := r.bodySize()
-	if err != nil || !policy.Binding.valid() || !nonzero(policy.Target[:]) || !policy.Contract.valid() ||
+	if err != nil || !policy.Binding.valid() || !nonzero(policy.Target[:8]) || !policy.Contract.valid() ||
 		policy.Allowed&^AllOperations != 0 || policy.Allowed&(1<<uint(r.Operation-1)) == 0 ||
-		r.Binding != policy.Binding || r.Target != policy.Target ||
+		r.Binding != policy.Binding || !bytes.Equal(r.Target[:8], policy.Target[:8]) ||
 		(r.Create != nil && (r.Create.Contract != policy.Contract || r.Create.Project != policy.Project || r.Create.Environment != policy.Environment)) ||
 		(r.Operation == DiffSandbox && r.Baseline != policy.Baseline) {
 		return ErrRequest

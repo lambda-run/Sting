@@ -46,11 +46,46 @@ func surface(path string, lines [][]byte) string {
 				break
 			}
 		}
+		i = docstring(&b, lines, i)
 	}
 	if b.Len() == 0 {
 		return ""
 	}
 	return "=== " + path + "\n" + b.String()
+}
+
+// docstring keeps the Python docstring block right after a def/class line:
+// a """…""" / '''…''' / "…" / '…' literal is specification the verifier needs,
+// not an implementation body. Returns the last docstring line index.
+func docstring(b *strings.Builder, lines [][]byte, i int) int {
+	j := i + 1
+	if j >= len(lines) || len(bytes.TrimSpace(lines[j])) == 0 {
+		return i
+	}
+	t := bytes.TrimSpace(lines[j])
+	var q []byte
+	for _, c := range [][]byte{[]byte(`"""`), []byte(`'''`), []byte(`"`), []byte(`'`)} {
+		if bytes.HasPrefix(t, c) {
+			q = c
+			break
+		}
+	}
+	if q == nil {
+		return i
+	}
+	// A single-line string closes on the same line; a triple-quoted block can
+	// also close on the same line when the quote appears twice.
+	if bytes.Count(t, q) >= 2 || (len(q) == 1 && bytes.HasSuffix(t, q) && len(t) > len(q)) {
+		fmt.Fprintf(b, "%6d\t%s\n", j+1, lines[j])
+		return j
+	}
+	for k := j; k < len(lines) && k < j+12; k++ {
+		fmt.Fprintf(b, "%6d\t%s\n", k+1, lines[k])
+		if bytes.Contains(bytes.TrimSpace(lines[k]), q) && k > j {
+			return k
+		}
+	}
+	return i
 }
 
 func declaration(line []byte) bool {

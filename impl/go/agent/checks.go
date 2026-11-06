@@ -5,7 +5,9 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
+	"os"
 	"maps"
 	"sort"
 	"strings"
@@ -152,11 +154,7 @@ func (w *workspace) throwaway(pre bool) (*sandbox.Sandbox, map[string]string, er
 	}
 	switch {
 	case w.sb != nil && !pre:
-		var dest string
-		dest, err = tb.Path(".")
-		if err == nil {
-			_, err = w.sb.Apply(nil, dest)
-		}
+		err = applyRootChanges(w.sb, tb)
 	case w.sb == nil && pre:
 		err = w.restoreOriginals(tb)
 	}
@@ -170,6 +168,41 @@ func (w *workspace) throwaway(pre bool) (*sandbox.Sandbox, map[string]string, er
 		return nil, nil, err
 	}
 	return tb, base, nil
+}
+
+// applyRootChanges copies the agent sandbox's post-change tree into tb's
+// workspace: the agent's upper layer becomes the throwaway's, so the judge
+// sees the project exactly as the agent left it.
+func applyRootChanges(sb, tb *sandbox.Sandbox) error {
+	root, err := tb.Root()
+	if err != nil {
+		return err
+	}
+	return sb.RootChanges(func(e sandbox.RootEntry, open func() (*os.File, error)) error {
+		switch e.Type {
+		case 'f':
+			f, oerr := open()
+			if oerr != nil {
+				return oerr
+			}
+			data, rerr := io.ReadAll(f)
+			f.Close()
+			os.Remove(f.Name())
+			if rerr != nil {
+				return rerr
+			}
+			return root.WriteFile(e.Path, data, fs.FileMode(e.Mode))
+		case 'd':
+			return root.MkdirAll(e.Path, fs.FileMode(e.Mode))
+		case 'l':
+			return root.Symlink(e.Target, e.Path)
+		case 'w':
+			return root.Remove(e.Path)
+		case 'o':
+			return nil // opaque dirs need no staging on a fresh sandbox
+		}
+		return nil
+	})
 }
 
 // restoreOriginals writes the remembered original content of every file
