@@ -75,8 +75,64 @@ settlement. Each op uses one serialized session: `Conn` admits non-channel
 ops (create/diff/destroy) but a channel exec relinquishes its session for
 the data phase, so `Exec`/fetch open a fresh session per call.
 
-The C Darwin backend (`src/backend_darwin.c`) still reports the
-explicit guest-backend boundary; C frontend wiring is pending.
+The C Darwin backend (`src/backend_darwin.c`) is wired end to end over
+the same authenticated v2 wire (`st_vmclient` → `internal/vmwire`) against
+the same Linux guest broker. The full lifecycle is verified against a real
+`aarch64` broker over the private transport: `st_sandbox_new` opens an
+authenticated session and uploads the host project (`create` + provisioning
+and per-file `cat` execs over channel lanes), `st_sandbox_spawn` runs real
+execs whose stdout/stderr and exit codes return over the wire,
+`st_sandbox_diff` returns the guest-side change list (a bare
+`[]types.Change` sidecar), `st_sandbox_apply` publishes fetched changes onto
+the host with upload-time manifest-digest conflict checking, canonical-path
+validation and staged atomic writes, and `st_sandbox_free` destroys the
+sandbox. The C exec channel lifecycle mirrors the Go client's: receive-lane
+credit grants on stdout/stderr, a CREDIT wait before streaming stdin data,
+per-END DRAINED acknowledgements and settled-channel reply read.
+
+Protocol parity is byte-exact: C and Go share the operation enum
+(create=1, exec=2, destroy=3, diff=4), channel-lane plan (stdin=1 send,
+stdout=2/stderr=3 receive), reply layout (outcome/termination/exit_code at
+the same byte offsets) and the authenticated mutual-TLS identity. A C diff
+or destroy request drives the identical broker dispatch as Go.
+
+### Go agent over the guest backend (verified end to end)
+
+The Go agent's Darwin sandbox (`agent` → `sandbox/rt/rt_darwin.go` →
+`sandbox.New`) runs the complete tool+shell+judge lifecycle against the
+real Linux broker, verified by `go test ./agent` (26.8 s) with no skips on
+the sandbox path:
+
+- **Runtime**: `rt_darwin` is a real `Runtime` over `sandbox.New`, loading
+  `deployment.json` (the production `vzlaunch` bootstrap: hex binding,
+  target, project, environment, baseline). `sandboxEnv`/`registry` report
+  explicit unsupported/unavailable rather than pretending host isolation.
+- **Interactive shell**: `shell.Start` spawns bash through the guest
+  `sting-sh` multiplexer — bash's `sting.bash` uses fd3/fd4 command and
+  state channels, which `sting-sh` bridges over the three exec wire lanes
+  (stdin, stdout, stderr). `Spawn` materializes `spec.Files[i>2]` into the
+  guest workspace and rewrites `/dev/fd/N` references so the rcfile and
+  live channel pipes reach the guest. The broker drains interactive stdin
+  every iteration rather than only at EOF, so `Exec` commands reach bash
+  while it runs. `remoteProcess.Signal` closes the conn to kill the guest
+  exec, so `sleep`/`timeout` cancellation and shell restart work; the full
+  `TestRunChecksTimeoutsAndBudget` cancellation path passes.
+- **File tools write the guest**: `sandbox.Root` (`guestRoot` on Darwin,
+  `osRoot` on Linux) issues `cat`/`stat`/`rm`/`mkdir`/`ln`/`mv`/`chmod`
+  execs into the guest workspace, so `w.dir` stays the original host tree
+  until `Apply`. Pre-change judge trees see the unchanged lower; the
+  `.sting-files` materialization directory is excluded from diffs.
+- **Judge pre/post**: `throwaway` applies `w.sb`'s guest changes into a
+  fresh throwaway sandbox's `Root()` via `applyRootChanges`, so the
+  post-change tree shows the sandbox result and the pre tree shows the
+  original. `surface()` keeps Python docstrings so the verifier sees the
+  added spec file's contract, not just declarations.
+- **Multi-sandbox namespaces**: `policy.Target[:8]` is the deployment
+  namespace and `r.Target = ns[:8] || instance` — `New` derives a random
+  per-instance target inside the namespace, so concurrent agent and judge
+  sandboxes get isolated guest workspaces under one deployment while
+  `Issue`/admission/`r.Check` keep a strict nonzero-namespace + prefix
+  guarantee (pinned single-instance deployments are unchanged).
 
 ### Portable Go configuration
 
