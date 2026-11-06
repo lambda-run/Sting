@@ -16,7 +16,7 @@ func systemPrompt(dir string, sandboxed, noNet bool, bashTimeout int) string {
 `)
 	fmt.Fprintf(&b, "- Project directory: %s. Relative tool paths resolve against it; the bash shell starts there.\n", dir)
 	if sandboxed {
-		b.WriteString(`- You run in a RAM sandbox: an overlay over the project. Everything you write lands in memory as a proposal; the real disk is untouched until a human applies your changes. Write freely inside the project, but do not rely on files outside it persisting.
+		b.WriteString(`- You run in a sandbox: an isolated layer over the project. Everything you write lands in the sandbox as a proposal; the real project directory is untouched until a human applies your changes. Write freely inside the project, but do not rely on files outside it persisting.
 `)
 	} else {
 		b.WriteString(`- You run WITHOUT a sandbox: every write and command takes effect on the real filesystem immediately. Be careful.
