@@ -23,8 +23,11 @@ namespaces, overlayfs or cgroup v2; sandboxed tool execution needs the
 guest backend, which is not implemented yet`). The C build compiles every
 portable source natively; the Linux-only guest-side sources (namespaces,
 overlayfs, cgroup, store, Alpine/apk pipeline, env commands) are selected
-out by the Makefile and `src/backend_darwin.c` reports the same explicit
-boundary to every consumer. Portable parsing code (nix specs, apk solvers,
+out by the Makefile. `src/backend_darwin.c` now implements the real guest
+backend over the broker wire (see "C sandbox backend over the guest"
+below); the `env`/`sandbox` commands and the no-backend fallback path
+still report the explicit boundary rather than pretending host isolation.
+Portable parsing code (nix specs, apk solvers,
 alpine repos) and the portable ignore/diff classification are real code on
 both platforms, not stubs.
 
@@ -133,6 +136,167 @@ the sandbox path:
   sandboxes get isolated guest workspaces under one deployment while
   `Issue`/admission/`r.Check` keep a strict nonzero-namespace + prefix
   guarantee (pinned single-instance deployments are unchanged).
+
+### C sandbox backend over the guest (implemented; agent integration WIP)
+
+The C frontend's Darwin backend is `src/backend_darwin.c` (compiled only
+on Darwin — the Linux-only guest-side sources are selected out by the
+Makefile). Every `st_sandbox`/`st_rt` operation is a request over the
+authenticated v2 wire to the Linux guest broker; nothing runs sandboxed
+on the host itself. The chain is `st_vmclient` (`src/vmclient.c`, a
+synchronous driver of the async v2 stack on `st_loop`) → `st_vmtls` →
+the host unix socket → a bridge into the guest → `vmbroker`
+(`cmd/vmbroker` + `internal/vmbroker`).
+
+**Transport path.** `st_vmclient_connect` dials `cfg.sock` —
+`/tmp/sting-vz.sock` by default, or the `sock` field of the deployment
+bootstrap — and wraps it in `st_vmtls` (`src/vmtls.c`). The socket is
+bridged to the guest's broker listener. For the production no-NIC
+Virtualization.framework guest, `sting-vzlaunch` (`vmvz/vzlaunch.swift`)
+binds the host path with `--vsock-unix` and its `VsockBridge` pipes each
+accepted connection to the guest's virtio-socket port where `vmbroker`
+listens (`--port`, default 1024). For non-VZ guests — the `sting-dev`
+Lima development VM (`tools/macos-vm.yaml`) — the broker instead listens
+on an AF_UNIX `--sock` path that a bridge exposes on the host. The Go
+frontend uses the identical chain (`internal/vmclient` →
+`net.Dial("unix", cfg.Sock)`); Go and C frontends share the broker.
+
+**Deployment bootstrap (Go/C parity).** `load_deployment` reads
+`~/.local/share/sting/vmvz/deployment.json` — `sock`, `binding.session`,
+`binding.incarnation`, `target`, `project`, `environment` and `baseline`
+(hex fields decoded to fixed digests) — matching Go `loadDeployment`; an
+absent or malformed file is not fatal and the bare socket default
+stands. The pinned mutual-TLS identity is
+`~/.local/share/sting/vmvz/tls/{client.crt,client.key,broker.crt}` with
+expected peer name `broker.sting.invalid`.
+
+**Sandbox lifecycle.** `st_sandbox_new` keeps the deployment's 16-byte
+target namespace but randomizes its instance half
+(`arc4random_buf(target+8, 8)`), so concurrent agent and judge sandboxes
+get isolated guest workspaces (`ws-<target-hex>` beneath the broker's
+`--workspace` root, `/var/sting/ws` in the deployment) inside
+one deployment. It sends a CREATE admit carrying the deployment's
+project/environment digests and the resource contract (capabilities =
+`RequiredIsolation`, memory = max(size, 1 GiB), pids = 64; flags =
+`ShareNetns` unless `no_net`), then uploads the host project: one
+provisioning exec for directories/symlinks plus a `cat > path && chmod`
+exec per regular file, streaming bytes over the stdin lane only after
+the broker's CREDIT grant. The upload-time manifest (path, SHA-256,
+size, mode, kind) is retained as Apply's baseline.
+
+Every operation opens a fresh serialized session: the wire model admits
+non-channel ops (create/diff/destroy) freely on a connection, but an
+exec relinquishes its session for the channel data phase, so execs and
+fetches each dial again. Exec requests carry a real argv vector (no
+shell quoting — `spawn_exec`), a workspace-relative cwd and deduplicated
+strictly-sorted environment over three channel lanes: 1 stdin send
+(64 KiB window), 2 stdout / 3 stderr receive (1 MiB windows, re-granted
+as bytes drain). Shell spawns (`st_sandbox_spawn` with fds beyond
+stdio) fork a helper that execs `/var/sting/bin/sting-sh` — the
+guest-side multiplexer (`cmd/stingsh`) that maps lane 1 to the child's
+command pipe (fd3), merges its output onto lane 2 and its state records
+(fd4) onto lane 3 — and pumps the shell's live pipes over the lanes with
+`poll()`. Regular-file fds ≥ 3 (the rcfile) are materialized into
+`<ws>/.sting-files/fd-N` and `/dev/fd/N`/`/proc/self/fd/N` references in
+argv are rewritten to the guest path, mirroring Go `materializeFiles`.
+The credit protocol is honoured exactly: no DATA before the peer's
+CREDIT, END acknowledges with DRAINED, and receive credit is re-granted
+as buffered bytes are released.
+
+`st_sandbox_diff` sends DIFF; the broker writes the change list to
+`/var/sting/diff-<target>.json` (the completed reply carries only the
+manifest digest and counts), so the entries are read back with `cat`
+over a second session and folded against the upload manifest —
+identical uploads drop to baseline, diverged ones relabel add → modify.
+`st_sandbox_apply` fetches each entry's typed content (L link / D dir /
+F file header then bytes) and publishes onto the host with canonical
+relative-path validation, upload-time manifest-digest conflict checks
+and staged atomic writes (`O_EXCL` + fsync + `rename`; staged symlinks;
+delete/opaque → remove). `st_sandbox_apply_to` publishes the same
+entries into another guest sandbox's workspace — the post-change
+judge/verifier tree when both trees live in the VM. `st_sandbox_free`
+sends DESTROY. The agent's file tools route through
+`st_sandbox_guest_{read,write,stat,mkdir,rm,chmod,readlink,ln,mv,exec}`
+as `/bin/sh -c` execs in the workspace. On the `st_rt` side,
+`st_rt_agent` runs `st_sandbox_new` on a detached worker and always
+delivers the callback on the loop via `st_loop_post` (cancel-safe);
+`st_rt_judge` creates a fresh sandbox for the verifier/throwaway trees.
+`st_rt_commit` and the `env`/`sandbox` commands still report "not yet
+wired" explicitly.
+
+**Broker dispatch.** `cmd/vmbroker` accepts each connection, performs
+the authenticated v2 hello (`Establish2` + `NewChannelSession2` +
+`NewAdmissionServer2`), issues a `LeaseRegistry2` lease (one live lease
+per binding, TTL, revoked on connection EOF) and runs the serialized
+loop: registry grant → `Next` → `lease.Admitted` → accepted reply →
+dispatch → completed reply → `lease.Settled`. Exec goes through
+`execDispatch` → `NewChannelData2` → `runExec`: `sb.Spawn` with the real
+`proc.Spec{Argv, Dir, Env, Files:[stdin,stdout,stderr]}`, grant stdin
+credit once, pump credited outbound frames, drain inbound stdin every
+iteration (interactive input reaches a running child), publish END only
+after a lane's backlog is sent, then complete through `ReplyServer2` on
+the settled data owner — the reply's outcome/termination/exit_code come
+from the reaped guest process. Create/destroy/diff go through
+`controlDispatch`: `sandbox.New(lower, sandbox.Options{NoNet})` over the
+target's `ws-<target>` workspace (re-create on a live target is
+idempotent), `closeTarget`, or `sb.Diff()` + the JSON sidecar. Sandboxes
+persist in the shared `Store` for the target's lease across serialized
+connections.
+
+**Wire protocol.** `st_vmtls` pins TLS 1.3 only (min = max version),
+mutual authentication, the peer certificate pinned by SHA-256 digest
+*and* `X509_check_host` on the expected name, ALPN `sting-vmwire/2`, no
+tickets/resumption/renegotiation/compression, a 5 s handshake deadline,
+`SO_NOSIGPIPE` on Darwin and a post-fork `RAND_poll` re-seed. Frames are
+32-byte `STVM` headers (kind, length, channel, request, strictly
+increasing per-direction sequence) with kinds
+HELLO/REQUEST/REPLY/DATA/END/CANCEL/ERROR plus the v2-only CREDIT
+(8-byte grant) and DRAINED; DATA payloads cap at `ST_VMWIRE_MAX_DATA`
+(64 KiB), whole payloads at 1 MiB. Above framing sit the typed layers,
+mirrored byte-exact between C and Go: `vmhello2` contract + channel
+budget negotiation, `vmchannels2` sessions, `vmadmission2` exchanges
+(admit → accepted → completed), `vmwindows`/`vmdata2` credit windows
+(≤ 64 channels, ≤ 1 MiB per channel, ≤ 16 MiB aggregate), `vmrequest`/
+`vmreply` typed payloads (ops create=1, exec=2, destroy=3, diff=4; the
+create body carries `Flags` at bytes [84:88]) and `vmreply2`
+completion-reply send (Go `ReplyServer2`). The specs live in
+`spec/vm-*.md` with shared Go↔C test vectors.
+
+**Sandbox networking.** `no_net` maps to `sandbox.Options.NoNet` — a
+private `CLONE_NEWNET` namespace with loopback down, fully isolated.
+With `no_net=false` the create body's `ShareNetns` flag
+(`CreateRequest.Flags` bit 0) keeps the sandbox in the broker's netns,
+where `startLoopbackForward` (`cmd/vmbroker/main.go`) has installed
+`iptables -t nat -A OUTPUT -p tcp -d 127.0.0.0/8 --dport 32768:65535 -j
+REDIRECT --to-port 40001`: the listener on `127.0.0.1:40001` recovers
+the original destination port via `SO_ORIGINAL_DST` and relays to
+`192.168.5.2:<port>` — the Lima usernet gateway, which lands on host
+loopback. A networked guest sandbox's `connect(127.0.0.1:<ephemeral>)`
+therefore reaches a TCP listener on the host's loopback — this is loopback
+forwarding only, not general network access. On the no-NIC VZ production
+guest the equivalent reach runs over vsock instead: vzlaunch's
+`NetForwardListener` on port 1026 accepts the guest's port-tagged
+connections and dials the host's `127.0.0.1:<port>`. The Go Spawn path
+exports `STING_NET=1` (and `STING_NET_HOST` when set) into the guest
+child's environment so `sting-sh` runs the loopback proxy: an unset
+`STING_NET_HOST` dials the host over vsock :1026, while a gateway address
+(such as Lima's usernet 192.168.5.2) is dialed directly.
+
+**Verified.** `make -C impl/c test-platform-tls` (mutual-TLS fixtures
+plus the missing-library negative), `test-platform-vmwire2` (shared
+frame/credit vectors + Go↔C differential) and `test-platform-vmadmit`
+(channel admission + session2 interop) pass natively; the full Go↔C
+interop matrix above stands. `net_probe` end-to-end: a host TCP
+listener is reached from a `ShareNetns` guest sandbox via `vzclient
+-sharenet` and the loopback forwarder (`NET_OK`), while a `no_net`
+sandbox cannot reach it. `tests/test_agent.c` drives the whole agent
+loop — bash tool through `sting-sh`, file tools, transcript, judge and
+verifier — against the real guest backend, including `net_probe(true)`
+isolated and `net_probe(false)` reaching the host listener and the
+"NO network" agent notice; the suite is still in `LINUX_ONLY_TESTS` on
+Darwin and its guest-backend run is WIP — the serialized per-op session
+reconnects show instability under load, so full `test_agent` green is
+not yet claimed.
 
 ### Portable Go configuration
 
@@ -1467,10 +1631,15 @@ VM is not yet a production execution backend or security acceptance result.
 
 Both frontends now build as native arm64 Mach-O binaries and pass their
 native test suites; the Linux-only sandbox/cgroup/store/env backend code is
-guest-side (see above) and reports explicit unavailability on Darwin rather
-than compiling dead Linux calls. The selected direction is a managed Linux
-VM execution backend with native macOS frontends; the broker and security
-acceptance are still unimplemented.
+guest-side (see above); on Darwin the sandbox backend runs over the guest
+broker wire above while the env/store paths still report explicit
+unavailability rather than compiling dead Linux calls. The selected direction is a managed Linux
+VM execution backend with native macOS frontends; the guest broker and its
+frontend wiring are implemented and verified over the private transport
+above, but the production no-NIC guest bootstrap (`sting-vzlaunch`) and the
+security acceptance are still unfinished — everything verified so far runs
+against the `sting-dev` Lima development VM, whose management SSH and NAT
+do not establish the production isolation posture.
 Linux namespace,
 overlayfs and cgroup guarantees cannot simply be attributed to Darwin.
 See the detailed unchecked tasks in `todo.md` rather than treating focused
