@@ -3,6 +3,8 @@ package vmwire
 import (
 	"context"
 	"errors"
+	"fmt"
+	"os"
 	"time"
 )
 
@@ -236,34 +238,53 @@ func (d *ChannelData2) receive(ctx context.Context, deliver func(ChannelEvent2) 
 	o.reader.setDeadline(final)
 	frame, err := o.decoder.decoder.readFrameVersion(DecodeHeader2, func(h Header) error {
 		if h.Request != d.key.Request {
+			fmt.Fprintf(os.Stderr, "DBGrecv req-mismatch got=%d want=%d kind=%d ch=%d\n", h.Request, d.key.Request, h.Kind, h.Channel)
 			return ErrWindow
 		}
 		dir, limit, ok := d.windows.lane(h.Channel)
 		if !ok {
+			fmt.Fprintf(os.Stderr, "DBGrecv lane-miss kind=%d ch=%d\n", h.Kind, h.Channel)
 			return ErrWindow
 		}
 		switch h.Kind {
 		case Data:
 			if dir != WindowReceive || h.Length == 0 || h.Length > MaxData {
+				fmt.Fprintf(os.Stderr, "DBGrecv data-bad dir=%d len=%d ch=%d\n", dir, h.Length, h.Channel)
 				return ErrWindow
 			}
-			return d.windows.Step(d.key.Binding, d.key.Target, d.key.Request, h.Channel, WindowAcceptData, h.Length)
+			err := d.windows.Step(d.key.Binding, d.key.Target, d.key.Request, h.Channel, WindowAcceptData, h.Length)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "DBGrecv accept-fail ch=%d len=%d\n", h.Channel, h.Length)
+			}
+			return err
 		case End:
 			if dir != WindowReceive || h.Length != 0 {
+				fmt.Fprintf(os.Stderr, "DBGrecv end-bad dir=%d len=%d ch=%d\n", dir, h.Length, h.Channel)
 				return ErrWindow
 			}
-			return d.windows.Step(d.key.Binding, d.key.Target, d.key.Request, h.Channel, WindowReceiveEnd, 0)
+			err := d.windows.Step(d.key.Binding, d.key.Target, d.key.Request, h.Channel, WindowReceiveEnd, 0)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "DBGrecv recvend-fail ch=%d\n", h.Channel)
+			}
+			return err
 		case Credit2:
 			if dir != WindowSend || h.Length != 8 || limit == 0 {
+				fmt.Fprintf(os.Stderr, "DBGrecv credit-bad dir=%d len=%d limit=%d ch=%d\n", dir, h.Length, limit, h.Channel)
 				return ErrWindow
 			}
 			return nil
 		case Drained2:
 			if dir != WindowSend || h.Length != 0 {
+				fmt.Fprintf(os.Stderr, "DBGrecv drained-bad dir=%d len=%d ch=%d\n", dir, h.Length, h.Channel)
 				return ErrWindow
 			}
-			return d.windows.Step(d.key.Binding, d.key.Target, d.key.Request, h.Channel, WindowAcceptDrained, 0)
+			err := d.windows.Step(d.key.Binding, d.key.Target, d.key.Request, h.Channel, WindowAcceptDrained, 0)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "DBGrecv acceptdrained-fail ch=%d\n", h.Channel)
+			}
+			return err
 		default:
+			fmt.Fprintf(os.Stderr, "DBGrecv kind-miss kind=%d ch=%d len=%d\n", h.Kind, h.Channel, h.Length)
 			return ErrWindow
 		}
 	})
@@ -274,6 +295,7 @@ func (d *ChannelData2) receive(ctx context.Context, deliver func(ChannelEvent2) 
 			d.idle = false
 			return ErrIdle
 		}
+		fmt.Fprintf(os.Stderr, "DBGrecv read-fail err=%v\n", err)
 		return d.failNow(final, ctx, disarm, ErrWindow)
 	}
 	event := ChannelEvent2{Kind: frame.Kind, Channel: frame.Channel}
@@ -283,21 +305,25 @@ func (d *ChannelData2) receive(ctx context.Context, deliver func(ChannelEvent2) 
 	case Credit2:
 		n, err := DecodeCreditFrame2(frame.Header, frame.Payload, d.key.Request, frame.Channel, uint64(MaxChannelWindow))
 		if err != nil {
+			fmt.Fprintf(os.Stderr, "DBGrecv credit-decode ch=%d err=%v\n", frame.Channel, err)
 			return d.failNow(final, ctx, disarm, ErrWindow)
 		}
 		err = d.windows.Step(d.key.Binding, d.key.Target, d.key.Request, frame.Channel, WindowGrantCredit, uint32(n))
 		if err != nil {
+			fmt.Fprintf(os.Stderr, "DBGrecv grant-fail ch=%d n=%d\n", frame.Channel, n)
 			return d.failNow(final, ctx, disarm, ErrWindow)
 		}
 		event.Credit = n
 	}
 	err = deliver(event)
 	if err != nil {
+		fmt.Fprintf(os.Stderr, "DBGrecv deliver-fail kind=%d ch=%d err=%v\n", frame.Kind, frame.Channel, err)
 		return d.failNow(final, ctx, disarm, err)
 	}
 	if frame.Kind == Data {
 		err = d.windows.Step(d.key.Binding, d.key.Target, d.key.Request, frame.Channel, WindowReleaseData, uint32(len(frame.Payload)))
 		if err != nil {
+			fmt.Fprintf(os.Stderr, "DBGrecv release-fail ch=%d\n", frame.Channel)
 			return d.failNow(final, ctx, disarm, ErrWindow)
 		}
 	}
@@ -409,13 +435,19 @@ func (d *ChannelData2) send(ctx context.Context, channel uint32, kind dataSend2,
 	}
 	err = o.conn.SetWriteDeadline(final)
 	if err != nil {
+		fmt.Fprintf(os.Stderr, "DBGsend setdl-fail ch=%d err=%v\n", channel, err)
 		return d.failNow(final, ctx, disarm, ErrWindow)
 	}
 	frame := make([]byte, 0, HeaderSize+len(payload))
 	frame = append(frame, header[:]...)
 	frame = append(frame, payload...)
-	if writeControl(o.conn, frame) != nil {
+	wstart := time.Now()
+	if werr := writeControl(o.conn, frame); werr != nil {
+		fmt.Fprintf(os.Stderr, "DBGsend write-fail ch=%d kind=%d dur=%v err=%v\n", channel, kind, time.Since(wstart), werr)
 		return d.failNow(final, ctx, disarm, ErrWindow)
+	}
+	if wd := time.Since(wstart); wd > 500*time.Millisecond {
+		fmt.Fprintf(os.Stderr, "DBGsend write-slow ch=%d kind=%d dur=%v\n", channel, kind, wd)
 	}
 	d.sequence++
 	d.session.sequence = d.sequence
@@ -456,4 +488,79 @@ func (d *ChannelData2) SendEnd(ctx context.Context, channel uint32) error {
 // bytes were delivered and EOF was received. It is not process/resource cleanup.
 func (d *ChannelData2) SendDrained(ctx context.Context, channel uint32) error {
 	return d.send(ctx, channel, sendDrained2, nil, 0)
+}
+
+// SendOutcome writes one Completed reply frame bound to this plan's request
+// association without requiring whole-plan settlement. It is the terminal
+// outcome for an exec whose dispatch failed before channel settlement: the
+// peer is owed an outcome instead of an abrupt transport loss. The write is
+// bounded by the caller ctx and the channel cap; the caller still fences the
+// owner afterwards — a returned error only means the outcome could not be
+// written, not that the exec's failure is unresolved.
+func (d *ChannelData2) SendOutcome(ctx context.Context, reply BrokerReply) error {
+	if !d.live() || ctx == nil || reply.Phase != ReplyCompleted ||
+		reply.Binding != d.key.Binding || reply.Target != d.key.Target {
+		return ErrWindow
+	}
+	payload, err := reply.MarshalBinary()
+	if err != nil {
+		return ErrWindow
+	}
+	return sendSessionFrame(ctx, d.session, d.sequence, Reply, d.key.Request, payload)
+}
+
+// SendOutcome writes one Completed reply frame bound to request on a session
+// whose exec plan never reached the channel-data owner (dispatch failed before
+// NewChannelData2). Same contract as ChannelData2.SendOutcome.
+func (s *ChannelSession2) SendOutcome(ctx context.Context, request uint64, reply BrokerReply) error {
+	if !s.live() || ctx == nil || reply.Phase != ReplyCompleted ||
+		reply.Binding != s.admission.binding {
+		return ErrWindow
+	}
+	payload, err := reply.MarshalBinary()
+	if err != nil {
+		return ErrWindow
+	}
+	return sendSessionFrame(ctx, s, s.sequence, Reply, request, payload)
+}
+
+// sendSessionFrame performs one bounded whole-frame write on the session's
+// transport with the same deadline/cancellation discipline as the channel
+// send path, without stepping any window or committing the sequence: the
+// frame is a terminal outcome, not a channel operation.
+func sendSessionFrame(parent context.Context, s *ChannelSession2, sequence uint64, kind Kind, request uint64, payload []byte) error {
+	header, err := EncodeHeader2(Header{Kind: kind, Length: uint32(len(payload)), Request: request, Sequence: sequence})
+	if err != nil {
+		return ErrWindow
+	}
+	o := s.owner
+	final := time.Now().Add(DataTimeout)
+	ctx, cancel := context.WithDeadline(parent, final)
+	defer cancel()
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	callbackDone := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() { o.raw.Close(); close(callbackDone) })
+	disarmed := false
+	disarm := func() {
+		if !disarmed {
+			disarmed = true
+			if !stop() {
+				<-callbackDone
+			}
+		}
+	}
+	defer disarm()
+	if err := o.conn.SetWriteDeadline(final); err != nil {
+		return ErrWindow
+	}
+	frame := append(header[:], payload...)
+	if writeControl(o.conn, frame) != nil {
+		return ErrWindow
+	}
+	if o.conn.SetWriteDeadline(time.Time{}) != nil {
+		return ErrWindow
+	}
+	return nil
 }
