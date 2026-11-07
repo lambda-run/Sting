@@ -118,7 +118,7 @@ type server struct {
 	cwd     string
 	local   string // principal of the in-process terminal; "" when headless
 	owner   uint32
-	userNS  string // readlink /proc/self/ns/user
+	policy  peerPolicy
 	self    types.Address
 
 	mu      sync.Mutex
@@ -133,7 +133,7 @@ type server struct {
 // a directory owned by this uid with no group/other access); a stale
 // socket is replaced, a live one is an error.
 func Serve(ctx context.Context, sys *actor.System, path, session, cwd, local string) error {
-	ownNS, err := UserNamespace(os.Getpid())
+	policy, err := newPeerPolicy()
 	if err != nil {
 		return err
 	}
@@ -147,7 +147,7 @@ func Serve(ctx context.Context, sys *actor.System, path, session, cwd, local str
 		cwd:     cwd,
 		local:   local,
 		owner:   uint32(os.Getuid()),
-		userNS:  ownNS,
+		policy:  policy,
 		self:    types.Address{Actor: "session"},
 		members: map[*member]struct{}{},
 	}
@@ -261,7 +261,7 @@ func (s *server) handle(conn *net.UnixConn) {
 		writeOne(conn, types.New(s.self, types.Address{}, "", types.Error{Code: "denied", Message: err.Error()}))
 		return
 	}
-	err = s.sameNamespace(peer)
+	err = s.policy.check(peer)
 	if err != nil {
 		writeOne(conn, types.New(s.self, types.Address{}, "", types.Error{Code: "foreign_namespace", Message: err.Error()}))
 		return

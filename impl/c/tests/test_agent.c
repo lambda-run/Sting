@@ -14,8 +14,10 @@
 
 #include <arpa/inet.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <pthread.h>
+#include <pwd.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -134,7 +136,8 @@ static void *server(void *arg)
 
 static void server_start(void)
 {
-	srv.fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+	srv.fd = socket(AF_INET, SOCK_STREAM, 0);
+	if (srv.fd >= 0) (void)fcntl(srv.fd, F_SETFD, FD_CLOEXEC);
 	struct sockaddr_in a = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
 	socklen_t al = sizeof a;
 	if (bind(srv.fd, (struct sockaddr *)&a, sizeof a) < 0 || listen(srv.fd, 16) < 0 ||
@@ -651,6 +654,9 @@ static void test_tool_turns(void)
 	harness h;
 	run_task(&h, &cfg, "write hi into f.txt");
 	run_loop(&h);
+	fprintf(stderr, "DBGnreq=%d final=%s req0=%.200s\nDBGlog=%.*s\n", srv.n_requests,
+		h.final ? h.final : "(null)", srv.n_requests > 0 ? request(0) : "(none)",
+		(int)(h.log.n > 2000 ? 2000 : h.log.n), h.log.p ? h.log.p : "");
 	CHECK(!strcmp(h.final, "done"));
 	CHECK(srv.n_requests == 6);
 	/* the model saw the bash output with exit status and cwd */
@@ -658,6 +664,11 @@ static void test_tool_turns(void)
 	CHECK(strstr(request(1), "[exit 0, cwd ") != NULL);
 	CHECK(strstr(request(2), "created sub/g.txt (8 bytes, 2 lines)") != NULL);
 	CHECK(strstr(request(3), "edited sub/g.txt at line 2 (-1 +1 lines)") != NULL);
+	if (!strstr(request(4), "     1\\tone\\n     2\\tthree\\n")) {
+		const char *r4 = request(4);
+		const char *rd = strstr(r4, "\"name\":\"read\"");
+		fprintf(stderr, "DBGreq4-read=%.500s\n", rd ? rd : "(no read call)");
+	}
 	CHECK(strstr(request(4), "     1\\tone\\n     2\\tthree\\n") != NULL);
 	/* the judge call is fresh, forced and strict */
 	const char *jr = request(5);
@@ -1063,6 +1074,9 @@ static bool net_probe(bool no_net)
 	harness h;
 	run_task(&h, &cfg, "probe the network");
 	run_loop(&h);
+	fprintf(stderr, "DBGprobe no_net=%d final=%s log=%.*s\n", no_net,
+		h.final ? h.final : "(null)", (int)(h.log.n > 1200 ? 1200 : h.log.n),
+		h.log.p ? h.log.p : "");
 	CHECK(!strcmp(h.final, "done"));
 	bool told = strstr(request(0), "You have NO network") != NULL;
 	CHECK(told == no_net);
@@ -1168,6 +1182,10 @@ static void test_evidence_bounded(void)
 	run_loop(&h);
 	CHECK(!strcmp(h.final, "done"));
 	const char *jr = request(1);
+	fprintf(stderr, "DBGjr nreq=%zu jr0len=%zu jr1len=%zu\n",
+		srv.n_requests, strlen(request(0)), strlen(jr));
+	const char *cmds = strstr(jr, "Commands run after the last file edit");
+	fprintf(stderr, "DBGcmds %.900s\n", cmds ? cmds : "(no commands section)");
 	size_t limit = 2 * (8 << 10) + (16 << 10) + (24 << 10) + (32 << 10) + (128 << 10) + (8 << 10) +
 		       (16 << 10); /* evidence bound + system prompt, rubric and schema */
 	CHECK(strlen(jr) <= limit);
@@ -1348,6 +1366,7 @@ static void test_spec_checks(void)
 	run_loop(&h);
 	CHECK(!strcmp(h.final, "done"));
 	CHECK(srv.n_requests == 6); /* 4 agent turns, 2 judge calls */
+	fprintf(stderr, "DBGnvreqs=%zu nrequests=%zu\n", srv.n_vreqs, srv.n_requests);
 	CHECK(srv.n_vreqs == 1);    /* the second claim reused the checks */
 	/* the verifier saw the docstring and the signature, not the body */
 	const char *vp = vrequest(0);
@@ -1483,7 +1502,7 @@ static void runs_free(void)
 	run_res = NULL;
 }
 
-static int apply_tree(void *ud, int root, const char *view)
+static int apply_tree(void *ud, st_root root, const char *view)
 {
 	return st_sandbox_apply(ud, NULL, 0, view) < 0 ? -1 : 0;
 }
@@ -1575,6 +1594,21 @@ int main(int argc, char **argv)
 	char home[600];
 	snprintf(home, sizeof home, "%s/home", root);
 	mkdir(home, 0700);
+	/* The Darwin sandbox backend is the VZ guest: give the isolated HOME
+	 * the real user's deployment (~/.local/share/sting) when one exists. */
+	const char *realhome = getenv("HOME");
+	if (!realhome || !*realhome)
+		realhome = getpwuid(getuid())->pw_dir;
+	if (realhome && *realhome) {
+		char src[1100], dst[1100], mid[1100];
+		snprintf(src, sizeof src, "%s/.local/share/sting", realhome);
+		snprintf(mid, sizeof mid, "%s/.local/share", home);
+		snprintf(dst, sizeof dst, "%s/sting", mid);
+		char cmd[2400];
+		snprintf(cmd, sizeof cmd, "mkdir -p '%s' && ln -s '%s' '%s' 2>/dev/null", mid, src, dst);
+		if (access(src, F_OK) == 0)
+			system(cmd);
+	}
 	setenv("HOME", home, 1);
 	unsetenv("STING_AUTH_GATEWAY_URL"); unsetenv("STING_AUTH_GATEWAY_TOKEN");
 	unsetenv("STING_AUTH_SESSION_ID");

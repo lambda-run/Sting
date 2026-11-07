@@ -6,12 +6,14 @@
  * worktrees/go/host (host.go, route.go, meta.go).
  */
 #include "host.h"
+#include "platform.h"
 
 #include "sting/agent.h"
 #include "sting/hooks.h"
 #include "sting/json.h"
 #include "sting/rt.h"
 #include "sting/session.h"
+#include "sting/signals.h"
 
 #include <errno.h>
 #include <limits.h>
@@ -21,7 +23,6 @@
 #include <string.h>
 #include <fcntl.h>
 #include <sys/mman.h>
-#include <sys/signalfd.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
@@ -53,7 +54,7 @@ bool host_live(const char *path)
 	if (strlen(path) >= sizeof sa.sun_path)
 		return false;
 	strcpy(sa.sun_path, path);
-	int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+	int fd = st_socket_cloexec(AF_UNIX, SOCK_STREAM, 0, false);
 	if (fd < 0)
 		return false;
 	bool ok = connect(fd, (struct sockaddr *)&sa, sizeof sa) == 0;
@@ -69,12 +70,15 @@ bool host_live(const char *path)
  * lot of code once (dynamic loading, bashrc banner, first classification)
  * and the kernel's fault-around maps 64 KiB per fault; 2 s after the last
  * frame the idle process gives those pages back. Only r-xp mappings are
- * touched: relocated (RELRO) and data pages are private copies and stay. */
+ * touched: relocated (RELRO) and data pages are private copies and stay.
+ * Linux-only optimization: Darwin does not parse /proc or discard executable
+ * mappings by guessing Mach VM semantics. Its native VM manages those pages. */
 static st_loop *trim_loop;
 static uint64_t trim_timer;
 
 static void release_text(void)
 {
+#if defined(__linux__)
 	int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
 	if (fd < 0)
 		return;
@@ -101,6 +105,7 @@ static void release_text(void)
 		memmove(buf, line, have);
 	}
 	close(fd);
+#endif
 }
 
 static void on_trim(st_loop *l, void *ud)
@@ -120,8 +125,12 @@ void host_trim_kick(void)
 
 void host_trim_start(st_loop *l)
 {
+#if defined(__linux__)
 	trim_loop = l;
 	host_trim_kick();
+#else
+	(void)l;
+#endif
 }
 
 void host_trim_stop(void)
@@ -307,8 +316,8 @@ struct host {
 	size_t n_early_bus;
 	st_buf startup;
 	int sigfd;
-	sigset_t oldmask; /* before host_start blocked the loop's signals */
-	bool masked;
+	st_signals *signals;
+	bool signal_stop;          /* deliberate headless shutdown, not startup failure */
 
 	struct job *queue, *queue_tail, *running;
 	char *last_cmd;
@@ -935,12 +944,10 @@ static void meta(host *h, const char *name, char **args, size_t n, const char *p
 	} else if (!strcmp(name, "login") || !strcmp(name, "providers") || !strcmp(name, "accounts") ||
 		   !strcmp(name, "logout") || !strcmp(name, "usage") || !strcmp(name, "check")) {
 		char exe[PATH_MAX];
-		ssize_t len = readlink("/proc/self/exe", exe, sizeof exe - 1);
-		if (len <= 0) {
+		if (st_executable_path(exe, sizeof exe) < 0) {
 			host_error(h, name, strerror(errno));
 			return;
 		}
-		exe[len] = '\0';
 		st_buf cmd = {0};
 		shell_quote(&cmd, exe);
 		st_buf_putc(&cmd, ' ');
@@ -1048,19 +1055,24 @@ static void on_sh_exit(void *ud, int status)
 {
 	host *h = ud;
 	h->sh_exited = true;
-	host_quit(h, status);
+	if (!h->signal_stop)
+		host_quit(h, status);
 }
 
 static void on_signal(st_loop *l, int fd, uint32_t ev, void *ud)
 {
 	host *h = ud;
-	struct signalfd_siginfo si;
-	while (read(fd, &si, sizeof si) == (ssize_t)sizeof si) {
-		if (si.ssi_signo == SIGWINCH)
+	int sig, result;
+	while ((result = st_signals_next(h->signals, &sig)) == 1) {
+		if (sig == SIGWINCH)
 			TERM(h, resize);
-		else if (si.ssi_signo == SIGINT || si.ssi_signo == SIGTERM || si.ssi_signo == SIGHUP)
+		else if ((sig == SIGINT || sig == SIGTERM || sig == SIGHUP) && !h->done) {
+			h->signal_stop = true;
 			host_quit(h, 0);
+		}
 	}
+	if (result < 0)
+		host_quit(h, 1);
 }
 
 /* ---- bus events and remote members ---- */
@@ -1342,11 +1354,12 @@ int host_start(host *h, const st_config *loaded, const host_opts *o)
 		sigaddset(&set, SIGTERM);
 		sigaddset(&set, SIGHUP);
 	}
-	sigprocmask(SIG_BLOCK, &set, &h->oldmask);
-	h->masked = true;
-	h->sigfd = signalfd(-1, &set, SFD_CLOEXEC | SFD_NONBLOCK);
-	if (h->sigfd >= 0)
-		st_loop_add_fd(h->loop, h->sigfd, ST_EV_READ, on_signal, h);
+	h->signals = st_signals_new(&set);
+	if (!h->signals)
+		return -1;
+	h->sigfd = st_signals_fd(h->signals);
+	if (st_loop_add_fd(h->loop, h->sigfd, ST_EV_READ, on_signal, h) < 0)
+		return -1;
 
 	h->env = st_host_env_new();
 	/* The session is reachable before the shell starts (a heavy ~/.bashrc
@@ -1379,6 +1392,10 @@ int host_start(host *h, const st_config *loaded, const host_opts *o)
 	st_loop_run(h->loop);
 	st_loop_cancel_timer(h->loop, t);
 	if (h->done) {
+		/* Startup runs the loop too. A deliberate shutdown is successful,
+		 * but must not publish readiness or trigger a shell-failure fallback. */
+		if (h->signal_stop && h->exit == 0)
+			return 0;
 		st_seterr("shell exited during startup (status %d)", h->exit);
 		return -1;
 	}
@@ -1400,6 +1417,8 @@ int host_start(host *h, const st_config *loaded, const host_opts *o)
  * started. */
 void host_ready(host *h)
 {
+	if (h->done)
+		return;
 	st_buf_free(&h->startup);
 	host_trim_start(h->loop);
 	h->ready = true;
@@ -1424,6 +1443,9 @@ void host_ready(host *h)
  * mask from before host_start (a failed start, spec/shell.md rule 6). */
 void host_free(host *h, bool unmask)
 {
+	/* Cleanup runs the loop to reap children: no callbacks into freed actors. */
+	if (h->sigfd >= 0)
+		st_loop_del_fd(h->loop, h->sigfd);
 	if (h->sess)
 		st_session_close(h->sess);
 	if (h->sys)
@@ -1462,10 +1484,6 @@ void host_free(host *h, bool unmask)
 			st_loop_run(h->loop);
 		}
 	}
-	if (h->sigfd >= 0) {
-		st_loop_del_fd(h->loop, h->sigfd);
-		close(h->sigfd);
-	}
 	st_hooks_free(h->hooks);
 	st_host_env_free(h->env);
 	st_buf_free(&h->state_key);
@@ -1498,8 +1516,7 @@ void host_free(host *h, bool unmask)
 	free(h->session);
 	free(h->principal);
 	free(h->dir);
-	if (unmask && h->masked)
-		sigprocmask(SIG_SETMASK, &h->oldmask, NULL);
+	st_signals_close(h->signals, unmask);
 	free(h);
 }
 

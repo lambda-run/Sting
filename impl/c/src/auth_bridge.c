@@ -3,6 +3,9 @@
  * The host's complete registry remains the only provider membership authority. */
 #include "sting/auth_helper.h"
 #include "sting/json.h"
+#include "sting/signals.h"
+#include "sting/term.h"
+#include "platform.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -13,33 +16,57 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
-#include <sys/random.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
 #include <termios.h>
 #include <unistd.h>
 
 #define BRIDGE_MAX (1u << 20)
-static volatile sig_atomic_t bridge_signal, bridge_resize;
+struct bridge {
+	int fd, interrupted;
+	bool resize, output_waiting, signal_error;
+	int64_t deadline;
+	st_tls *tls;
+	st_signals *signals;
+	st_loop *loop;
+	st_out *output;
+};
 
-static void bridge_interrupt(int sig)
+static int bridge_signals(struct bridge *b)
 {
-	if (sig == SIGWINCH) bridge_resize = 1;
-	else if (sig != SIGPIPE) bridge_signal = sig;
+	int sig, rc;
+	while ((rc = st_signals_next(b->signals, &sig)) == 1) {
+		if (sig == SIGWINCH) b->resize = true;
+		else if (!b->interrupted) b->interrupted = sig;
+	}
+	if (rc < 0) b->signal_error = true;
+	return rc;
 }
 
-static int bridge_wait(int fd, short events)
+static int bridge_wait_until(struct bridge *b, int fd, short events, int64_t deadline)
 {
-	while (!bridge_signal) {
-		struct pollfd p = {.fd = fd, .events = events};
-		int rc = poll(&p, 1, 50);
+	for (;;) {
+		if (bridge_signals(b) < 0) return -1;
+		if (b->interrupted) { errno = EINTR; return -1; }
+		int timeout = -1;
+		if (deadline) {
+			int64_t remaining = deadline - st_mono_ns();
+			if (remaining <= 0) { errno = ETIMEDOUT; return -1; }
+			timeout = (int)((remaining + 999999) / 1000000);
+		}
+		struct pollfd p[2] = {{.fd = fd, .events = events}, {.fd = st_signals_fd(b->signals), .events = POLLIN}};
+		int rc = poll(p, 2, timeout);
 		if (rc < 0 && errno == EINTR) continue;
 		if (rc < 0) return -1;
-		if (rc && (p.revents & POLLNVAL)) { errno = EBADF; return -1; }
-		if (rc) return 0;
+		if (p[1].revents) continue;
+		if (p[0].revents & POLLNVAL) { errno = EBADF; return -1; }
+		if (p[0].revents) return 0;
 	}
-	errno = EINTR;
-	return -1;
+}
+
+static int bridge_wait(struct bridge *b, int fd, short events)
+{
+	return bridge_wait_until(b, fd, events, b->deadline);
 }
 
 static bool clean_text(const char *s)
@@ -97,13 +124,7 @@ invalid:
 
 static int random_bytes(unsigned char *p, size_t n)
 {
-	while (n && !bridge_signal) {
-		ssize_t rc = getrandom(p, n, 0);
-		if (rc < 0 && errno == EINTR) continue;
-		if (rc <= 0) return -1;
-		p += rc; n -= (size_t)rc;
-	}
-	return n ? -1 : 0;
+	return st_random_bytes(p, n);
 }
 
 struct bridge_address { socklen_t n; struct sockaddr_storage address; };
@@ -111,14 +132,25 @@ struct bridge_address { socklen_t n; struct sockaddr_storage address; };
 /* DNS runs in a short-lived native child so a stuck platform resolver cannot
  * retain a connection owner after SIGINT/SIGTERM. No shell/package is launched.
  * This is a CLI-only API, before worker threads are started. */
-static int bridge_connect(const st_url *url)
+static int bridge_connect(struct bridge *b, const st_url *url)
 {
+	/* Reserve the DNS child's PID until our own wait. An ignored/custom
+	 * SIGCHLD or auto-reaping policy could let kill() target a reused PID. */
+	struct sigaction child_action;
+	if (sigaction(SIGCHLD, NULL, &child_action) < 0 || child_action.sa_handler != SIG_DFL || (child_action.sa_flags & SA_NOCLDWAIT)) {
+		errno = EBUSY;
+		st_seterr("auth bridge: exclusive waitable DNS child ownership required");
+		return -1;
+	}
 	int pipefd[2];
-	if (pipe2(pipefd, O_CLOEXEC) < 0) return -1;
+	if (st_pipe_cloexec(pipefd) < 0) return -1;
 	pid_t pid = fork();
 	if (!pid) {
 		close(pipefd[0]);
+		close(st_signals_fd(b->signals));
 		signal(SIGINT, SIG_DFL); signal(SIGTERM, SIG_DFL); signal(SIGPIPE, SIG_DFL);
+		signal(SIGHUP, SIG_DFL); signal(SIGWINCH, SIG_DFL);
+		sigset_t empty; sigemptyset(&empty); pthread_sigmask(SIG_SETMASK, &empty, NULL);
 		struct addrinfo hints = {.ai_socktype = SOCK_STREAM, .ai_family = AF_UNSPEC}, *addresses = NULL;
 		if (!getaddrinfo(url->host, url->port, &hints, &addresses)) {
 			unsigned count = 0;
@@ -137,8 +169,8 @@ static int bridge_connect(const st_url *url)
 	close(pipefd[1]);
 	if (pid < 0) { close(pipefd[0]); return -1; }
 	struct bridge_address addresses[64]; size_t bytes = 0;
-	while (bytes < sizeof addresses && !bridge_signal) {
-		if (bridge_wait(pipefd[0], POLLIN) < 0) break;
+	while (bytes < sizeof addresses && !b->interrupted) {
+		if (bridge_wait(b, pipefd[0], POLLIN) < 0) break;
 		ssize_t n = read(pipefd[0], (char *)addresses + bytes, sizeof addresses - bytes);
 		if (n < 0 && errno == EINTR) continue;
 		if (n <= 0) break;
@@ -148,14 +180,15 @@ static int bridge_connect(const st_url *url)
 	/* SIGKILL is only for our resolver child, never the host engine. */
 	kill(pid, SIGKILL);
 	while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
-	for (size_t i = 0; i < bytes / sizeof addresses[0] && !bridge_signal; i++) {
+	for (size_t i = 0; i < bytes / sizeof addresses[0] && !b->interrupted; i++) {
+		if (st_mono_ns() >= b->deadline) break;
 		struct bridge_address *a = &addresses[i];
 		if (a->n > sizeof a->address) continue;
-		int fd = socket(a->address.ss_family, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+		int fd = st_socket_cloexec(a->address.ss_family, SOCK_STREAM, 0, true);
 		if (fd < 0) continue;
 		int rc = connect(fd, (struct sockaddr *)&a->address, a->n);
 		if (!rc) return fd;
-		if (errno == EINPROGRESS && !bridge_wait(fd, POLLOUT)) {
+		if (errno == EINPROGRESS && !bridge_wait(b, fd, POLLOUT)) {
 			int error = 0; socklen_t n = sizeof error;
 			if (!getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &n) && !error) return fd;
 		}
@@ -164,8 +197,6 @@ static int bridge_connect(const st_url *url)
 	st_seterr("auth bridge: DNS or TCP connection failed");
 	return -1;
 }
-
-struct bridge { int fd; st_tls *tls; };
 
 static short bridge_want(struct bridge *b, short plain)
 {
@@ -183,10 +214,11 @@ static ssize_t bridge_read(struct bridge *b, void *p, size_t n)
 static int bridge_send(struct bridge *b, const void *data, size_t n)
 {
 	const char *p = data;
-	while (n && !bridge_signal) {
+	int64_t deadline = b->deadline ? b->deadline : st_mono_ns() + 5000000000LL;
+	while (n && !b->interrupted) {
 		ssize_t rc = b->tls ? st_tls_write(b->tls, p, n) : send(b->fd, p, n, MSG_NOSIGNAL);
 		if (rc == ST_IO_AGAIN || (rc < 0 && !b->tls && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR))) {
-			if (bridge_wait(b->fd, bridge_want(b, POLLOUT)) < 0) return -1;
+			if (bridge_wait_until(b, b->fd, bridge_want(b, POLLOUT), deadline) < 0) return -1;
 			continue;
 		}
 		if (rc <= 0) return -1;
@@ -228,7 +260,7 @@ static int bridge_upgrade(struct bridge *b, const st_url *url, const char *autho
 		b->tls = st_tls_client(b->fd, url->host);
 		if (!b->tls) return -1;
 		int rc;
-		while ((rc = st_tls_handshake(b->tls)) == ST_IO_AGAIN) if (bridge_wait(b->fd, bridge_want(b, POLLIN)) < 0) return -1;
+		while ((rc = st_tls_handshake(b->tls)) == ST_IO_AGAIN) if (bridge_wait(b, b->fd, bridge_want(b, POLLIN)) < 0) return -1;
 		if (rc < 0) return -1;
 	}
 	unsigned char nonce[16], digest[20];
@@ -241,11 +273,11 @@ static int bridge_upgrade(struct bridge *b, const st_url *url, const char *autho
 	if (!rc) st_b64_encode(&accept, digest, sizeof digest);
 	st_buf_printf(&request, "GET %s HTTP/1.1\r\nHost: %s\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: %s\r\nAuthorization: Bearer %s\r\n\r\n", url->path, authority, key.p, token);
 	if (!rc) rc = bridge_send(b, request.p, request.n);
-	explicit_bzero(request.p, request.n); st_buf_free(&request); st_buf_free(&key); st_buf_free(&accept_source);
+	st_secure_zero(request.p, request.n); st_buf_free(&request); st_buf_free(&key); st_buf_free(&accept_source);
 	st_buf head = {0};
 	while (!rc && head.n < 32768) {
 		char c; ssize_t n = bridge_read(b, &c, 1);
-		if (n == ST_IO_AGAIN) { rc = bridge_wait(b->fd, bridge_want(b, POLLIN)); continue; }
+		if (n == ST_IO_AGAIN) { rc = bridge_wait(b, b->fd, bridge_want(b, POLLIN)); continue; }
 		if (n <= 0) { rc = -1; break; }
 		st_buf_put(&head, &c, 1);
 		if (head.n >= 4 && !memcmp(head.p + head.n - 4, "\r\n\r\n", 4)) break;
@@ -289,21 +321,39 @@ static int bridge_json(struct bridge *b, st_buf *json)
 
 /* Complete stdout is delivered before its subsequent exit status. Writes are
  * bounded and cancellation-aware even if a pipe consumer stops reading. */
-static int bridge_output(const unsigned char *p, size_t n)
+static void bridge_output_done(void *ud)
 {
-	while (n && !bridge_signal) {
-		if (bridge_wait(STDOUT_FILENO, POLLOUT) < 0) return -1;
-		size_t chunk = n < 4096 ? n : 4096;
-		ssize_t rc = write(STDOUT_FILENO, p, chunk);
-		if (rc < 0 && errno == EINTR) continue;
-		if (rc <= 0) return -1;
-		p += rc; n -= (size_t)rc;
+	struct bridge *b = ud;
+	if (b->output_waiting) st_loop_stop(b->loop);
+}
+
+static void bridge_output_error(void *ud, int error)
+{
+	st_seterr("auth bridge: stdout: %s", strerror(error));
+	bridge_output_done(ud);
+}
+
+static void bridge_signal_ready(st_loop *loop, int fd, uint32_t events, void *ud)
+{
+	struct bridge *b = ud;
+	if (bridge_signals(b) < 0 || b->interrupted) st_loop_stop(loop);
+}
+
+static int bridge_output(struct bridge *b, const unsigned char *p, size_t n)
+{
+	st_out_write(b->output, p, n);
+	st_out_flush(b->output);
+	while (st_out_pending(b->output) && !b->interrupted && !b->signal_error && !st_out_error(b->output)) {
+		b->output_waiting = true;
+		int rc = st_loop_run(b->loop);
+		b->output_waiting = false;
+		if (rc < 0) return -1;
 	}
-	return n ? -1 : 0;
+	return b->interrupted || b->signal_error || st_out_error(b->output) ? -1 : 0;
 }
 
 /* Return 0 for stdout, 1 for an exit frame, -1 for malformed/error. */
-static int bridge_message(const char *data, size_t n, int *code)
+static int bridge_message(struct bridge *b, const char *data, size_t n, int *code)
 {
 	st_arena *arena = st_arena_new(0);
 	st_json *v = st_json_parse(arena, data, n);
@@ -315,7 +365,7 @@ static int bridge_message(const char *data, size_t n, int *code)
 		if (encoded && encoded->type == ST_JSON_STRING) {
 			unsigned char *decoded = st_xmalloc(st_b64_decoded_max(encoded->n) + 1);
 			long bytes = st_b64_decode(encoded->s, encoded->n, decoded);
-			if (bytes >= 0) rc = bridge_output(decoded, (size_t)bytes);
+			if (bytes >= 0) rc = bridge_output(b, decoded, (size_t)bytes);
 			free(decoded);
 		}
 	} else if (type && !strcmp(type, "exit")) {
@@ -351,7 +401,7 @@ static int bridge_frames(struct bridge *b, st_buf *wire, st_buf *message, bool *
 			else if (op != 0 || !*fragmented) return -1;
 			st_buf_put(message, payload, (size_t)n);
 			if (final) {
-				int rc = bridge_message(message->p, message->n, code);
+				int rc = bridge_message(b, message->p, message->n, code);
 				message->n = 0; *fragmented = false;
 				if (rc) return rc;
 			}
@@ -364,18 +414,21 @@ static int bridge_frames(struct bridge *b, st_buf *wire, st_buf *message, bool *
 
 static int bridge_terminal(struct bridge *b, size_t count, const char *const args[])
 {
+	bool raw = isatty(STDIN_FILENO);
+	if (raw) {
+		if (st_term_saved()) { errno = EBUSY; st_seterr("auth bridge: terminal already owned"); return -1; }
+		if (st_term_raw(STDIN_FILENO) < 0) return -1;
+	}
 	unsigned cols, rows; bridge_dimensions(&cols, &rows);
 	st_buf json = {0}; st_buf_puts(&json, "{\"type\":\"start\",\"argv\":[");
 	for (size_t i = 0; i < count; i++) { if (i) st_buf_puts(&json, ","); st_json_put_cstr(&json, args[i]); }
 	st_buf_printf(&json, "],\"cols\":%u,\"rows\":%u}", cols, rows);
-	if (bridge_json(b, &json) < 0) return -1;
-	struct termios original; bool raw = tcgetattr(STDIN_FILENO, &original) == 0;
-	if (raw) { struct termios mode = original; cfmakeraw(&mode); if (tcsetattr(STDIN_FILENO, TCSANOW, &mode) < 0) return -1; }
+	if (bridge_json(b, &json) < 0) { if (raw) st_term_restore_modes(); return -1; }
 	st_buf wire = {0}, message = {0}; bool fragmented = false, input = true;
 	int code = -1; short read_events = POLLIN;
-	while (!bridge_signal) {
-		if (bridge_resize) {
-			bridge_resize = 0; bridge_dimensions(&cols, &rows);
+	while (bridge_signals(b) == 0 && !b->interrupted) {
+		if (b->resize) {
+			b->resize = false; bridge_dimensions(&cols, &rows);
 			st_buf_printf(&json, "{\"type\":\"resize\",\"cols\":%u,\"rows\":%u}", cols, rows);
 			if (bridge_json(b, &json) < 0) break;
 		}
@@ -390,10 +443,11 @@ static int bridge_terminal(struct bridge *b, size_t count, const char *const arg
 		}
 		if (n != ST_IO_AGAIN) { st_seterr("auth bridge closed before command completion"); break; }
 		read_events = bridge_want(b, POLLIN);
-		struct pollfd fds[2] = {{.fd = b->fd, .events = read_events}, {.fd = input ? STDIN_FILENO : -1, .events = POLLIN}};
-		int rc = poll(fds, 2, 50);
+		struct pollfd fds[3] = {{.fd = b->fd, .events = read_events}, {.fd = input ? STDIN_FILENO : -1, .events = POLLIN}, {.fd = st_signals_fd(b->signals), .events = POLLIN}};
+		int rc = poll(fds, 3, -1);
 		if (rc < 0 && errno == EINTR) continue;
 		if (rc < 0 || (fds[0].revents & POLLNVAL)) break;
+		if (fds[2].revents) continue;
 		if (input && fds[1].revents) {
 			unsigned char bytes[4096]; ssize_t got = read(STDIN_FILENO, bytes, sizeof bytes);
 			if (got < 0 && errno == EINTR) continue;
@@ -404,7 +458,7 @@ static int bridge_terminal(struct bridge *b, size_t count, const char *const arg
 		}
 	}
 	st_buf_free(&wire); st_buf_free(&message); st_buf_free(&json);
-	if (raw) { while (tcsetattr(STDIN_FILENO, TCSANOW, &original) < 0 && errno == EINTR) {} }
+	if (raw) st_term_restore_modes();
 	return code;
 }
 
@@ -415,6 +469,7 @@ int st_auth_bridge_cli(size_t count, const char *const args[])
 		st_seterr("auth bridge: explicit ws(s) URL and capability of 24..4096 bytes are required"); return -1;
 	}
 	if (bridge_arguments(count, args) < 0) return -1;
+	if (isatty(STDIN_FILENO) && st_term_saved()) { errno = EBUSY; st_seterr("auth bridge: terminal already owned"); return -1; }
 	if (strlen(endpoint) > 4096 || !clean_text(endpoint) || strchr(endpoint, ' ') || strchr(endpoint, '#')) { st_seterr("auth bridge: invalid URL"); return -1; }
 	st_buf http = {0};
 	const char *authority;
@@ -427,19 +482,29 @@ int st_auth_bridge_cli(size_t count, const char *const args[])
 	char *host = st_xstrndup(authority, strcspn(authority, "/?"));
 	/* Reject malformed bracket authorities rather than accepting parser leftovers. */
 	if (strchr(host, '@') || (*host == '[' && strchr(host, ']') && strchr(host, ']')[1] && strchr(host, ']')[1] != ':')) { free(host); st_buf_free(&http); st_seterr("auth bridge: invalid URL authority"); return -1; }
-	const int signals[] = {SIGINT, SIGTERM, SIGWINCH, SIGPIPE}; struct sigaction saved[4]; size_t installed = 0;
-	struct sigaction action = {.sa_handler = bridge_interrupt}; sigemptyset(&action.sa_mask);
-	bridge_signal = bridge_resize = 0;
-	for (; installed < ST_ARRAY_LEN(signals); installed++) if (sigaction(signals[installed], &action, &saved[installed]) < 0) break;
-	struct bridge b = {.fd = -1}; int code = -1;
+	struct bridge b = {.fd = -1, .deadline = st_mono_ns() + 5000000000LL}; int code = -1;
+	sigset_t set; sigemptyset(&set);
+	sigaddset(&set, SIGINT); sigaddset(&set, SIGTERM); sigaddset(&set, SIGHUP); sigaddset(&set, SIGWINCH);
+	b.signals = st_signals_new(&set);
 	st_seterr("auth bridge: connection or terminal protocol failed");
-	if (installed == ST_ARRAY_LEN(signals)) {
-		b.fd = bridge_connect(&url);
-		if (b.fd >= 0 && !bridge_upgrade(&b, &url, host, token)) code = bridge_terminal(&b, count, args);
+	if (b.signals) {
+		b.fd = bridge_connect(&b, &url);
+		if (b.fd >= 0 && !bridge_upgrade(&b, &url, host, token)) {
+			b.deadline = 0;
+			b.loop = st_loop_new();
+			b.output = st_out_new(b.loop, STDOUT_FILENO);
+			st_out_protect_pipe(b.output);
+			st_out_on_error(b.output, bridge_output_error, &b);
+			st_out_on_drain(b.output, bridge_output_done, &b);
+			if (!st_out_error(b.output) && st_loop_add_fd(b.loop, st_signals_fd(b.signals), ST_EV_READ, bridge_signal_ready, &b) == 0)
+				code = bridge_terminal(&b, count, args);
+		}
 	}
 	if (b.fd >= 0) close(b.fd);
 	st_tls_free(b.tls);
-	if (bridge_signal) code = 128 + bridge_signal;
-	while (installed) { installed--; sigaction(signals[installed], &saved[installed], NULL); }
+	st_out_free(b.output);
+	if (b.loop) { st_loop_del_fd(b.loop, st_signals_fd(b.signals)); st_loop_free(b.loop); }
+	if (b.interrupted) code = 128 + b.interrupted;
+	if (b.signals && st_signals_close(b.signals, true) < 0) code = -1;
 	free(host); st_buf_free(&http); return code;
 }

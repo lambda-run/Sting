@@ -477,7 +477,15 @@ static void test_sibling_helper(void)
 	snprintf(sting, sizeof sting, "%s/sting", directory);
 	snprintf(helper, sizeof helper, "%s/sting-auth", directory);
 	CHECK(copy_executable("./bin/sting", sting) == 0);
-	CHECK(copy_executable("/proc/self/exe", helper) == 0);
+#if defined(__APPLE__)
+	char self[4096];
+	uint32_t sn = sizeof self;
+	CHECK(_NSGetExecutablePath(self, &sn) == 0);
+	const char *self_exe = self;
+#else
+	const char *self_exe = "/proc/self/exe";
+#endif
+	CHECK(copy_executable(self_exe, helper) == 0);
 	pid_t pid = fork();
 	if (pid == 0) {
 		unsetenv("STING_AUTH_HELPER");

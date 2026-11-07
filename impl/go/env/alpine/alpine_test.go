@@ -17,8 +17,9 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"syscall"
 	"testing"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/lambda-run/Sting/env/store"
 	"github.com/lambda-run/Sting/toml"
@@ -38,11 +39,11 @@ func TestExpandRepositories(t *testing.T) {
 		t.Fatal(errs, kerr)
 	}
 	want := []Repo{
-		{"", TypeV2, m + "/v3.24/main"},
-		{"@t", TypeV2, "https://x.org/v3.24/testing"},
-		{"@t", TypeV2, "https://x.org/v3.24/community"},
-		{"@n", TypeNDX, "file:///srv/repo/APKINDEX.tar.gz"},
-		{"", TypeV2, "/local/repo"},
+		{Type: TypeV2, URL: m + "/v3.24/main"},
+		{Tag: "@t", Type: TypeV2, URL: "https://x.org/v3.24/testing"},
+		{Tag: "@t", Type: TypeV2, URL: "https://x.org/v3.24/community"},
+		{Tag: "@n", Type: TypeNDX, URL: "file:///srv/repo/APKINDEX.tar.gz"},
+		{Type: TypeV2, URL: "/local/repo"},
 	}
 	if len(repos) != len(want) {
 		t.Fatalf("got %v", repos)
@@ -417,7 +418,7 @@ func TestLayerBelowOpaque(t *testing.T) {
 	}
 	os.WriteFile(filepath.Join(upper, "etc/a"), []byte("same"), 0644)
 	os.WriteFile(filepath.Join(upper, "keep"), []byte("same"), 0644)
-	err = syscall.Setxattr(filepath.Join(upper, "etc"), "user.overlay.opaque", []byte("y"), 0)
+	err = unix.Setxattr(filepath.Join(upper, "etc"), "user.overlay.opaque", []byte("y"), 0)
 	if err != nil {
 		t.Skipf("user xattrs: %v", err)
 	}

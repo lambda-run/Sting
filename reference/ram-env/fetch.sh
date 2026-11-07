@@ -102,4 +102,4 @@ if [ "${1:-}" = --pin ]; then pins; exit 0; fi
 
 export -f one hint fetch_repo fetch_paper fetch_doc
 export here UA
-tail -n +2 "$manifest" | tr '\n' '\0' | xargs -0 -P "$JOBS" -I{} bash -c 'one "$1"' _ {}
+tail -n +2 "$manifest" | tr '\n' '\0' | xargs -0 -P "$JOBS" -n1 bash -c 'one "$1"' _

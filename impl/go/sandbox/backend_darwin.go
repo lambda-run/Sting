@@ -573,10 +573,23 @@ func (s *Sandbox) Spawn(spec proc.Spec) (proc.Process, error) {
 		return nil, ErrClosed
 	}
 	s.mu.Unlock()
-	env := make([]vmwire.EnvEntry, 0, len(spec.Env))
+	env := make([]vmwire.EnvEntry, 0, len(spec.Env)+1)
 	for _, e := range spec.Env {
 		k, v, _ := strings.Cut(e, "=")
 		env = append(env, vmwire.EnvEntry{Name: k, Value: v})
+	}
+	// Networking on the Darwin guest is a sting-sh loopback→host forwarder:
+	// tell sting-sh to bind 127.0.0.1's ephemeral range and relay to the
+	// VZLaunch NetForward listener when the sandbox is not network-isolated.
+	// STING_NET_HOST selects the host transport: unset dials the host over
+	// vsock :1026 (the vzlaunch guest has no NIC); a gateway address dials
+	// it directly (e.g. the Lima usernet host at 192.168.5.2). The broker's
+	// own environment carries the deployment's choice through to sting-sh.
+	if !s.opts.NoNet {
+		env = append(env, vmwire.EnvEntry{Name: "STING_NET", Value: "1"})
+		if h := os.Getenv("STING_NET_HOST"); h != "" {
+			env = append(env, vmwire.EnvEntry{Name: "STING_NET_HOST", Value: h})
+		}
 	}
 	// The wire requires env names strictly ascending and unique (canonical
 	// order): dedupe with the later occurrence winning, then sort — the

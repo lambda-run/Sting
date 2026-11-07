@@ -7,7 +7,9 @@
  * this process; nothing is estimated.
  */
 #include <errno.h>
+#if defined(__GLIBC__)
 #include <gnu/libc-version.h>
+#endif
 #include <netinet/in.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -26,6 +28,8 @@
 #include "sting/json.h"
 #include "sting/llm.h"
 #include "sting/loop.h"
+#include "sting/memory.h"
+#include "platform.h"
 
 /* Workload sizes (bench.go). */
 #define CLASSIFICATIONS 10000
@@ -52,7 +56,7 @@ typedef struct {
 	bool json;
 	bool only[ST_ARRAY_LEN(names)];
 	bool all;
-	kv base[8];
+	kv base[12];
 	size_t nbase;
 	long long max_rss;
 } bench;
@@ -158,32 +162,21 @@ static void emit(bench *b, const char *name, double value, const char *unit, con
 	st_buf_free(&out);
 }
 
-/* VmRSS and VmHWM in kB from /proc/self/status. */
+/* Platform self RSS/peak, in 1024-byte units (never deployment memory). */
 static int proc_status(long long *rss, long long *hwm)
 {
-	FILE *f = fopen("/proc/self/status", "r");
-	if (!f) {
-		st_seterr("bench: /proc/self/status: %s", strerror(errno));
+	int64_t current, peak;
+	if (st_memory_sample(&current, &peak) < 0) {
+		st_seterr("bench: process memory: %s", strerror(errno));
 		return -1;
 	}
-	char line[256];
-	*rss = *hwm = 0;
-	while (fgets(line, sizeof line, f)) {
-		if (!strncmp(line, "VmRSS:", 6))
-			*rss = atoll(line + 6);
-		else if (!strncmp(line, "VmHWM:", 6))
-			*hwm = atoll(line + 6);
-	}
-	fclose(f);
-	if (!*rss || !*hwm) {
-		st_seterr("bench: VmRSS/VmHWM missing from /proc/self/status");
-		return -1;
-	}
+	*rss = current;
+	*hwm = peak;
 	return 0;
 }
 
-/* The kernel's VmHWM is maintained from cached per-thread counters and can
- * lag a VmRSS read; the peak reports the larger of the two (bench.go). */
+/* Current/peak reads are not atomic. Linux VmHWM can lag a VmRSS read;
+ * report max(kernel peak, observed RSS) on both platforms (bench.go). */
 static int sample(bench *b, long long *rss, long long *hwm)
 {
 	if (proc_status(rss, hwm) < 0)
@@ -193,10 +186,29 @@ static int sample(bench *b, long long *rss, long long *hwm)
 	return 0;
 }
 
-static void base_conditions(bench *b)
+static void emit_memory_peak(bench *b, long long rss, long long hwm)
+{
+	char peak[32], current[32], sampled[32];
+	snprintf(peak, sizeof peak, "%lld", hwm);
+	snprintf(current, sizeof current, "%lld", rss);
+	snprintf(sampled, sizeof sampled, "%lld", b->max_rss);
+	emit(b, "rss_peak_kb", (double)(hwm > b->max_rss ? hwm : b->max_rss), "kB",
+	     (const char *const[]){"phase", ST_MEMORY_PEAK_PHASE, ST_MEMORY_PEAK_KEY, peak,
+				   ST_MEMORY_RSS_KEY, current, ST_MEMORY_SAMPLE_KEY, sampled, NULL});
+}
+
+static int base_conditions(bench *b)
 {
 	struct utsname u;
-	uname(&u);
+	if (uname(&u) < 0) {
+		st_seterr("bench: uname: %s", strerror(errno));
+		return -1;
+	}
+	long cpus = sysconf(_SC_NPROCESSORS_ONLN);
+	if (cpus <= 0) {
+		st_seterr("bench: sysconf(_SC_NPROCESSORS_ONLN): no positive CPU count");
+		return -1;
+	}
 	size_t i = 0;
 	b->base[i].k = "cc";
 	snprintf(b->base[i++].v, sizeof b->base[0].v, "%s",
@@ -209,7 +221,7 @@ static void base_conditions(bench *b)
 #endif
 	);
 	b->base[i].k = "build";
-	snprintf(b->base[i++].v, sizeof b->base[0].v, "-std=c17 %s%s%s, -ldl only (OpenSSL dlopen'ed on first TLS use)",
+	snprintf(b->base[i++].v, sizeof b->base[0].v, "-std=c17 %s%s%s (OpenSSL dlopen'ed on first TLS use)",
 #if defined(__OPTIMIZE_SIZE__)
 		 "-Os",
 #elif defined(__OPTIMIZE__)
@@ -229,14 +241,29 @@ static void base_conditions(bench *b)
 #endif
 	);
 	b->base[i].k = "libc";
+#if defined(__GLIBC__)
 	snprintf(b->base[i++].v, sizeof b->base[0].v, "glibc %s", gnu_get_libc_version());
+#elif defined(__APPLE__)
+	snprintf(b->base[i++].v, sizeof b->base[0].v, "Darwin libSystem");
+#else
+	snprintf(b->base[i++].v, sizeof b->base[0].v, "unknown libc");
+#endif
 	b->base[i].k = "os_arch";
 	snprintf(b->base[i++].v, sizeof b->base[0].v, "%s %s/%s", u.sysname, u.release, u.machine);
 	b->base[i].k = "cpus";
-	snprintf(b->base[i++].v, sizeof b->base[0].v, "%ld", sysconf(_SC_NPROCESSORS_ONLN));
+	snprintf(b->base[i++].v, sizeof b->base[0].v, "%ld", cpus);
 	b->base[i].k = "threads";
 	snprintf(b->base[i++].v, sizeof b->base[0].v, "1 event-loop thread (+1 fixture server thread during the stream)");
+	b->base[i].k = "rss_source";
+	snprintf(b->base[i++].v, sizeof b->base[0].v, "%s", ST_MEMORY_RSS_SOURCE);
+	b->base[i].k = "peak_rss_source";
+	snprintf(b->base[i++].v, sizeof b->base[0].v, "%s", ST_MEMORY_PEAK_SOURCE);
+	b->base[i].k = "memory_unit_bytes";
+	snprintf(b->base[i++].v, sizeof b->base[0].v, "1024");
+	b->base[i].k = "memory_scope";
+	snprintf(b->base[i++].v, sizeof b->base[0].v, "current frontend process only; excludes VM, helpers and deployment");
 	b->nbase = i;
+	return 0;
 }
 
 /* ---- spec vectors ---- */
@@ -668,7 +695,7 @@ static int bench_stream(stream_stats *st)
 	fixture f;
 	new_fixture(&f, STREAM_TOKENS);
 	fixture_server s = {.f = &f};
-	s.lfd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+	s.lfd = st_socket_cloexec(AF_INET, SOCK_STREAM, 0, false);
 	struct sockaddr_in sa = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
 	socklen_t sl = sizeof sa;
 	if (s.lfd < 0 || bind(s.lfd, (struct sockaddr *)&sa, sizeof sa) < 0 || listen(s.lfd, 4) < 0 ||
@@ -736,7 +763,7 @@ static int bench_stream(stream_stats *st)
 static int run(bench *b, const char *spec)
 {
 	long long rss, hwm;
-	char s1[512], s2[512], s3[512], s4[512];
+	char s1[512], s2[512], s3[512];
 	if (sample(b, &rss, &hwm) < 0)
 		return -1;
 	emit(b, "rss_idle_kb", (double)rss, "kB",
@@ -806,12 +833,7 @@ static int run(bench *b, const char *spec)
 	}
 	if (sample(b, &rss, &hwm) < 0)
 		return -1;
-	snprintf(s1, sizeof s1, "%lld", hwm);
-	snprintf(s2, sizeof s2, "%lld", rss);
-	snprintf(s4, sizeof s4, "%lld", b->max_rss);
-	emit(b, "rss_peak_kb", (double)(hwm > b->max_rss ? hwm : b->max_rss), "kB",
-	     (const char *const[]){"phase", "end of run: max(VmHWM, highest VmRSS sampled)", "vmhwm_kb", s1,
-				   "vmrss_kb", s2, "max_sampled_vmrss_kb", s4, NULL});
+	emit_memory_peak(b, rss, hwm);
 	return 0;
 }
 
@@ -870,8 +892,7 @@ int cmd_bench(int argc, char **argv)
 			p += l + (p[l] == ',');
 		}
 	}
-	base_conditions(&b);
-	if (run(&b, spec) < 0) {
+	if (base_conditions(&b) < 0 || run(&b, spec) < 0) {
 		fprintf(stderr, "sting bench: %s\n", st_errmsg());
 		return 1;
 	}

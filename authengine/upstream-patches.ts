@@ -77,7 +77,7 @@ export function reconcileTerminalCodexItems(source: string): string {
 }
 
 /** Keep the upstream binding/validation path, but load only the packaged adjacent addon. */
-export function useAdjacentNativeAddon(source: string): string {
+export function useAdjacentNativeAddon(source: string, filename = "pi_natives.linux-x64-baseline.node", isa = "baseline"): string {
   const sha256 = createHash("sha256").update(source).digest("hex");
   if (sha256 !== "9288d96bebda7acc59251e6ebeaddd107b2dcfc2fedd9b7fd1a2e60f70a1d3d9") throw new Error("Pinned native loader changed; review adjacent-addon packaging");
   const contextStart = source.indexOf("/**\n * Initialize the loader context:");
@@ -93,18 +93,18 @@ export function useAdjacentNativeAddon(source: string): string {
   const cleanup = "\t        cleanupStaleNativeVersions({ nativesDir: ctx.nativesDir, currentVersion: ctx.packageVersion });";
   if (contextStart < 0 || contextEnd < 0 || helpStart < 0 || helpEnd < 0 || !source.includes(staging) || !source.includes(cleanup)) throw new Error("Pinned adjacent native loader anchors are missing");
   const context = [
-    "/** Resolve only the unchanged baseline addon beside the real executable. */",
+    "/** Resolve only the pinned unchanged platform addon beside the real executable. */",
     "export function initLoaderContext() {",
     "\tconst execDir = path.dirname(fs.realpathSync(process.execPath));",
     "\tconst platformTag = `${process.platform}-${process.arch}`;",
     "\tconst packageVersion = packageJson.version;",
-    "\tconst addonFilenames = [\"pi_natives.linux-x64-baseline.node\"];",
+    `\tconst addonFilenames = [${JSON.stringify(filename)}];`,
     "\treturn {",
     "\t\tplatformTag, packageVersion,",
     "\t\tnativeDir: execDir, leafPackageDir: null, versionedDir: execDir, nativesDir: execDir,",
     "\t\tisCompiledBinary: true, stageFromNodeModules: false, isWorkspaceLoad: false,",
-    "\t\tselectedVariant: \"baseline\", addonFilenames,",
-    "\t\taddonLabel: `${platformTag} (baseline, adjacent package)`,",
+    `\t\tselectedVariant: ${isa === "baseline" ? '"baseline"' : "null"}, addonFilenames,`,
+    `\t\taddonLabel: platformTag + ${JSON.stringify(` (${isa}, adjacent package)`)},`,
     "\t\tcandidates: addonFilenames.map(filename => path.join(execDir, filename)),",
     "\t};",
     "}",
@@ -112,7 +112,7 @@ export function useAdjacentNativeAddon(source: string): string {
   ].join("\n");
   const help = [
     "function buildHelpMessage(ctx) {",
-    "\treturn `Install the complete sting-auth package, including the unchanged @oh-my-pi/pi-natives@${ctx.packageVersion} baseline addon at ${ctx.candidates[0]}.`;",
+    "\treturn `Install the complete sting-auth package, including the unchanged @oh-my-pi/pi-natives@${ctx.packageVersion} platform addon at ${ctx.candidates[0]}.`;",
     "}",
     "",
   ].join("\n");

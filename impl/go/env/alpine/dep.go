@@ -9,11 +9,13 @@ package alpine
 import (
 	"errors"
 	"strings"
+
+	"github.com/lambda-run/Sting/env/alpine/recipe"
 )
 
 // apk error codes the dependency and index code returns (src/print.c).
 var (
-	ErrDependencyFormat = errors.New("dependency format is invalid")
+	ErrDependencyFormat = recipe.ErrDependencyFormat
 	ErrPkgVersionFormat = errors.New("package version is invalid")
 	ErrV2DBFormat       = errors.New("v2 database format error")
 	ErrV2PkgFormat      = errors.New("v2 package format error")
@@ -27,94 +29,36 @@ var (
 // `[!]name[@tag][op version]` (apk_blob_pull_dep with tags allowed, nothing
 // following, version valid), as `apk add` accepts it.
 func ParseWorldDep(s string) error {
-	if s == "" {
-		return ErrDependencyFormat
-	}
-	db := NewDatabase("")
-	_, ok := db.ParseDep(s, true)
-	if !ok {
-		return ErrDependencyFormat
-	}
-	return nil
+	return recipe.ParseWorldDep(s)
 }
 
 const (
-	ctypeHexDigit = iota
-	ctypeVersionSuffix
-	ctypeDependencyComparer
-	ctypeDependencySeparator
+	ctypeHexDigit            = recipe.CtypeHexDigit
+	ctypeVersionSuffix       = recipe.CtypeVersionSuffix
+	ctypeDependencyComparer  = recipe.CtypeDependencyComparer
+	ctypeDependencySeparator = recipe.CtypeDependencySeparator
 )
 
-// ctypeTable holds one bit per class for every byte (src/ctype.c).
-var ctypeTable, digitTable = func() (ct [256]uint8, dt [256]uint8) {
-	for c := range 256 {
-		b := byte(c)
-		if (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') {
-			ct[c] |= 1 << ctypeHexDigit
-		}
-		if b >= 'a' && b <= 'z' {
-			ct[c] |= 1 << ctypeVersionSuffix
-		}
-		if b == '<' || b == '=' || b == '>' || b == '~' {
-			ct[c] |= 1 << ctypeDependencyComparer
-		}
-		if b == ' ' || b == '\n' {
-			ct[c] |= 1 << ctypeDependencySeparator
-		}
-		switch {
-		case b >= '0' && b <= '9':
-			dt[c] = b - '0'
-		case b >= 'a' && b <= 'f':
-			dt[c] = b - 'a' + 10
-		case b >= 'A' && b <= 'F':
-			dt[c] = b - 'A' + 10
-		case b == '+':
-			dt[c] = 0x3e
-		default:
-			dt[c] = 0xff
-		}
-	}
-	return
-}()
-
-func ctypeIs(c byte, class int) bool { return ctypeTable[c]&(1<<class) != 0 }
+// Keep byte classification shared with the portable version/dependency parser.
+func ctypeIs(c byte, class int) bool { return recipe.CtypeIs(c, class) }
 
 // blobSpn is apk_blob_spn: the leading run of class characters and the rest.
 func blobSpn(s string, class int) (string, string) {
-	i := 0
-	for i < len(s) && ctypeIs(s[i], class) {
-		i++
-	}
-	return s[:i], s[i:]
+	return recipe.BlobSpn(s, class)
 }
 
 // blobCspn is apk_blob_cspn: the leading run of non-class characters and
 // the rest.
 func blobCspn(s string, class int) (string, string) {
-	i := 0
-	for i < len(s) && !ctypeIs(s[i], class) {
-		i++
-	}
-	return s[:i], s[i:]
+	return recipe.BlobCspn(s, class)
 }
 
 // digitDecode is the dx() table of src/blob.c.
-func digitDecode(c byte) int { return int(digitTable[c]) }
+func digitDecode(c byte) int { return recipe.DigitDecode(c) }
 
 // blobPullUint is apk_blob_pull_uint.
 func blobPullUint(b *string, radix int) uint64 {
-	var val uint64
-	s := *b
-	for len(s) > 0 && s[0] != 0 {
-		ch := digitDecode(s[0])
-		if ch >= radix {
-			break
-		}
-		val = val*uint64(radix) + uint64(ch)
-		s = s[1:]
-	}
-	*b = s
-	return val
+	return recipe.BlobPullUint(b, radix)
 }
 
 func b64Decode(c byte) byte {
@@ -312,24 +256,7 @@ func (d *Dependency) Conflict() bool { return d.Op&VersionConflict != 0 }
 
 // depParse is apk_dep_parse.
 func depParse(spec string) (name string, op int, version string, ok bool) {
-	if strings.HasPrefix(spec, "!") {
-		spec = spec[1:]
-		op |= VersionConflict
-	}
-	n, bop := blobCspn(spec, ctypeDependencyComparer)
-	if len(bop) > 0 {
-		var ver string
-		bop, ver = blobSpn(bop, ctypeDependencyComparer)
-		if len(ver) == 0 {
-			return "", DepMaskAny, "", false
-		}
-		op |= VersionResultMask(bop)
-		if op&^VersionConflict == 0 {
-			return "", DepMaskAny, "", false
-		}
-		return n, op, ver, true
-	}
-	return spec, op | DepMaskAny, "", true
+	return recipe.ParseDependency(spec)
 }
 
 // pullDep is apk_blob_pull_dep. It returns the rest of the blob; ok false

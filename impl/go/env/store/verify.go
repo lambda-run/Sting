@@ -155,7 +155,7 @@ func checkObject(path, rel string) string {
 	if err != nil || got != sum {
 		return "content does not match its id"
 	}
-	if st.Mode&07777 != mode {
+	if uint32(st.Mode)&07777 != mode {
 		return "mode does not match its name"
 	}
 	return ""
@@ -273,7 +273,7 @@ func (s *Store) entryMatches(t Tier, root string, e *Entry, st *syscall.Stat_t) 
 	path := filepath.Join(root, e.Path)
 	switch e.Type {
 	case TypeDir:
-		return st.Mode&syscall.S_IFMT == syscall.S_IFDIR && st.Mode&07777 == e.Mode
+		return st.Mode&syscall.S_IFMT == syscall.S_IFDIR && uint32(st.Mode)&07777 == e.Mode
 	case TypeSymlink:
 		if st.Mode&syscall.S_IFMT != syscall.S_IFLNK {
 			return false
@@ -281,7 +281,7 @@ func (s *Store) entryMatches(t Tier, root string, e *Entry, st *syscall.Stat_t) 
 		target, err := os.Readlink(path)
 		return err == nil && target == e.Target
 	case TypeFile:
-		if st.Mode&syscall.S_IFMT != syscall.S_IFREG || st.Mode&07777 != e.Mode || st.Size != e.Size {
+		if st.Mode&syscall.S_IFMT != syscall.S_IFREG || uint32(st.Mode)&07777 != e.Mode || st.Size != e.Size {
 			return false
 		}
 		var ost syscall.Stat_t

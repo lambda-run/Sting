@@ -11,6 +11,7 @@
 #include <string.h>
 #include <unistd.h>
 #include "sting/json.h"
+#include "platform.h"
 
 static const char *auth_fixture_value(const char *provider)
 {
@@ -128,10 +129,8 @@ static int auth_fixture_main(int argc, char **argv)
 static void auth_fixture_setup(void)
 {
 	char executable[4096];
-	ssize_t n = readlink("/proc/self/exe", executable, sizeof executable - 1);
-	if (n < 0 || (size_t)n >= sizeof executable - 1)
+	if (st_executable_path(executable, sizeof executable) < 0)
 		abort();
-	executable[n] = '\0';
 	setenv("STING_AUTH_HELPER", executable, 1);
 	setenv("STING_TEST_AUTH_ACTIVE", "1", 1);
 }

@@ -11,6 +11,9 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <dirent.h>
+#include <poll.h>
+#include <stdatomic.h>
+#include <pthread.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <pwd.h>
@@ -18,25 +21,126 @@
 #include "sting/rt.h"
 #include "sting/sandbox.h"
 #include "sting/json.h"
+#include "sting/http.h"
 #include "sting/vmclient.h"
 #include "sting/vmrequest.h"
 #include "sting/vmreply.h"
 #include "sting/vmwindows.h"
 #include "sting/vmhello.h"
 
+/* Upload-time snapshot of one host path — Apply's baseline: the host file's
+ * current digest is verified against this before a fetched change may
+ * overwrite it (matching Go vmupload.Entry + hostBaseline). */
+typedef struct {
+	char *path;          /* canonical relative path */
+	uint8_t digest[32];  /* sha256 of regular-file content at upload */
+	int64_t size;
+	uint32_t mode;
+	uint8_t kind;        /* 'f' file, 'd' dir, 'l' link */
+	char *target;        /* link text for 'l' */
+} st_manifest_entry;
+
 /* A guest-side sandbox: one persistent target/workspace + the config to
  * open a fresh serialized session per operation. */
 struct st_sandbox {
 	st_vmclient_config cfg;
+	st_vmtls_identity id;
 	char lower[1024];
 	char target_hex[33]; /* wsPath suffix */
 	int64_t size;
+	bool no_net;
 	bool closed;
 	st_vmclient *uploaded; /* retained only during create+upload */
+	st_manifest_entry *manifest; /* upload-time host snapshot */
+	size_t n_manifest;
 };
 
 static const char broker_sock[] = "/tmp/sting-vz.sock";
 static const char ws_root[] = "/var/sting/ws";
+static const char deployment_file[] = "/.local/share/sting/vmvz/deployment.json";
+
+static char *load_pem(const char *path, size_t *n_out);
+
+static int unhex(const char *s, uint8_t *out, size_t n)
+{
+	for (size_t i = 0; i < n; i++) {
+		int hi = s[2 * i], lo = s[2 * i + 1];
+		hi = hi >= '0' && hi <= '9' ? hi - '0' : hi >= 'a' && hi <= 'f' ? hi - 'a' + 10 : -1;
+		lo = lo >= '0' && lo <= '9' ? lo - '0' : lo >= 'a' && lo <= 'f' ? lo - 'a' + 10 : -1;
+		if (hi < 0 || lo < 0)
+			return -1;
+		out[i] = (uint8_t)(hi << 4 | lo);
+	}
+	return s[2 * n] == '\0' ? 0 : -1;
+}
+
+/* The deployment's bootstrap document (Go loadDeployment): the broker
+ * socket plus the binding and the create/diff digests the admission policy
+ * must match. Absent or malformed files are not fatal — the bare socket
+ * default stands (Go backendConfig). cfg->sock points into `sockbuf`. */
+static void load_deployment(st_vmclient_config *cfg, char *sockbuf, size_t sockcap)
+{
+	const char *home = getenv("HOME");
+	if (!home || !*home)
+		home = getpwuid(getuid())->pw_dir;
+	if (!home)
+		return;
+	char path[1100];
+	snprintf(path, sizeof path, "%s%s", home, deployment_file);
+	size_t n;
+	char *data = load_pem(path, &n);
+	if (!data)
+		return;
+	st_arena *a = st_arena_new(4096);
+	st_json *j = st_json_parse(a, data, n);
+	free(data);
+	if (!j)
+		goto out;
+	const char *sock = st_json_get_str(j, "sock");
+	if (sock && *sock)
+		snprintf(sockbuf, sockcap, "%s", sock);
+	st_json *b = st_json_get(j, "binding");
+	const char *sess = b ? st_json_get_str(b, "session") : NULL;
+	const char *inc = b ? st_json_get_str(b, "incarnation") : NULL;
+	const char *tgt = st_json_get_str(j, "target");
+	const char *proj = st_json_get_str(j, "project");
+	const char *env = st_json_get_str(j, "environment");
+	const char *base = st_json_get_str(j, "baseline");
+	if (sess && inc && tgt && proj && env && base &&
+	    unhex(sess, cfg->binding.session, 16) == 0 &&
+	    unhex(inc, cfg->binding.incarnation, 16) == 0 &&
+	    unhex(tgt, cfg->target, 16) == 0 &&
+	    unhex(proj, cfg->project, 32) == 0 &&
+	    unhex(env, cfg->environment, 32) == 0 &&
+	    unhex(base, cfg->baseline, 32) == 0)
+		cfg->sock = sockbuf;
+out:
+	st_arena_free(a);
+}
+
+/* Process-wide backend config, resolved once (Go backend{}). */
+static struct {
+	pthread_mutex_t mu;
+	bool loaded;
+	char sock[512];
+	st_vmclient_config cfg;
+} backend = {PTHREAD_MUTEX_INITIALIZER, false, {0}, {0}};
+
+static const st_vmclient_config *backend_cfg(void)
+{
+	pthread_mutex_lock(&backend.mu);
+	if (!backend.loaded) {
+		snprintf(backend.sock, sizeof backend.sock, "%s", broker_sock);
+		memset(&backend.cfg, 0, sizeof backend.cfg);
+		backend.cfg.sock = backend.sock;
+		backend.cfg.allowed = 15u; /* ST_VMREQUEST_ALL */
+		load_deployment(&backend.cfg, backend.sock, sizeof backend.sock);
+		backend.cfg.sock = backend.sock;
+		backend.loaded = true;
+	}
+	pthread_mutex_unlock(&backend.mu);
+	return &backend.cfg;
+}
 
 /* Load a PEM file's bytes; returns malloc'd, NUL-terminated, or NULL. */
 static char *load_pem(const char *path, size_t *n_out)
@@ -84,11 +188,13 @@ static int default_identity(st_vmtls_identity *id)
 	snprintf(path, sizeof path, "%s/client.key", root);
 	id->private_key = load_pem(path, &n);
 	id->private_key_n = n;
-	snprintf(path, sizeof path, "%s/ca.crt", root);
+	snprintf(path, sizeof path, "%s/broker.crt", root);
 	id->peer_certificate = load_pem(path, &n);
 	id->peer_certificate_n = n;
 	id->peer_name = "broker.sting.invalid";
 	if (!id->certificate || !id->private_key || !id->peer_certificate) {
+		fprintf(stderr, "DBGid home=%s cert=%d key=%d peer=%d\n", root,
+			id->certificate != NULL, id->private_key != NULL, id->peer_certificate != NULL);
 		free((void *)id->certificate);
 		free((void *)id->private_key);
 		free((void *)id->peer_certificate);
@@ -114,29 +220,53 @@ static void ws_path(const st_sandbox *sb, char *out, size_t n)
 /* Open one serialized session for an operation; callers close it. */
 static st_vmclient *sandbox_conn(const st_sandbox *sb)
 {
-	return st_vmclient_connect(&sb->cfg);
+	st_vmclient *c = st_vmclient_connect(&sb->cfg);
+	if (!c)
+		fprintf(stderr, "DBGconn pid=%d: %s\n", (int)getpid(), st_errmsg());
+	return c;
+}
+
+/* shellQ parity: append 's' as a single-quoted token, escaping embedded
+ * quotes as '\'' — safe for /bin/sh -c interpolation in the guest. */
+static void shq_into(st_buf *b, const char *s)
+{
+	st_buf_putc(b, '\'');
+	for (const char *p = s; *p; p++) {
+		if (*p == '\'')
+			st_buf_put(b, "'\\''", 4);
+		else
+			st_buf_putc(b, *p);
+	}
+	st_buf_putc(b, '\'');
 }
 
 /* Send a non-channel admit and take the reply's outcome. */
 static int admit_control(st_vmclient *c, const st_vmrequest *req, st_vmreply *out)
 {
-	return st_vmclient_admit(c, req, out);
+	if (st_vmclient_admit(c, req, out) < 0)
+		return -1;
+	if (out->outcome != ST_VMREPLY_SUCCESS) {
+		st_seterr("sandbox: broker rejected the request (outcome %u)", out->outcome);
+		return -1;
+	}
+	return 0;
 }
 
 /* ---- the runtime (sting/rt.h): real sandbox lifecycle over the guest ---- */
 
 struct st_rt {
+	st_loop *loop;
 	st_vmclient_config cfg;
 };
 
 st_rt *st_rt_new(st_loop *loop, const st_config *conf, const st_rt_opts *o)
 {
-	(void)loop; (void)conf; (void)o;
+	(void)conf; (void)o;
 	st_rt *r = calloc(1, sizeof *r);
 	if (!r)
 		return NULL;
-	r->cfg.sock = broker_sock;
-	r->cfg.allowed = 15u; /* ST_VMREQUEST_ALL */
+	r->loop = loop;
+	r->cfg = *backend_cfg();
 	return r;
 }
 
@@ -150,21 +280,114 @@ void st_rt_when_ready(st_rt *r, st_rt_ready_fn fn, void *ud)
 bool st_rt_is_env(const st_rt *r) { (void)r; return false; }
 void st_rt_free(st_rt *r) { free(r); }
 
+/* An agent workspace request: the guest sandbox is created off the loop
+ * (the TLS connect and the project upload block on the broker) on a detached
+ * worker, and the callback is always delivered on the loop through
+ * st_loop_post — matching rt.c's job/done-queue contract where cb never
+ * runs inside st_rt_agent. Ownership follows http.c's resolve_job:
+ *   RUNNING -> POSTED    (worker finished first: the posted task frees)
+ *   RUNNING -> CANCELLED (cancelled first: the worker frees, never posts) */
+enum { REQ_RUNNING, REQ_POSTED, REQ_CANCELLED };
+
+struct st_rt_req {
+	_Atomic int state;
+	st_loop *loop;
+	st_rt_agent_cb cb;
+	void *ud;
+	char *dir;
+	st_sandbox_opts o;
+	st_sandbox *sb;
+	int kind;
+	char *msg;
+};
+
+static void req_free(struct st_rt_req *q)
+{
+	st_sandbox_free(q->sb);
+	free(q->msg);
+	free(q->dir);
+	free(q);
+}
+
+static void agent_deliver(st_loop *l, void *ud)
+{
+	struct st_rt_req *q = ud;
+	if (atomic_load(&q->state) == REQ_CANCELLED) {
+		req_free(q);
+		return;
+	}
+	st_rt_agent_cb cb = q->cb;
+	void *ud2 = q->ud;
+	st_sandbox *sb = q->sb;
+	int kind = q->kind;
+	char *msg = q->msg;
+	q->sb = NULL;
+	q->msg = NULL;
+	req_free(q);
+	cb(ud2, sb, NULL, kind, msg);
+	free(msg);
+}
+
+static void *agent_thread(void *ud)
+{
+	struct st_rt_req *q = ud;
+	q->sb = st_sandbox_new(q->dir, &q->o);
+	if (q->sb) {
+		q->kind = ST_RT_OK;
+	} else {
+		q->kind = ST_RT_SANDBOX;
+		q->msg = strdup(st_errmsg());
+	}
+	int expect = REQ_RUNNING;
+	if (atomic_compare_exchange_strong(&q->state, &expect, REQ_POSTED))
+		st_loop_post(q->loop, agent_deliver, q);
+	else
+		req_free(q); /* cancelled while the worker ran */
+	return NULL;
+}
+
 st_rt_req *st_rt_agent(st_rt *r, const char *dir, const st_sandbox_opts *o, st_rt_agent_cb cb,
 		       void *ud)
 {
-	(void)r; (void)dir; (void)o;
-	cb(ud, NULL, NULL, ST_RT_SANDBOX, "guest agent sessions are not yet wired");
-	return NULL;
+	struct st_rt_req *q = calloc(1, sizeof *q);
+	if (!q)
+		return NULL;
+	atomic_init(&q->state, REQ_RUNNING);
+	q->loop = r->loop;
+	q->cb = cb;
+	q->ud = ud;
+	q->dir = strdup(dir);
+	q->o = o ? *o : (st_sandbox_opts){0};
+	q->o.tree = q->o.env_id = NULL;
+	pthread_t th;
+	if (pthread_create(&th, NULL, agent_thread, q) != 0) {
+		free(q->dir);
+		free(q);
+		return NULL;
+	}
+	pthread_detach(th);
+	return q;
 }
-void st_rt_cancel(st_rt_req *q) { (void)q; }
+
+void st_rt_cancel(st_rt_req *q)
+{
+	if (!q)
+		return;
+	/* REQ_CANCELLED wins over both transitions: a worker still RUNNING frees
+	 * the req itself, a POSTED one is dropped by the delivery task. */
+	atomic_store(&q->state, REQ_CANCELLED);
+}
 
 st_sandbox *st_rt_sandbox(st_rt *r, const char *dir, const st_sandbox_opts *o, int *kind)
 {
-	(void)r; (void)dir; (void)o;
-	*kind = ST_RT_SANDBOX;
-	st_seterr("sandbox: runtime-driven sandboxes are not yet wired");
-	return NULL;
+	(void)r;
+	st_sandbox *sb = st_sandbox_new(dir, o);
+	if (!sb) {
+		*kind = ST_RT_SANDBOX;
+		return NULL;
+	}
+	*kind = ST_RT_OK;
+	return sb;
 }
 int st_rt_parked(st_rt *r) { (void)r; return 0; }
 int st_rt_live(st_rt *r) { (void)r; return 0; }
@@ -197,10 +420,14 @@ int st_rt_commit_sync(st_rt *r, st_sandbox *sb, const char *agent, const char *n
 }
 st_sandbox *st_rt_judge(st_rt *r, const char *dir, st_sandbox *agent, bool post, int *kind)
 {
-	(void)r; (void)dir; (void)agent; (void)post;
-	*kind = ST_RT_SANDBOX;
-	st_seterr("judge is not yet wired");
-	return NULL;
+	(void)r; (void)agent; (void)post;
+	st_sandbox *sb = st_sandbox_new(dir, NULL);
+	if (!sb) {
+		*kind = ST_RT_SANDBOX;
+		return NULL;
+	}
+	*kind = ST_RT_OK;
+	return sb;
 }
 void st_rt_status(st_rt *r, st_buf *out)
 {
@@ -247,16 +474,77 @@ static st_vmrequest mkreq(const st_sandbox *sb, uint8_t op)
 	r.operation = op;
 	r.binding = sb->cfg.binding;
 	memcpy(r.target, sb->cfg.target, 16);
+	if (op == ST_VMREQUEST_CREATE) {
+		memcpy(r.body.create.project, sb->cfg.project, 32);
+		memcpy(r.body.create.environment, sb->cfg.environment, 32);
+		r.body.create.contract.capabilities = ST_VM_REQUIRED;
+		r.body.create.flags = sb->no_net ? 0 : ST_VMCREATE_SHARE_NETNS;
+		r.body.create.contract.memory = sb->size;
+		r.body.create.contract.pids = 64;
+	} else if (op == ST_VMREQUEST_DIFF) {
+		memcpy(r.body.baseline, sb->cfg.baseline, 32);
+	}
 	return r;
 }
 
-/* Recursive lower walk: provision dirs/links and record regular files for
- * streaming. ctx carries the accumulation buffers and the workspace prefix. */
+/* Recursive lower walk: provision dirs/links, record regular files for
+ * streaming, and collect the upload-time manifest (Apply's baseline).
+ * ctx carries the accumulation buffers and the workspace prefix. */
 struct upload_walk {
 	st_buf *dirs, *links, *files;
 	const char *wspref;
+	st_manifest_entry *m;
+	size_t mlen, mcap;
 	int err;
 };
+
+/* Hash a regular file's bytes into e->digest; -1 on read/hash failure. */
+static int file_digest(const char *full, st_manifest_entry *e)
+{
+	int fd = open(full, O_RDONLY);
+	if (fd < 0)
+		return -1;
+	st_sha256_ctx *h = st_sha256_new();
+	char buf[8192];
+	ssize_t n;
+	while ((n = read(fd, buf, sizeof buf)) > 0)
+		st_sha256_update(h, buf, n);
+	close(fd);
+	int r = (n < 0 || !h || st_sha256_final(h, e->digest) < 0) ? -1 : 0;
+	st_sha256_free(h);
+	return r;
+}
+
+/* Append one walk entry to the manifest; -1 on allocation failure. */
+static int manifest_add(struct upload_walk *w, const char *rel, char kind,
+	const struct stat *st, const char *target)
+{
+	if (w->mlen == w->mcap) {
+		size_t nc = w->mcap ? w->mcap * 2 : 64;
+		st_manifest_entry *n = realloc(w->m, nc * sizeof *n);
+		if (!n)
+			return -1;
+		w->m = n;
+		w->mcap = nc;
+	}
+	st_manifest_entry *e = &w->m[w->mlen];
+	memset(e, 0, sizeof *e);
+	e->path = strdup(rel);
+	if (!e->path)
+		return -1;
+	e->kind = kind;
+	e->mode = st->st_mode & 07777;
+	e->size = st->st_size;
+	if (target) {
+		e->target = strdup(target);
+		if (!e->target) {
+			free(e->path);
+			return -1;
+		}
+	}
+	w->mlen++;
+	return 0;
+}
 
 static int r_walk(const char *root, const char *rel, int depth, struct upload_walk *w)
 {
@@ -279,6 +567,8 @@ static int r_walk(const char *root, const char *rel, int depth, struct upload_wa
 			continue;
 		if (S_ISDIR(st.st_mode)) {
 			st_buf_printf(w->dirs, "mkdir -p '%s/%s';", w->wspref, nrel);
+			if (manifest_add(w, nrel, 'd', &st, NULL) < 0)
+				w->err = -1;
 			r_walk(root, nrel, depth + 1, w);
 		} else if (S_ISLNK(st.st_mode)) {
 			char tgt[600];
@@ -287,9 +577,14 @@ static int r_walk(const char *root, const char *rel, int depth, struct upload_wa
 				tgt[m] = 0;
 				st_buf_printf(w->links, "ln -sfn '%s' '%s/%s';",
 					      tgt, w->wspref, nrel);
+				if (manifest_add(w, nrel, 'l', &st, tgt) < 0)
+					w->err = -1;
 			}
 		} else if (S_ISREG(st.st_mode)) {
 			st_buf_put(w->files, nrel, strlen(nrel) + 1);
+			if (manifest_add(w, nrel, 'f', &st, NULL) < 0 ||
+			    file_digest(nfull, &w->m[w->mlen - 1]) < 0)
+				w->err = -1;
 		}
 	}
 	closedir(d);
@@ -300,7 +595,7 @@ static int r_walk(const char *root, const char *rel, int depth, struct upload_wa
 static void sh_exec(st_vmrequest *req, const char *cmd)
 {
 	memset(&req->body.exec, 0, sizeof req->body.exec);
-	req->operation = 2;
+	req->operation = ST_VMREQUEST_EXEC;
 	req->body.exec.input = 1;
 	req->body.exec.output = 2;
 	req->body.exec.error = 3;
@@ -314,8 +609,8 @@ static void sh_exec(st_vmrequest *req, const char *cmd)
 
 static const st_vmwindows_channel exec_lanes[3] = {
 	{1, 65536, ST_VMWINDOWS_SEND},
-	{2, 65536, ST_VMWINDOWS_RECEIVE},
-	{3, 65536, ST_VMWINDOWS_RECEIVE},
+	{2, ST_VMWINDOW_MAX, ST_VMWINDOWS_RECEIVE},
+	{3, ST_VMWINDOW_MAX, ST_VMWINDOWS_RECEIVE},
 };
 
 /* Upload the host project into the guest workspace: provision directories
@@ -327,36 +622,74 @@ static int upload_exec(st_sandbox *sb, const char *cmd, int (*stream)(st_vmexec 
 	st_vmclient *c = sandbox_conn(sb);
 	if (!c)
 		return -1;
-	st_vmrequest req = mkreq(sb, 2 /* exec */);
+	st_vmrequest req = mkreq(sb, ST_VMREQUEST_EXEC);
 	sh_exec(&req, cmd);
 	st_vmexec *ex = st_vmclient_exec(c, &req, exec_lanes, 3);
 	if (!ex) {
 		st_vmclient_close(c);
 		return -1;
 	}
-	st_vmexec_grant(ex, 2, 65536);
-	st_vmexec_grant(ex, 3, 65536);
+	st_vmexec_grant(ex, 2, ST_VMWINDOW_MAX);
+	st_vmexec_grant(ex, 3, ST_VMWINDOW_MAX);
+	bool drained[4] = {0};
 	int rc = 0;
-	if (stream && stream(ex, ud) < 0)
-		rc = -1;
+	/* The wire forbids a Data frame before the peer's Credit2 grants send
+	 * window: collect the broker's stdin grant (and any early EOFs) before
+	 * streaming, mirroring Go waitCredit. */
+	if (stream) {
+		for (;;) {
+			st_vmdata2_event ev;
+			if (st_vmexec_recv_deadline(ex, &ev, st_mono_ns() + 3600LL * 1000000000) < 0) {
+				rc = -1;
+				break;
+			}
+			if (ev.kind == ST_VMWIRE_END && ev.channel < 4 && !drained[ev.channel]) {
+				drained[ev.channel] = true;
+				st_vmexec_send_drained(ex, ev.channel);
+			}
+			if (ev.kind == ST_VMWIRE2_CREDIT && ev.channel == 1)
+				break;
+		}
+		if (!rc && stream(ex, ud) < 0)
+			rc = -1;
+	}
 	if (!rc)
 		st_vmexec_send_end(ex, 1);
-	bool ended[4] = {0};
-	while (!ended[2] || !ended[3]) {
+	while (!st_vmexec_settled(ex)) {
 		st_vmdata2_event ev;
-		if (st_vmexec_recv(ex, &ev) < 0)
+		if (st_vmexec_recv_deadline(ex, &ev, st_mono_ns() + 3600LL * 1000000000) < 0)
 			break;
-		if (ev.kind == ST_VMWIRE_END)
-			ended[ev.channel] = true;
+		if (ev.kind == ST_VMWIRE_END && ev.channel < 4 && !drained[ev.channel]) {
+			drained[ev.channel] = true;
+			st_vmexec_send_drained(ex, ev.channel);
+		}
 	}
-	st_vmexec_send_drained(ex, 2);
-	st_vmexec_send_drained(ex, 3);
 	st_vmreply reply;
-	if (rc == 0 && st_vmexec_reply(ex, &reply) == 0 && reply.outcome != 0)
+	if (rc == 0 && st_vmexec_reply(ex, &reply) == 0 &&
+	    (reply.outcome != ST_VMREPLY_SUCCESS || reply.termination != ST_VMREPLY_EXITED || reply.exit_code != 0))
 		rc = 1;
 	st_vmexec_close(ex);
 	st_vmclient_close(c);
 	return rc;
+}
+
+/* The wire forbids a Data frame before the peer's Credit2 grants send
+ * window: consume the broker's stdin grant (and any early ENDs) before
+ * the first send_data, mirroring Go waitCredit. */
+static int wait_input_credit(st_vmexec *ex)
+{
+	bool drained[4] = {0};
+	for (;;) {
+		st_vmdata2_event ev;
+		if (st_vmexec_recv_deadline(ex, &ev, st_mono_ns() + 3600LL * 1000000000) < 0)
+			return -1;
+		if (ev.kind == ST_VMWIRE2_CREDIT && ev.channel == 1)
+			return 0;
+		if (ev.kind == ST_VMWIRE_END && ev.channel < 4 && !drained[ev.channel]) {
+			drained[ev.channel] = true;
+			st_vmexec_send_drained(ex, ev.channel);
+		}
+	}
 }
 
 struct file_upload { int fd; };
@@ -377,8 +710,10 @@ static int sandbox_upload(st_sandbox *sb)
 	char ws[600];
 	ws_path(sb, ws, sizeof ws);
 	st_buf prov = {0}, dirs = {0}, links = {0}, files = {0};
-	struct upload_walk w = { &dirs, &links, &files, ws, 0 };
+	struct upload_walk w = { &dirs, &links, &files, ws, NULL, 0, 0, 0 };
 	r_walk(sb->lower, "", 0, &w);
+	sb->manifest = w.m;
+	sb->n_manifest = w.mlen;
 	st_buf_printf(&prov, "cd '%s';", ws);
 	st_buf_put(&prov, dirs.p, dirs.n);
 	st_buf_put(&prov, links.p, links.n);
@@ -412,7 +747,6 @@ static int sandbox_upload(st_sandbox *sb)
 
 st_sandbox *st_sandbox_new(const char *lower, const st_sandbox_opts *opts)
 {
-	(void)opts;
 	if (!lower || !*lower) {
 		st_seterr("sandbox: empty lower");
 		return NULL;
@@ -421,42 +755,42 @@ st_sandbox *st_sandbox_new(const char *lower, const st_sandbox_opts *opts)
 	if (!sb)
 		return NULL;
 	realpath(lower, sb->lower);
-	sb->cfg.sock = broker_sock;
-	sb->cfg.allowed = 15u;
-	st_vmtls_identity id;
-	if (default_identity(&id) < 0) {
+	sb->cfg = *backend_cfg();
+	if (default_identity(&sb->id) < 0) {
 		st_seterr("sandbox: cannot load vmvz TLS identity");
 		free(sb);
 		return NULL;
 	}
-	/* Mint a random target id. */
-	int rfd = open("/dev/urandom", O_RDONLY);
-	if (rfd < 0 || read(rfd, sb->cfg.target, 16) != 16) {
-		free_identity(&id);
-		free(sb);
-		return NULL;
-	}
-	close(rfd);
+	/* cfg.target is the deployment's namespace: its high half is the
+	 * deployment ID, the low half this instance's ID. Every sandbox gets a
+	 * distinct instance so concurrent agent/judge workspaces never share a
+	 * guest ws, while staying inside the deployment's namespace (Go New). */
+	arc4random_buf(sb->cfg.target + 8, 8);
 	for (int i = 0; i < 16; i++)
 		snprintf(sb->target_hex + i * 2, 3, "%02x", sb->cfg.target[i]);
-	sb->cfg.identity = &id;
+	sb->size = opts && opts->size_bytes > (int64_t)1 << 30 ? opts->size_bytes : (int64_t)1 << 30;
+	sb->no_net = opts && opts->no_net;
+	sb->cfg.identity = &sb->id;
 	st_vmclient *c = st_vmclient_connect(&sb->cfg);
-	free_identity(&id);
 	if (!c) {
+		free_identity(&sb->id);
 		free(sb);
 		return NULL;
 	}
-	/* Create the sandbox: a direct non-channel admit. */
-	st_vmrequest req = mkreq(sb, 1 /* create */);
+	/* Create the sandbox: a direct non-channel admit carrying the project,
+	 * environment and contract digests the policy admits. */
+	st_vmrequest req = mkreq(sb, ST_VMREQUEST_CREATE);
 	st_vmreply reply;
 	if (admit_control(c, &req, &reply) < 0) {
 		st_vmclient_close(c);
+		free_identity(&sb->id);
 		free(sb);
 		return NULL;
 	}
 	st_vmclient_close(c);
 	/* Upload the host project (each exec opens a fresh conn). */
 	if (sandbox_upload(sb) < 0) {
+		free_identity(&sb->id);
 		free(sb);
 		return NULL;
 	}
@@ -464,6 +798,12 @@ st_sandbox *st_sandbox_new(const char *lower, const st_sandbox_opts *opts)
 }
 
 const char *st_sandbox_lower(const st_sandbox *sb) { return sb->lower; }
+const char *st_sandbox_view(const st_sandbox *sb)
+{
+	static char v[700];
+	ws_path(sb, v, sizeof v);
+	return v;
+}
 pid_t st_sandbox_init_pid(const st_sandbox *sb) { (void)sb; return 1; }
 int64_t st_sandbox_size(const st_sandbox *sb) { return sb->size; }
 bool st_sandbox_is_env(const st_sandbox *sb) { (void)sb; return false; }
@@ -496,57 +836,349 @@ int st_sandbox_supported(void)
 	return access(broker_sock, R_OK | W_OK) == 0 ? 0 : -1;
 }
 
-/* Exec argv → wire exec body. Builds a /bin/sh -c wrapper joining argv. */
-static void spawn_exec(st_vmrequest *req, char *const argv[], const char *dir)
+/* Exec argv → wire exec body: a real argv vector and workspace cwd, matching
+ * the Go broker's proc.Spec{Argv, Dir} — no shell quoting to corrupt. */
+static int env_entry_cmp(const void *a, const void *b)
 {
-	/* Join argv into one sh -c command (simple quoting for now). */
-	static char cmd[2048];
-	size_t off = 0;
-	if (dir && *dir)
-		off += snprintf(cmd + off, sizeof cmd - off, "cd '%s' && ", dir);
+	const st_vmrequest_env *x = a, *y = b;
+	size_t n = x->name.size < y->name.size ? x->name.size : y->name.size;
+	int c = memcmp(x->name.data, y->name.data, n);
+	return c ? c : (x->name.size < y->name.size ? -1 : x->name.size > y->name.size);
+}
+
+/* Build an exec request. dir is a host path inside the project; the wire
+ * cwd is workspace-relative ("" selects the root). envp "NAME=VALUE"
+ * entries are deduped later-wins and sent in strictly ascending order —
+ * the wire grammar rejects unsorted names. -1 when dir escapes ws_root. */
+static int spawn_exec(st_vmrequest *req, char *const argv[], char *const envp[],
+	const char *dir, const char *ws_root)
+{
+	memset(&req->body.exec, 0, sizeof req->body.exec);
+	req->operation = ST_VMREQUEST_EXEC;
+	req->body.exec.input = 1;
+	req->body.exec.output = 2;
+	req->body.exec.error = 3;
+	size_t i = 0;
+	for (; argv[i] && i < ST_VMREQUEST_ITEMS - 1; i++)
+		req->body.exec.argv[i] = (st_vmrequest_bytes){
+			(const uint8_t *)argv[i], strlen(argv[i])};
+	req->body.exec.argc = i;
+	const char *cwd = "";
+	if (dir && *dir && ws_root && *ws_root) {
+		size_t rn = strlen(ws_root);
+		if (strncmp(dir, ws_root, rn) || (dir[rn] && dir[rn] != '/'))
+			return -1;
+		cwd = dir[rn] ? dir + rn + 1 : "";
+	}
+	req->body.exec.cwd = (st_vmrequest_bytes){(const uint8_t *)cwd, strlen(cwd)};
+	if (envp) {
+		size_t en = 0;
+		for (size_t k = 0; envp[k] && en < ST_VMREQUEST_ITEMS; k++) {
+			const char *e = envp[k], *eq = strchr(e, '=');
+			if (!eq || eq == e)
+				continue;
+			size_t nl = (size_t)(eq - e), dup = en;
+			for (size_t m = 0; m < en; m++)
+				if (req->body.exec.env[m].name.size == nl &&
+				    !memcmp(req->body.exec.env[m].name.data, e, nl)) { dup = m; break; }
+			req->body.exec.env[dup] = (st_vmrequest_env){
+				{(const uint8_t *)e, nl}, {(const uint8_t *)eq + 1, strlen(eq + 1)}};
+			en += dup == en;
+		}
+		qsort(req->body.exec.env, en, sizeof req->body.exec.env[0], env_entry_cmp);
+		req->body.exec.envc = en;
+	}
+	return 0;
+}
+
+/* Pump the shell's live fds over the exec lanes in a helper process: fds[3]
+ * (the shell's command pipe read-end) feeds stdin lane 1, and lane 3
+ * (bash's fd4 state via sting-sh) is written to fds[4] (the shell's state
+ * pipe write-end). The helper owns the exec until it settles; killing the
+ * returned pid closes the conn and terminates the guest process. */
+/* s with the first occurrence of pat replaced by rep; NULL without a match. */
+static char *subst(const char *s, const char *pat, const char *rep)
+{
+	const char *p = strstr(s, pat);
+	if (!p)
+		return NULL;
+	size_t pre = (size_t)(p - s), pn = strlen(pat), rn = strlen(rep),
+	       tail = strlen(p + pn) + 1;
+	char *out = malloc(pre + rn + tail);
+	memcpy(out, s, pre);
+	memcpy(out + pre, rep, rn);
+	memcpy(out + pre + rn, p + pn, tail);
+	return out;
+}
+
+static pid_t spawn_shell(st_sandbox *sb, char *const argv[], char *const envp[],
+	const char *dir, const int *fds, int n_fds)
+{
+	/* Materialize any regular-file fd >= 3 (the rcfile) into the guest
+	 * workspace and rewrite /dev/fd/N references in an argv copy, like Go's
+	 * materializeFiles — the caller's argv strings cannot grow in place. */
+	size_t nargv = 0;
 	for (char *const *a = argv; *a; a++)
-		off += snprintf(cmd + off, sizeof cmd - off, "%s%s", a == argv ? "'" : " '", *a);
-	off += snprintf(cmd + off, sizeof cmd - off, "'");
-	(void)off;
-	sh_exec(req, cmd);
+		nargv++;
+	char **av = calloc(nargv + 1, sizeof *av);
+	for (size_t i = 0; i < nargv; i++)
+		av[i] = strdup(argv[i]);
+	char wsdir[700];
+	snprintf(wsdir, sizeof wsdir, "%s/ws-%s", ws_root, sb->target_hex);
+	for (int i = 3; i < n_fds; i++) {
+		int f = fds[i];
+		if (f < 0)
+			continue;
+		struct stat st;
+		if (fstat(f, &st) < 0 || !S_ISREG(st.st_mode))
+			continue; /* pipes are live channels, not bytes */
+		char gpath[700];
+		snprintf(gpath, sizeof gpath, "%s/.sting-files/fd-%d", wsdir, i);
+		char cmd[1600];
+		snprintf(cmd, sizeof cmd, "mkdir -p '%s/.sting-files' && cat > '%s'", wsdir, gpath);
+		st_vmrequest req = mkreq(sb, ST_VMREQUEST_EXEC);
+		spawn_exec(&req, (char *const []){"/bin/sh", "-c", cmd, NULL}, NULL, "", sb->lower);
+		st_vmclient *c = sandbox_conn(sb);
+		if (!c) continue;
+		st_vmexec *ux = st_vmclient_exec(c, &req, exec_lanes, 3);
+		if (ux) {
+			st_vmexec_grant(ux, 2, ST_VMWINDOW_MAX); st_vmexec_grant(ux, 3, ST_VMWINDOW_MAX);
+			char buf[8192]; ssize_t rn;
+			lseek(f, 0, SEEK_SET);
+			if (wait_input_credit(ux) < 0) {
+				st_vmexec_close(ux); st_vmclient_close(c); continue;
+			}
+			while ((rn = read(f, buf, sizeof buf)) > 0)
+				if (st_vmexec_send_data(ux, 1, (uint8_t *)buf, rn) < 0) break;
+			st_vmexec_send_end(ux, 1);
+			while (!st_vmexec_settled(ux)) { st_vmdata2_event ev; if (st_vmexec_recv_deadline(ux, &ev, st_mono_ns() + 3600LL * 1000000000) < 0) break; if (ev.kind == ST_VMWIRE_END) st_vmexec_send_drained(ux, ev.channel); }
+			st_vmreply rp; st_vmexec_reply(ux, &rp);
+			st_vmexec_close(ux);
+		}
+		st_vmclient_close(c);
+		/* Rewrite "/dev/fd/<i>" and "/proc/self/fd/<i>" refs in av to gpath. */
+		char pat1[40], pat2[40];
+		snprintf(pat1, sizeof pat1, "/dev/fd/%d", i);
+		snprintf(pat2, sizeof pat2, "/proc/self/fd/%d", i);
+		for (char **a = av; *a; a++) {
+			char *nw = subst(*a, pat1, gpath);
+			if (!nw)
+				nw = subst(*a, pat2, gpath);
+			if (nw) {
+				free(*a);
+				*a = nw;
+			}
+		}
+	}
+	/* argv → sting-sh + the original argv (bash --rcfile fd5 -i). */
+	pid_t pid = fork();
+	if (pid < 0) {
+		for (size_t i = 0; i < nargv; i++)
+			free(av[i]);
+		free(av);
+		return -1;
+	}
+	if (pid == 0) {
+		/* Helper: run the exec and bridge the shell's pipes to the lanes. */
+		st_vmclient *c = sandbox_conn(sb);
+		if (!c) _exit(1);
+		char **nav = calloc(64, sizeof *nav);
+		nav[0] = "/var/sting/bin/sting-sh";
+		int j = 1;
+		for (char **a = av; *a && j < 63; a++) nav[j++] = *a;
+		nav[j] = NULL;
+		st_vmrequest req = mkreq(sb, ST_VMREQUEST_EXEC);
+		if (spawn_exec(&req, nav, envp, dir, sb->lower) < 0)
+			_exit(1);
+		st_vmexec *ex = st_vmclient_exec(c, &req, exec_lanes, 3);
+		if (!ex) { fprintf(stderr, "DBGspawn exec-admit: %s\n", st_errmsg()); _exit(1); }
+		st_vmexec_grant(ex, 2, ST_VMWINDOW_MAX);
+		st_vmexec_grant(ex, 3, ST_VMWINDOW_MAX);
+		/* fds[3] = cmdR → ch1; ch3 → fds[4] = stateW. One process drives
+		 * both directions: TLS session state cannot be split across a
+		 * fork boundary, so cmdR feeding and the receive pump multiplex
+		 * on poll() here instead of forking a feeder. */
+		int cmdR = n_fds > 3 ? fds[3] : -1;
+		int stateW = n_fds > 4 ? fds[4] : -1;
+		bool fed_end = false;
+		if (cmdR < 0) {
+			st_vmexec_send_end(ex, 1);
+			fed_end = true;
+		} else {
+			fcntl(cmdR, F_SETFL, O_NONBLOCK);
+		}
+		bool drained[4] = {0};
+		/* The wire forbids a Data frame before the peer's Credit2 grants
+		 * send window: feed cmdR only inside the broker's ch1 credit. */
+		uint64_t send_credit = 0;
+		/* Output backlog for the local out/state pipes: a blocking write
+		 * would freeze the pump on a large-output command, so bytes queue
+		 * here and drain only when the peer pipe reports POLLOUT. */
+		st_buf outq = {0}, stateq = {0};
+		size_t outq_off = 0, stateq_off = 0;
+		/* st_vmwindow_release frees buffered bytes but never returns credit:
+		 * each DATA consumed is re-granted below so a stream longer than the
+		 * 64 KiB receive window keeps flowing. */
+		if (n_fds > 1 && fds[1] >= 0) fcntl(fds[1], F_SETFL, O_NONBLOCK);
+		if (stateW >= 0) fcntl(stateW, F_SETFL, O_NONBLOCK);
+		while (!st_vmexec_settled(ex)) {
+			int sfd = st_vmexec_fd(ex);
+			bool outq_pend = outq_off < outq.n;
+			bool stateq_pend = stateq_off < stateq.n;
+			struct pollfd pfds[4] = {
+				{sfd, POLLIN, 0},
+				{cmdR, POLLIN | POLLHUP, 0},
+				{n_fds > 1 ? fds[1] : -1, outq_pend ? POLLOUT : 0, 0},
+				{stateW, stateq_pend ? POLLOUT : 0, 0},
+			};
+			if (sfd < 0) { fprintf(stderr, "DBGpump sfd<0\n"); break; }
+			if (poll(pfds, 4, -1) < 0 && errno != EINTR) {
+				fprintf(stderr, "DBGpump poll: %s\n", strerror(errno));
+				break;
+			}
+			if (outq_pend && (pfds[2].revents & (POLLOUT | POLLERR | POLLHUP))) {
+				ssize_t w = write(fds[1], outq.p + outq_off, outq.n - outq_off);
+				if (w > 0) outq_off += (size_t)w;
+				if (outq_off == outq.n) { outq.n = outq_off = 0; }
+			}
+			if (stateq_pend && (pfds[3].revents & (POLLOUT | POLLERR | POLLHUP))) {
+				ssize_t w = write(stateW, stateq.p + stateq_off, stateq.n - stateq_off);
+				if (w > 0) stateq_off += (size_t)w;
+				if (stateq_off == stateq.n) { stateq.n = stateq_off = 0; }
+			}
+			bool in_hup = cmdR >= 0 && (pfds[1].revents & POLLHUP);
+			if (cmdR >= 0 && (pfds[1].revents & (POLLIN | POLLHUP))) {
+				char buf[8192];
+				size_t cap = send_credit < sizeof buf ? (size_t)send_credit : sizeof buf;
+				if (cap == 0) {
+					/* No committed send credit: only a real EOF may close the
+					 * lane — never send byte data on zero credit (it fences). */
+					if (in_hup) {
+						st_vmexec_send_end(ex, 1);
+						fed_end = true;
+						close(cmdR);
+						cmdR = -1;
+					}
+					continue;
+				}
+				ssize_t rn = read(cmdR, buf, cap);
+				if (rn > 0) {
+					if (st_vmexec_send_data(ex, 1, (uint8_t *)buf, (size_t)rn) < 0) {
+						fprintf(stderr, "DBGpump send_data\n");
+						break;
+					}
+					send_credit -= (uint64_t)rn;
+				} else if (rn == 0 || (rn < 0 && errno != EAGAIN && errno != EINTR)) {
+					st_vmexec_send_end(ex, 1);
+					fed_end = true;
+					close(cmdR);
+					cmdR = -1;
+				}
+				continue;
+			}
+			if (!(pfds[0].revents & (POLLIN | POLLHUP | POLLERR)))
+				continue;
+			st_vmdata2_event ev;
+			if (st_vmexec_recv_deadline(ex, &ev,
+			    st_mono_ns() + 3600LL * 1000000000) < 0) {
+				fprintf(stderr, "DBGpump recv: %s\n", st_errmsg());
+				break;
+			}
+			if (ev.kind == ST_VMWIRE2_CREDIT && ev.channel == 1) {
+				send_credit += ev.credit;
+				continue;
+			}
+			fprintf(stderr, "DBGpump ev kind=%d ch=%u n=%zu\n", ev.kind, ev.channel, ev.size);
+			if (ev.kind == ST_VMWIRE_DATA && ev.size && ev.channel == 2 && n_fds > 1 && fds[1] >= 0) {
+				uint32_t room;
+				st_buf_put(&outq, ev.data, ev.size);
+				/* st_vmwindow_release frees buffered bytes but never returns
+				 * credit: re-grant the freed room (limit-credit-buffered) so a
+				 * stream longer than the 64 KiB window keeps flowing without
+				 * over-topping the producer's pending send. */
+				if (st_vmexec_recv_room(ex, 2, &room) && room &&
+					st_vmexec_grant(ex, 2, room) < 0)
+					fprintf(stderr, "DBGgrant-fail2 room=%u: %s\n", room, st_errmsg());
+			} else if (ev.kind == ST_VMWIRE_DATA && ev.size && ev.channel == 3 && stateW >= 0) {
+				uint32_t room;
+				st_buf_put(&stateq, ev.data, ev.size);
+				if (st_vmexec_recv_room(ex, 3, &room) && room &&
+					st_vmexec_grant(ex, 3, room) < 0)
+					fprintf(stderr, "DBGgrant-fail3 room=%u: %s\n", room, st_errmsg());
+			} else if (ev.kind == ST_VMWIRE_END && ev.channel < 4 && !drained[ev.channel]) {
+				drained[ev.channel] = true;
+				st_vmexec_send_drained(ex, ev.channel);
+			}
+		}
+		if (!fed_end)
+			st_vmexec_send_end(ex, 1);
+		st_vmreply reply;
+		if (st_vmexec_reply(ex, &reply) < 0)
+			fprintf(stderr, "DBGspawn reply-fail: %s\n", st_errmsg());
+		else
+			fprintf(stderr, "DBGspawn reply outcome=%u term=%u exit=%d\n",
+				reply.outcome, reply.termination, reply.exit_code);
+		/* Best-effort final drain of queued output before the child exits. */
+		if (outq_off < outq.n && n_fds > 1 && fds[1] >= 0)
+			write(fds[1], outq.p + outq_off, outq.n - outq_off);
+		if (stateq_off < stateq.n && stateW >= 0)
+			write(stateW, stateq.p + stateq_off, stateq.n - stateq_off);
+		st_buf_free(&outq);
+		st_buf_free(&stateq);
+		st_vmexec_close(ex);
+		st_vmclient_close(c);
+		_exit(reply.outcome == ST_VMREPLY_SUCCESS ? 0 : 1);
+	}
+	for (size_t i = 0; i < nargv; i++)
+		free(av[i]);
+	free(av);
+	return pid;
 }
 
 pid_t st_sandbox_spawn(void *ud, char *const argv[], char *const envp[], const char *dir,
 		       const int *fds, int n_fds, bool setsid, bool setctty)
 {
-	(void)envp; (void)fds; (void)n_fds; (void)setsid; (void)setctty;
+	(void)setsid; (void)setctty;
 	st_sandbox *sb = ud;
 	if (sb->closed || !argv || !argv[0])
 		return -1;
+	/* A shell spawn (fds[3]+ = the cmd/state/rcfile pipes) is a persistent
+	 * exec over sting-sh, not a synchronous one-shot. */
+	if (n_fds > 3)
+		return spawn_shell(sb, argv, envp, dir, fds, n_fds);
 	st_vmclient *c = sandbox_conn(sb);
 	if (!c)
 		return -1;
 	char ws[600];
 	ws_path(sb, ws, sizeof ws);
-	st_vmrequest req = mkreq(sb, 2);
-	spawn_exec(&req, argv, ws);
+	st_vmrequest req = mkreq(sb, ST_VMREQUEST_EXEC);
+	if (spawn_exec(&req, argv, envp, dir, sb->lower) < 0) {
+		st_vmclient_close(c);
+		st_seterr("sandbox: spawn dir outside the project");
+		return -1;
+	}
 	st_vmexec *ex = st_vmclient_exec(c, &req, exec_lanes, 3);
 	if (!ex) {
 		st_vmclient_close(c);
 		return -1;
 	}
-	st_vmexec_grant(ex, 2, 65536);
-	st_vmexec_grant(ex, 3, 65536);
+	st_vmexec_grant(ex, 2, ST_VMWINDOW_MAX);
+	st_vmexec_grant(ex, 3, ST_VMWINDOW_MAX);
 	st_vmexec_send_end(ex, 1);
-	bool ended[4] = {0};
-	while (!ended[2] || !ended[3]) {
+	bool drained[4] = {0};
+	while (!st_vmexec_settled(ex)) {
 		st_vmdata2_event ev;
-		if (st_vmexec_recv(ex, &ev) < 0)
+		if (st_vmexec_recv_deadline(ex, &ev, st_mono_ns() + 3600LL * 1000000000) < 0)
 			break;
 		if (ev.kind == ST_VMWIRE_DATA && ev.size && ev.channel == 2)
 			write(STDOUT_FILENO, ev.data, ev.size);
 		else if (ev.kind == ST_VMWIRE_DATA && ev.size && ev.channel == 3)
 			write(STDERR_FILENO, ev.data, ev.size);
-		else if (ev.kind == ST_VMWIRE_END)
-			ended[ev.channel] = true;
+		else if (ev.kind == ST_VMWIRE_END && ev.channel < 4 && !drained[ev.channel]) {
+			drained[ev.channel] = true;
+			st_vmexec_send_drained(ex, ev.channel);
+		}
 	}
-	st_vmexec_send_drained(ex, 2);
-	st_vmexec_send_drained(ex, 3);
 	st_vmreply reply;
 	st_vmexec_reply(ex, &reply);
 	st_vmexec_close(ex);
@@ -558,7 +1190,8 @@ pid_t st_sandbox_spawn(void *ud, char *const argv[], char *const envp[], const c
 	if (pid < 0)
 		return -1;
 	if (pid == 0) {
-		int code = reply.outcome == 0 ? reply.exit_code : 255;
+		int code = reply.outcome == ST_VMREPLY_SUCCESS &&
+			reply.termination == ST_VMREPLY_EXITED ? reply.exit_code : 255;
 		_exit(code < 0 ? 255 : (code > 127 ? 127 : code));
 	}
 	return pid;
@@ -567,6 +1200,9 @@ pid_t st_sandbox_spawn(void *ud, char *const argv[], char *const envp[], const c
 /* The broker's diff op writes /var/sting/diff-<target>.json in the guest;
  * the entries come back over a second session cat-ing the sidecar, then
  * parse into st_change[]. */
+static int fetch_entry(st_sandbox *sb, const char *rel, st_buf *out,
+	uint32_t *mode, char **link, bool *is_dir);
+
 int st_sandbox_diff(st_sandbox *sb, st_change **out, size_t *n_out)
 {
 	*out = NULL;
@@ -576,21 +1212,22 @@ int st_sandbox_diff(st_sandbox *sb, st_change **out, size_t *n_out)
 	st_vmclient *c = sandbox_conn(sb);
 	if (!c)
 		return -1;
-	st_vmrequest req = mkreq(sb, 3 /* diff */);
+	st_vmrequest req = mkreq(sb, ST_VMREQUEST_DIFF);
 	st_vmreply reply;
 	if (admit_control(c, &req, &reply) < 0) {
 		st_vmclient_close(c);
 		return -1;
 	}
 	st_vmclient_close(c);
-	/* Read the sidecar over a fresh session. */
-	char cmd[700];
-	snprintf(cmd, sizeof cmd, "cat /var/sting/diff-%s.json", sb->target_hex);
+	/* Read the sidecar over a fresh session — real argv, no shell quoting. */
+	char sidecar[700];
+	snprintf(sidecar, sizeof sidecar, "/var/sting/diff-%s.json", sb->target_hex);
 	c = sandbox_conn(sb);
 	if (!c)
 		return -1;
-	st_vmrequest req2 = mkreq(sb, 2 /* exec */);
-	sh_exec(&req2, cmd);
+	st_vmrequest req2 = mkreq(sb, ST_VMREQUEST_EXEC);
+	char *catargs[] = {"/bin/cat", sidecar, NULL};
+	spawn_exec(&req2, catargs, NULL, "", NULL);
 	st_buf json = {0};
 	int rc = st_vmclient_exec_capture(c, &req2, exec_lanes, 3, &json);
 	st_vmclient_close(c);
@@ -602,12 +1239,15 @@ int st_sandbox_diff(st_sandbox *sb, st_change **out, size_t *n_out)
 		return -1;
 	}
 	st_json *root = st_json_parse(a, json.p, json.n);
-	if (!root || root->type != ST_JSON_OBJECT) {
+	if (!root) {
 		st_buf_free(&json);
 		st_arena_free(a);
 		return -1;
 	}
-	st_json *entries = st_json_get(root, "entries");
+	/* The broker's sidecar is a bare []types.Change array; an
+	 * {"entries": [...]} object form is accepted too. */
+	st_json *entries = root->type == ST_JSON_ARRAY ? root :
+		root->type == ST_JSON_OBJECT ? st_json_get(root, "entries") : NULL;
 	size_t cap = 0;
 	st_change *ch = NULL;
 	if (entries && entries->type == ST_JSON_ARRAY) {
@@ -635,6 +1275,63 @@ int st_sandbox_diff(st_sandbox *sb, st_change **out, size_t *n_out)
 			cap++;
 		}
 	}
+	/* Fold the upload baseline out of the raw diff: the guest overlay's
+	 * lower is empty, so every uploaded entry shows as an "add" next to
+	 * real guest writes. A manifest path with identical content is the
+	 * baseline, not a change; different content is a modify, not an add.
+	 * (The broker's sandbox lower is the empty ws dir — the upload lands
+	 * in the upper — while the host manifest is the semantic baseline.) */
+	size_t w = 0;
+	for (size_t i = 0; i < cap; i++) {
+		st_change *e = &ch[i];
+		char rel[600];
+		if (e->path.n >= sizeof rel) {
+			ch[w++] = *e;
+			continue;
+		}
+		snprintf(rel, sizeof rel, "%.*s", (int)e->path.n, e->path.p);
+		const st_manifest_entry *m = NULL;
+		for (size_t k = 0; k < sb->n_manifest; k++)
+			if (!strcmp(sb->manifest[k].path, rel)) { m = &sb->manifest[k]; break; }
+		if (!m || strncmp(e->op.p, "add", e->op.n)) {
+			ch[w++] = *e;
+			continue;
+		}
+		if (m->kind != 'f' || (int64_t)e->size == m->size) {
+			/* Non-file baseline kinds (dir/link) have no bytes to compare;
+			 * same-size files need a digest check. */
+			if (m->kind == 'f') {
+				st_buf content = {0};
+				uint32_t mode = 0; char *link = NULL; bool is_dir = false;
+				int fr = fetch_entry(sb, rel, &content, &mode, &link, &is_dir);
+				uint8_t dig[32];
+				if (fr == 0 && !is_dir && !link && content.n == (size_t)m->size) {
+					st_sha256_ctx *h = st_sha256_new();
+					st_sha256_update(h, content.p, content.n);
+					int hr = h ? st_sha256_final(h, dig) : -1;
+					st_sha256_free(h);
+					if (hr == 0 && !memcmp(dig, m->digest, 32)) {
+						st_buf_free(&content);
+						free(link);
+						free(e->path.p); free(e->op.p);
+						continue; /* identical to the upload: baseline */
+					}
+				}
+				st_buf_free(&content);
+				free(link);
+			} else {
+				/* dir/link baseline entry: unchanged, drop from the diff */
+				free(e->path.p); free(e->op.p);
+				continue;
+			}
+		}
+		/* manifest path with diverged content: relabel add → modify */
+		free(e->op.p);
+		e->op.p = st_xstrndup("modify", 6);
+		e->op.n = 6;
+		ch[w++] = *e;
+	}
+	cap = w;
 	*out = ch;
 	*n_out = cap;
 	st_arena_free(a);
@@ -642,20 +1339,124 @@ int st_sandbox_diff(st_sandbox *sb, st_change **out, size_t *n_out)
 	return 0;
 }
 /* st_changes_free is defined by ignore.c for the shared st_change type. */
-/* Fetch one workspace file's bytes over a session exec. */
-static int fetch_file(st_sandbox *sb, const char *rel, st_buf *out)
+/* Fetch one workspace entry over a session exec — Go Conn.Fetch parity:
+ * `sh -c` types the path (L link / D dir / F file) then streams content.
+ * Returns (out bytes, mode, link target, isDir); -1 on failure. */
+static int fetch_entry(st_sandbox *sb, const char *rel, st_buf *out,
+	uint32_t *mode, char **link, bool *is_dir)
 {
-	char ws[600], cmd[1400];
+	*mode = 0; *link = NULL; *is_dir = false;
+	char ws[1200];
 	ws_path(sb, ws, sizeof ws);
-	snprintf(cmd, sizeof cmd, "cat '%s/%s'", ws, rel);
+	size_t wl = strlen(ws);
+	if (wl + 1 + strlen(rel) >= sizeof ws)
+		return -1;
+	ws[wl] = '/';
+	strcpy(ws + wl + 1, rel);
 	st_vmclient *c = sandbox_conn(sb);
 	if (!c)
 		return -1;
-	st_vmrequest req = mkreq(sb, 2);
-	sh_exec(&req, cmd);
+	st_vmrequest req = mkreq(sb, ST_VMREQUEST_EXEC);
+	st_buf cmd = {0};
+	st_buf_puts(&cmd, "p=");
+	shq_into(&cmd, ws);
+	st_buf_puts(&cmd,
+		"; if [ -L \"$p\" ]; then printf 'L %s\\n' \"$(readlink -- \"$p\")\";"
+		"elif [ -d \"$p\" ]; then printf 'D %s\\n' \"$(stat -c %a -- \"$p\")\";"
+		"else printf 'F %s\\n' \"$(stat -c %a -- \"$p\")\"; cat -- \"$p\"; fi");
+	sh_exec(&req, cmd.p);
 	int rc = st_vmclient_exec_capture(c, &req, exec_lanes, 3, out);
+	st_buf_free(&cmd);
 	st_vmclient_close(c);
-	return rc == 0 ? 0 : -1;
+	if (rc != 0 || out->n == 0)
+		return -1;
+	char *nl = memchr(out->p, '\n', out->n);
+	if (!nl)
+		return -1;
+	size_t headn = nl - out->p;
+	char head[8];
+	if (headn >= sizeof head)
+		return -1;
+	memcpy(head, out->p, headn);
+	head[headn] = 0;
+	if (headn >= 2 && (head[0] == 'L' || head[0] == 'D' || head[0] == 'F') && head[1] == ' ') {
+		if (head[0] == 'L') {
+			*is_dir = false;
+			*link = strndup((char *)out->p + 2, headn - 2);
+			return *link ? 0 : -1;
+		}
+		*mode = (uint32_t)strtoul(head + 2, NULL, 8);
+		*is_dir = head[0] == 'D';
+		if (*is_dir) {
+			out->n = 0;
+			return 0;
+		}
+		/* Shift past the 'F %a\n' header; content follows. */
+		size_t off = headn + 1;
+		memmove(out->p, out->p + off, out->n - off);
+		out->n -= off;
+		return 0;
+	}
+	return -1;
+}
+
+/* Canonical-path check matching Go vmupload.canonical: a guest-supplied rel
+ * must be a non-empty, bounded, relative path with no empty/dot/dot-dot
+ * segments — never an absolute or dereferenced host name. */
+static int canonical_rel(const char *rel)
+{
+	if (!rel || !*rel || strlen(rel) > 1024 ||
+	    rel[0] == '/' || rel[0] == '\\')
+		return -1;
+	int depth = 0;
+	for (const char *seg = rel; ; ) {
+		const char *end = seg;
+		while (*end && *end != '/')
+			end++;
+		size_t len = end - seg;
+		if (len == 0 || (len == 1 && seg[0] == '.') ||
+		    (len == 2 && seg[0] == '.' && seg[1] == '.'))
+			return -1;
+		depth++;
+		if (depth > 32)
+			return -1;
+		if (!*end)
+			return 0;
+		seg = end + 1;
+	}
+}
+
+/* Baseline conflict: the host path's current digest must equal the
+ * upload-time manifest entry before a fetched change may overwrite it —
+ * a host-side edit since upload conflicts and refuses the publish.
+ * (Go vmupload.hostBaseline.Conflict) */
+static bool manifest_conflict(const st_sandbox *sb, const char *rel)
+{
+	if (!sb->manifest)
+		return false; /* no baseline captured: trusted destination only */
+	for (size_t i = 0; i < sb->n_manifest; i++) {
+		const st_manifest_entry *e = &sb->manifest[i];
+		if (strcmp(e->path, rel) == 0) {
+			if (e->kind != 'f')
+				return false;
+			char full[1200];
+			snprintf(full, sizeof full, "%s/%s", sb->lower, rel);
+			int fd = open(full, O_RDONLY);
+			if (fd < 0)
+				return false;
+			uint8_t dig[32];
+			st_sha256_ctx *h = st_sha256_new();
+			char buf[8192];
+			ssize_t n;
+			while ((n = read(fd, buf, sizeof buf)) > 0)
+				st_sha256_update(h, buf, n);
+			close(fd);
+			int fr = h ? st_sha256_final(h, dig) : -1;
+			st_sha256_free(h);
+			return n < 0 || fr < 0 || memcmp(dig, e->digest, 32) != 0;
+		}
+	}
+	return false; /* path not in baseline: add — no conflict */
 }
 
 long st_sandbox_apply(st_sandbox *sb, const char *const *paths, size_t n_paths, const char *dest)
@@ -675,6 +1476,8 @@ long st_sandbox_apply(st_sandbox *sb, const char *const *paths, size_t n_paths, 
 			continue;
 		char rel[600];
 		snprintf(rel, sizeof rel, "%.*s", (int)ch->path.n, ch->path.p);
+		if (canonical_rel(rel) < 0)
+			continue;
 		/* Selection filter: paths[] limits which changes publish. */
 		if (n_paths) {
 			bool sel = false;
@@ -703,10 +1506,20 @@ long st_sandbox_apply(st_sandbox *sb, const char *const *paths, size_t n_paths, 
 			applied++;
 			continue;
 		}
-		/* add/modify: fetch content and write it back. */
+		/* add/modify: fetch content/mode/target and publish atomically. */
 		st_buf content = {0};
-		if (fetch_file(sb, rel, &content) < 0) {
+		uint32_t mode = 0;
+		char *link = NULL;
+		bool is_dir = false;
+		if (fetch_entry(sb, rel, &content, &mode, &link, &is_dir) < 0) {
 			st_buf_free(&content);
+			continue;
+		}
+		/* Baseline conflict: an existing host file's digest must match
+		 * the upload-time manifest before overwrite (Go applyWrite). */
+		if (manifest_conflict(sb, rel)) {
+			st_buf_free(&content);
+			free(link);
 			continue;
 		}
 		/* Ensure parent dirs exist. */
@@ -723,14 +1536,91 @@ long st_sandbox_apply(st_sandbox *sb, const char *const *paths, size_t n_paths, 
 			mkdir(dpath, 0755);
 			*slash = '/';
 		}
-		int fd = open(dpath, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-		if (fd >= 0) {
-			ssize_t w = write(fd, content.p, content.n);
-			close(fd);
-			if (w == (ssize_t)content.n)
+		if (is_dir) {
+			mkdir(dpath, mode ? mode : 0755);
+			applied++;
+		} else if (link) {
+			char staged[1200];
+			snprintf(staged, sizeof staged, "%s/.st-stage-%d-%ld", dest, (int)getpid(), applied);
+			unlink(staged);
+			if (symlink(link, staged) == 0 && rename(staged, dpath) == 0)
+				applied++;
+			else
+				unlink(staged);
+		} else {
+			char staged[1200];
+			snprintf(staged, sizeof staged, "%s/.st-stage-%d-%ld", dest, (int)getpid(), applied);
+			int fd = open(staged, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+			bool ok = false;
+			if (fd >= 0) {
+				ssize_t w = write(fd, content.p, content.n);
+				ok = w == (ssize_t)content.n && fsync(fd) == 0;
+				close(fd);
+				if (ok) {
+					if (mode)
+						chmod(staged, mode);
+					ok = rename(staged, dpath) == 0;
+				}
+				if (!ok)
+					unlink(staged);
+			}
+			if (ok)
 				applied++;
 		}
 		st_buf_free(&content);
+		free(link);
+	}
+	st_changes_free(changes, n_changes);
+	return applied;
+}
+
+/* Guest→guest variant of Apply: publish the sandbox's changes into another
+ * guest sandbox (the throwaway's workspace) — used for the post-change
+ * check tree when both trees live in the VM, where a host path means
+ * nothing. */
+long st_sandbox_apply_to(st_sandbox *sb, st_sandbox *dest_sb)
+{
+	if (sb->closed || !dest_sb || dest_sb->closed)
+		return -1;
+	st_change *changes = NULL;
+	size_t n_changes = 0;
+	if (st_sandbox_diff(sb, &changes, &n_changes) < 0)
+		return -1;
+	long applied = 0;
+	for (size_t i = 0; i < n_changes; i++) {
+		const st_change *ch = &changes[i];
+		if (ch->ignored)
+			continue;
+		char rel[600];
+		snprintf(rel, sizeof rel, "%.*s", (int)ch->path.n, ch->path.p);
+		if (canonical_rel(rel) < 0)
+			continue;
+		if (!strncmp(ch->op.p, "delete", ch->op.n) ||
+		    !strncmp(ch->op.p, "opaque", ch->op.n)) {
+			st_sandbox_guest_rm(dest_sb, rel);
+			applied++;
+			continue;
+		}
+		st_buf content = {0};
+		uint32_t mode = 0;
+		char *link = NULL;
+		bool is_dir = false;
+		if (fetch_entry(sb, rel, &content, &mode, &link, &is_dir) < 0) {
+			st_buf_free(&content);
+			continue;
+		}
+		int rc = 0;
+		if (is_dir)
+			rc = st_sandbox_guest_mkdir(dest_sb, rel, mode ? mode : 0755);
+		else if (link)
+			rc = st_sandbox_guest_ln(dest_sb, link, rel);
+		else
+			rc = st_sandbox_guest_write(dest_sb, rel, (const uint8_t *)content.p, content.n,
+						    mode ? mode : 0644);
+		if (rc == 0)
+			applied++;
+		st_buf_free(&content);
+		free(link);
 	}
 	st_changes_free(changes, n_changes);
 	return applied;
@@ -741,11 +1631,17 @@ void st_sandbox_free(st_sandbox *sb)
 		return;
 	st_vmclient *c = sandbox_conn(sb);
 	if (c) {
-		st_vmrequest req = mkreq(sb, 4 /* destroy */);
+		st_vmrequest req = mkreq(sb, ST_VMREQUEST_DESTROY);
 		st_vmreply reply;
 		admit_control(c, &req, &reply);
 		st_vmclient_close(c);
 	}
+	for (size_t i = 0; i < sb->n_manifest; i++) {
+		free(sb->manifest[i].path);
+		free(sb->manifest[i].target);
+	}
+	free(sb->manifest);
+	free_identity(&sb->id);
 	free(sb);
 }
 
@@ -764,6 +1660,178 @@ static int cmd_unavailable(const char *name)
 {
 	fprintf(stderr, "sting: %s guest-backend command is not yet wired\n", name);
 	return 2;
+}
+
+/* ---- guest-backed file tools (agent.c's fd ops route here on Darwin) ---- */
+
+bool st_sandbox_is_guest(const st_sandbox *sb) { return sb != NULL; }
+
+/* Run a /bin/sh -c command in the workspace with the guest PATH, capturing
+ * stdout; returns the exit status or -1 on transport failure. */
+int st_sandbox_guest_exec(st_sandbox *sb, char *const argv[], const uint8_t *stdin_data,
+			  size_t stdin_n, st_buf *out)
+{
+	st_vmclient *c = sandbox_conn(sb);
+	if (!c)
+		return -1;
+	st_vmrequest req = mkreq(sb, ST_VMREQUEST_EXEC);
+	spawn_exec(&req, argv, NULL, "", NULL);
+	st_vmexec *ex = st_vmclient_exec(c, &req, exec_lanes, 3);
+	if (!ex) { st_vmclient_close(c); return -1; }
+	st_vmexec_grant(ex, 2, ST_VMWINDOW_MAX); st_vmexec_grant(ex, 3, ST_VMWINDOW_MAX);
+	if (stdin_data && stdin_n) {
+		int wc = wait_input_credit(ex);
+		int sd = wc == 0 ? st_vmexec_send_data(ex, 1, stdin_data, stdin_n) : -1;
+		fprintf(stderr, "DBGexec-stdin wc=%d sd=%d n=%zu\n", wc, sd, stdin_n);
+		if (wc < 0 || sd < 0) {
+			st_vmexec_close(ex);
+			st_vmclient_close(c);
+			st_seterr("sandbox: could not feed the exec's stdin");
+			return -1;
+		}
+	}
+	st_vmexec_send_end(ex, 1);
+	bool drained[4] = {0};
+	while (!st_vmexec_settled(ex)) {
+		st_vmdata2_event ev;
+		if (st_vmexec_recv_deadline(ex, &ev, st_mono_ns() + 3600LL * 1000000000) < 0) {
+			fprintf(stderr, "DBGexec-pump break: %s\n", st_errmsg());
+			break;
+		}
+		if (ev.kind == ST_VMWIRE_DATA && ev.size && (ev.channel == 2 || ev.channel == 3) && out) {
+			fprintf(stderr, "DBGdata ch=%d n=%zu: %.80s\n", ev.channel, ev.size, (char *)ev.data);
+			st_buf_put(out, ev.data, ev.size);
+		}
+		if (ev.kind == ST_VMWIRE_END && ev.channel < 4 && !drained[ev.channel]) {
+			drained[ev.channel] = true;
+			st_vmexec_send_drained(ex, ev.channel);
+		}
+	}
+	st_vmreply reply;
+	st_vmexec_reply(ex, &reply);
+	fprintf(stderr, "DBGexec-reply outcome=%d term=%d code=%d outn=%zu\n",
+		(int)reply.outcome, (int)reply.termination, (int)reply.exit_code, out ? out->n : 0);
+	st_vmexec_close(ex);
+	st_vmclient_close(c);
+	return reply.outcome == ST_VMREPLY_SUCCESS && reply.termination == ST_VMREPLY_EXITED
+		? reply.exit_code : -1;
+}
+
+/* One /bin/sh -c command in the workspace; out captures stdout, returns the
+ * exit status. cmd is built by the caller with shq_into quoting. */
+static int guest_sh(st_sandbox *sb, const char *cmd, const uint8_t *in, size_t in_n, st_buf *out)
+{
+	/* The exec namespace's umask can be hostile (e.g. 0777), which makes
+	 * mkdir -p produce non-traversable dirs: wrap every helper command in
+	 * umask 022 so created dirs/files have sane default permissions. */
+	st_buf w = {0};
+	st_buf_puts(&w, "umask 022; ");
+	st_buf_puts(&w, cmd);
+	int rc = st_sandbox_guest_exec(sb, (char *const []){"/bin/sh", "-c", (char *)w.p, NULL}, in, in_n, out);
+	st_buf_free(&w);
+	return rc;
+}
+
+static int guest_read(st_sandbox *sb, const char *rel, st_buf *out, size_t cap)
+{
+	st_buf cmd = {0};
+	st_buf_put(&cmd, "cd '", 4);
+	char ws[600]; ws_path(sb, ws, sizeof ws);
+	st_buf_put(&cmd, ws, strlen(ws));
+	st_buf_put(&cmd, "' && head -c ", 13);
+	char num[16]; snprintf(num, sizeof num, "%zu", cap);
+	st_buf_put(&cmd, num, strlen(num));
+	st_buf_put(&cmd, " 2>&1 ", 6);
+	shq_into(&cmd, rel);
+	int rc = guest_sh(sb, cmd.p, NULL, 0, out);
+	fprintf(stderr, "DBGread sb=%p tgt=%s rel=%s rc=%d n=%zu\n", (void *)sb, sb->target_hex, rel, rc, out ? out->n : 0);
+	free(cmd.p);
+	return rc;
+}
+int st_sandbox_guest_read(st_sandbox *sb, const char *rel, st_buf *out, size_t cap) { return guest_read(sb, rel, out, cap); }
+
+static int guest_write(st_sandbox *sb, const char *rel, const uint8_t *data, size_t n, unsigned mode)
+{
+	st_buf cmd = {0};
+	char ws[600]; ws_path(sb, ws, sizeof ws);
+	st_buf_put(&cmd, "cd '", 4); st_buf_put(&cmd, ws, strlen(ws));
+	st_buf_put(&cmd, "' && d=$(dirname ", 17);
+	shq_into(&cmd, rel);
+	st_buf_put(&cmd, "); mkdir -p \"$d\" && cat > ", 26);
+	shq_into(&cmd, rel);
+	char m[16]; snprintf(m, sizeof m, " && chmod %o ", mode);
+	st_buf_put(&cmd, m, strlen(m));
+	shq_into(&cmd, rel);
+	int rc = guest_sh(sb, cmd.p, data, n, NULL);
+	fprintf(stderr, "DBGwrite sb=%p tgt=%s rel=%s rc=%d\n", (void *)sb, sb->target_hex, rel, rc);
+	free(cmd.p);
+	return rc;
+}
+int st_sandbox_guest_write(st_sandbox *sb, const char *rel, const uint8_t *d, size_t n, unsigned m) { return guest_write(sb, rel, d, n, m); }
+
+static int guest_simple(st_sandbox *sb, const char *fmt, const char *rel, unsigned mode)
+{
+	st_buf cmd = {0};
+	char ws[600]; ws_path(sb, ws, sizeof ws);
+	st_buf_put(&cmd, "cd '", 4); st_buf_put(&cmd, ws, strlen(ws));
+	st_buf_put(&cmd, "' && ", 5);
+	st_buf_put(&cmd, fmt, strlen(fmt));
+	st_buf_putc(&cmd, ' ');
+	shq_into(&cmd, rel);
+	if (mode != ~0u) { char m[16]; snprintf(m, sizeof m, " %o", mode); st_buf_put(&cmd, m, strlen(m)); st_buf_putc(&cmd, ' '); shq_into(&cmd, rel); }
+	return guest_sh(sb, cmd.p, NULL, 0, NULL);
+}
+int st_sandbox_guest_stat(st_sandbox *sb, const char *rel, st_buf *out)
+{
+	st_buf cmd = {0};
+	char ws[600]; ws_path(sb, ws, sizeof ws);
+	st_buf_put(&cmd, "cd '", 4); st_buf_put(&cmd, ws, strlen(ws));
+	st_buf_put(&cmd, "' && stat -c '%F|%s|%a|%Y' ", 27);
+	shq_into(&cmd, rel);
+	int rc = guest_sh(sb, cmd.p, NULL, 0, out);
+	fprintf(stderr, "DBGstat cmd=%s rc=%d out=%s\n", cmd.p, rc, out && out->p ? out->p : "(null)");
+	free(cmd.p);
+	return rc;
+}
+int st_sandbox_guest_mkdir(st_sandbox *sb, const char *rel, unsigned mode) { return guest_simple(sb, "mkdir -p", rel, mode); }
+int st_sandbox_guest_rm(st_sandbox *sb, const char *rel) { return guest_simple(sb, "rm -rf", rel, ~0u); }
+int st_sandbox_guest_chmod(st_sandbox *sb, const char *rel, unsigned mode) { return guest_simple(sb, "chmod", rel, mode); }
+int st_sandbox_guest_readlink(st_sandbox *sb, const char *rel, st_buf *out)
+{
+	st_buf cmd = {0};
+	char ws[600]; ws_path(sb, ws, sizeof ws);
+	st_buf_put(&cmd, "cd '", 4); st_buf_put(&cmd, ws, strlen(ws));
+	st_buf_put(&cmd, "' && readlink ", 13);
+	shq_into(&cmd, rel);
+	int rc = guest_sh(sb, cmd.p, NULL, 0, out);
+	free(cmd.p);
+	return rc;
+}
+int st_sandbox_guest_ln(st_sandbox *sb, const char *target, const char *rel)
+{
+	st_buf cmd = {0};
+	char ws[600]; ws_path(sb, ws, sizeof ws);
+	st_buf_put(&cmd, "cd '", 4); st_buf_put(&cmd, ws, strlen(ws));
+	st_buf_put(&cmd, "' && ln -snf ", 13);
+	shq_into(&cmd, target);
+	st_buf_putc(&cmd, ' ');
+	shq_into(&cmd, rel);
+	int rc = guest_sh(sb, cmd.p, NULL, 0, NULL);
+	free(cmd.p);
+	return rc;
+}
+int st_sandbox_guest_mv(st_sandbox *sb, const char *from, const char *to)
+{
+	st_buf cmd = {0};
+	char ws[600]; ws_path(sb, ws, sizeof ws);
+	st_buf_put(&cmd, "cd '", 4); st_buf_put(&cmd, ws, strlen(ws));
+	st_buf_put(&cmd, "' && mv ", 8);
+	shq_into(&cmd, from);
+	st_buf_putc(&cmd, ' ');
+	shq_into(&cmd, to);
+	int rc = guest_sh(sb, cmd.p, NULL, 0, NULL);
+	free(cmd.p);
+	return rc;
 }
 int cmd_env(int argc, char **argv)
 {

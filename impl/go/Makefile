@@ -1,4 +1,6 @@
 GO ?= go
+GOFMT ?= gofmt
+include ../../authengine/platform.mk
 VERSION ?= $(shell git describe --always --dirty 2>/dev/null || echo dev)
 LDFLAGS := -s -w -X main.Version=$(VERSION)
 PKGS := $(shell $(GO) list ./... )
@@ -18,12 +20,12 @@ auth-helper:
 	$(MAKE) -C ../.. auth-helper
 	install -d bin
 	install -m 755 ../../bin/sting-auth bin/sting-auth
-	install -m 644 ../../bin/pi_natives.linux-x64-baseline.node ../../bin/sting-auth.provenance.json bin/
+	install -m 644 ../../bin/$(AUTH_NATIVE_FILENAME) ../../bin/sting-auth.provenance.json bin/
 
 install: build
 	install -d "$(DESTDIR)$(PREFIX)/bin"
 	install -m 755 bin/sting bin/sting-auth "$(DESTDIR)$(PREFIX)/bin/"
-	install -m 644 bin/pi_natives.linux-x64-baseline.node bin/sting-auth.provenance.json "$(DESTDIR)$(PREFIX)/bin/"
+	install -m 644 bin/$(AUTH_NATIVE_FILENAME) bin/sting-auth.provenance.json "$(DESTDIR)$(PREFIX)/bin/"
 
 test: auth-helper
 	STING_AUTH_HELPER="$(CURDIR)/bin/sting-auth" $(GO) test -count=1 $(PKGS)
@@ -32,7 +34,7 @@ test: auth-helper
 check: fmt vet style test
 
 fmt:
-	@out=$$(gofmt -l $$(find . -name '*.go' -not -path './bin/*')); if [ -n "$$out" ]; then echo "gofmt needed:"; echo "$$out"; exit 1; fi
+	@set -e; out=$$($(GOFMT) -l $$(find . -name '*.go' -not -path './bin/*')); if [ -n "$$out" ]; then echo "gofmt needed:"; echo "$$out"; exit 1; fi
 
 vet:
 	$(GO) vet $(PKGS)

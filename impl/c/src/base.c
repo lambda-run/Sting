@@ -7,6 +7,13 @@
 
 static _Thread_local char errbuf[512];
 
+void st_secure_zero(void *p, size_t n)
+{
+	volatile unsigned char *bytes = p;
+	while (n--)
+		*bytes++ = 0;
+}
+
 void st_seterr(const char *fmt, ...)
 {
 	va_list ap;

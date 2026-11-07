@@ -14,16 +14,26 @@
 #include "sting/base.h"
 #include "sting/loop.h"
 
-/* ---- raw mode with guaranteed restore ---- */
+/* ---- raw mode with best-effort restoration on cleanup/fatal exit ---- */
 
 /* Save fd's modes and switch it to cfmakeraw-style raw mode. The original
  * modes come back on st_term_restore(), at exit(), and on fatal signals
- * (TERM HUP QUIT INT: restore then die by the same signal, i.e. exit status
- * 128+sig; SEGV BUS ILL FPE ABRT: restore then re-raise). Before restoring,
- * the reset sequence (scroll region, bracketed paste and sync off, cursor
- * on) is written to fd. */
+ * with default dispositions (TERM HUP QUIT INT SEGV BUS ILL FPE ABRT): restore
+ * then die by the same signal. Custom/ignored actions are never replaced;
+ * those handlers remain responsible for cleanup if they exit or unwind.
+ * Only Sting-owned guards are restored; caller replacements are preserved.
+ * Normal cleanup restores modes then writes a screen reset; fatal cleanup
+ * skips that potentially blocking output. Keep the borrowed fd live until
+ * restoration. Setup is serialized, before workers (or with the guard set
+ * blocked on every existing thread); don't fork/use this state in a child.
+ * Callers must not reenter setup/restoration from unrelated signal handlers.
+ * Repeated setup of the same active fd is idempotent; other ownership is EBUSY.
+ * Device/mask/action restoration failures cannot be guaranteed recoverable. */
 int st_term_raw(int fd);
 void st_term_restore(void); /* idempotent */
+/* Same mode/guard ownership restoration, without writing screen escapes.
+ * For clients that did not own the screen, or bounded cancellation teardown. */
+void st_term_restore_modes(void);
 /* Modes from before st_term_raw, or NULL when not raw. */
 const struct termios *st_term_saved(void);
 int st_term_size(int fd, uint16_t *rows, uint16_t *cols);
@@ -89,20 +99,50 @@ int st_key_slot(const st_key *k);
 
 #define ST_OUT_MAX_DELAY_NS (8LL * 1000000) /* data waits at most 8 ms */
 #define ST_OUT_HIGH_WATER (16u << 10)       /* flush at once at 16 KiB */
+#define ST_OUT_MAX_PENDING (1u << 20)      /* fail with ENOBUFS before exceeding 1 MiB */
+#define ST_OUT_BURST (64u << 10)           /* max bytes per flush/ready callback */
+#define ST_OUT_STALL_NS (5LL * 1000000000) /* no write progress for 5 s: ETIMEDOUT */
 
 /* Buffer for the terminal. Flushes with exactly one write(2) (plus retries
  * for partial writes) when 16 KiB are buffered, 8 ms after the first
  * unflushed byte, or at the end of the loop iteration after st_out_idle()
- * (the producer has nothing more right now). */
+ * (the producer has nothing more right now). EAGAIN retains unwritten bytes
+ * and uses loop write readiness, never a blocking select. Each flush has a
+ * 64-KiB/16-syscall budget; the pending-byte cap and no-progress deadline fail
+ * explicitly rather than buffering or waiting forever.
+ *
+ * Owns a CLOEXEC duplicate, not fd itself. Temporarily sets O_NONBLOCK on the
+ * shared open-file description and clears only that added bit on destruction;
+ * callers must exclusively own that bit while the writer lives (other status
+ * flags are preserved). Constructor failures are sticky and reported when an
+ * error callback is registered. Keep the loop live through destruction. This
+ * terminal writer does not change SIGPIPE policy unless pipe protection below
+ * is explicitly enabled. */
 typedef struct st_out st_out;
 st_out *st_out_new(st_loop *l, int fd);
+/* Opt in before writes: EPIPE without changing dispositions or consuming a
+ * caller's preexisting pending SIGPIPE. Darwin temporarily owns/restores the
+ * shared-description F_SETNOSIGPIPE bit; Linux fences each nonblocking write
+ * with a restored thread mask. Caller must exclusively own that Darwin bit. */
+int st_out_protect_pipe(st_out *o);
+/* Called on transition from pending bytes to empty, on the loop thread.
+ * Like the error callback, it must not destroy the writer. */
+void st_out_on_drain(st_out *o, void (*callback)(void *), void *ud);
+/* First permanent write failure is sticky; subsequent output is discarded.
+ * Register before writing. Callback runs on the owning loop thread, once, and
+ * may request shutdown but must not free the writer. Destruction disarms it.
+ * Registering after a failure reports that saved failure once. */
+void st_out_on_error(st_out *o, void (*callback)(void *, int), void *ud);
+int st_out_error(const st_out *o); /* saved errno, or zero */
 void st_out_write(st_out *o, const void *p, size_t n);
 void st_out_puts(st_out *o, const char *s);
 void st_out_idle(st_out *o);
 void st_out_flush(st_out *o);
 size_t st_out_pending(const st_out *o);
 uint64_t st_out_flushes(const st_out *o); /* number of flushes so far */
-void st_out_free(st_out *o);              /* flushes first */
+/* One final bounded flush, then discard any remaining backlog; never drain a
+ * stalled terminal synchronously. Cancels every timer/watch and restores flags. */
+void st_out_free(st_out *o);
 
 /* ---- screen helpers (append escape sequences to b) ---- */
 

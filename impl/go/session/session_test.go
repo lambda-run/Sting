@@ -50,8 +50,11 @@ func start(t *testing.T, local ...string) (*actor.System, string, chan types.Env
 	})
 	deadline := time.Now().Add(5 * time.Second)
 	for {
-		_, err := os.Stat(path)
+		// bind creates the pathname before listen completes. A stat-only
+		// readiness probe can race an immediate client into ECONNREFUSED.
+		probe, err := net.DialTimeout("unix", path, 50*time.Millisecond)
 		if err == nil {
+			probe.Close()
 			break
 		}
 		if time.Now().After(deadline) {
@@ -322,31 +325,25 @@ func TestForeignUIDRefused(t *testing.T) {
 	}
 }
 
-func TestSameNamespace(t *testing.T) {
-	own := "user:[4026531837]"
-	cases := []struct {
-		pid   int32
-		ns    string
-		nsErr error
-		want  string
-	}{
-		{42, own, nil, ""},
-		{42, "user:[4026532999]", nil, "is in user namespace user:[4026532999]"},
-		{42, "", os.ErrPermission, "cannot read its user namespace"},
-		{0, own, nil, "not visible"},
-	}
-	for _, c := range cases {
-		err := SameNamespace(c.pid, c.ns, c.nsErr, own)
-		if c.want == "" && err != nil || c.want != "" && (err == nil || !strings.Contains(err.Error(), c.want)) {
-			t.Errorf("pid %d ns %q err %v: got %v, want %q", c.pid, c.ns, c.nsErr, err, c.want)
-		}
-	}
-}
-
 // dialEnv makes the test binary act as a session client (see TestMain).
 const dialEnv = "STING_SESSION_TEST_DIAL"
+const peerProbeEnv = "STING_SESSION_TEST_PEER_PROBE"
 
 func TestMain(m *testing.M) {
+	peerPath := os.Getenv(peerProbeEnv)
+	if peerPath != "" {
+		conn, err := net.Dial("unix", peerPath)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(4)
+		}
+		_, err = fmt.Fprintln(conn, os.Getpid())
+		conn.Close()
+		if err != nil {
+			os.Exit(5)
+		}
+		os.Exit(0)
+	}
 	path := os.Getenv(dialEnv)
 	if path == "" {
 		os.Exit(m.Run())
@@ -361,29 +358,13 @@ func TestMain(m *testing.M) {
 	os.Exit(0)
 }
 
-// TestForeignUserNamespaceRefused connects from two child processes with
-// the same uid: one in the session's user namespace (accepted) and one in
-// a fresh user namespace made by `unshare -Ur` (refused), the position a
-// sandboxed agent is in.
-func TestForeignUserNamespaceRefused(t *testing.T) {
-	probe, err := exec.Command("unshare", "-Ur", "true").CombinedOutput()
-	if err != nil {
-		t.Skipf("unprivileged user namespaces unavailable: %v %s", err, probe)
-	}
+func TestSameUIDChildAccepted(t *testing.T) {
 	_, path, _ := start(t)
-	run := func(argv ...string) (string, error) {
-		cmd := exec.Command(argv[0], argv[1:]...)
-		cmd.Env = append(os.Environ(), dialEnv+"="+path)
-		out, err := cmd.CombinedOutput()
-		return strings.TrimSpace(string(out)), err
-	}
-	out, err := run(os.Args[0])
-	if err != nil || out != "welcome test" {
-		t.Fatalf("same-namespace client: %v: %s", err, out)
-	}
-	out, err = run("unshare", "-Ur", os.Args[0])
-	if err == nil || !strings.Contains(out, "refused: foreign_namespace") || !strings.Contains(out, "is in user namespace") {
-		t.Fatalf("foreign-namespace client: %v: %s", err, out)
+	cmd := exec.Command(os.Args[0])
+	cmd.Env = append(os.Environ(), dialEnv+"="+path)
+	out, err := cmd.CombinedOutput()
+	if err != nil || strings.TrimSpace(string(out)) != "welcome test" {
+		t.Fatalf("same-uid client: %v: %s", err, out)
 	}
 }
 

@@ -98,10 +98,14 @@ func (c *Conn) Admit(ctx context.Context, req vmwire.BrokerRequest) (vmwire.Brok
 
 // Create admits a fresh sandbox over target for project/environment.
 func (c *Conn) Create(ctx context.Context, target [16]byte, project, env [32]byte) (vmwire.BrokerReply, error) {
+	return c.CreateFlags(ctx, target, project, env, 0)
+}
+
+func (c *Conn) CreateFlags(ctx context.Context, target [16]byte, project, env [32]byte, flags vmwire.CreateFlag) (vmwire.BrokerReply, error) {
 	return c.Admit(ctx, vmwire.BrokerRequest{Binding: c.binding, Target: target,
 		Operation: vmwire.CreateSandbox,
 		Create: &vmwire.CreateRequest{Contract: c.grant.Policy.Contract,
-			Project: project, Environment: env}})
+			Project: project, Environment: env, Flags: flags}})
 }
 
 // Binding returns the session's authenticated binding.

@@ -1,6 +1,7 @@
 /* Isolated public terminal protocol tests. No Bun helper, real grants or stores. */
 #include "sting/auth_helper.h"
 #include "sting/json.h"
+#include "platform.h"
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -54,7 +55,7 @@ enum scenario { COMPLETE, PREMATURE, MASKED, CONNECT_SIGNAL, OPEN_SIGNAL };
 static void server(int listener, enum scenario scenario)
 {
 	alarm(10);
-	int fd = accept4(listener, NULL, NULL, SOCK_CLOEXEC); REQUIRE(fd >= 0); close(listener);
+	int fd = st_accept_cloexec(listener, false); REQUIRE(fd >= 0); close(listener);
 	st_buf head = {0};
 	while (head.n < 32768) {
 		char c; REQUIRE(!full(fd, &c, 1, false)); st_buf_put(&head, &c, 1);
@@ -93,7 +94,7 @@ static void server(int listener, enum scenario scenario)
 
 static void exercise(enum scenario scenario)
 {
-	int listener = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0); CHECK(listener >= 0); if (listener < 0) return;
+	int listener = st_socket_cloexec(AF_INET, SOCK_STREAM, 0, false); CHECK(listener >= 0); if (listener < 0) return;
 	struct sockaddr_in addr = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
 	CHECK(!bind(listener, (struct sockaddr *)&addr, sizeof addr)); CHECK(!listen(listener, 1));
 	socklen_t size = sizeof addr; CHECK(!getsockname(listener, (struct sockaddr *)&addr, &size));

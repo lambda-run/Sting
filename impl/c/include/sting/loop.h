@@ -1,5 +1,6 @@
 /* loop.h - the single-threaded event loop every Sting C subsystem runs on.
- * Implemented in src/loop.c (epoll + timerfd-free timer heap + eventfd wake).
+ * Implemented in src/loop.c with Linux epoll/eventfd or Darwin kqueue/pipe,
+ * and a shared timer heap (no timerfd dependency).
  *
  * All callbacks run on the loop thread. Blocking work (DNS) may run on a
  * helper thread and hand results back with st_loop_post(), the only call that
@@ -41,7 +42,7 @@ void st_loop_defer(st_loop *l, st_task_cb cb, void *ud);
 /* Thread-safe: queue cb for the loop thread and wake it. */
 void st_loop_post(st_loop *l, st_task_cb cb, void *ud);
 
-/* Child-process exit notifications (pidfd-based). status is shell-style
+/* Child-process exit notifications (Linux pidfd / Darwin NOTE_EXIT). status is shell-style
  * (128+signal when killed). Also for registered processes (below). */
 typedef void (*st_child_cb)(st_loop *l, int pid, int status, void *ud);
 int st_loop_watch_child(st_loop *l, int pid, st_child_cb cb, void *ud);

@@ -118,17 +118,22 @@ func TestHostAndGuestTranscript(t *testing.T) {
 	bin := buildSting(t)
 	srv := fakeAnthropic(t)
 	defer srv.Close()
-	project := t.TempDir()
+	project := sockDir(t)
+	xdg := sockDir(t)
 	env := []string{
 		"HOME=" + t.TempDir(), "PATH=" + os.Getenv("PATH"), "TERM=xterm-256color", "LANG=C.UTF-8", "USER=tester",
-		"XDG_RUNTIME_DIR=" + t.TempDir(), "ANTHROPIC_API_KEY=test-key",
+		"XDG_RUNTIME_DIR=" + xdg, "ANTHROPIC_API_KEY=test-key",
 		"STING_ANTHROPIC_BASE_URL=" + srv.URL, "STING_MODEL=anthropic/claude-test",
 	}
 	env = append(env, rttest.ProcessEnv(t)...)
 	const rows, cols = 30, 110
 	base := filepath.Base(project)
-	host, hlog, hostDone := startOnPTY(t, bin, project, env, rows, cols)
+	host, hlog, hostDone := startOnPTY(t, bin, project, env, rows, cols, frontendArgs()...)
 	hlog.waitFor(t, 0, base+" $ ", 10*time.Second)
+	p := filepath.Join(xdg, "sting", "default.sock")
+	if !waitFile(p, 5*time.Second) {
+		t.Fatalf("no session socket %s; host screen:\n%s", p, tailStr(hlog.plain(), 1200))
+	}
 	guest, glog, guestDone := startOnPTY(t, bin, project, env, rows, cols, "attach")
 	glog.waitFor(t, 0, "as human:tester#2;", 10*time.Second)
 
@@ -260,4 +265,18 @@ func TestHostAndGuestTranscript(t *testing.T) {
 			t.Fatalf("%s did not exit after /quit", name)
 		}
 	}
+}
+
+// waitFile waits for the session server (which runs beside the shell) to
+// have bound its socket; the prompt alone does not imply it exists.
+func waitFile(path string, d time.Duration) bool {
+	deadline := time.Now().Add(d)
+	for time.Now().Before(deadline) {
+		_, err := os.Stat(path)
+		if err == nil {
+			return true
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	return false
 }

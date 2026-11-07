@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <errno.h>
+#include <stdio.h>
 #include <unistd.h>
 #include <fcntl.h>
 #include <sys/socket.h>
@@ -17,8 +18,9 @@
 #include "sting/vmreply2.h"
 #include "sting/vmready2.h"
 #include "sting/vmhello2.h"
+#include "sting/vmtls_loop.h"
+#include "vmdata2_private.h"
 #include "sting/loop.h"
-#include "sting/base.h"
 #include "sting/base.h"
 
 struct st_vmclient {
@@ -35,6 +37,9 @@ struct st_vmexec {
 	st_vmclient *c;
 	st_vmdata2 *d;
 	const st_vmagreement2 *agreement;
+	/* Retained receive buffer: st_vmexec_recv copies each Data payload here
+	 * so the returned event stays valid until the next recv on this exec. */
+	uint8_t copy[ST_VMWIRE_MAX_DATA];
 };
 
 /* ---- generic loop driver: run until the callback stops it ---- */
@@ -47,6 +52,22 @@ static int drive(st_loop *loop)
 }
 
 /* ---- connect: dial + TLS + v2 hello ---- */
+
+typedef struct {
+	enum st_vmtls_result result;
+	st_vmtls *tls;
+	int calls;
+} tls_job;
+
+static void tls_done(st_loop *loop, enum st_vmtls_result result,
+		     st_vmtls *tls, void *ud)
+{
+	tls_job *j = ud;
+	j->calls++;
+	j->result = result;
+	j->tls = tls;
+	st_loop_stop(loop);
+}
 
 typedef struct {
 	st_vmready2_stream *stream;
@@ -84,26 +105,37 @@ st_vmclient *st_vmclient_connect(const st_vmclient_config *cfg)
 		close(fd);
 		return NULL;
 	}
-	st_vmtls *tls = st_vmtls2_new(fd, false, cfg->identity);
-	if (!tls) {
+	st_loop *loop = st_loop_new();
+	if (!loop) {
 		close(fd);
 		return NULL;
 	}
-	st_loop *loop = st_loop_new();
-	if (!loop) {
-		st_vmtls_free(tls);
+	/* Drive the mutual-TLS handshake to an authenticated v2 conn. */
+	tls_job tj = {0};
+	st_vmtls_pending *tp =
+		st_vmtls2_start(loop, fd, false, cfg->identity, tls_done, &tj);
+	if (!tp || drive(loop) < 0 || tj.calls != 1 || !tj.tls) {
+		st_vmtls_pending_free(tp);
+		st_loop_free(loop);
 		return NULL;
 	}
+	st_vmtls_pending_free(tp);
+	st_vmtls *tls = tj.tls;
 	/* Hello: run the readiness exchange to a READY stream. */
-	st_vmhello2_contract contract;
-	memset(&contract, 0, sizeof contract);
+	st_vmhello2_contract contract = {
+		.sandbox = { .capabilities = ST_VM_REQUIRED,
+			    .memory = 1ULL << 30, .pids = 64 },
+		.windows = { .aggregate_bytes = 3ULL * ST_VMWINDOW_MAX,
+			    .channel_bytes = ST_VMWINDOW_MAX, .channels = 3 },
+	};
 	ready_job rj = {0};
 	st_vmready2_pending *rp =
 		st_vmready2_start(loop, tls, false, &cfg->binding, &contract,
 				  ready_done, &rj);
 	if (!rp || drive(loop) < 0 || rj.calls != 1 ||
 	    rj.result != ST_VMREADY2_READY || !rj.stream) {
-		st_vmready2_pending_free(rp);
+		if (rp)
+			st_vmready2_pending_free(rp);
 		st_loop_free(loop);
 		st_vmtls_free(tls);
 		return NULL;
@@ -133,13 +165,21 @@ st_vmclient *st_vmclient_connect(const st_vmclient_config *cfg)
 	}
 	c->loop = loop;
 	c->tls = tls;
-	c->sess = sess;
+	/* The admission client owns the session; c->sess is assigned only during
+	 * an exec's data phase (after take_session returns it). */
 	c->ac = ac;
+	(void)sess;
 	c->binding = cfg->binding;
 	memcpy(c->target, cfg->target, 16);
 	c->policy.binding = cfg->binding;
 	memcpy(c->policy.target, cfg->target, 16);
+	memcpy(c->policy.project, cfg->project, 32);
+	memcpy(c->policy.environment, cfg->environment, 32);
+	memcpy(c->policy.baseline, cfg->baseline, 32);
 	c->policy.allowed = cfg->allowed ? cfg->allowed : ST_VMREQUEST_ALL;
+	/* The grant's contract must equal the negotiated sandbox contract the
+	 * session admitted — carry it for admission's exact-equality check. */
+	c->policy.contract = rj.stream->agreement.sandbox;
 	return c;
 }
 
@@ -201,7 +241,8 @@ static int admit(st_vmclient *c, const st_vmrequest *op,
 					     0, admit_done, &j);
 	c->ac = NULL; /* consumed by the call; returned via j.client */
 	if (!p || drive(c->loop) < 0 || j.calls != 1 || !j.client) {
-		st_vmadmission_client2_pending_free(p);
+		if (p)
+			st_vmadmission_client2_pending_free(p);
 		return -1;
 	}
 	st_vmadmission_client2_pending_free(p);
@@ -210,9 +251,12 @@ static int admit(st_vmclient *c, const st_vmrequest *op,
 		 * bind the channel-data owner to the admitted agreement key. */
 		const st_vmagreement2 *ag = st_vmadmission_client2_agreement(j.client);
 		st_vmchannels2 *sess = st_vmadmission_client2_take_session(j.client);
+		/* The session owns the shared TLS stream; the data owner frees it. */
+		c->tls = NULL;
 		const st_vmwindows_key *key = ag ? st_vmagreement2_key(ag) : NULL;
 		st_vmdata2 *d = sess && key ? st_vmdata2_new(sess, key) : NULL;
-		st_vmadmission_client2_free(j.client);
+		/* take_session freed the client shell; its record agreements (including
+		 * ag, retained by ex->agreement) transfer to the exec owner. */
 		if (!d) {
 			if (sess)
 				st_vmchannels2_free(sess);
@@ -252,7 +296,7 @@ st_vmexec *st_vmclient_exec(st_vmclient *c, const st_vmrequest *op,
 typedef struct {
 	enum st_vmdata2_result result;
 	st_vmdata2_event event;
-	uint8_t copy[4096];
+	uint8_t *copy;
 	st_vmdata2 *owner;
 	int calls;
 } d2_job;
@@ -267,7 +311,7 @@ static void d2_done(st_loop *loop, enum st_vmdata2_result result,
 	if (event) {
 		j->event = *event;
 		if (event->data && event->size) {
-			if (event->size > sizeof j->copy)
+			if (!j->copy || event->size > ST_VMWIRE_MAX_DATA)
 				j->result = ST_VMDATA2_REJECTED;
 			else {
 				memcpy(j->copy, event->data, event->size);
@@ -278,45 +322,50 @@ static void d2_done(st_loop *loop, enum st_vmdata2_result result,
 	st_loop_stop(loop);
 }
 
-static int d2_op(st_vmclient *c, st_vmdata2_pending *p, d2_job *j)
+static int d2_op(st_vmexec *ex, st_vmdata2_pending *p, d2_job *j)
 {
 	j->calls = 0;
 	j->owner = NULL;
 	memset(&j->event, 0, sizeof j->event);
 	if (!p)
 		return -1;
-	if (drive(c->loop) < 0 || j->calls != 1)
+	if (drive(ex->c->loop) < 0 || j->calls != 1)
 		return -1;
 	st_vmdata2_pending_free(p);
-	if (j->result != ST_VMDATA2_RECEIVED && j->result != ST_VMDATA2_SENT)
+	if (j->result != ST_VMDATA2_RECEIVED && j->result != ST_VMDATA2_SENT) {
+		/* finish() frees the data phase on a failed op: ex->d is dangling. */
+		if (!j->owner)
+			ex->d = NULL;
 		return -1;
+	}
 	return 0;
 }
 
 int st_vmexec_grant(st_vmexec *ex, uint32_t ch, uint32_t bytes)
 {
 	d2_job j = {0};
-	return d2_op(ex->c, st_vmdata2_grant_credit(ex->c->loop, ex->d, ch, bytes, 0, d2_done, &j), &j);
+	return d2_op(ex, st_vmdata2_grant_credit(ex->c->loop, ex->d, ch, bytes, 0, d2_done, &j), &j);
 }
 int st_vmexec_send_data(st_vmexec *ex, uint32_t ch, const uint8_t *b, size_t n)
 {
 	d2_job j = {0};
-	return d2_op(ex->c, st_vmdata2_send_data(ex->c->loop, ex->d, ch, b, n, 0, d2_done, &j), &j);
+	return d2_op(ex, st_vmdata2_send_data(ex->c->loop, ex->d, ch, b, n, 0, d2_done, &j), &j);
 }
 int st_vmexec_send_end(st_vmexec *ex, uint32_t ch)
 {
 	d2_job j = {0};
-	return d2_op(ex->c, st_vmdata2_send_end(ex->c->loop, ex->d, ch, 0, d2_done, &j), &j);
+	return d2_op(ex, st_vmdata2_send_end(ex->c->loop, ex->d, ch, 0, d2_done, &j), &j);
 }
 int st_vmexec_send_drained(st_vmexec *ex, uint32_t ch)
 {
 	d2_job j = {0};
-	return d2_op(ex->c, st_vmdata2_send_drained(ex->c->loop, ex->d, ch, 0, d2_done, &j), &j);
+	return d2_op(ex, st_vmdata2_send_drained(ex->c->loop, ex->d, ch, 0, d2_done, &j), &j);
 }
-int st_vmexec_recv(st_vmexec *ex, st_vmdata2_event *event)
+int st_vmexec_recv_deadline(st_vmexec *ex, st_vmdata2_event *event, int64_t deadline)
 {
 	d2_job j = {0};
-	if (d2_op(ex->c, st_vmdata2_receive(ex->c->loop, ex->d, 0, d2_done, &j), &j) < 0)
+	j.copy = ex->copy;
+	if (d2_op(ex, st_vmdata2_receive(ex->c->loop, ex->d, deadline, d2_done, &j), &j) < 0)
 		return -1;
 	if (event) {
 		*event = j.event;
@@ -326,9 +375,24 @@ int st_vmexec_recv(st_vmexec *ex, st_vmdata2_event *event)
 	return 0;
 }
 
+int st_vmexec_recv(st_vmexec *ex, st_vmdata2_event *event)
+{
+	return st_vmexec_recv_deadline(ex, event, 0);
+}
+
 bool st_vmexec_settled(const st_vmexec *ex)
 {
-	return st_vmdata2_channels_settled(ex->d);
+	return ex->d && st_vmdata2_channels_settled(ex->d);
+}
+
+int st_vmexec_fd(const st_vmexec *ex)
+{
+	st_vmready2_stream *s = ex->d ? st_vmdata2_stream(ex->d) : NULL;
+	return s && s->tls ? st_vmtls_authenticated_fd(s->tls) : -1;
+}
+bool st_vmexec_recv_room(st_vmexec *ex, uint32_t channel, uint32_t *out)
+{
+	return ex && st_vmdata2_recv_room(ex->d, channel, out);
 }
 
 /* ---- reply receive ---- */
@@ -354,6 +418,8 @@ static void reply_done(st_loop *loop, enum st_vmreply2_result result,
 int st_vmexec_reply(st_vmexec *ex, st_vmreply *out)
 {
 	/* After channel settlement, read the completion reply. */
+	if (!ex->d)
+		return -1;
 	st_vmreply2 *r = st_vmreply2_new(ex->d, ex->agreement, 0);
 	if (!r)
 		return -1;
@@ -396,6 +462,9 @@ int st_vmclient_admit(st_vmclient *c, const st_vmrequest *op, st_vmreply *out)
 	st_vmchannels2 *sess = st_vmadmission_client2_take_session(c->ac);
 	c->ac = NULL;
 	c->sess = NULL;
+	/* The session owns the shared TLS stream; freeing it later (directly or
+	 * via the reply owner) releases the TLS, so the client must not. */
+	c->tls = NULL;
 	if (!sess || !ag) {
 		if (sess)
 			st_vmchannels2_free(sess);
@@ -448,9 +517,8 @@ int st_vmclient_exec_capture(st_vmclient *c, const st_vmrequest *op,
 		st_vmexec_close(ex);
 		return -1;
 	}
-	bool ended[4] = {0};
-	int drained[4] = {0};
-	while (!ended[2] || !ended[3]) {
+	bool drained[4] = {0};
+	while (!st_vmexec_settled(ex)) {
 		st_vmdata2_event ev;
 		if (st_vmexec_recv(ex, &ev) < 0) {
 			st_vmexec_close(ex);
@@ -458,22 +526,20 @@ int st_vmclient_exec_capture(st_vmclient *c, const st_vmrequest *op,
 		}
 		if (ev.kind == ST_VMWIRE_DATA && ev.size && out)
 			st_buf_put(out, ev.data, ev.size);
-		if (ev.kind == ST_VMWIRE_END)
-			ended[ev.channel] = true;
-	}
-	for (uint32_t ch = 2; ch <= 3; ch++) {
-		if (st_vmexec_send_drained(ex, ch) < 0) {
-			st_vmexec_close(ex);
-			return -1;
+		if (ev.kind == ST_VMWIRE_END && ev.channel < 4 && !drained[ev.channel]) {
+			drained[ev.channel] = true;
+			if (st_vmexec_send_drained(ex, ev.channel) < 0) {
+				st_vmexec_close(ex);
+				return -1;
+			}
 		}
-		drained[ch] = 1;
 	}
-	(void)drained;
 	st_vmreply reply;
 	if (st_vmexec_reply(ex, &reply) < 0) {
 		st_vmexec_close(ex);
 		return -1;
 	}
 	st_vmexec_close(ex);
-	return reply.outcome;
+	return reply.outcome == ST_VMREPLY_SUCCESS && reply.termination == ST_VMREPLY_EXITED
+		? reply.exit_code : -1;
 }

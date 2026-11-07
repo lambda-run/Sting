@@ -4,13 +4,13 @@ import (
 	"errors"
 	"os"
 	"sync"
-	"syscall"
 )
 
 // writeBehind copies new RAM-tier objects to the disk tier in the
 // background (spec/env.md section 2.8): whatever is queued when a batch
 // starts is copied into the disk tier's tmp/ by Workers goroutines, made
-// durable by one syncfs, then renamed into place.
+// finalized by the platform's durability barriers, then renamed into place
+// (one Linux syncfs; Darwin per-file flushes plus the batch directory barrier).
 type writeBehind struct {
 	s       *Store
 	mu      sync.Mutex
@@ -88,7 +88,7 @@ func (w *writeBehind) loop() {
 }
 
 // persistBatch copies RAM objects to the disk tier: staged in tmp/ on
-// Workers goroutines, one syncfs, then renamed. It returns the objects
+// Workers goroutines, a platform durability barrier, then renamed. It returns the objects
 // (and bytes) it created.
 func (s *Store) persistBatch(batch []wbItem) (int, int64, error) {
 	s.Begin()
@@ -136,8 +136,8 @@ func (s *Store) persistBatch(batch []wbItem) (int, int64, error) {
 	return n, size, first
 }
 
-// stage copies a RAM object into the disk tier's tmp/ with its mode,
-// without syncing; tmp is "" when the disk tier already has it.
+// stage copies a RAM object into the disk tier's tmp/ with its mode and
+// platform finalization; tmp is "" when the disk tier already has it.
 func (s *Store) stage(sum [32]byte, mode uint32) (staged, error) {
 	rel := objRel(sum, mode)
 	if s.hasObject(Disk, rel) {
@@ -155,7 +155,7 @@ func (s *Store) stage(sum [32]byte, mode uint32) (staged, error) {
 	}
 	n, err := s.copyTier(f, src)
 	if err == nil {
-		err = finishObject(f, mode) // syncfs follows in persistBatch
+		err = finishObject(f, mode) // the batch barrier follows in persistBatch
 	} else {
 		f.Close()
 	}
@@ -164,15 +164,6 @@ func (s *Store) stage(sum [32]byte, mode uint32) (staged, error) {
 		return staged{}, err
 	}
 	return staged{tmp: tmp, rel: rel, size: n}, nil
-}
-
-// syncDisk is syncfs(2) on the disk tier's filesystem.
-func (s *Store) syncDisk() error {
-	_, _, e := syscall.Syscall(sysSyncfs, uintptr(s.objfd[Disk]), 0, 0)
-	if e != 0 {
-		return &os.PathError{Op: "syncfs", Path: s.root[Disk], Err: e}
-	}
-	return nil
 }
 
 // Flush waits until every queued object is on the disk tier and returns

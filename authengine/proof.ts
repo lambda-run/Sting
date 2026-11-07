@@ -5,8 +5,10 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { array, object, text } from "./json";
 import type { Subprocess } from "bun";
+import { verifyPackage } from "./package-proof";
 
 const helper = resolve(process.argv[2] || join(import.meta.dir, "../bin/sting-auth"));
+await verifyPackage(helper);
 const directory = await mkdtemp(join(tmpdir(), "sting-auth-proof-"));
 const store = join(directory, "auth.db");
 const config = join(directory, "auth-config.json");
@@ -228,8 +230,18 @@ try {
       }
       if (receipt) {
         try {
-          const command = await readFile(`/proc/${Number(receipt.pid)}/cmdline`, "utf8");
-          if (command.split("\0").includes(`--user-data-dir=${text(receipt.profile)}`)) process.kill(Number(receipt.pid), "SIGKILL");
+          const profileArgument = `--user-data-dir=${text(receipt.profile)}`;
+          let owned = false;
+          if (process.platform === "darwin") {
+            const ps = Bun.spawnSync(["/bin/ps", "-p", String(Number(receipt.pid)), "-o", "command="], { env: { PATH: "/usr/bin:/bin", LC_ALL: "C" } });
+            // The profile is a fresh private path. Do not kill an unrelated
+            // process if its PID has been reused since the fixture exited.
+            owned = ps.exitCode === 0 && ps.stdout.toString().includes(profileArgument);
+          } else {
+            const command = await readFile(`/proc/${Number(receipt.pid)}/cmdline`, "utf8");
+            owned = command.split("\0").includes(profileArgument);
+          }
+          if (owned) process.kill(Number(receipt.pid), "SIGKILL");
         } catch (error) { if (!(error instanceof Error && "code" in error && (error.code === "ENOENT" || error.code === "ESRCH"))) throw error; }
         await rm(text(receipt.profile), { recursive: true, force: true });
       }

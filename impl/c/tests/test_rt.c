@@ -244,6 +244,7 @@ struct areq {
 	int64_t t1;
 	st_rt *r;
 	int live;
+	int parked;
 };
 
 struct live_want {
@@ -271,8 +272,10 @@ static void on_agent(void *ud, st_sandbox *sb, st_shell *s, int kind, const char
 	q->sh = s;
 	q->kind = kind;
 	q->msg = msg ? st_xstrndup(msg, strlen(msg)) : NULL;
-	if (q->r)
+	if (q->r) {
 		q->live = st_rt_live(q->r);
+		q->parked = st_rt_parked(q->r);
+	}
 	q->done = true;
 }
 
@@ -518,10 +521,23 @@ static void test_pool(void)
 	st_sandbox_opts o = {.size_bytes = 64 << 20, .no_net = !conf->sandbox.network};
 	st_shell *s;
 	bool parked;
-	int64_t took;
-	st_sandbox *sb = agent(r, dir, &o, &s, &parked, &took);
+	struct areq take = {.r = r};
+	int64_t began = st_mono_ns();
+	st_rt_agent(r, dir, &o, on_agent, &take);
+	if (!wait_for(areq_done, &take, 60000) || !take.sb) {
+		fprintf(stderr, "pool take: %s\n", take.msg ? take.msg : "timed out");
+		free(take.msg);
+		exit(1);
+	}
+	st_sandbox *sb = take.sb;
+	s = take.sh;
+	parked = s != NULL;
+	int64_t took = (take.t1 - began) / 1000;
+	free(take.msg);
 	CHECK(parked && s && !st_shell_busy(s));
-	CHECK(st_rt_parked(r) == 1);
+	/* Assert at delivery, before asynchronous refill can finish while the
+	 * 2-ms wait_for timer is pending. Keep the exact one-item take invariant. */
+	CHECK(take.parked == 1);
 	char *out = run(s, "cat f.txt; echo x > g.txt");
 	CHECK(!strcmp(out, "project\n"));
 	free(out);

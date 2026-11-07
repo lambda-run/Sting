@@ -611,7 +611,11 @@ static void stamp_of(const char *dir, int64_t *mtime, bool *ok)
 {
 	struct stat st;
 	*ok = !stat(dir, &st);
+#if defined(__APPLE__)
+	*mtime = *ok ? (int64_t)st.st_mtimespec.tv_sec * 1000000000 + st.st_mtimespec.tv_nsec : 0;
+#else
 	*mtime = *ok ? (int64_t)st.st_mtim.tv_sec * 1000000000 + st.st_mtim.tv_nsec : 0;
+#endif
 }
 
 static void clear_lookup(st_host_env *h)

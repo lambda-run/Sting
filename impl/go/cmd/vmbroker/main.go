@@ -16,9 +16,12 @@ import (
 	"encoding/hex"
 	"flag"
 	"fmt"
+	"io"
 	"net"
 	"os"
+	"os/exec"
 	"time"
+	"unsafe"
 
 	"github.com/lambda-run/Sting/internal/vmbroker"
 	"github.com/lambda-run/Sting/internal/vmwire"
@@ -152,6 +155,7 @@ func main() {
 	registry := vmwire.NewLeaseRegistry2()
 	store := vmbroker.NewStore(*workspace)
 	store.SeedDir = *seedDir
+	go startLoopbackForward()
 	for {
 		connFD, _, err := unix.Accept(fd)
 		if err != nil {
@@ -159,6 +163,82 @@ func main() {
 		}
 		go serve(connFD, identity, binding, policy, registry, store)
 	}
+}
+
+// loopbackForwardPort is where the broker-netns REDIRECT rule sends sandbox
+// loopback traffic — one listener recovers the real destination with
+// SO_ORIGINAL_DST and dials the host transport gateway.
+const loopbackForwardPort = 40001
+const loopbackHighPortFirst, loopbackHighPortLast = 32768, 65535
+
+// startLoopbackForward bridges a network-enabled sandbox's loopback connects
+// to the host. Guest loopback dest ports in the ephemeral range are REDIRECTed
+// here; SO_ORIGINAL_DST recovers the real port, and the relay dials the Lima
+// usernet gateway (which forwards to host 127.0.0.1) on that port.
+func startLoopbackForward() {
+	cmd := exec.Command("iptables", "-t", "nat", "-A", "OUTPUT", "-p", "tcp",
+		"-d", "127.0.0.0/8", "--dport", fmt.Sprintf("%d:%d", loopbackHighPortFirst, loopbackHighPortLast),
+		"-j", "REDIRECT", "--to-port", fmt.Sprint(loopbackForwardPort))
+	if out, err := cmd.CombinedOutput(); err != nil {
+		fmt.Fprintf(os.Stderr, "loopback redirect: %v: %s", err, out)
+	}
+	ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", loopbackForwardPort))
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "loopback forward listen:", err)
+		return
+	}
+	for {
+		c, err := ln.Accept()
+		if err != nil {
+			continue
+		}
+		go relayLoopback(c)
+	}
+}
+
+// relayLoopback reads the REDIRECTed destination via SO_ORIGINAL_DST, dials
+// the host through the usernet gateway, then shuttles bytes both ways.
+func relayLoopback(c net.Conn) {
+	defer c.Close()
+	port, err := origDstPort(c)
+	if err != nil || port == 0 {
+		return
+	}
+	up, err := net.DialTimeout("tcp", fmt.Sprintf("192.168.5.2:%d", port), 10*time.Second)
+	if err != nil {
+		return
+	}
+	defer up.Close()
+	go io.Copy(up, c)
+	io.Copy(c, up)
+}
+
+// origDstPort returns the original destination port of a REDIRECTed loopback
+// connection — the port the sandbox actually asked for.
+func origDstPort(c net.Conn) (uint16, error) {
+	tc, ok := c.(*net.TCPConn)
+	if !ok {
+		return 0, nil
+	}
+	f, err := tc.SyscallConn()
+	var port uint16
+	var gerr error
+	err = f.Control(func(fd uintptr) {
+		var sa unix.RawSockaddrInet4
+		l := uint32(unsafe.Sizeof(sa))
+		_, _, errno := unix.Syscall6(unix.SYS_GETSOCKOPT, fd,
+			unix.SOL_IP, unix.SO_ORIGINAL_DST,
+			uintptr(unsafe.Pointer(&sa)), uintptr(unsafe.Pointer(&l)), 0)
+		if errno != 0 {
+			gerr = errno
+			return
+		}
+		port = (sa.Port >> 8) | (sa.Port << 8)
+	})
+	if err != nil {
+		return 0, err
+	}
+	return port, gerr
 }
 
 // vsockAddr is a placeholder net.Addr — the wire layer never inspects

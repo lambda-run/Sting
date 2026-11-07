@@ -1,34 +1,30 @@
 /* loop.c - single-threaded event loop (include/sting/loop.h).
  *
- * epoll (level-triggered) for fds, a binary min-heap for timers, a FIFO of
- * deferred tasks, a mutex-protected list of posted tasks woken through an
- * eventfd, and pidfd_open(2) for child exits (or, for processes a sandbox
- * init started, the status descriptor they were registered with).
+ * Platform poller (Linux epoll / Darwin kqueue), a binary min-heap for
+ * timers, a FIFO of deferred tasks and a mutex-protected posted-task queue
+ * woken through eventfd / a nonblocking pipe. Child watches use Linux
+ * pidfds / Darwin NOTE_EXIT, or registered sandbox status descriptors.
  */
 #include "sting/loop.h"
 #include "sting/base.h"
+#include "loop_backend.h"
 
 #include <errno.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdlib.h>
+#include <stdio.h>
 #include <string.h>
-#include <sys/epoll.h>
-#include <sys/eventfd.h>
 #include <poll.h>
-#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
-
-#ifndef P_PIDFD
-#define P_PIDFD 3
-#endif
 
 struct fdreg {
 	st_fd_cb cb;
 	void *ud;
-	uint32_t gen; /* matches the epoll data; stale events are dropped */
+	uint32_t gen; /* matches the poll token; stale events are dropped */
+	uint32_t events;
 };
 
 struct timer {
@@ -59,6 +55,7 @@ struct child {
 struct st_loop {
 	int ep;
 	int wakefd;
+	int wakewritefd;
 	bool stop;
 	uint32_t gen;
 	struct fdreg **fds; /* indexed by fd */
@@ -83,6 +80,7 @@ static void tasks_push(struct tasks *t, st_task_cb cb, void *ud)
 
 static void wake_read(st_loop *l, int fd, uint32_t ev, void *ud)
 {
+	fprintf(stderr, "DBGwake read fd=%d\n", fd);
 	uint64_t v;
 	while (read(fd, &v, sizeof v) == (ssize_t)sizeof v)
 		;
@@ -98,12 +96,11 @@ static void wake_read(st_loop *l, int fd, uint32_t ev, void *ud)
 st_loop *st_loop_new(void)
 {
 	st_loop *l = st_xcalloc(1, sizeof *l);
-	l->ep = epoll_create1(EPOLL_CLOEXEC);
+	l->ep = st_poll_new();
 	if (l->ep < 0)
-		st_die("epoll_create1: %s", strerror(errno));
-	l->wakefd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
-	if (l->wakefd < 0)
-		st_die("eventfd: %s", strerror(errno));
+		st_die("loop poller: %s", strerror(errno));
+	if (st_wake_new(&l->wakefd, &l->wakewritefd) < 0)
+		st_die("loop wake channel: %s", strerror(errno));
 	pthread_mutex_init(&l->mu, NULL);
 	if (st_loop_add_fd(l, l->wakefd, ST_EV_READ, wake_read, NULL) < 0)
 		st_die("loop: %s", st_errmsg());
@@ -119,7 +116,7 @@ void st_loop_free(st_loop *l)
 	if (!l)
 		return;
 	for (size_t i = 0; i < l->nfds; i++) {
-		/* Child watches still pending: close the pidfd, drop the watch
+		/* Child watches still pending: close the event fd, drop the watch
 		 * (no callback; the loop is going away). */
 		if (l->fds[i] && l->fds[i]->cb == child_ready) {
 			close((int)i);
@@ -138,6 +135,8 @@ void st_loop_free(st_loop *l)
 	free(l->posted.v);
 	pthread_mutex_destroy(&l->mu);
 	close(l->wakefd);
+	if (l->wakewritefd != l->wakefd)
+		close(l->wakewritefd);
 	close(l->ep);
 	free(l);
 }
@@ -171,9 +170,9 @@ int st_loop_add_fd(st_loop *l, int fd, uint32_t events, st_fd_cb cb, void *ud)
 	r->cb = cb;
 	r->ud = ud;
 	r->gen = ++l->gen;
-	struct epoll_event ev = {.events = events, .data.u64 = ev_data(fd, r->gen)};
-	if (epoll_ctl(l->ep, EPOLL_CTL_ADD, fd, &ev) < 0) {
-		st_seterr("epoll_ctl add fd %d: %s", fd, strerror(errno));
+	r->events = events;
+	if (st_poll_update(l->ep, fd, UINT32_MAX, events, ev_data(fd, r->gen)) < 0) {
+		st_seterr("loop add fd %d: %s", fd, strerror(errno));
 		free(r);
 		return -1;
 	}
@@ -187,11 +186,11 @@ int st_loop_mod_fd(st_loop *l, int fd, uint32_t events)
 		st_seterr("loop: fd %d not registered", fd);
 		return -1;
 	}
-	struct epoll_event ev = {.events = events, .data.u64 = ev_data(fd, l->fds[fd]->gen)};
-	if (epoll_ctl(l->ep, EPOLL_CTL_MOD, fd, &ev) < 0) {
-		st_seterr("epoll_ctl mod fd %d: %s", fd, strerror(errno));
+	if (st_poll_update(l->ep, fd, l->fds[fd]->events, events, ev_data(fd, l->fds[fd]->gen)) < 0) {
+		st_seterr("loop mod fd %d: %s", fd, strerror(errno));
 		return -1;
 	}
+	l->fds[fd]->events = events;
 	return 0;
 }
 
@@ -199,7 +198,7 @@ void st_loop_del_fd(st_loop *l, int fd)
 {
 	if (fd < 0 || (size_t)fd >= l->nfds || !l->fds[fd])
 		return;
-	epoll_ctl(l->ep, EPOLL_CTL_DEL, fd, NULL);
+	st_poll_remove(l->ep, fd, l->fds[fd]->events);
 	free(l->fds[fd]);
 	l->fds[fd] = NULL;
 }
@@ -289,7 +288,10 @@ void st_loop_post(st_loop *l, st_task_cb cb, void *ud)
 	tasks_push(&l->posted, cb, ud);
 	pthread_mutex_unlock(&l->mu);
 	uint64_t one = 1;
-	ssize_t r = write(l->wakefd, &one, sizeof one);
+	ssize_t r;
+	do
+		r = write(l->wakewritefd, &one, sizeof one);
+	while (r < 0 && errno == EINTR);
 	(void)r; /* EAGAIN means the counter is already non-zero: still woken */
 }
 
@@ -403,19 +405,9 @@ static void status_ready(st_loop *l, int fd, uint32_t events, void *ud)
 static void child_ready(st_loop *l, int fd, uint32_t events, void *ud)
 {
 	struct child *c = ud;
-	siginfo_t si;
-	memset(&si, 0, sizeof si);
-	if (waitid((idtype_t)P_PIDFD, (id_t)c->pidfd, &si, WEXITED | WNOHANG) < 0) {
-		if (errno == EINTR)
-			return;
-		/* ECHILD: reaped elsewhere; report an unknown status once. */
-		si.si_pid = c->pid;
-		si.si_code = CLD_EXITED;
-		si.si_status = 255;
-	}
-	if (si.si_pid == 0)
-		return; /* spurious wake: not yet exited */
-	int status = si.si_code == CLD_EXITED ? si.si_status : 128 + si.si_status;
+	int status;
+	if (st_child_event_status(c->pidfd, c->pid, &status) <= 0)
+		return;
 	st_loop_del_fd(l, c->pidfd);
 	close(c->pidfd);
 	st_child_cb cb = c->cb;
@@ -437,9 +429,9 @@ int st_loop_watch_child(st_loop *l, int pid, st_child_cb cb, void *ud)
 		}
 		return 0;
 	}
-	fd = (int)syscall(SYS_pidfd_open, pid, 0);
+	fd = st_child_event_fd(pid);
 	if (fd < 0) {
-		st_seterr("pidfd_open %d: %s", pid, strerror(errno));
+		st_seterr("watch child %d: %s", pid, strerror(errno));
 		return -1;
 	}
 	struct child *c = st_xmalloc(sizeof *c);
@@ -494,21 +486,24 @@ static void run_defers(st_loop *l)
 
 int st_loop_run(st_loop *l)
 {
-	struct epoll_event evs[64];
+	struct st_poll_event evs[64];
 	while (!l->stop) {
-		int n = epoll_wait(l->ep, evs, (int)ST_ARRAY_LEN(evs), next_timeout_ms(l));
+		int n = st_poll_wait(l->ep, evs, (int)ST_ARRAY_LEN(evs), next_timeout_ms(l));
 		if (n < 0) {
 			if (errno == EINTR)
 				continue;
-			st_seterr("epoll_wait: %s", strerror(errno));
+			st_seterr("loop wait: %s", strerror(errno));
 			l->stop = false;
 			return -1;
 		}
 		for (int i = 0; i < n && !l->stop; i++) {
-			int fd = (int)(uint32_t)evs[i].data.u64;
-			uint32_t gen = (uint32_t)(evs[i].data.u64 >> 32);
-			if ((size_t)fd >= l->nfds || !l->fds[fd] || l->fds[fd]->gen != gen)
+			int fd = (int)(uint32_t)evs[i].data;
+			uint32_t gen = (uint32_t)(evs[i].data >> 32);
+			fprintf(stderr, "DBGloop ev fd=%d gen=%u n=%d\n", fd, gen, n);
+			if ((size_t)fd >= l->nfds || !l->fds[fd] || l->fds[fd]->gen != gen) {
+				fprintf(stderr, "DBGloop skip fd=%d nfds=%d\n", fd, (int)l->nfds);
 				continue; /* removed (or replaced) earlier in this batch */
+			}
 			struct fdreg *r = l->fds[fd];
 			r->cb(l, fd, evs[i].events, r->ud);
 		}

@@ -88,6 +88,9 @@ typedef struct {
 typedef struct host host;
 
 host *host_new(st_loop *loop);
+/* 0: shell started, or deliberate headless signal shutdown (host_done true).
+ * -1: genuine startup failure with st_err, including an early shell exit 0.
+ * host_ready is a no-op after shutdown; it must not dispatch queued input. */
 int host_start(host *h, const st_config *loaded, const host_opts *o);
 void host_ready(host *h);
 void host_free(host *h, bool unmask);

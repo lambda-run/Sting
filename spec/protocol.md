@@ -33,11 +33,22 @@ Straight-pipe rendering: model deltas and PTY output reach the terminal through 
 
 `sting serve` hosts a session on a Unix socket (`$XDG_RUNTIME_DIR/sting/<session>.sock`, falling back to `/tmp/sting-<uid>/<session>.sock`; directory 0700). `sting attach [session]` and agents connect to it. The plain `sting` command runs the same session in-process with the local terminal as its first client.
 
-- Handshake: the client sends `hello{principal, client, version}`; the server replies `welcome{session, cwd, members, principal}` and broadcasts `member{joined:true}`. Over the Unix socket the peer uid from `SO_PEERCRED` must equal the session owner's uid; a mismatched uid is refused. `hello.token` is required only for transports other than the owner's Unix socket.
+- Handshake: the client sends `hello{principal, client, version}`; the server replies `welcome{session, cwd, members, principal}` and broadcasts `member{joined:true}`. Over the Unix socket the kernel-authenticated peer uid must equal the session owner's uid; a mismatched uid is refused. Linux uses `SO_PEERCRED`; the in-progress Darwin port uses local peer credentials/audit tokens as described below. `hello.token` is required only for transports other than the owner's Unix socket.
 - Principals: `human:<name>` or `agent:<name>`, unique within the session. When a hello asks for a principal that is already present (the local terminal counts as present), the server assigns the first free `<principal>#N` (N = 2, 3, …) and reports it in `welcome.principal`. The server stamps `Envelope.Principal` from the authenticated connection; client-supplied values are overwritten.
 - Every member may submit `input`, `agent.ask`, `agent.spawn`, `sandbox.*` and `control`. Only the session owner's terminal gets PTY passthrough for interactive programs; other members receive the same `pty.out` stream.
 - The server broadcasts every event to every member through a per-member bounded queue (default 4096 envelopes). A member whose queue overflows is disconnected with `error{code:"slow_consumer"}`; it never slows the session.
 - The session host publishes `session.state{model, cwd, path, functions, aliases}` at startup, whenever the default model or the interactive shell's cwd, `$PATH`, functions or aliases change (compared field by field), and again whenever a member joins, so a new member has it right after its `member{joined}`. Attached terminals use it for the status bar's model and cwd and as the classifier environment of their route indicator, so their indicator agrees with the session's own classification.
+
+Darwin session transport (native port in progress): C reads `LOCAL_PEERTOKEN`
+and uses the system audit-token accessors; pure-Go reads the opaque token plus
+version-checked `LOCAL_PEERCRED` and `LOCAL_PEERPID`. The UID/PID come from the
+connection's kernel credentials, never a hello field or a subsequent PID
+lookup. Missing/malformed credentials and disconnected sockets fail closed.
+This authenticates local same-owner session clients; it is **not** a substitute
+for Linux's user-namespace containment check. Darwin has no such namespace.
+A Darwin sandbox backend must independently prevent access to the host session
+socket and other host services/processes before it can claim the containment
+guarantees of section 9. That backend is not implemented by the session port.
 - Every terminal (the local one and every attached one) shows the same transcript: shell output, agent streams, verdicts, joins and leaves, and every line another member submits. The host publishes each submitted line as a `route` envelope stamped with the submitter's principal and the line's operation id; meta-command lines are published too, as `route{text, route:"none", reason:"meta"}`. A terminal skips `route` envelopes stamped with its own principal (its editor already shows them) and renders every other one as one line `<principal> <cwd basename> <indicator> <text>`: the principal dim, then the prompt part in the indicator's color (`$` shell, `?` llm, `…` more, `/` meta). The `changes` answering a `/diff` carry that line's operation id, and every terminal that saw the line renders them.
 
 ## 4. The inverted terminal (UI)
@@ -78,10 +89,36 @@ The native executables ship the complete `sting-auth` package: an executable wit
 Runtime overrides and the pinned engine's credential cascade, `.env` sources, durable account store, provider identity, selection/affinity/rotation, rate-limit blocks, usage-cache rules and cross-process refresh leases are used rather than parallel hand-copied provider logic. Existing `STING_ANTHROPIC_API_KEY` / `ANTHROPIC_API_KEY` and `STING_OPENAI_API_KEY` / `OPENAI_API_KEY` overrides remain supported. Trusted legacy import preserves Sting's existing accounts and Claude Code/Codex subscription sources; subsequent refresh synchronizes the originating foreign store conditionally and atomically, retaining unrelated fields and mode and never overwriting a newer source value.
 
 Native stored-credential resolution uses a persistent child `sting-auth resolve-server --stdio` over same-UID private pipes/socket descriptors; it is not an HTTP service. Requests are serialized, bounded NDJSON with uint32 correlation ids and a 1 MiB frame limit including newline. Cancellation, EOF and child exit clean up owned work and refresh leases. Each resolution revalidates current credential state; environment-key overrides keep their native fast path. Neither public proxy routes nor the browser/guest bridge may expose `resolve`, `resolve-server` or future credential-export RPCs.
+Native owners must not send JS-safe integers outside the uint32 schema. The C
+owner discards/reaps its helper before incrementing beyond UINT32_MAX and
+starts a new private transport. A broken resolver pipe must return an error without
+terminating the frontend or replacing caller signal dispositions. Darwin C
+uses F_SETNOSIGPIPE on the owned write description (XNU pipe SIGPIPE is process-
+directed); a thread mask alone is not protection for other unblocked threads.
+Existing caller masks and pending signals remain caller-owned. Linux C retains
+its generated-SIGPIPE thread-mask fence. Environment changes require serialized
+mutation and restart, not reuse of an old credential selection.
+The C owner uses one monotonic 120-second budget for queue waiting and transport
+I/O, not a fresh timeout after lock acquisition. Queued deferred cancellation or
+expiry owns no helper state and must not unlock/discard an active exchange.
+Cancellation remains disabled only across acquiring ownership and registering
+its cleanup; callers that disable cancellation retain that choice. The portable
+queue gate retries trylock after sleeps of at most 10 ms rather than blocking in
+a cancellation-disabled mutex wait.
 
 With explicit `STING_AUTH_BRIDGE_URL` (`ws://` or `wss://` public `/auth/terminal`) and `STING_AUTH_BRIDGE_TOKEN`, both native frontends send the allowlisted provider/account/login/logout/usage/check command protocol directly to the host PTY service. They do not execute a guest Bun/helper process for this transport, replace the complete credential engine, or gain access to private resolver RPCs. The native clients preserve terminal geometry, streaming output, TLS peer/hostname verification, cancellation and terminal restoration; malformed or oversized frames fail rather than being silently truncated.
 
 The browser management grant is not the guest grant. Each launch mints a fresh VM capability which remains unusable until its matching relay is bound; pending grants expire and stop, disconnect or launch cleanup revokes owned auth/proxy work. This is a lifecycle boundary for a trusted network-capable guest, not adversarial tenant isolation.
+
+The C public terminal bridge is a single-threaded CLI owner, before workers. It
+owns an exclusive portable INT/TERM/HUP/WINCH source, preserves caller actions
+and masks on return, and acquires guarded raw mode before sending host `start`.
+DNS/connect/TLS/upgrade share a five-second budget. DNS uses an owned waitable
+native child; default SIGCHLD without NOCLDWAIT and no competing reaper are
+required, rather than risking PID reuse during cancellation. stdout uses the
+bounded protected writer and drains each output before accepting exit status;
+cancellation/expiry closes the connection, restores modes/flags/signals and
+reaps the DNS child. Mode restoration does not write screen-reset escapes.
 
 
 Subscription requests reproduce the pinned reference client's endpoints, ids, scopes, headers, prompt shaping and transport. Constants and imported implementation provenance cite the reference checkout and commit, not memory. Tokens refresh with the reference safety window and absolute-grant metadata, with single-use rotations fenced across Sting processes. Account listing, gateway capabilities and browser assets must never expose refresh tokens. Browser routing uses an authenticated same-origin bridge or the guest's own credential service; no unrestricted credential-injecting CORS proxy is exposed.
@@ -95,6 +132,17 @@ OAuth manual-code input uses the flow-specific cancellation signal even without 
 `sting proxy [--listen 127.0.0.1:8787]` exposes the same routing to other programs: `POST /v1/messages` (Anthropic-compatible) and `POST /v1/responses` (OpenAI-compatible) forward with injected credentials, streaming bodies through unbuffered; `GET /v1/usage` returns running token totals per account; it binds loopback only unless `--listen` says otherwise and then requires `Authorization: Bearer <proxy token>`. Multiple accounts per provider are used round-robin with per-account concurrency limits and 429 backoff.
 
 Both endpoints accept streaming and non-streaming requests (a non-streaming body is forwarded as-is and its JSON `usage` counted; the Codex backend only streams, so a non-streaming `/v1/responses` to a Codex account is answered by streaming upstream and assembling the final response object). `GET /v1/usage` returns `{"accounts":[{"provider","account","account_id","requests","errors","input_tokens","output_tokens","cache_read_tokens","cache_write_tokens"}]}`. `GET /v1/requests[?since=<seq>]` returns the per-request log since the proxy started: `{"requests":[{"seq","start_ns","end_ns","first_byte_ns","provider","account","model","path","stream","status","input_tokens","output_tokens","cache_read_tokens","cache_write_tokens"}]}` (Unix nanoseconds), so benchmarks can attribute every model call. Sting itself is routed through a proxy with `STING_ANTHROPIC_BASE_URL` / `STING_OPENAI_BASE_URL` / `STING_CODEX_BASE_URL` and any placeholder API key (the proxy replaces client credentials). `sting ask` is the headless single-task command.
+
+The C `sting llm` stdout owner is loop-driven: pending bytes are capped at 1 MiB,
+flushes at 64 KiB/16 syscalls, and five seconds without write progress fails.
+Normal completion drains ordered output before success; cancellation performs
+bounded teardown and may discard residual output. Write/overflow/stall errors
+cancel owned upstream work and force failure status. INT/TERM/HUP remain
+serviceable while stdout is backpressured. Broken pipes return EPIPE without
+changing caller SIGPIPE dispositions or consuming preexisting pending SIGPIPE:
+Darwin temporarily owns/restores the write-description NOSIGPIPE bit; Linux
+fences its generated signal with a restored thread mask. This is not a promise
+of bounded blocking regular-filesystem I/O or stalled stderr diagnostics.
 
 ## 8. Agents, tools and the completion gate
 
@@ -152,10 +200,17 @@ Default rubric `complete`: `task-done`, `requirements-covered` (every requiremen
 
 `sting bench` prints JSON lines `{name, value, unit, conditions}`:
 
-- `rss_idle_kb`, `rss_peak_kb`: `VmRSS`/`VmHWM` from `/proc/self/status` after startup, after 10 000 classifications, after a streamed model call against a local SSE fixture.
+- `rss_idle_kb`, `rss_after_classify_kb`, `rss_after_stream_kb`, `rss_peak_kb`: current/peak self-process RSS after startup, 10 000 classifications and a streamed call against the local SSE fixture. Linux uses `VmRSS`/`VmHWM` from `/proc/self/status`. Darwin uses `proc_pidinfo(PROC_PIDTASKINFO).pti_resident_size` and `getrusage(RUSAGE_SELF).ru_maxrss`, both originally bytes. The legacy `kB` unit/metric suffix means **1024 bytes**, explicitly recorded in `conditions.memory_unit_bytes`. Never divide Linux's already-KiB values again. Peak is max(kernel peak, highest current RSS sampled).
 - `classify_ns`: mean over the conformance vectors.
 - `parse_mb_s`: bash parser throughput over `spec/vectors/bash/*.sh`.
 - `actor_msgs_s`: envelopes per second through a 2-actor ping-pong.
 - `stream_tokens_s`: tokens per second through the SSE adapter from the local fixture.
 
 Footprint claims always name the profile and conditions measured; nothing is reported that was not measured.
+Memory conditions name `rss_source`, `peak_rss_source` and `memory_scope`.
+Darwin peak details use `rusage_maxrss_kb`, `resident_size_kb` and
+`max_sampled_resident_size_kb`, not Linux-only `vmhwm_kb`/`vmrss_kb` labels.
+These are frontend-process RSS measurements, not Darwin `phys_footprint`,
+guaranteed resident/unswappable RAM, memory limits, or aggregate VM/helper/auth/
+deployment memory. Failure to read kernel counters fails the benchmark; do not
+substitute allocator/virtual-memory statistics or zero values.

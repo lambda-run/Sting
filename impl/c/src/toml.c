@@ -9,6 +9,9 @@
 #include "sting/toml.h"
 
 #include <locale.h>
+#if defined(__APPLE__)
+#include <xlocale.h>
+#endif
 #include <math.h>
 #include <setjmp.h>
 #include <stdio.h>

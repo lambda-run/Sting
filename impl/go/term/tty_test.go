@@ -3,30 +3,10 @@ package term
 import (
 	"os"
 	"os/exec"
-	"strconv"
 	"syscall"
 	"testing"
 	"time"
-	"unsafe"
 )
-
-func testPTY(t *testing.T) (master, slave *os.File) {
-	t.Helper()
-	m, err := os.OpenFile("/dev/ptmx", os.O_RDWR|syscall.O_NOCTTY, 0)
-	if err != nil {
-		t.Skip("no /dev/ptmx: ", err)
-	}
-	var unlock int32
-	ioctl(int(m.Fd()), syscall.TIOCSPTLCK, unsafe.Pointer(&unlock))
-	var n uint32
-	ioctl(int(m.Fd()), syscall.TIOCGPTN, unsafe.Pointer(&n))
-	s, err := os.OpenFile("/dev/pts/"+strconv.Itoa(int(n)), os.O_RDWR|syscall.O_NOCTTY, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { m.Close(); s.Close() })
-	return m, s
-}
 
 func isRaw(t *testing.T, fd int) bool {
 	t.Helper()

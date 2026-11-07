@@ -10,7 +10,23 @@
 #include <signal.h>
 #include <stdio.h>
 #include <sys/wait.h>
+#if defined(__APPLE__)
+#include <mach-o/dyld.h>
+#endif
 #include "fake_server.h"
+
+static const char *self_exe(void)
+{
+#if defined(__APPLE__)
+	static char path[4096];
+	uint32_t n = sizeof path;
+	if (_NSGetExecutablePath(path, &n) < 0)
+		return "/nonexistent/helper";
+	return path;
+#else
+	return self_exe();
+#endif
+}
 
 static int failures;
 #define CHECK(c) do { if (!(c)) { fprintf(stderr, "%s:%d: CHECK(%s) failed\n", __FILE__, __LINE__, #c); failures++; } } while (0)
@@ -200,7 +216,7 @@ static void remote_stop(fake_server *s)
 	const char *response_data = s->resp[0].data;
 	fs_stop(s); free((void *)response_data);
 	unsetenv("STING_AUTH_GATEWAY_URL"); unsetenv("STING_AUTH_GATEWAY_TOKEN");
-	setenv("STING_AUTH_HELPER", "/proc/self/exe", 1);
+	setenv("STING_AUTH_HELPER", self_exe(), 1);
 }
 static void test_remote(void)
 {
@@ -303,7 +319,9 @@ static char *proxy_request(int port, const char *path, const char *origin, const
 	struct sockaddr_in sa = {.sin_family = AF_INET, .sin_port = htons((uint16_t)port),
 		.sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
 	for (int i = 0; i < 100; i++) {
-		fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+		fd = socket(AF_INET, SOCK_STREAM, 0);
+				if (fd >= 0)
+					fcntl(fd, F_SETFD, FD_CLOEXEC);
 		if (connect(fd, (struct sockaddr *)&sa, sizeof sa) == 0) break;
 		close(fd); fd = -1; usleep(10000);
 	}
@@ -419,7 +437,7 @@ static void test_proxy_gateway(void)
 	for (size_t i = 0; i < ST_ARRAY_LEN(replies); i++) st_buf_free(&replies[i]);
 	unsetenv("STING_AUTH_SESSION_ID");
 	unsetenv("STING_AUTH_GATEWAY_URL"); unsetenv("STING_AUTH_GATEWAY_TOKEN");
-	setenv("STING_AUTH_HELPER", "/proc/self/exe", 1);
+	setenv("STING_AUTH_HELPER", self_exe(), 1);
 	assert_reaped();
 }
 
@@ -464,7 +482,7 @@ int main(int argc, char **argv)
 	if (argc > 1) return fixture(argc, argv);
 	unsetenv("STING_AUTH_GATEWAY_URL"); unsetenv("STING_AUTH_GATEWAY_TOKEN");
 	unsetenv("STING_AUTH_SESSION_ID");
-	setenv("STING_AUTH_HELPER", "/proc/self/exe", 1);
+	setenv("STING_AUTH_HELPER", self_exe(), 1);
 	test_commands(); test_local(); test_remote(); test_upstream_attempts(); test_tool_limit(); test_proxy_gateway(); test_remote_validation(); test_meta();
 	if (failures) fprintf(stderr, "%d gateway failures\n", failures);
 	return failures ? 1 : 0;

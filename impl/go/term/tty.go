@@ -19,19 +19,19 @@ func ioctl(fd int, req uint, arg unsafe.Pointer) error {
 	return nil
 }
 
-// GetTermios reads fd's terminal attributes (TCGETS).
+// GetTermios reads fd's terminal attributes.
 func GetTermios(fd int) (*syscall.Termios, error) {
 	t := new(syscall.Termios)
-	err := ioctl(fd, syscall.TCGETS, unsafe.Pointer(t))
+	err := ioctl(fd, getTermiosRequest, unsafe.Pointer(t))
 	if err != nil {
 		return nil, err
 	}
 	return t, nil
 }
 
-// SetTermios applies t to fd immediately (TCSETS).
+// SetTermios applies t to fd immediately.
 func SetTermios(fd int, t *syscall.Termios) error {
-	return ioctl(fd, syscall.TCSETS, unsafe.Pointer(t))
+	return ioctl(fd, setTermiosRequest, unsafe.Pointer(t))
 }
 
 // IsTerminal reports whether fd is a terminal.

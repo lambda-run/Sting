@@ -3,6 +3,7 @@
  * same handshake, error codes, inbound kinds and queue bound. */
 #include "sting/session.h"
 #include "sting/base.h"
+#include "platform.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -12,7 +13,11 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#if defined(__linux__)
 #include <sys/syscall.h>
+#else
+#include <bsm/libbsm.h>
+#endif
 #include <sys/uio.h>
 #include <sys/un.h>
 #include <unistd.h>
@@ -36,6 +41,21 @@ char *st_session_socket_path(const char *session)
 
 int st_peer_cred(int fd, uid_t *uid, pid_t *pid)
 {
+#if defined(__APPLE__)
+	audit_token_t token;
+	socklen_t len = sizeof token;
+	if (getsockopt(fd, SOL_LOCAL, LOCAL_PEERTOKEN, &token, &len) < 0) {
+		st_seterr("session: LOCAL_PEERTOKEN: %s", strerror(errno));
+		return -1;
+	}
+	if (len != sizeof token || audit_token_to_pid(token) <= 0) {
+		st_seterr("session: invalid peer audit token");
+		return -1;
+	}
+	/* Use the supported accessors: audit tokens are otherwise opaque. */
+	*uid = audit_token_to_euid(token);
+	*pid = audit_token_to_pid(token);
+#else
 	struct ucred cred;
 	socklen_t len = sizeof cred;
 	if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &len) < 0) {
@@ -44,9 +64,11 @@ int st_peer_cred(int fd, uid_t *uid, pid_t *pid)
 	}
 	*uid = cred.uid;
 	*pid = cred.pid;
+#endif
 	return 0;
 }
 
+#if defined(__linux__)
 /* spec/protocol.md section 9 "Containment": a peer in another user
  * namespace (e.g. a sandboxed agent) is refused. An unreadable namespace
  * (peer gone, pid hidden) is refused too. */
@@ -76,6 +98,7 @@ int st_session_same_userns(pid_t peer)
 	}
 	return 0;
 }
+#endif
 
 int st_session_authorize(uid_t peer, uid_t owner)
 {
@@ -586,7 +609,7 @@ static void on_accept(st_loop *l, int lfd, uint32_t ev, void *ud)
 {
 	st_session *s = ud;
 	for (;;) {
-		int fd = accept4(lfd, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK);
+		int fd = st_accept_cloexec(lfd, true);
 		if (fd < 0)
 			return;
 		uid_t uid;
@@ -596,6 +619,7 @@ static void on_accept(st_loop *l, int lfd, uint32_t ev, void *ud)
 			close(fd);
 			continue;
 		}
+#if defined(__linux__)
 		/* SO_PEERPIDFD (Linux >= 6.5) pins the peer: after the /proc check,
 		 * a signal-0 probe proves the pid was not reused meanwhile. Older
 		 * kernels (ENOPROTOOPT) check the pid alone. Same as Go. */
@@ -623,6 +647,7 @@ static void on_accept(st_loop *l, int lfd, uint32_t ev, void *ud)
 			close(fd);
 			continue;
 		}
+#endif
 		struct member *m = st_xcalloc(1, sizeof *m);
 		m->s = s;
 		m->fd = fd;
@@ -710,7 +735,7 @@ static int listen_at(const char *path)
 	strcpy(sa.sun_path, path);
 	struct stat st;
 	if (lstat(path, &st) == 0) {
-		int probe = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+		int probe = st_socket_cloexec(AF_UNIX, SOCK_STREAM, 0, false);
 		if (probe >= 0 && connect(probe, (struct sockaddr *)&sa, sizeof sa) == 0) {
 			close(probe);
 			st_seterr("session: %s is already being served", path);
@@ -723,7 +748,7 @@ static int listen_at(const char *path)
 			return -1;
 		}
 	}
-	int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+	int fd = st_socket_cloexec(AF_UNIX, SOCK_STREAM, 0, true);
 	if (fd < 0 || bind(fd, (struct sockaddr *)&sa, sizeof sa) < 0 || listen(fd, 64) < 0) {
 		st_seterr("session: listen %s: %s", path, strerror(errno));
 		if (fd >= 0)
@@ -966,7 +991,7 @@ st_client *st_client_dial(st_loop *loop, const char *path, const st_hello *hello
 		return NULL;
 	}
 	strcpy(sa.sun_path, path);
-	int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+	int fd = st_socket_cloexec(AF_UNIX, SOCK_STREAM, 0, false);
 	if (fd < 0 || connect(fd, (struct sockaddr *)&sa, sizeof sa) < 0) {
 		st_seterr("session: connect %s: %s", path, strerror(errno));
 		if (fd >= 0)

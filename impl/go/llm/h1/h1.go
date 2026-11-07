@@ -242,8 +242,14 @@ type closer struct {
 }
 
 func (c *closer) Read(p []byte) (int, error) {
+	err := c.ctx.Err()
+	if err != nil {
+		return 0, err
+	}
 	n, err := c.r.Read(p)
-	if err != nil && err != io.EOF && c.ctx.Err() != nil {
+	// TLS shutdown caused by cancellation may surface as EOF rather than
+	// a socket error. It is still cancellation, not a completed response.
+	if err != nil && c.ctx.Err() != nil {
 		err = c.ctx.Err()
 	}
 	return n, err

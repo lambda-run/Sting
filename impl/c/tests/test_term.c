@@ -6,7 +6,12 @@
 #include "sting/term.h"
 
 #include <fcntl.h>
+#include <errno.h>
+#if defined(__APPLE__)
+#include <util.h>
+#else
 #include <pty.h>
+#endif
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -482,7 +487,9 @@ static void test_out(void)
 	st_loop *l = st_loop_new();
 	int p[2];
 	CHECK(pipe(p) == 0);
+#if defined(__linux__)
 	fcntl(p[1], F_SETPIPE_SZ, 1 << 20);
+#endif
 	reader_fd = p[0];
 	st_loop_add_fd(l, p[0], ST_EV_READ, on_read, NULL);
 	st_out *o = st_out_new(l, p[1]);
@@ -525,6 +532,52 @@ static void test_out(void)
 }
 
 /* ---- screen helpers ---- */
+
+struct out_failure {
+	st_loop *loop;
+	int calls, error;
+};
+
+static void output_failed(void *ud, int error)
+{
+	struct out_failure *f = ud;
+	f->calls++;
+	f->error = error;
+	st_loop_stop(f->loop);
+}
+
+static void test_out_failure(void)
+{
+	st_loop *loop = st_loop_new();
+	struct out_failure f = {.loop = loop};
+	int fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
+	CHECK(fd >= 0);
+	st_out *out = st_out_new(loop, fd);
+	st_out_on_error(out, output_failed, &f);
+	CHECK(st_out_error(out) == 0);
+	st_out_puts(out, "timer must report the real write failure");
+	uint64_t watchdog = st_loop_timer(loop, 1000000000, stop_cb, NULL);
+	st_loop_run(loop);
+	st_loop_cancel_timer(loop, watchdog);
+	CHECK(f.calls == 1 && f.error == EBADF && st_out_error(out) == EBADF);
+	CHECK(st_out_pending(out) == 0);
+	st_out_puts(out, "discard after failure");
+	st_out_flush(out);
+	CHECK(f.calls == 1 && st_out_pending(out) == 0);
+	st_out_free(out);
+	CHECK(fcntl(fd, F_GETFD) >= 0); /* borrowed descriptor, never owned */
+	close(fd);
+
+	/* Destruction must not call into an owner that is already tearing down. */
+	fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
+	out = st_out_new(loop, fd);
+	st_out_on_error(out, output_failed, &f);
+	st_out_puts(out, "destructor flush failure");
+	st_out_free(out);
+	CHECK(f.calls == 1);
+	close(fd);
+	st_loop_free(loop);
+}
 
 static void test_screen(void)
 {
@@ -647,6 +700,7 @@ int main(void)
 	test_editor();
 	test_render();
 	test_out();
+	test_out_failure();
 	test_screen();
 	test_width();
 	test_raw_restore();

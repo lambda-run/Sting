@@ -28,7 +28,15 @@ var ErrRequest = errors.New("vmwire: invalid or unsupported broker request")
 type CreateRequest struct {
 	Project, Environment [32]byte
 	Contract             Contract
+	// Flags carries per-sandbox options; ShareNetns runs the sandbox in the
+	// broker's network namespace so the guest loopback forwarder is reachable
+	// (a private netns otherwise keeps loopback down).
+	Flags CreateFlag
 }
+
+type CreateFlag uint32
+
+const ShareNetns CreateFlag = 1
 
 type EnvEntry struct{ Name, Value string }
 
@@ -182,6 +190,7 @@ func (r BrokerRequest) MarshalBinary() ([]byte, error) {
 		binary.BigEndian.PutUint64(b[64:72], uint64(r.Create.Contract.Capabilities))
 		binary.BigEndian.PutUint64(b[72:80], r.Create.Contract.MemoryBytes)
 		binary.BigEndian.PutUint32(b[80:84], r.Create.Contract.Pids)
+		binary.BigEndian.PutUint32(b[84:88], uint32(r.Create.Flags))
 	case DiffSandbox:
 		copy(b, r.Baseline[:])
 	case ExecSandbox:
@@ -233,10 +242,15 @@ func decodeRequestBody(r BrokerRequest, b []byte) (BrokerRequest, error) {
 	bad := func() (BrokerRequest, error) { return BrokerRequest{}, ErrRequest }
 	switch r.Operation {
 	case CreateSandbox:
-		if len(b) != 96 || nonzero(b[84:96]) {
+		if len(b) != 96 || nonzero(b[88:96]) {
 			return bad()
 		}
-		r.Create = &CreateRequest{Contract: Contract{Capabilities(binary.BigEndian.Uint64(b[64:72])), binary.BigEndian.Uint64(b[72:80]), binary.BigEndian.Uint32(b[80:84])}}
+		flags := CreateFlag(binary.BigEndian.Uint32(b[84:88]))
+		if flags&^ShareNetns != 0 {
+			return bad()
+		}
+		r.Create = &CreateRequest{Contract: Contract{Capabilities(binary.BigEndian.Uint64(b[64:72])), binary.BigEndian.Uint64(b[72:80]), binary.BigEndian.Uint32(b[80:84])},
+			Flags: flags}
 		copy(r.Create.Project[:], b[:32])
 		copy(r.Create.Environment[:], b[32:64])
 	case DestroySandbox:

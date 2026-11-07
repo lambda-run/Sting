@@ -11,7 +11,7 @@
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/random.h>
+#include "platform.h"
 
 #include "sting/json.h"
 
@@ -73,13 +73,8 @@ void st_new_id(char out[ST_ID_LEN + 1])
 		now = t <= prev ? prev + 1 : t;
 	} while (!atomic_compare_exchange_weak(&last, &prev, now));
 	uint8_t rnd[4];
-	size_t got = 0;
-	while (got < sizeof rnd) {
-		ssize_t r = getrandom(rnd + got, sizeof rnd - got, 0);
-		if (r < 0)
-			st_die("st_new_id: getrandom failed");
-		got += (size_t)r;
-	}
+	if (st_random_bytes(rnd, sizeof rnd) < 0)
+		st_die("st_new_id: platform entropy failed");
 	static const char digits[] = "0123456789abcdef";
 	uint64_t u = (uint64_t)now;
 	for (int i = 15; i >= 0; i--) {

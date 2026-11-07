@@ -14,12 +14,10 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"strconv"
 	"strings"
 	"syscall"
 	"testing"
 	"time"
-	"unsafe"
 
 	"github.com/lambda-run/Sting/term"
 )
@@ -321,30 +319,7 @@ func TestBridgeRejectsFramesAndPrematureEOF(t *testing.T) {
 }
 
 func TestBridgeRawCtrlCDimensionsAndRestore(t *testing.T) {
-	master, err := os.OpenFile("/dev/ptmx", os.O_RDWR|syscall.O_NOCTTY, 0)
-	if err != nil {
-		t.Skip("no PTY:", err)
-	}
-	defer master.Close()
-	var unlock int32
-	{
-		_, _, errno := syscall.Syscall(syscall.SYS_IOCTL, master.Fd(), syscall.TIOCSPTLCK, uintptr(unsafe.Pointer(&unlock)))
-		if errno != 0 {
-			t.Fatal(errno)
-		}
-	}
-	var number uint32
-	{
-		_, _, errno := syscall.Syscall(syscall.SYS_IOCTL, master.Fd(), syscall.TIOCGPTN, uintptr(unsafe.Pointer(&number)))
-		if errno != 0 {
-			t.Fatal(errno)
-		}
-	}
-	slave, err := os.OpenFile("/dev/pts/"+strconv.Itoa(int(number)), os.O_RDWR|syscall.O_NOCTTY, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer slave.Close()
+	master, slave := bridgeTestPTY(t)
 	original, err := term.GetTermios(int(slave.Fd()))
 	if err != nil {
 		t.Fatal(err)

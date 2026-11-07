@@ -8,6 +8,7 @@
  */
 #ifndef STING_TEST_FAKE_SERVER_H
 #define STING_TEST_FAKE_SERVER_H
+#include "platform.h"
 
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -114,7 +115,7 @@ static void *fs_thread(void *ud)
 /* Bind 127.0.0.1:0 (no thread yet: safe to fork afterwards). */
 static int fs_listen(fake_server *s)
 {
-	s->lfd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+	s->lfd = st_socket_cloexec(AF_INET, SOCK_STREAM, 0, false);
 	struct sockaddr_in sa = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
 	socklen_t sl = sizeof sa;
 	if (bind(s->lfd, (struct sockaddr *)&sa, sizeof sa) < 0 || listen(s->lfd, 8) < 0 ||

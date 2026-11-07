@@ -859,12 +859,7 @@ func (in *installer) layerEntries() (map[string]store.Entry, error) {
 					out[p] = store.Entry{Type: store.TypeWhiteout, Path: p}
 				}
 			case fi.IsDir():
-				opaque := false
-				buf := make([]byte, 8)
-				n, xerr := syscall.Getxattr(full, "user.overlay.opaque", buf)
-				if xerr == nil && n == 1 && buf[0] == 'y' {
-					opaque = true
-				}
+				opaque := overlayOpaque(full)
 				isO := opaque && inUnion && old.Type == store.TypeDir
 				switch {
 				case isO:

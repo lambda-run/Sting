@@ -4,7 +4,6 @@ import (
 	"path/filepath"
 	"sync"
 	"syscall"
-	"unsafe"
 )
 
 // absent returns the objects of objs missing from tier t, checked on
@@ -113,47 +112,6 @@ func (u *usageScan) bytes() int64 {
 }
 
 var direntPool = sync.Pool{New: func() any { b := make([]byte, 16<<10); return &b }}
-
-// dir counts the entries of the open directory fd (closed on return).
-func (u *usageScan) dir(fd int, buf []byte) {
-	defer syscall.Close(fd)
-	for {
-		n, err := syscall.Getdents(fd, buf)
-		if err != nil || n <= 0 {
-			return
-		}
-		for off := 0; off < n; {
-			// struct linux_dirent64: d_ino, d_off, d_reclen, d_type, d_name.
-			ino := *(*uint64)(unsafe.Pointer(&buf[off]))
-			reclen := int(*(*uint16)(unsafe.Pointer(&buf[off+16])))
-			// The kernel's name is NUL-terminated inside this owned buffer.
-			name := buf[off+19 : off+reclen]
-			off += reclen
-			if ino == 0 || name[0] == 0 || (name[0] == '.' && (name[1] == 0 || (name[1] == '.' && name[2] == 0))) || u.known(ino) {
-				continue
-			}
-			var st syscall.Stat_t
-			_, _, e := syscall.Syscall6(syscall.SYS_NEWFSTATAT, uintptr(fd), uintptr(unsafe.Pointer(&name[0])), uintptr(unsafe.Pointer(&st)), atSymlinkNofollw, 0, 0)
-			if e != 0 || !u.count(st.Ino, st.Blocks) {
-				continue
-			}
-			if st.Mode&syscall.S_IFMT == syscall.S_IFDIR {
-				for i, c := range name {
-					if c == 0 {
-						name = name[:i]
-						break
-					}
-				}
-				cfd, err := syscall.Openat(fd, string(name), syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
-				if err == nil {
-					cb := direntPool.Get().(*[]byte)
-					u.dir(cfd, *cb)
-					direntPool.Put(cb)
-				}
-			}
-		}
-	}
-}
 
 // usage is U (spec/env.md section 2.8): Σ st_blocks × 512 over the RAM
 // tier's files, each inode once.

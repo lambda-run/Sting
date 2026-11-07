@@ -1,7 +1,6 @@
 package store
 
 import (
-	"bufio"
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
@@ -90,12 +89,6 @@ func RAMName(diskDir string) string {
 	return ID([]byte(diskDir))[:16]
 }
 
-func isTmpfs(path string) bool {
-	var st syscall.Statfs_t
-	err := syscall.Statfs(path, &st)
-	return err == nil && uint32(st.Type) == tmpfsMagic
-}
-
 // shmDir is /dev/shm (tests point it at a private directory).
 var shmDir = "/dev/shm"
 
@@ -135,28 +128,6 @@ func RAMDir(diskDir string) (dir, whyRun, whyShm string) {
 		return "", whyRun, "is not usable"
 	}
 	return filepath.Join(d, name), whyRun, ""
-}
-
-// MemTotal returns MemTotal of /proc/meminfo in bytes.
-func MemTotal() (int64, error) {
-	f, err := os.Open("/proc/meminfo")
-	if err != nil {
-		return 0, err
-	}
-	defer f.Close()
-	sc := bufio.NewScanner(f)
-	for sc.Scan() {
-		v, ok := strings.CutPrefix(sc.Text(), "MemTotal:")
-		if !ok {
-			continue
-		}
-		kb, err := strconv.ParseInt(strings.TrimSuffix(strings.TrimSpace(v), " kB"), 10, 64)
-		if err != nil {
-			break
-		}
-		return kb * 1024, nil
-	}
-	return 0, errors.New("/proc/meminfo has no MemTotal")
 }
 
 // Open opens (creating as needed) the store's tiers. With Store = "ram"
@@ -355,12 +326,12 @@ func (s *Store) PublishLog(envID, tmp string) error {
 	if err != nil {
 		return err
 	}
-	err = f.Sync()
+	err = finishTextData(f)
 	f.Close()
 	if err != nil {
 		return err
 	}
-	err = renameNoReplace(-100, tmp, -100, s.LogPath(envID))
+	err = renameNoReplace(atCwd, tmp, atCwd, s.LogPath(envID))
 	if errnoIs(err, syscall.EEXIST) {
 		return os.Remove(tmp)
 	}
@@ -556,10 +527,13 @@ func writeContent(f *os.File, head []byte, r io.Reader, h hash.Hash, o *Object) 
 	return nil
 }
 
-// finishObject gives a written temp object its mode and closes it; disk
-// durability comes from the syncfs of publish.
+// finishObject gives a written temp object its mode and closes it. Linux
+// batches durability in publish's syncfs; Darwin flushes each file here.
 func finishObject(f *os.File, mode uint32) error {
 	err := f.Chmod(fs.FileMode(mode&0777) | modeBits(mode))
+	if err == nil {
+		err = finishObjectData(f)
+	}
 	if err != nil {
 		f.Close()
 		return err
@@ -585,14 +559,14 @@ func modeBits(m uint32) fs.FileMode {
 // placeObject renames a finished temp file to objects/<rel> without
 // replacing; it reports false (and removes tmp) when the object existed.
 func (s *Store) placeObject(t Tier, tmp, rel string) (bool, error) {
-	err := renameNoReplace(-100, tmp, s.objfd[t], rel)
+	err := renameNoReplace(atCwd, tmp, s.objfd[t], rel)
 	if errnoIs(err, syscall.ENOENT) {
-		err = syscall.Mkdirat(s.objfd[t], rel[:2], 0700)
+		err = mkdirat(s.objfd[t], rel[:2], 0700)
 		if err != nil && err != syscall.EEXIST {
 			os.Remove(tmp)
 			return false, err
 		}
-		err = renameNoReplace(-100, tmp, s.objfd[t], rel)
+		err = renameNoReplace(atCwd, tmp, s.objfd[t], rel)
 	}
 	if errnoIs(err, syscall.EEXIST) {
 		os.Remove(tmp)
@@ -657,7 +631,7 @@ func (s *Store) writeText(rel string, text []byte, replace bool) (bool, error) {
 	}
 	_, err = f.Write(text)
 	if err == nil {
-		err = f.Sync()
+		err = finishTextData(f)
 	}
 	cerr := f.Close()
 	if err == nil {
@@ -669,14 +643,14 @@ func (s *Store) writeText(rel string, text []byte, replace bool) (bool, error) {
 	}
 	dst := filepath.Join(s.root[Disk], rel)
 	if replace {
-		err = os.Rename(tmp, dst)
+		err = replaceText(tmp, dst)
 		if err != nil {
 			os.Remove(tmp)
 			return false, err
 		}
 		return true, nil
 	}
-	err = renameNoReplace(-100, tmp, -100, dst)
+	err = renameNoReplace(atCwd, tmp, atCwd, dst)
 	if errnoIs(err, syscall.EEXIST) {
 		os.Remove(tmp)
 		return false, nil

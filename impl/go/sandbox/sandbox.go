@@ -1,3 +1,5 @@
+//go:build linux
+
 // Package sandbox runs processes whose writes all land in RAM
 // (spec/protocol.md section 9, spec/env.md section 8).
 //

@@ -5,7 +5,10 @@
 #include "sting/term.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <signal.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -17,80 +20,183 @@
 /* ---- raw mode ---- */
 
 static struct termios saved;
-static volatile sig_atomic_t raw_fd = -1;
-static bool guards_installed;
+/* -1 inactive; -2 setup/restoration owns the saved state. Lock-free atomics
+ * also serialize normal cleanup against a fatal handler on a worker thread. */
+_Static_assert(ATOMIC_INT_LOCK_FREE == 2, "raw terminal guards require lock-free int atomics");
+static atomic_int raw_fd = -1;
+static bool exit_registered;
+static const int guard_signals[] = {SIGTERM, SIGHUP, SIGQUIT, SIGINT, SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT};
+static struct sigaction previous_guards[ST_ARRAY_LEN(guard_signals)];
+static bool guarded[ST_ARRAY_LEN(guard_signals)];
+static void on_fatal(int sig);
 
 /* Written right before the modes come back: scroll region reset, cursor
  * visible, bracketed paste and synchronized output off. */
 static const char reset_seq[] = "\0337\033[r\0338\033[?25h" ST_PASTE_OFF ST_SYNC_END;
 
-static void restore_raw(void)
+static void guard_set(sigset_t *set)
 {
-	int fd = raw_fd;
-	if (fd < 0)
+	sigemptyset(set);
+	for (size_t i = 0; i < ST_ARRAY_LEN(guard_signals); i++)
+		sigaddset(set, guard_signals[i]);
+}
+
+static void restore_guards(void)
+{
+	for (size_t i = 0; i < ST_ARRAY_LEN(guard_signals); i++) {
+		struct sigaction current;
+		/* Do not clobber a handler installed by the caller during raw mode. */
+		if (guarded[i] && sigaction(guard_signals[i], NULL, &current) == 0 &&
+		    current.sa_handler == on_fatal)
+			sigaction(guard_signals[i], &previous_guards[i], NULL);
+	}
+}
+
+static void restore_raw(bool reset_screen)
+{
+	int e = errno;
+	sigset_t set, old;
+	guard_set(&set);
+	bool blocked = pthread_sigmask(SIG_BLOCK, &set, &old) == 0;
+	/* Block before claiming restoration so this thread cannot be interrupted
+	 * by a guard that would wait for its own interrupted cleanup. Setup has
+	 * the same mask discipline and requires existing threads to block the set. */
+	int fd = atomic_load_explicit(&raw_fd, memory_order_acquire);
+	while (fd >= 0 && !atomic_compare_exchange_weak_explicit(&raw_fd, &fd, -2,
+	                                                       memory_order_acq_rel, memory_order_acquire)) {}
+	if (fd < 0) {
+		/* Another thread is restoring. A fatal guard must not re-raise until
+		 * that owner has restored modes; normal cleanup must not exit first. */
+		while (atomic_load_explicit(&raw_fd, memory_order_acquire) == -2) {}
+		if (blocked)
+			pthread_sigmask(SIG_SETMASK, &old, NULL);
+		errno = e;
 		return;
-	raw_fd = -1;
-	ssize_t w = write(fd, reset_seq, sizeof reset_seq - 1);
-	(void)w;
-	tcsetattr(fd, TCSANOW, &saved);
+	}
+	/* Restore modes first. Fatal cleanup must never block writing an escape
+	 * sequence to a full terminal output queue. These are best-effort syscalls. */
+	while (tcsetattr(fd, TCSANOW, &saved) < 0 && errno == EINTR) {}
+	restore_guards();
+	atomic_store_explicit(&raw_fd, -1, memory_order_release);
+	if (blocked)
+		pthread_sigmask(SIG_SETMASK, &old, NULL);
+	if (reset_screen) {
+		ssize_t w = write(fd, reset_seq, sizeof reset_seq - 1);
+		(void)w;
+	}
+	errno = e;
 }
 
 static void on_fatal(int sig)
 {
-	restore_raw(); /* async-signal-safe: write(2) + tcsetattr(3) */
-	signal(sig, SIG_DFL);
+	int e = errno;
+	restore_raw(false); /* lock-free ownership + async-signal-safe syscalls */
+	struct sigaction action = {.sa_handler = SIG_DFL};
+	sigemptyset(&action.sa_mask);
+	sigaction(sig, &action, NULL);
 	raise(sig);
+	errno = e;
 }
 
 static void on_exit_restore(void)
 {
-	restore_raw();
+	restore_raw(true);
 }
 
 int st_term_raw(int fd)
 {
-	if (raw_fd >= 0)
-		return 0;
+	int expected = -1;
+	if (!atomic_compare_exchange_strong_explicit(&raw_fd, &expected, -2,
+	                                             memory_order_acq_rel, memory_order_acquire)) {
+		if (expected == fd && fd >= 0)
+			return 0;
+		st_seterr("terminal raw mode is already owned");
+		errno = EBUSY;
+		return -1;
+	}
 	struct termios t;
 	if (tcgetattr(fd, &t) < 0) {
-		st_seterr("tcgetattr: %s", strerror(errno));
+		int e = errno;
+		atomic_store_explicit(&raw_fd, -1, memory_order_release);
+		st_seterr("tcgetattr: %s", strerror(e));
+		errno = e;
 		return -1;
 	}
 	saved = t;
 	cfmakeraw(&t);
 	t.c_cc[VMIN] = 1;
 	t.c_cc[VTIME] = 0;
-	if (!guards_installed) {
-		guards_installed = true;
-		atexit(on_exit_restore);
-		static const int sigs[] = {SIGTERM, SIGHUP, SIGQUIT, SIGINT, SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT};
-		for (size_t i = 0; i < ST_ARRAY_LEN(sigs); i++) {
-			struct sigaction sa;
-			memset(&sa, 0, sizeof sa);
-			sa.sa_handler = on_fatal;
-			sigemptyset(&sa.sa_mask);
-			sa.sa_flags = SA_RESETHAND;
-			sigaction(sigs[i], &sa, NULL);
-		}
-	}
-	raw_fd = fd;
-	/* TCSANOW, not TCSAFLUSH: keys typed while bash started are kept. */
-	if (tcsetattr(fd, TCSANOW, &t) < 0) {
-		raw_fd = -1;
-		st_seterr("tcsetattr: %s", strerror(errno));
+	sigset_t set, old;
+	guard_set(&set);
+	int mask_error = pthread_sigmask(SIG_BLOCK, &set, &old);
+	if (mask_error) {
+		int e = mask_error;
+		atomic_store_explicit(&raw_fd, -1, memory_order_release);
+		st_seterr("terminal signal mask: %s", strerror(e));
+		errno = e;
 		return -1;
 	}
+	memset(guarded, 0, sizeof guarded);
+	const char *failure = "terminal signal guard";
+	if (!exit_registered) {
+		if (atexit(on_exit_restore) != 0) {
+			errno = ENOMEM;
+			goto bad;
+		}
+		exit_registered = true;
+	}
+	for (size_t i = 0; i < ST_ARRAY_LEN(guard_signals); i++) {
+		if (sigaction(guard_signals[i], NULL, &previous_guards[i]) < 0)
+			goto bad;
+		/* Custom and ignored actions remain completely caller-owned, including
+		 * SA_SIGINFO fault context; never synthesize a replacement delivery. */
+		if (previous_guards[i].sa_handler != SIG_DFL)
+			continue;
+		/* Keep the guard installed until modes are restored, even when two
+		 * threads receive the same fatal signal during cleanup. */
+		struct sigaction action = {.sa_handler = on_fatal};
+		action.sa_mask = set;
+		if (sigaction(guard_signals[i], &action, NULL) < 0)
+			goto bad;
+		guarded[i] = true;
+	}
+	/* TCSANOW, not TCSAFLUSH: keys typed while bash started are kept. */
+	if (tcsetattr(fd, TCSANOW, &t) < 0) {
+		int e = errno;
+		/* A failing device ioctl need not have changed nothing. Roll back
+		 * before releasing the guards and report the original setup error. */
+		while (tcsetattr(fd, TCSANOW, &saved) < 0 && errno == EINTR) {}
+		errno = e;
+		failure = "tcsetattr";
+		goto bad;
+	}
+	atomic_store_explicit(&raw_fd, fd, memory_order_release);
+	pthread_sigmask(SIG_SETMASK, &old, NULL);
 	return 0;
+bad: {
+	int e = errno;
+	restore_guards();
+	atomic_store_explicit(&raw_fd, -1, memory_order_release);
+	pthread_sigmask(SIG_SETMASK, &old, NULL);
+	st_seterr("%s: %s", failure, strerror(e));
+	errno = e;
+	return -1;
+}
 }
 
 void st_term_restore(void)
 {
-	restore_raw();
+	restore_raw(true);
+}
+
+void st_term_restore_modes(void)
+{
+	restore_raw(false);
 }
 
 const struct termios *st_term_saved(void)
 {
-	return raw_fd >= 0 ? &saved : NULL;
+	return atomic_load_explicit(&raw_fd, memory_order_acquire) >= 0 ? &saved : NULL;
 }
 
 int st_term_size(int fd, uint16_t *rows, uint16_t *cols)
@@ -557,13 +663,62 @@ int st_key_slot(const st_key *k)
 
 struct st_out {
 	st_loop *loop;
-	int fd;
+	int fd; /* owned CLOEXEC duplicate; status flags share the borrowed OFD */
 	st_buf buf;
-	uint64_t timer;
-	bool idle_deferred;
-	bool dead; /* freed while the idle task was queued */
+	uint64_t timer, idle_timer, stall_timer;
+	bool watching, restore_nonblock, notified;
+	bool protect_pipe, restore_sigpipe;
 	uint64_t flushes;
+	int error;
+	void (*on_error)(void *, int);
+	void *error_ud;
+	void (*on_drain)(void *);
+	void *drain_ud;
 };
+
+static void out_disarm(st_out *o)
+{
+	if (o->watching) {
+		st_loop_del_fd(o->loop, o->fd);
+		o->watching = false;
+	}
+	if (o->timer) st_loop_cancel_timer(o->loop, o->timer);
+	if (o->idle_timer) st_loop_cancel_timer(o->loop, o->idle_timer);
+	if (o->stall_timer) st_loop_cancel_timer(o->loop, o->stall_timer);
+	o->timer = o->idle_timer = o->stall_timer = 0;
+}
+
+static void out_notify(st_out *o)
+{
+	if (o->error && o->on_error && !o->notified) {
+		o->notified = true;
+		o->on_error(o->error_ud, o->error);
+	}
+}
+
+static void out_fail(st_out *o, int error)
+{
+	if (o->error) return;
+	o->error = error;
+	out_disarm(o);
+	st_buf_free(&o->buf);
+	out_notify(o);
+}
+
+static void out_stalled(st_loop *loop, void *ud)
+{
+	st_out *o = ud;
+	o->stall_timer = 0;
+	out_fail(o, ETIMEDOUT);
+}
+
+static void out_ready(st_loop *loop, int fd, uint32_t events, void *ud)
+{
+	st_out *o = ud;
+	st_out_flush(o);
+	if (o->buf.n && (events & (ST_EV_ERROR | ST_EV_HUP)))
+		out_fail(o, EPIPE);
+}
 
 static void out_timer(st_loop *l, void *ud)
 {
@@ -572,51 +727,178 @@ static void out_timer(st_loop *l, void *ud)
 	st_out_flush(o);
 }
 
+static ssize_t out_write(st_out *o, const void *p, size_t n)
+{
+#if !defined(__APPLE__)
+	if (o->protect_pipe) {
+		/* The fd is nonblocking: cancellation is disabled only over this
+		 * bounded syscall and its thread-mask/generated-signal restoration. */
+		int cancel, rc;
+		pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancel);
+		sigset_t pipe, previous, pending;
+		sigemptyset(&pipe); sigaddset(&pipe, SIGPIPE);
+		rc = pthread_sigmask(SIG_BLOCK, &pipe, &previous);
+		if (rc) { pthread_setcancelstate(cancel, NULL); errno = rc; return -1; }
+		ssize_t result = -1;
+		int error;
+		if (sigpending(&pending) < 0) {
+			error = errno;
+		} else {
+			bool was_pending = sigismember(&pending, SIGPIPE) == 1;
+			result = write(o->fd, p, n);
+			error = errno;
+			if (result < 0 && error == EPIPE && !was_pending) {
+				struct timespec zero = {0};
+				while (sigtimedwait(&pipe, NULL, &zero) < 0 && errno == EINTR) ;
+			}
+		}
+		pthread_sigmask(SIG_SETMASK, &previous, NULL);
+		pthread_setcancelstate(cancel, NULL);
+		errno = error;
+		return result;
+	}
+#endif
+	return write(o->fd, p, n);
+}
+
 void st_out_flush(st_out *o)
 {
 	if (o->timer) {
 		st_loop_cancel_timer(o->loop, o->timer);
 		o->timer = 0;
 	}
-	if (!o->buf.n)
+	if (o->idle_timer) {
+		st_loop_cancel_timer(o->loop, o->idle_timer);
+		o->idle_timer = 0;
+	}
+	if (o->error || !o->buf.n)
 		return;
 	size_t off = 0;
-	while (off < o->buf.n) {
-		ssize_t w = write(o->fd, o->buf.p + off, o->buf.n - off);
+	int failed = 0;
+	bool needs_ready = false;
+	/* Bound both progress and EINTR retries so one writer cannot monopolize
+	 * the loop. Nonblocking EAGAIN never waits synchronously for the reader. */
+	for (int attempts = 0; attempts < 16 && off < o->buf.n && off < ST_OUT_BURST; attempts++) {
+		size_t want = o->buf.n - off;
+		if (want > ST_OUT_BURST - off) want = ST_OUT_BURST - off;
+		ssize_t w = out_write(o, o->buf.p + off, want);
 		if (w < 0) {
 			if (errno == EINTR)
 				continue;
-			if (errno == EAGAIN) {
-				/* A blocking terminal fd never says EAGAIN; a non-blocking
-				 * one waits for room (the UI never sets O_NONBLOCK). */
-				fd_set wr;
-				FD_ZERO(&wr);
-				FD_SET(o->fd, &wr);
-				select(o->fd + 1, NULL, &wr, NULL, NULL);
-				continue;
+			if (errno == EAGAIN || errno == EWOULDBLOCK) {
+				needs_ready = true;
+				break;
 			}
-			break; /* terminal gone: drop the output */
+			failed = errno;
+			break;
+		}
+		if (!w) {
+			failed = EIO;
+			break;
 		}
 		off += (size_t)w;
 	}
 	o->flushes++;
-	o->buf.n = 0;
-	if (o->buf.cap > 4 * ST_OUT_HIGH_WATER)
-		st_buf_free(&o->buf); /* don't pin a burst's peak */
+	if (failed) {
+		out_fail(o, failed);
+		return;
+	}
+	if (off) {
+		o->buf.n -= off;
+		memmove(o->buf.p, o->buf.p + off, o->buf.n);
+		o->buf.p[o->buf.n] = '\0';
+	}
+	if (!o->buf.n) {
+		out_disarm(o);
+		if (o->buf.cap > 4 * ST_OUT_HIGH_WATER) st_buf_free(&o->buf);
+		if (o->on_drain) o->on_drain(o->drain_ud);
+		return;
+	}
+	/* Exhausting our fairness budget is not backpressure. Continue on a
+	 * timer instead of registering write readiness on regular files (epoll
+	 * rejects those with EPERM even when every write made progress). */
+	if (!needs_ready) {
+		if (o->watching) { st_loop_del_fd(o->loop, o->fd); o->watching = false; }
+		o->timer = st_loop_timer(o->loop, 0, out_timer, o);
+	} else if (!o->watching) {
+		if (st_loop_add_fd(o->loop, o->fd, ST_EV_WRITE, out_ready, o) < 0) {
+			out_fail(o, errno ? errno : EIO);
+			return;
+		}
+		o->watching = true;
+	}
+	if (off && o->stall_timer) {
+		st_loop_cancel_timer(o->loop, o->stall_timer);
+		o->stall_timer = 0;
+	}
+	if (!o->stall_timer)
+		o->stall_timer = st_loop_timer(o->loop, ST_OUT_STALL_NS, out_stalled, o);
 }
 
 st_out *st_out_new(st_loop *l, int fd)
 {
 	st_out *o = st_xcalloc(1, sizeof *o);
 	o->loop = l;
-	o->fd = fd;
+	o->fd = fcntl(fd, F_DUPFD_CLOEXEC, 3);
+	if (o->fd < 0) {
+		o->error = errno;
+		return o;
+	}
+	int flags = fcntl(o->fd, F_GETFL);
+	if (flags < 0) {
+		o->error = errno;
+		return o;
+	}
+	o->restore_nonblock = !(flags & O_NONBLOCK);
+	if (o->restore_nonblock && fcntl(o->fd, F_SETFL, flags | O_NONBLOCK) < 0)
+		o->error = errno;
 	return o;
+}
+
+int st_out_protect_pipe(st_out *o)
+{
+	if (o->error) { errno = o->error; return -1; }
+	if (o->protect_pipe) return 0;
+#if defined(__APPLE__)
+	int previous = fcntl(o->fd, F_GETNOSIGPIPE);
+	if (previous < 0 || (!previous && fcntl(o->fd, F_SETNOSIGPIPE, 1) < 0)) {
+		int error = errno;
+		out_fail(o, error);
+		errno = error;
+		return -1;
+	}
+	o->restore_sigpipe = !previous;
+#endif
+	o->protect_pipe = true;
+	return 0;
+}
+
+void st_out_on_drain(st_out *o, void (*callback)(void *), void *ud)
+{
+	o->on_drain = callback;
+	o->drain_ud = ud;
+}
+
+void st_out_on_error(st_out *o, void (*callback)(void *, int), void *ud)
+{
+	o->on_error = callback;
+	o->error_ud = ud;
+	out_notify(o);
+}
+
+int st_out_error(const st_out *o)
+{
+	return o->error;
 }
 
 void st_out_write(st_out *o, const void *p, size_t n)
 {
-	if (!n)
+	if (!n || o->error)
 		return;
+	if (n > ST_OUT_MAX_PENDING - o->buf.n) {
+		out_fail(o, ENOBUFS);
+		return;
+	}
 	st_buf_put(&o->buf, p, n);
 	if (o->buf.n >= ST_OUT_HIGH_WATER) {
 		st_out_flush(o);
@@ -634,20 +916,15 @@ void st_out_puts(st_out *o, const char *s)
 static void out_idle_task(st_loop *l, void *ud)
 {
 	st_out *o = ud;
-	o->idle_deferred = false;
-	if (o->dead) {
-		free(o);
-		return;
-	}
+	o->idle_timer = 0;
 	st_out_flush(o);
 }
 
 void st_out_idle(st_out *o)
 {
-	if (o->idle_deferred || !o->buf.n)
+	if (o->idle_timer || o->error || !o->buf.n)
 		return;
-	o->idle_deferred = true;
-	st_loop_defer(o->loop, out_idle_task, o);
+	o->idle_timer = st_loop_timer(o->loop, 0, out_idle_task, o);
 }
 
 size_t st_out_pending(const st_out *o)
@@ -664,11 +941,20 @@ void st_out_free(st_out *o)
 {
 	if (!o)
 		return;
+	o->on_error = NULL;
+	o->on_drain = NULL;
 	st_out_flush(o);
+	out_disarm(o);
 	st_buf_free(&o->buf);
-	if (o->idle_deferred) {
-		o->dead = true; /* the queued idle task frees it */
-		return;
+	if (o->fd >= 0) {
+#if defined(__APPLE__)
+		if (o->restore_sigpipe) fcntl(o->fd, F_SETNOSIGPIPE, 0);
+#endif
+		if (o->restore_nonblock) {
+			int flags = fcntl(o->fd, F_GETFL);
+			if (flags >= 0) fcntl(o->fd, F_SETFL, flags & ~O_NONBLOCK);
+		}
+		close(o->fd);
 	}
 	free(o);
 }

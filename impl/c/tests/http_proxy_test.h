@@ -2,6 +2,7 @@
 #ifndef ST_HTTP_PROXY_TEST_H
 #define ST_HTTP_PROXY_TEST_H
 #include "proxy_env.h"
+#include "openssl_platform.h"
 #include "sting/fetch.h"
 #include <dlfcn.h>
 #include <dirent.h>
@@ -28,7 +29,7 @@ SERVER_FN(SSL_free);
 
 static bool proxy_server_ssl(void)
 {
-	void *lib = dlopen("libssl.so.3", RTLD_NOW | RTLD_LOCAL);
+	void *lib = dlopen(ST_OPENSSL_SSL, RTLD_NOW | RTLD_LOCAL);
 	if (!lib)
 		return false;
 #define SERVER_LOAD(name) do { *(void **)&srv_##name = dlsym(lib, #name); if (!srv_##name) return false; } while (0)
@@ -164,7 +165,7 @@ static void set_proxy_env(int port)
 	unsetenv("REQUEST_METHOD");
 }
 
-static void test_proxy_tls_case(const char *dir, bool trusted, bool hostname_ok)
+static void test_proxy_tls_case(const char *dir, bool trusted, bool hostname_ok, bool file_only)
 {
 	CHECK(proxy_server_ssl());
 	if (!srv_SSL_CTX_new)
@@ -180,7 +181,12 @@ static void test_proxy_tls_case(const char *dir, bool trusted, bool hostname_ok)
 		return;
 	CHECK(fs_listen(&f.proxy) == 0 && fs_listen(&f.origin) == 0);
 	set_proxy_env(f.proxy.port);
-	setenv("SSL_CERT_DIR", trusted ? dir : "/nonexistent-sting-test-ca", 1);
+	unsetenv("SSL_CERT_FILE");
+	if (file_only) {
+		unsetenv("SSL_CERT_DIR");
+		setenv("SSL_CERT_FILE", cert, 1);
+	} else
+		setenv("SSL_CERT_DIR", trusted ? dir : "/nonexistent-sting-test-ca", 1);
 	CHECK(pthread_create(&f.server, NULL, tls_origin, &f) == 0);
 	CHECK(pthread_create(&f.relay, NULL, connect_relay, &f) == 0);
 	run r = {0};
@@ -325,7 +331,7 @@ static void test_proxy_selection_case(int which)
 		CHECK(host[0] != 0);
 		if (!host[0])
 			return;
-		s.lfd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+		s.lfd = st_socket_cloexec(AF_INET, SOCK_STREAM, 0, false);
 		struct sockaddr_in sa = {.sin_family = AF_INET};
 		inet_pton(AF_INET, host, &sa.sin_addr);
 		socklen_t sl = sizeof sa;
@@ -398,22 +404,26 @@ static void test_http_proxies(void)
 	snprintf(cert, sizeof cert, "%s/cert.pem", dir);
 	/* rehash scans .pem/.crt/.cer files; the private key is not a CA. */
 	snprintf(key, sizeof key, "%s/key.key", dir);
-	char *gen[] = {"openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+	char *gen[] = {ST_OPENSSL_TOOL, "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
 		"-subj", "/CN=origin.test", "-addext", "subjectAltName=DNS:origin.test", "-addext",
 		"basicConstraints=critical,CA:TRUE", "-keyout", key, "-out", cert, NULL};
 	CHECK(fixture_command(gen) == 0);
-	char *rehash[] = {"openssl", "rehash", dir, NULL};
+	char *rehash[] = {ST_OPENSSL_TOOL, "rehash", dir, NULL};
 	CHECK(fixture_command(rehash) == 0);
-	for (int i = 0; i < 15; i++) {
+	for (int i = 0; i < 16; i++) {
 		pid_t pid = fork();
 		if (!pid) {
 			failures = 0;
+			if (i == 15) {
+				test_proxy_tls_case(dir, true, true, true);
+				_exit(failures ? 1 : 0);
+			}
 			if (i == 14) {
 				test_proxy_boundary_case(5);
 				_exit(failures ? 1 : 0);
 			}
 			if (i < 3)
-				test_proxy_tls_case(dir, i != 1, i != 2);
+				test_proxy_tls_case(dir, i != 1, i != 2, false);
 			else if (i < 8)
 				test_proxy_boundary_case(i - 3);
 			else

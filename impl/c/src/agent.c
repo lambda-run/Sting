@@ -17,14 +17,17 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#if !defined(__APPLE__)
 #include <linux/openat2.h>
+#endif
 #include <signal.h>
 #include <spawn.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
-#include <sys/signalfd.h>
+#include "sting/fs.h"
+#include "sting/signals.h"
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -399,7 +402,7 @@ struct ws {
 	char *name;   /* the agent, as registered for /commit */
 	st_shell *sh;
 	bool ready;   /* startup barrier seen */
-	int root;     /* O_PATH: the project as the sandbox sees it */
+	st_root root;   /* the project as the sandbox sees it (host fd or guest sb) */
 	char *dir;    /* project path (inside and outside the sandbox) */
 	char *view;   /* host path of the sandbox's view of dir */
 	char *cwd;    /* the shell's last cwd */
@@ -407,27 +410,60 @@ struct ws {
 	size_t nt;
 };
 
+#if defined(__APPLE__)
+/* The strict primitive (spec/fs-beneath.md) has no O_PATH: the descriptor
+ * users below only need a real handle for *at calls, fstat and further
+ * descent. Its NOFOLLOW_ANY rejects every symlink component. */
+#define ST_ROOT_DIR_FLAGS (O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+#define ST_BENEATH_DIR (O_RDONLY | O_DIRECTORY)
+#define ST_BENEATH_STAT O_RDONLY
+#else
+#define ST_ROOT_DIR_FLAGS (O_PATH | O_DIRECTORY | O_CLOEXEC)
+#define ST_BENEATH_DIR (O_PATH | O_DIRECTORY)
+#define ST_BENEATH_STAT O_PATH
+#endif
+
 static int open_beneath(int root, const char *rel, int flags, mode_t mode)
 {
+#if defined(__APPLE__)
+	return st_fs_open_beneath(root, (st_str){(char *)rel, strlen(rel)}, flags, (uint32_t)mode);
+#else
 	struct open_how how = {.flags = (uint64_t)(flags | O_CLOEXEC), .mode = mode,
 			       .resolve = RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS};
 	return (int)syscall(SYS_openat2, root, rel, &how, sizeof how);
+#endif
 }
 
 /* Up to MAX_FILE bytes of a regular file below root: 1 read, 0 not a
- * regular file or absent, -1 error (errno). O_NONBLOCK: a FIFO is opened
- * (and skipped) without waiting for a writer. */
-static int read_rel(int root, const char *rel, st_buf *out, size_t cap)
+ * regular file or absent, -1 error (errno). A guest root reads via an exec. */
+static int read_rel(st_root root, const char *rel, st_buf *out, size_t cap)
 {
-	int fd = open_beneath(root, rel, O_RDONLY | O_NOFOLLOW | O_NONBLOCK, 0);
+	if (root.gsb) {
+		if (st_sandbox_guest_read(root.gsb, rel, out, cap) < 0)
+			return errno == ENOENT || errno == ELOOP ? 0 : -1;
+		st_buf got = {0};
+		if (st_sandbox_guest_stat(root.gsb, rel, &got) == 0 && got.p &&
+		    strncmp(got.p, "regular", 7) == 0) {
+			free(got.p);
+			return 1;
+		}
+		free(got.p);
+		return 0;
+	}
+	int fd = open_beneath(root.fd, rel, O_RDONLY | O_NOFOLLOW | O_NONBLOCK, 0);
 	if (fd < 0)
 		return errno == ENOENT || errno == ELOOP ? 0 : -1;
 	struct stat st;
-	if (fstat(fd, &st) < 0 || !S_ISREG(st.st_mode)) {
-		int e = S_ISREG(st.st_mode) ? errno : 0;
+	if (fstat(fd, &st) < 0) {
+		int e = errno;
 		close(fd);
 		errno = e;
-		return e ? -1 : 0;
+		return -1;
+	}
+	if (!S_ISREG(st.st_mode)) {
+		close(fd);
+		errno = 0;
+		return 0;
 	}
 	st_buf_reset(out);
 	st_buf_put(out, "", 0);
@@ -504,7 +540,7 @@ static int ws_diff(struct ws *w, st_change **out, size_t *n)
 
 struct ws_read {
 	struct ws *w;
-	int lower; /* sandbox: the project below the overlay */
+	st_root lower; /* sandbox: the project below the overlay */
 };
 
 /* st_judge_read_fn: the content before the agent (the lower layer, or the
@@ -543,18 +579,24 @@ static int ws_changes(struct ws *w, st_change **ch, size_t *n, st_judge_files *f
 			(*ch)[kept++] = (*ch)[i];
 	}
 	*n = kept;
-	struct ws_read r = {w, -1};
+	struct ws_read r = {w, {0, -1}};
 	if (w->sb) {
-		r.lower = open(w->dir, O_PATH | O_DIRECTORY | O_CLOEXEC);
-		if (r.lower < 0) {
+		/* old=true reads the original (the uploaded baseline). With a
+		 * guest sandbox the lower layer is the host project dir — the
+		 * sandbox's merged view only holds the *current* content, so
+		 * reading it back would return post-change bytes and make the
+		 * verifier's cache key unstable across claims. */
+		r.lower.gsb = NULL;
+		r.lower.fd = open(w->dir, ST_ROOT_DIR_FLAGS);
+		if (r.lower.fd < 0) {
 			st_seterr("%s: %s", w->dir, strerror(errno));
 			st_changes_free(*ch, *n);
 			return -1;
 		}
 	}
 	int rc = st_judge_collect(files, *ch, *n, ws_read, &r);
-	if (r.lower >= 0)
-		close(r.lower);
+	if (r.lower.fd >= 0)
+		close(r.lower.fd);
 	if (rc < 0)
 		st_changes_free(*ch, *n);
 	return rc;
@@ -837,7 +879,7 @@ static void snap_free(struct snap *s)
 
 /* Ignored changes (tool caches a check may leave behind) are not project
  * files and are left out. */
-static int snapshot(st_sandbox *sb, int root, struct snap *s)
+static int snapshot(st_sandbox *sb, st_root root, struct snap *s)
 {
 	*s = (struct snap){0};
 	st_change *ch;
@@ -936,7 +978,7 @@ struct st_check_run {
 	st_check_outcome *runs;
 	size_t n, i;
 	st_sandbox *tb; /* the throwaway */
-	int tb_root;    /* O_PATH: the project as the throwaway sees it */
+	st_root tb_root; /* the project as the throwaway sees it */
 	struct snap base;
 	st_shell *sh;
 	enum check_stage stage;
@@ -967,9 +1009,9 @@ static void set_note(st_check_outcome *o, const char *fmt, ...)
 
 static void throwaway_free(struct st_check_run *r)
 {
-	if (r->tb_root >= 0)
-		close(r->tb_root);
-	r->tb_root = -1;
+	if (r->tb_root.fd >= 0)
+		close(r->tb_root.fd);
+	r->tb_root = (st_root){0, -1};
 	st_sandbox_free(r->tb);
 	r->tb = NULL;
 	snap_free(&r->base);
@@ -988,10 +1030,14 @@ static int throwaway(struct st_check_run *r)
 	if (!r->tb)
 		return -1;
 	char view[PATH_MAX + 64];
-	snprintf(view, sizeof view, "/proc/%d/root%s", (int)st_sandbox_init_pid(r->tb),
-		 st_sandbox_lower(r->tb));
-	r->tb_root = open(view, O_PATH | O_DIRECTORY | O_CLOEXEC);
-	if (r->tb_root < 0) {
+	if (st_sandbox_is_guest(r->tb))
+		snprintf(view, sizeof view, "%s", st_sandbox_view(r->tb));
+	else
+		snprintf(view, sizeof view, "/proc/%d/root%s", (int)st_sandbox_init_pid(r->tb),
+			 st_sandbox_lower(r->tb));
+	r->tb_root.gsb = r->tb;
+	r->tb_root.fd = st_sandbox_is_guest(r->tb) ? -1 : open(view, ST_ROOT_DIR_FLAGS);
+	if (r->tb_root.fd < 0 && !st_sandbox_is_guest(r->tb)) {
 		st_seterr("%s: %s", view, strerror(errno));
 		throwaway_free(r);
 		return -1;
@@ -1276,7 +1322,7 @@ st_check_run *st_agent_run_checks(st_loop *loop, const char *dir, const st_check
 	r->timeout = timeout_ns;
 	r->deadline = st_mono_ns() + budget_ns;
 	go_duration(r->budget_s, sizeof r->budget_s, budget_ns);
-	r->tb_root = -1;
+	r->tb_root = (st_root){0, -1};
 	r->stage = CK_OVER;
 	r->n = n;
 	r->checks = st_xcalloc(n ? n : 1, sizeof *r->checks);
@@ -1315,15 +1361,20 @@ void st_check_run_cancel(st_check_run *r)
 /* ---- the trees the checks run on ---- */
 
 /* Post-change tree with the agent's sandbox: its changes replayed. */
-static int tree_apply(void *ud, int root, const char *view)
+static int tree_apply(void *ud, st_root root, const char *view)
 {
+	if (root.gsb)
+		/* The throwaway is a guest sandbox: the ws view path is a guest
+		 * path — applying to it as a host dest writes nothing. Fetch each
+		 * change over the wire and write it into the throwaway. */
+		return st_sandbox_apply_to(ud, root.gsb) < 0 ? -1 : 0;
 	return st_sandbox_apply(ud, NULL, 0, view) < 0 ? -1 : 0;
 }
 
 /* Pre-change tree without the agent's sandbox: the remembered original of
  * every file the file tools changed written back (files they created
  * removed); changes made through bash cannot be undone. */
-static int tree_restore(void *ud, int root, const char *view)
+static int tree_restore(void *ud, st_root root, const char *view)
 {
 	const struct ws *w = ud;
 	for (size_t i = 0; i < w->nt; i++) {
@@ -1331,38 +1382,46 @@ static int tree_restore(void *ud, int root, const char *view)
 		int rc;
 		if (!t->data) {
 			const char *slash = strrchr(t->rel, '/');
-			int dir = root;
+			int dir = root.gsb ? -2 : root.fd;
 			if (slash) {
 				char *parent = st_xstrndup(t->rel, (size_t)(slash - t->rel));
-				dir = open_beneath(root, parent, O_PATH | O_DIRECTORY, 0);
+				dir = root.gsb ? -2 : open_beneath(root.fd, parent, ST_BENEATH_DIR, 0);
 				free(parent);
 			}
 			const char *base = slash ? slash + 1 : t->rel;
-			rc = dir < 0 ? -1 : unlinkat(dir, base, 0);
-			if (rc < 0 && errno == EISDIR)
-				rc = unlinkat(dir, base, AT_REMOVEDIR);
-			if (rc < 0 && errno == ENOENT)
+			rc = root.gsb ? st_sandbox_guest_rm(root.gsb, t->rel) < 0 ? -1 : 0
+				: (dir < 0 ? -1 : unlinkat(dir, base, 0));
+			if (!root.gsb) {
+				if (rc < 0 && errno == EISDIR)
+					rc = unlinkat(dir, base, AT_REMOVEDIR);
+				if (rc < 0 && errno == ENOENT)
+					rc = 0;
+				int e = errno;
+				if (dir >= 0 && dir != root.fd)
+					close(dir);
+				errno = e;
+			} else if (rc < 0 && errno == ENOENT)
 				rc = 0;
-			int e = errno;
-			if (dir >= 0 && dir != root)
-				close(dir);
-			errno = e;
 		} else {
-			int fd = open_beneath(root, t->rel, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0644);
-			rc = fd < 0 ? -1 : 0;
-			for (size_t off = 0; rc == 0 && off < t->n;) {
-				ssize_t k = write(fd, t->data + off, t->n - off);
-				if (k < 0 && errno == EINTR)
-					continue;
-				if (k < 0)
-					rc = -1;
-				else
-					off += (size_t)k;
+			int fd = root.gsb ? -2 : open_beneath(root.fd, t->rel, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0644);
+			if (root.gsb) {
+				rc = st_sandbox_guest_write(root.gsb, t->rel, (const uint8_t *)t->data, t->n, 0644) < 0 ? -1 : 0;
+			} else {
+				rc = fd < 0 ? -1 : 0;
+				for (size_t off = 0; rc == 0 && off < t->n;) {
+					ssize_t k = write(fd, t->data + off, t->n - off);
+					if (k < 0 && errno == EINTR)
+						continue;
+					if (k < 0)
+						rc = -1;
+					else
+						off += (size_t)k;
+				}
+				int e = errno;
+				if (fd >= 0)
+					close(fd);
+				errno = e;
 			}
-			int e = errno;
-			if (fd >= 0)
-				close(fd);
-			errno = e;
 		}
 		if (rc < 0) {
 			st_seterr("restore %s: %s", t->rel, strerror(errno));
@@ -1669,8 +1728,8 @@ static void ws_free(struct ws *w)
 		return;
 	if (w->sh)
 		st_shell_free(w->sh);
-	if (w->root >= 0)
-		close(w->root);
+	if (w->root.fd >= 0)
+		close(w->root.fd);
 	if (w->sb && w->rt)
 		st_rt_unregister(w->rt, w->name, w->sb);
 	st_sandbox_free(w->sb);
@@ -1697,10 +1756,14 @@ static int ws_attach(struct agent *a, struct ws *w, st_sandbox *sb, st_shell *sh
 	free(w->dir);
 	w->dir = xdup(st_sandbox_lower(sb));
 	char v[PATH_MAX + 64];
-	snprintf(v, sizeof v, "/proc/%d/root%s", (int)st_sandbox_init_pid(sb), w->dir);
+	if (st_sandbox_is_guest(sb))
+		snprintf(v, sizeof v, "%s", st_sandbox_view(sb));
+	else
+		snprintf(v, sizeof v, "/proc/%d/root%s", (int)st_sandbox_init_pid(sb), w->dir);
 	w->view = xdup(v);
-	w->root = open(w->view, O_PATH | O_DIRECTORY | O_CLOEXEC);
-	if (w->root < 0) {
+	w->root.gsb = w->sb;
+	w->root.fd = st_sandbox_is_guest(w->sb) ? -1 : open(w->view, ST_ROOT_DIR_FLAGS);
+	if (w->root.fd < 0 && !st_sandbox_is_guest(w->sb)) {
 		st_seterr("sandbox: %s: %s", w->view, strerror(errno));
 		if (sh)
 			st_shell_free(sh);
@@ -1784,7 +1847,7 @@ static int ws_open(struct agent *a, const char **code)
 		return -1;
 	}
 	struct ws *w = st_xcalloc(1, sizeof *w);
-	w->root = -1;
+	w->root = (st_root){0, -1};
 	w->dir = abs;
 	w->name = xdup(a->name);
 	if (a->sandbox) {
@@ -1800,8 +1863,9 @@ static int ws_open(struct agent *a, const char **code)
 		return 0;
 	}
 	w->view = xdup(abs);
-	w->root = open(w->view, O_PATH | O_DIRECTORY | O_CLOEXEC);
-	if (w->root < 0) {
+	w->root.gsb = w->sb;
+	w->root.fd = st_sandbox_is_guest(w->sb) ? -1 : open(w->view, ST_ROOT_DIR_FLAGS);
+	if (w->root.fd < 0 && !st_sandbox_is_guest(w->sb)) {
 		st_seterr("%s: %s", w->view, strerror(errno));
 		ws_free(w);
 		return -1;
@@ -1903,9 +1967,15 @@ static void publish_changes(struct agent *a, const char *op)
 	st_change *ch = NULL;
 	size_t n = 0;
 	if (a->ws && ws_diff(a->ws, &ch, &n) < 0) {
+		fprintf(stderr, "DBGpub diff-fail: %s\n", st_errmsg());
 		emit_error(a, op, "sandbox", st_errmsg(), false);
 		return;
 	}
+	fprintf(stderr, "DBGpub entries=%zu:", n);
+	for (size_t i = 0; i < n; i++)
+		fprintf(stderr, " %.*s:%.*s:%lld%d", (int)ch[i].path.n, ch[i].path.p,
+			(int)ch[i].op.n, ch[i].op.p, (long long)ch[i].size, ch[i].ignored);
+	fprintf(stderr, "\n");
 	c.entries = ch;
 	c.n_entries = n;
 	emit(a, op, ST_KIND_CHANGES, &c);
@@ -2076,49 +2146,72 @@ static void tool_read(struct agent *a, const st_json *args)
 	int64_t offset = 1, limit = DEFAULT_LINES;
 	st_json_get_int(args, "offset", &offset);
 	st_json_get_int(args, "limit", &limit);
-	int fd = open_beneath(w->root, rel, O_RDONLY, 0);
-	if (fd < 0) {
-		err_result(a, "open", rel);
-		return;
+	st_buf data = {0};
+	if (w->root.gsb) {
+		int gr = st_sandbox_guest_read(w->root.gsb, rel, &data, ST_JUDGE_MAX_FILE);
+		fprintf(stderr, "DBGtool_read gsb=%p rel=%s gr=%d n=%zu\n", (void *)w->root.gsb, rel, gr, data.n);
+		if (gr != 0) {
+			st_buf ls = {0};
+			st_sandbox_guest_exec(w->root.gsb,
+				(char *const[]){"/bin/sh","-c","id 2>&1; umask 2>&1; pwd 2>&1; ls -la 2>&1; ls -ld . sub sub/g.txt 2>&1; stat -c '%a %U %G %n' . sub sub/g.txt 2>&1",NULL},
+				NULL,0,&ls);
+			fprintf(stderr, "DBGws=%s\n", ls.p ? ls.p : "(none)");
+			st_buf_free(&ls);
+		}
+		if (gr < 0) {
+			err_result(a, "open", rel);
+			st_buf_free(&data);
+			return;
+		}
+	} else {
+		int fd = open_beneath(w->root.fd, rel, O_RDONLY, 0);
+		if (fd < 0) {
+			err_result(a, "open", rel);
+			return;
+		}
+		char buf[65536];
+		for (;;) {
+			ssize_t r = read(fd, buf, sizeof buf);
+			if (r < 0 && errno == EINTR)
+				continue;
+			if (r < 0) {
+				close(fd);
+				st_buf_free(&data);
+				err_result(a, "read", rel);
+				return;
+			}
+			if (r == 0)
+				break;
+			st_buf_put(&data, buf, (size_t)r);
+		}
+		close(fd);
 	}
 	int64_t last = offset - 1 + limit;
 	st_buf out = {0};
 	st_buf_put(&out, "", 0);
 	int64_t line = 0, capped = 0;
 	bool at_start = true;
-	char buf[65536];
-	for (;;) {
-		ssize_t r = read(fd, buf, sizeof buf);
-		if (r < 0 && errno == EINTR)
-			continue;
-		if (r < 0) {
-			close(fd);
-			st_buf_free(&out);
-			err_result(a, "read", rel);
-			return;
+	for (size_t i = 0; i < data.n;) {
+		const char *buf = data.p;
+		ssize_t r = (ssize_t)(data.n - i);
+		const char *nl = memchr(buf + i, '\n', (size_t)(r - i));
+		size_t len = nl ? (size_t)(nl - (buf + i)) + 1 : (size_t)(r - i);
+		if (at_start)
+			line++;
+		bool in = line >= offset && line <= last && !capped;
+		if (in && out.n >= ST_AGENT_OUTPUT_CAP) {
+			capped = line;
+			in = false;
+			st_buf_puts(&out, "[…]\n");
 		}
-		if (r == 0)
-			break;
-		for (ssize_t i = 0; i < r;) {
-			const char *nl = memchr(buf + i, '\n', (size_t)(r - i));
-			size_t len = nl ? (size_t)(nl - (buf + i)) + 1 : (size_t)(r - i);
-			if (at_start)
-				line++;
-			bool in = line >= offset && line <= last && !capped;
-			if (in && out.n >= ST_AGENT_OUTPUT_CAP) {
-				capped = line;
-				in = false;
-				st_buf_puts(&out, "[…]\n");
-			}
-			if (in && at_start)
-				st_buf_printf(&out, "%6lld\t", (long long)line);
-			if (in)
-				st_buf_put(&out, buf + i, len);
-			at_start = buf[i + (ssize_t)len - 1] == '\n';
-			i += (ssize_t)len;
-		}
+		if (in && at_start)
+			st_buf_printf(&out, "%6lld\t", (long long)line);
+		if (in)
+			st_buf_put(&out, buf + i, len);
+		at_start = buf[i + (ssize_t)len - 1] == '\n';
+		i += (ssize_t)len;
 	}
-	close(fd);
+	st_buf_free(&data);
 	if (!at_start && line >= offset && line <= last && !capped)
 		st_buf_putc(&out, '\n');
 	if (line == 0) {
@@ -2136,16 +2229,19 @@ static void tool_read(struct agent *a, const st_json *args)
 		st_buf_printf(&out, "[%lld more lines; continue with offset %lld]\n",
 			      (long long)(line - last), (long long)(last + 1));
 	}
+	fprintf(stderr, "DBGread rel=%s out=%.120s\n", rel, out.p ? out.p : "(null)");
 	complete_tool(a, "ok", out.p, out.n, capped > 0);
 	st_buf_free(&out);
 }
 
 /* Write a whole file below root, creating parent directories (0755). */
-static int write_rel(int root, const char *rel, const char *data, size_t n, mode_t mode)
+static int write_rel(st_root root, const char *rel, const char *data, size_t n, mode_t mode)
 {
+	if (root.gsb)
+		return st_sandbox_guest_write(root.gsb, rel, (const uint8_t *)data, n, (unsigned)mode) < 0 ? -1 : 0;
 	char buf[PATH_MAX];
 	snprintf(buf, sizeof buf, "%s", rel);
-	int dfd = fcntl(root, F_DUPFD_CLOEXEC, 0);
+	int dfd = fcntl(root.fd, F_DUPFD_CLOEXEC, 0);
 	char *p = buf, *slash;
 	while (dfd >= 0 && (slash = strchr(p, '/'))) {
 		*slash = '\0';
@@ -2155,7 +2251,7 @@ static int write_rel(int root, const char *rel, const char *data, size_t n, mode
 			errno = e;
 			return -1;
 		}
-		int next = open_beneath(dfd, p, O_PATH | O_DIRECTORY, 0);
+		int next = open_beneath(dfd, p, ST_BENEATH_DIR, 0);
 		int e = errno;
 		close(dfd);
 		errno = e;
@@ -2186,10 +2282,26 @@ static int write_rel(int root, const char *rel, const char *data, size_t n, mode
 	return close(fd);
 }
 
-static mode_t mode_of(int root, const char *rel, bool *exists)
+static mode_t mode_of(st_root root, const char *rel, bool *exists)
 {
+	if (root.gsb) {
+		st_buf got = {0};
+		*exists = st_sandbox_guest_stat(root.gsb, rel, &got) == 0 && got.p != NULL;
+		unsigned m = 0644;
+		if (*exists) {
+			/* stat output is %F|%s|%a|%Y — the mode is the third field,
+			 * not the last (strrchr would land on the mtime). */
+			const char *p = got.p;
+			for (int i = 0; i < 2 && p; i++)
+				p = (p = strchr(p, '|')) ? p + 1 : NULL;
+			if (p)
+				m = (unsigned)strtoul(p, NULL, 8);
+		}
+		free(got.p);
+		return *exists ? (mode_t)m : 0644;
+	}
 	struct stat st;
-	int fd = open_beneath(root, rel, O_PATH, 0);
+	int fd = open_beneath(root.fd, rel, ST_BENEATH_STAT, 0);
 	*exists = fd >= 0 && fstat(fd, &st) == 0;
 	if (fd >= 0)
 		close(fd);
@@ -2376,6 +2488,7 @@ static void bash_send(struct agent *a)
 	if (st_shell_run(a->ws->sh, cmd) < 0) {
 		char m[600];
 		snprintf(m, sizeof m, "%s", st_errmsg());
+		fprintf(stderr, "DBGbsend fail cmd=%.30s err=%s\n", cmd, m);
 		st_arena_free(ar);
 		bash_end(a, "error", -1, "\n[shell error: %s]", m);
 		return;
@@ -2743,6 +2856,9 @@ static struct vjob *vjob_start(struct agent *a, struct check_cache *cache, const
 	}
 	st_judge_verifier_prompt(j->task.p ? j->task.p : "", j->task.n, a->ws->dir, &j->files,
 				 &j->key);
+	uint8_t kh[32]; st_sha256(j->key.p, j->key.n, kh);
+	fprintf(stderr, "DBGkey n=%zu sha=%02x%02x%02x%02x dir=%s\n",
+		j->key.n, kh[0], kh[1], kh[2], kh[3], a->ws->dir);
 	if (cache && cache->set && cache->key.n == j->key.n &&
 	    (!j->key.n || !memcmp(cache->key.p, j->key.p, j->key.n))) {
 		j->bad = results_dup(cache->bad, cache->n_bad);
@@ -2753,6 +2869,8 @@ static struct vjob *vjob_start(struct agent *a, struct check_cache *cache, const
 	meter_begin(a->meter);
 	j->ver = st_judge_spec_checks(a->loop, j->model, j->task.p ? j->task.p : "", j->task.n,
 				      a->ws->dir, &j->files, vjob_verified, j);
+	fprintf(stderr, "DBGver reach ver=%p hit=%d spec=%d supp=%d\n",
+		(void *)j->ver, (int)hit, (int)a->spec_checks, st_sandbox_supported());
 	if (!j->ver) {
 		meter_end(a->meter, NULL);
 		rc = -1;
@@ -2976,6 +3094,12 @@ static void evidence_rest(st_buf *b, const struct run *r, const st_change *ch, s
 		const struct logent *l = &r->log[i];
 		if (!strcmp(l->name, "bash") && l->seq > last_edit && strcmp(l->status, "denied"))
 			commands++;
+	}
+	fprintf(stderr, "DBGeval n_log=%zu last_edit=%d commands=%zu\n", r->n_log, last_edit, commands);
+	for (size_t i = 0; i < r->n_log && i < 3; i++) {
+		const struct logent *l = &r->log[i];
+		fprintf(stderr, "DBGlog[%zu] name=%s seq=%d exit=%d out_n=%zu cmd=%.40s\n",
+			i, l->name, l->seq, l->exit, l->output_n, l->cmd ? l->cmd : "(null)");
 	}
 	entries e = {0};
 	for (size_t i = r->n_log; i > 0; i--) {
@@ -3592,6 +3716,9 @@ st_actor *st_agent_spawn(st_system *sys, const st_agent_config *cfg)
 struct ask_cli {
 	st_loop *loop;
 	st_system *sys;
+	st_signals *signals;
+	int sigfd;
+	uint64_t subscription;
 	st_address addr;
 	char op[ST_ID_LEN + 1];
 	bool apply;
@@ -3804,18 +3931,20 @@ static void cli_overflow(void *ud)
 	st_loop_stop(c->loop);
 }
 
-static int sigfd = -1;
-
 static void cli_signal(st_loop *l, int fd, uint32_t ev, void *ud)
 {
 	struct ask_cli *c = ud;
-	struct signalfd_siginfo si;
-	while (read(fd, &si, sizeof si) == (ssize_t)sizeof si) {
+	int sig, result;
+	while ((result = st_signals_next(c->signals, &sig)) == 1) {
 		fprintf(stderr, "\nsting ask: cancelling…\n");
 		st_trajectory_cancel(c->trajectory);
 		st_control ctl = {S("cancel"), S(c->op)};
 		st_send(c->sys, st_envelope_new((st_address){S("cli"), 0}, c->addr, NULL, ST_KIND_CONTROL,
 						&ctl));
+	}
+	if (result < 0) {
+		c->overflow = true;
+		st_loop_stop(l);
 	}
 }
 
@@ -3838,6 +3967,27 @@ static void drain_children(st_loop *l)
 	int64_t until = st_mono_ns() + 3000000000LL;
 	st_loop_timer(l, 0, drain_check, &until);
 	st_loop_run(l);
+}
+
+static void cli_cleanup(struct ask_cli *c)
+{
+	if (c->sigfd >= 0)
+		st_loop_del_fd(c->loop, c->sigfd);
+	if (c->sys) {
+		st_unsubscribe(c->sys, c->subscription);
+		st_system_free(c->sys);
+		c->sys = NULL;
+		drain_children(c->loop);
+	}
+	/* Keep signals blocked until child draining can no longer run callbacks. */
+	st_signals_close(c->signals, true);
+	st_loop_free(c->loop);
+	st_trajectory_free(c->trajectory);
+	st_changes_free(c->changes, c->n_changes);
+	free(c->detail);
+	free(c->rubric);
+	free(c->judge);
+	free(c->applied_dest);
 }
 
 static void ask_usage(const char *model)
@@ -3939,7 +4089,7 @@ int cmd_ask(int argc, char **argv)
 		return 2;
 	}
 	int64_t began = st_mono_ns();
-	struct ask_cli c = {.apply = apply};
+	struct ask_cli c = {.apply = apply, .sigfd = -1};
 	if (trajectory_dir && *trajectory_dir) {
 		c.trajectory = st_trajectory_open(trajectory_dir, conf.model, (st_str){task.p + ts, tn});
 		if (!c.trajectory) {
@@ -3949,35 +4099,30 @@ int cmd_ask(int argc, char **argv)
 		}
 	}
 	c.loop = st_loop_new();
+	/* Acquire before actor workers, which must inherit the blocked set. */
+	sigset_t set;
+	sigemptyset(&set);
+	sigaddset(&set, SIGINT);
+	sigaddset(&set, SIGTERM);
+	c.signals = st_signals_new(&set);
+	if (!c.signals)
+		goto startup_failed;
+	c.sigfd = st_signals_fd(c.signals);
+	if (st_loop_add_fd(c.loop, c.sigfd, ST_EV_READ, cli_signal, &c) < 0)
+		goto startup_failed;
 	c.sys = st_system_new(c.loop);
-	uint64_t sub = st_subscribe(c.sys, 1 << 14, cli_event, cli_overflow, &c);
+	c.subscription = st_subscribe(c.sys, 1 << 14, cli_event, cli_overflow, &c);
 	st_actor *agent = st_agent_spawn(c.sys, &cfg);
 	if (!agent) {
-		fprintf(stderr, "sting ask: %s\n", st_errmsg());
-		if (st_trajectory_finish(c.trajectory, "failed", st_errmsg(), true) < 0)
-			fprintf(stderr, "sting ask: %s\n", st_errmsg());
-		st_trajectory_free(c.trajectory);
-		return 1;
+		goto startup_failed;
 	}
 	c.addr = st_actor_address(agent);
 	st_new_id(c.op);
 	st_ask ask_body = {{task.p + ts, tn}, {0}, S(conf.model)};
 	if (st_send(c.sys, st_envelope_new((st_address){S("cli"), 0}, c.addr, c.op, ST_KIND_ASK,
 					   &ask_body)) < 0) {
-		fprintf(stderr, "sting ask: %s\n", st_errmsg());
-		if (st_trajectory_finish(c.trajectory, "failed", st_errmsg(), true) < 0)
-			fprintf(stderr, "sting ask: %s\n", st_errmsg());
-		st_trajectory_free(c.trajectory);
-		return 1;
+		goto startup_failed;
 	}
-	sigset_t set;
-	sigemptyset(&set);
-	sigaddset(&set, SIGINT);
-	sigaddset(&set, SIGTERM);
-	sigprocmask(SIG_BLOCK, &set, NULL);
-	sigfd = signalfd(-1, &set, SFD_CLOEXEC | SFD_NONBLOCK);
-	if (sigfd >= 0)
-		st_loop_add_fd(c.loop, sigfd, ST_EV_READ, cli_signal, &c);
 	st_loop_run(c.loop);
 	cli_flush_line(&c);
 	if (c.overflow)
@@ -4038,20 +4183,17 @@ int cmd_ask(int argc, char **argv)
 		fprintf(stderr, "sting ask: trajectory incomplete or unwritable: %s\n", st_errmsg());
 		rc = 1;
 	}
-	st_trajectory_free(c.trajectory);
-	if (sigfd >= 0) {
-		st_loop_del_fd(c.loop, sigfd);
-		close(sigfd);
-	}
-	st_unsubscribe(c.sys, sub);
-	st_system_free(c.sys);
-	drain_children(c.loop);
-	st_loop_free(c.loop);
-	st_changes_free(c.changes, c.n_changes);
-	free(c.detail);
-	free(c.rubric);
-	free(c.judge);
-	free(c.applied_dest);
+	cli_cleanup(&c);
 	st_buf_free(&task);
 	return rc;
+startup_failed: {
+	char message[600];
+	snprintf(message, sizeof message, "%s", st_errmsg());
+	fprintf(stderr, "sting ask: %s\n", message);
+	if (st_trajectory_finish(c.trajectory, "failed", message, true) < 0)
+		fprintf(stderr, "sting ask: %s\n", st_errmsg());
+	cli_cleanup(&c);
+	st_buf_free(&task);
+	return 1;
+}
 }

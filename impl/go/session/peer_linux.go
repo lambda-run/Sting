@@ -92,7 +92,16 @@ func SameNamespace(pid int32, peerNS string, nsErr error, ownNS string) error {
 // SameNamespace. With a pidfd it then confirms the connecting process is
 // still alive, so /proc/<pid> cannot have named a different process that
 // reused the pid.
-func (s *server) sameNamespace(p Peer) error {
+type peerPolicy struct {
+	userNS string
+}
+
+func newPeerPolicy() (peerPolicy, error) {
+	namespace, err := UserNamespace(os.Getpid())
+	return peerPolicy{userNS: namespace}, err
+}
+
+func (s peerPolicy) check(p Peer) error {
 	var ns string
 	var nsErr error
 	if p.PID > 0 {

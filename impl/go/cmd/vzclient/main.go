@@ -30,6 +30,7 @@ var (
 	baseHex    = flag.String("baseline", "", "32-byte baseline digest hex")
 	targetHex  = flag.String("target", "33333333333333333333333333333333", "16-byte sandbox target hex")
 	argv       = flag.String("argv", "/bin/echo hello-vz", "exec argv")
+	sharenet   = flag.Bool("sharenet", false, "create with ShareNetns flag")
 )
 
 func fixed16(hexs string, out *[16]byte) {
@@ -86,7 +87,12 @@ func main() {
 		fmt.Fprintln(os.Stderr, "connect:", err)
 		os.Exit(1)
 	}
-	cr, err := c.Create(ctx, target16, project, env)
+	var cr vmwire.BrokerReply
+	if *sharenet {
+		cr, err = c.CreateFlags(ctx, target16, project, env, vmwire.ShareNetns)
+	} else {
+		cr, err = c.Create(ctx, target16, project, env)
+	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "create:", err)
 		os.Exit(1)

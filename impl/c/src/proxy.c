@@ -30,11 +30,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
-#include <sys/random.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
 #include "cmd.h"
+#include "platform.h"
 #include "sting/auth.h"
 #include "sting/auth_helper.h"
 #include "sting/config.h"
@@ -415,7 +415,7 @@ static void conn_close(conn *c)
 	free(c->model);
 	free(c->gateway_provider);
 	st_sse_free(&c->sse);
-	explicit_bzero(c->cred.token ? c->cred.token : (char *)"", c->cred.token ? strlen(c->cred.token) : 0);
+	st_secure_zero(c->cred.token ? c->cred.token : (char *)"", c->cred.token ? strlen(c->cred.token) : 0);
 	st_cred_clear(&c->cred);
 	free(c);
 	if (a) {
@@ -1165,7 +1165,7 @@ static void forward(conn *c)
 	if (patch_body(c, oauth, &body) < 0) {
 		char msg[256];
 		snprintf(msg, sizeof msg, "%s", st_errmsg());
-		explicit_bzero(hdr.p, hdr.n);
+		st_secure_zero(hdr.p, hdr.n);
 		st_buf_free(&hdr);
 		send_error(c, 400, "Bad Request", "invalid_request_error", msg);
 		return;
@@ -1185,7 +1185,7 @@ static void forward(conn *c)
 	st_http_handler h = {.ud = c, .on_head = up_head, .on_body = up_body, .on_done = up_done};
 	c->status = 0;
 	c->up = st_http_start(c->p->loop, &rq, &h);
-	explicit_bzero(hdr.p, hdr.n);
+	st_secure_zero(hdr.p, hdr.n);
 	st_buf_free(&hdr);
 	st_buf_free(&body);
 	if (!c->up) {
@@ -1592,7 +1592,7 @@ static void on_accept(st_loop *l, int fd, uint32_t ev, void *ud)
 {
 	proxy *p = ud;
 	for (;;) {
-		int cfd = accept4(fd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
+		int cfd = st_accept_cloexec(fd, true);
 		if (cfd < 0)
 			return;
 		conn *c = st_xcalloc(1, sizeof *c);
@@ -1665,7 +1665,7 @@ int cmd_proxy(int argc, char **argv)
 	}
 	proxy *p = st_xcalloc(1, sizeof *p);
 	p->concurrency = (int)concurrency;
-	p->lfd = socket(ai->ai_family, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+	p->lfd = st_socket_cloexec(ai->ai_family, SOCK_STREAM, 0, true);
 	int one = 1;
 	setsockopt(p->lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
 	if (p->lfd < 0 || bind(p->lfd, ai->ai_addr, ai->ai_addrlen) < 0 || listen(p->lfd, 128) < 0) {
@@ -1680,8 +1680,8 @@ int cmd_proxy(int argc, char **argv)
 			snprintf(p->token, sizeof p->token, "%s", token);
 		} else {
 			uint8_t r[24];
-			if (getrandom(r, sizeof r, 0) != (ssize_t)sizeof r) {
-				fprintf(stderr, "sting proxy: getrandom failed\n");
+			if (st_random_bytes(r, sizeof r) < 0) {
+				fprintf(stderr, "sting proxy: random token generation failed\n");
 				return 1;
 			}
 			for (size_t i = 0; i < sizeof r; i++)

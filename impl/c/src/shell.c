@@ -5,15 +5,17 @@
  * output pipe (agent), fd 3 = command pipe (read end), fd 4 = state pipe
  * (write end), fd 5 = the rcfile. The bootstrap spec/sting.bash is embedded
  * at build time (build/gen/sting_bash.h), written to a memfd (or an
- * unlinked 0600 temp file) and started as `bash --rcfile /proc/self/fd/5
- * -i`, or for login sessions and --norc as `[-]bash --posix -i` with
- * ENV=/proc/self/fd/5; the rc closes fds 3-5 itself, so nothing leaks into
+ * unlinked 0600 temp file) and started with the platform descriptor path
+ * (Linux /proc/self/fd/5, Darwin /dev/fd/5) as --rcfile, or for login
+ * sessions and --norc as `[-]bash --posix -i` with ENV at that path;
+ * the rc closes fds 3-5 itself, so nothing leaks into
  * user commands, and it works inside RAM sandboxes (spec/shell.md
  * "Process setup", "Startup files").
  */
 #include "sting/shell.h"
 #include "sting/base.h"
 #include "sting/term.h"
+#include "shell_platform.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -24,8 +26,9 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
-#include <sys/random.h>
+#if defined(__linux__)
 #include <sys/syscall.h>
+#endif
 #include <sys/wait.h>
 #include <termios.h>
 #include <unistd.h>
@@ -88,13 +91,23 @@ static void close_fd(int *fd)
 	*fd = -1;
 }
 
+#if defined(__APPLE__)
+#define host_spawn st_darwin_host_spawn
+#else
 static pid_t host_spawn(void *ud, char *const argv[], char *const envp[], const char *dir, const int *fds,
 			int n_fds, bool setsid_, bool setctty)
 {
+	const char *program = ud ? ud : argv[0][0] == '-' ? argv[0] + 1 : argv[0];
+	char *path = st_shell_program(program, envp, dir);
+	if (!path) {
+		st_seterr("exec %s: %s", program, strerror(errno));
+		return -1;
+	}
 	/* Error pipe: the child reports exec failure as an errno. */
 	int ep[2];
-	if (pipe2(ep, O_CLOEXEC) < 0) {
+	if (st_pipe_cloexec(ep) < 0) {
 		st_seterr("pipe: %s", strerror(errno));
+		free(path);
 		return -1;
 	}
 	pid_t pid = fork();
@@ -102,6 +115,7 @@ static pid_t host_spawn(void *ud, char *const argv[], char *const envp[], const 
 		st_seterr("fork: %s", strerror(errno));
 		close(ep[0]);
 		close(ep[1]);
+		free(path);
 		return -1;
 	}
 	if (pid == 0) {
@@ -135,7 +149,7 @@ static pid_t host_spawn(void *ud, char *const argv[], char *const envp[], const 
 			goto fail;
 		/* "-bash" is bash started as a login shell (argv[0] with a
 		 * leading dash, as login(1) does): the program is "bash". */
-		execvpe(argv[0][0] == '-' ? argv[0] + 1 : argv[0], argv, envp);
+		execve(path, argv, envp);
 	fail:;
 		int e = errno;
 		ssize_t w = write(ep[1], &e, sizeof e);
@@ -143,6 +157,7 @@ static pid_t host_spawn(void *ud, char *const argv[], char *const envp[], const 
 		_exit(127);
 	}
 	close(ep[1]);
+	free(path);
 	int e = 0;
 	ssize_t r;
 	do
@@ -156,17 +171,32 @@ static pid_t host_spawn(void *ud, char *const argv[], char *const envp[], const 
 	}
 	return pid;
 }
+#endif
 
 /* The rcfile as an fd at offset 0: memfd, else an
  * unlinked 0600 temp file. CLOEXEC: the spawner moves it to fd 5. */
 static int make_rc(void)
 {
-	int fd = memfd_create("sting.bash", MFD_CLOEXEC);
+	int fd = -1;
+#if defined(__linux__)
+	fd = memfd_create("sting.bash", MFD_CLOEXEC);
+#endif
 	if (fd < 0) {
 		const char *tmp = getenv("TMPDIR");
 		char tpl[4096];
 		snprintf(tpl, sizeof tpl, "%s/sting-rc-XXXXXX", tmp && *tmp ? tmp : "/tmp");
+#if defined(__APPLE__)
+		fd = mkstemp(tpl); /* mode 0600 */
+		if (fd >= 0 && fcntl(fd, F_SETFD, FD_CLOEXEC) < 0) {
+			int saved = errno;
+			close(fd);
+			unlink(tpl);
+			fd = -1;
+			errno = saved;
+		}
+#else
 		fd = mkostemp(tpl, O_CLOEXEC); /* mode 0600 */
+#endif
 		if (fd < 0) {
 			st_seterr("rcfile: %s", strerror(errno));
 			return -1;
@@ -206,11 +236,11 @@ static char *env_var(const char *name, const char *value)
 }
 
 /* The home directory bash would use: $HOME, else the passwd entry. */
-static const char *home_dir(void)
+static const char *home_dir(char *const *env)
 {
-	const char *h = getenv("HOME");
-	if (h && *h)
-		return h;
+	for (char *const *e = env; *e; e++)
+		if (!strncmp(*e, "HOME=", 5))
+			return *e + 5;
 	struct passwd *pw = getpwuid(getuid());
 	return pw && pw->pw_dir ? pw->pw_dir : "";
 }
@@ -219,7 +249,7 @@ static const char *home_dir(void)
  * plus TERM=dumb for agent shells (spec/shell.md). Interactive shells keep
  * the caller's TERM and get the startup-file variables sting.bash reads
  * (spec/shell.md "Startup files"): STING_RCFILE for --rcfile; for the posix
- * ENV injection ENV=/proc/self/fd/5, STING_INJECT, the caller's ENV as
+ * ENV injection through the platform fd-5 path, STING_INJECT, the caller's ENV as
  * STING_ORIG_ENV and, when HISTFILE is unset, HISTFILE=$HOME/.bash_history
  * with STING_UNEXPORT_HISTFILE=1. Strings from environ are borrowed; the
  * ones built here go to own[] (at most 4, NULL-filled): the caller frees
@@ -260,14 +290,14 @@ static char **build_env(const st_shell_opts *o, char *nonce_var, char **own)
 	if (o->pty && o->startup == ST_STARTUP_RC && o->rcfile)
 		env[k++] = own[nown++] = env_var("STING_RCFILE", o->rcfile);
 	if (inject) {
-		env[k++] = "ENV=/proc/self/fd/5";
+		env[k++] = "ENV=" ST_SHELL_RC_PATH;
 		env[k++] = own[nown++] = env_var("STING_INJECT", inject_name[o->startup]);
 		if (orig_env)
 			env[k++] = own[nown++] = env_var("STING_ORIG_ENV", orig_env);
 		if (!histfile) {
-			const char *h = home_dir();
+			const char *h = home_dir(base);
 			char *v = st_xmalloc(strlen(h) + sizeof "HISTFILE=/.bash_history");
-			sprintf(v, "HISTFILE=%s/.bash_history", h);
+			snprintf(v, strlen(h) + sizeof "HISTFILE=/.bash_history", "HISTFILE=%s/.bash_history", h);
 			env[k++] = own[nown++] = v;
 			env[k++] = "STING_UNEXPORT_HISTFILE=1";
 		}
@@ -607,8 +637,8 @@ st_shell *st_shell_start(st_loop *loop, const st_shell_opts *opts)
 	}
 
 	unsigned char rnd[8];
-	if (getrandom(rnd, sizeof rnd, 0) != (ssize_t)sizeof rnd) {
-		st_seterr("getrandom: %s", strerror(errno));
+	if (st_random_bytes(rnd, sizeof rnd) < 0) {
+		st_seterr("shell random: %s", strerror(errno));
 		goto fail;
 	}
 	char nonce[17];
@@ -624,7 +654,7 @@ st_shell *st_shell_start(st_loop *loop, const st_shell_opts *opts)
 			goto fail;
 		}
 		char name[128];
-		if (ptsname_r(sh->out_fd, name, sizeof name) != 0) {
+		if (st_shell_ptsname(sh->out_fd, name, sizeof name) < 0) {
 			st_seterr("ptsname: %s", strerror(errno));
 			goto fail;
 		}
@@ -649,7 +679,7 @@ st_shell *st_shell_start(st_loop *loop, const st_shell_opts *opts)
 		}
 	} else {
 		int op[2];
-		if (pipe2(op, O_CLOEXEC) < 0) {
+		if (st_pipe_cloexec(op) < 0) {
 			st_seterr("pipe: %s", strerror(errno));
 			goto fail;
 		}
@@ -661,7 +691,7 @@ st_shell *st_shell_start(st_loop *loop, const st_shell_opts *opts)
 			goto fail;
 		}
 	}
-	if (pipe2(cmdp, O_CLOEXEC) < 0 || pipe2(statep, O_CLOEXEC) < 0) {
+	if (st_pipe_cloexec(cmdp) < 0 || st_pipe_cloexec(statep) < 0) {
 		st_seterr("pipe: %s", strerror(errno));
 		goto fail;
 	}
@@ -674,7 +704,7 @@ st_shell *st_shell_start(st_loop *loop, const st_shell_opts *opts)
 	char *own[4] = {0};
 	char **env = build_env(&sh->o, nonce_var, own);
 	char *bash = (char *)(sh->o.bash ? sh->o.bash : "bash");
-	char *rc_argv[] = {bash, "--rcfile", "/proc/self/fd/5", "-i", NULL};
+	char *rc_argv[] = {bash, "--rcfile", ST_SHELL_RC_PATH, "-i", NULL};
 	char *posix_argv[] = {bash, "--posix", "-i", NULL};
 	char *login_argv[] = {"-bash", "--posix", "-i", NULL};
 	char **argv = sh->o.startup == ST_STARTUP_RC     ? rc_argv
@@ -682,7 +712,7 @@ st_shell *st_shell_start(st_loop *loop, const st_shell_opts *opts)
 							 : login_argv;
 	int fds[6] = {sh->o.pty ? child_out : devnull, child_out, child_out, cmdp[0], statep[1], rc};
 	st_spawn_fn spawn = sh->o.spawn ? sh->o.spawn : host_spawn;
-	pid_t pid = spawn(sh->o.spawn_ud, argv, env, sh->o.dir, fds, 6, true, sh->o.pty);
+	pid_t pid = spawn(sh->o.spawn ? sh->o.spawn_ud : bash, argv, env, sh->o.dir, fds, 6, true, sh->o.pty);
 	free(env);
 	sh->o.env = NULL; /* used only here */
 	for (int i = 0; i < 4; i++)

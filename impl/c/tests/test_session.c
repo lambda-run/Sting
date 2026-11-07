@@ -7,6 +7,7 @@
 #include "sting/loop.h"
 #include "sting/session.h"
 #include "sting/types.h"
+#include "platform.h"
 
 #include <errno.h>
 #include <sched.h>
@@ -248,7 +249,7 @@ static int raw_connect(void)
 {
 	struct sockaddr_un sa = {.sun_family = AF_UNIX};
 	strcpy(sa.sun_path, sock_path);
-	int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+	int fd = st_socket_cloexec(AF_UNIX, SOCK_STREAM, 0, false);
 	if (connect(fd, (struct sockaddr *)&sa, sizeof sa) < 0)
 		return -1;
 	return fd;
@@ -332,6 +333,7 @@ static void test_bad_hello(void)
 /* spec section 9 Containment: a peer in another user namespace (here the
  * child does unshare(CLONE_NEWUSER), like `unshare -Ur`) is refused with
  * error{foreign_namespace} before hello; the same uid passes the uid check. */
+#if defined(__linux__)
 static void test_foreign_namespace(void)
 {
 	st_loop *l = st_loop_new();
@@ -366,6 +368,53 @@ static void test_foreign_namespace(void)
 	st_system_free(sys);
 	st_loop_free(l);
 }
+#endif
+
+static void test_peer_after_exit(void)
+{
+	char path[256];
+	snprintf(path, sizeof path, "%s/peer.sock", tmpdir);
+	int listener = st_socket_cloexec(AF_UNIX, SOCK_STREAM, 0, false);
+	CHECK(listener >= 0);
+	struct sockaddr_un address;
+	memset(&address, 0, sizeof address);
+	address.sun_family = AF_UNIX;
+	size_t path_len = strlen(path);
+	CHECK(path_len < sizeof address.sun_path);
+	if (path_len >= sizeof address.sun_path) {
+		close(listener);
+		return;
+	}
+	memcpy(address.sun_path, path, path_len + 1);
+	CHECK(bind(listener, (struct sockaddr *)&address, sizeof address) == 0);
+	CHECK(listen(listener, 1) == 0);
+	pid_t pid = fork();
+	CHECK(pid >= 0);
+	if (pid == 0) {
+		int fd = st_socket_cloexec(AF_UNIX, SOCK_STREAM, 0, false);
+		if (fd < 0 || connect(fd, (struct sockaddr *)&address, sizeof address) < 0)
+			_exit(41);
+		close(fd);
+		_exit(0);
+	}
+	int status;
+	CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	int fd = st_accept_cloexec(listener, false);
+	CHECK(fd >= 0);
+	uid_t uid;
+	pid_t peer;
+#if defined(__APPLE__)
+	/* Darwin discards socket peer credentials on disconnect. Fail closed
+	 * instead of looking up this already-reaped and reusable PID. */
+	CHECK(st_peer_cred(fd, &uid, &peer) == -1);
+#else
+	CHECK(st_peer_cred(fd, &uid, &peer) == 0 && uid == geteuid() && peer == pid);
+#endif
+	close(fd);
+	CHECK(st_peer_cred(fd, &uid, &peer) == -1);
+	close(listener);
+	unlink(path);
+}
 
 static void test_authorize(void)
 {
@@ -377,8 +426,10 @@ static void test_authorize(void)
 	uid_t u = (uid_t)-1;
 	pid_t pp = 0;
 	CHECK(st_peer_cred(sv[0], &u, &pp) == 0 && u == getuid() && pp == getpid());
+#if defined(__linux__)
 	CHECK(st_session_same_userns(getpid()) == 0);
 	CHECK(st_session_same_userns(0) == -1);
+#endif
 	close(sv[0]);
 	close(sv[1]);
 	CHECK(st_principal_valid("human:ann", 9) == 0);
@@ -533,7 +584,10 @@ int main(void)
 	test_bad_hello();
 	test_slow_consumer();
 	test_authorize();
+	test_peer_after_exit();
+#if defined(__linux__)
 	test_foreign_namespace();
+#endif
 	test_duplicate_principals();
 	char dir[256];
 	snprintf(dir, sizeof dir, "%s/sting", tmpdir);

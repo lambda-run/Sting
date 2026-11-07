@@ -1,3 +1,5 @@
+//go:build linux
+
 package shell
 
 // memfd_create(2) on linux/amd64: 319

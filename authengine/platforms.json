@@ -1,0 +1,23 @@
+{
+  "linux-x64": {
+    "target": "bun-linux-x64-baseline",
+    "package": "@oh-my-pi/pi-natives-linux-x64",
+    "filename": "pi_natives.linux-x64-baseline.node",
+    "sha256": "df58f7138e32d06cae0f7ab6db0cb8fe7858542db9844493c4540e77b573a0c9",
+    "isa": "baseline"
+  },
+  "linux-arm64": {
+    "target": "bun-linux-arm64",
+    "package": "@oh-my-pi/pi-natives-linux-arm64",
+    "filename": "pi_natives.linux-arm64.node",
+    "sha256": "f52a2723c2e19e39b29d197a86e0d0b9abb5825e50ffba686098dda323034a3f",
+    "isa": "arm64"
+  },
+  "darwin-arm64": {
+    "target": "bun-darwin-arm64",
+    "package": "@oh-my-pi/pi-natives-darwin-arm64",
+    "filename": "pi_natives.darwin-arm64.node",
+    "sha256": "efce5da3bd67933b98288068fc9768acc02c5cdd0af0a897418f6d99a31fded9",
+    "isa": "arm64"
+  }
+}

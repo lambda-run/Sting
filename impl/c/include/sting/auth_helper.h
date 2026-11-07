@@ -17,15 +17,25 @@ int st_auth_helper_exec(size_t count, const char *const args[]);
  * native ws(s) terminal client and returns its exit code; otherwise execs the
  * bundled helper exactly as above. Bridge transport errors print a diagnostic
  * and return 1; local exec errors retain -1 with st_err.
- * CLI-only: owns signal handlers and raw terminal until return. No private
- * resolver operation or guest credential store is reachable through it. */
+ * CLI-only, before worker threads: owns an exclusive portable INT/TERM/HUP/
+ * WINCH source and raw terminal until return, preserving caller actions/masks.
+ * DNS uses a bounded native child: SIGCHLD must be default without NOCLDWAIT,
+ * and no other code may reap this child or change that policy while active.
+ * Other frontend signal/raw owners fail EBUSY, never lose their ownership.
+ * DNS/connect/TLS/upgrade share five seconds; terminal sessions are interactive,
+ * with a five-second cap per send and five-second output no-progress bound.
+ * No private resolver operation
+ * or guest credential store is reachable through it. */
 int st_auth_cli(size_t count, const char *const args[]);
 /* Low-level native bridge: transport errors instead return -1 with st_err. */
 int st_auth_bridge_cli(size_t count, const char *const args[]);
 
 /* Multithread-safe child creation. All argv, environment and file actions are
  * prepared before posix_spawn; child is its own process-group leader.
+ * Callers must serialize environment mutation (setenv/unsetenv) with launches.
  * Optional private_name/value replace one child-only environment entry.
+ * Darwin closes unnamed descriptors by default, fencing pipe()+fcntl flag
+ * setup against concurrent spawns; only explicit stdio actions are inherited.
  * Caller owns returned capture/read and stdin/write fds and must reap pid. */
 pid_t st_auth_helper_spawn(size_t count, const char *const args[],
 	int *output, int *input, const char *private_name, const char *private_value);

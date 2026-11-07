@@ -19,34 +19,36 @@ func (r pipelineErrorReader) Read(p []byte) (int, error) {
 }
 
 func TestStreamingObjectBoundaries(t *testing.T) {
-	s := newTestStore(t, true)
 	for _, tier := range []Tier{Disk, RAM} {
-		for _, size := range []int{0, smallObject - 1, smallObject, smallObject + 1, 3*smallObject + 17} {
-			t.Run(tier.String()+"/"+strconv.Itoa(size), func(t *testing.T) {
-				data := bytes.Repeat([]byte{byte(size), 0x81, 0x37}, (size+2)/3)[:size]
-				// LimitReader exercises streaming copying rather than WriterTo.
-				o, err := s.PutObject(tier, io.LimitReader(bytes.NewReader(data), int64(size)), 0755)
-				if err != nil || o.Sum != sha256.Sum256(data) || o.Size != int64(size) {
-					t.Fatalf("object = %+v, error = %v", o, err)
-				}
-				_, _, err = s.Flush()
-				if err != nil {
-					t.Fatal(err)
-				}
-				for _, checkTier := range []Tier{tier, Disk} {
-					path := s.ObjectPath(checkTier, o.Sum, o.Mode)
-					got, err := os.ReadFile(path)
-					if err != nil || !bytes.Equal(got, data) {
-						t.Fatalf("%s content differs: %v", path, err)
+		t.Run(tier.String(), func(t *testing.T) {
+			s := newTestStore(t, tier == RAM)
+			for _, size := range []int{0, smallObject - 1, smallObject, smallObject + 1, 3*smallObject + 17} {
+				t.Run(strconv.Itoa(size), func(t *testing.T) {
+					data := bytes.Repeat([]byte{byte(size), 0x81, 0x37}, (size+2)/3)[:size]
+					// LimitReader exercises streaming copying rather than WriterTo.
+					o, err := s.PutObject(tier, io.LimitReader(bytes.NewReader(data), int64(size)), 0755)
+					if err != nil || o.Sum != sha256.Sum256(data) || o.Size != int64(size) {
+						t.Fatalf("object = %+v, error = %v", o, err)
 					}
-					var st syscall.Stat_t
-					err = syscall.Stat(path, &st)
-					if err != nil || st.Mode&07777 != 0755 {
-						t.Fatalf("%s mode = %o, error = %v", path, st.Mode&07777, err)
+					_, _, err = s.Flush()
+					if err != nil {
+						t.Fatal(err)
 					}
-				}
-			})
-		}
+					for _, checkTier := range []Tier{tier, Disk} {
+						path := s.ObjectPath(checkTier, o.Sum, o.Mode)
+						got, err := os.ReadFile(path)
+						if err != nil || !bytes.Equal(got, data) {
+							t.Fatalf("%s content differs: %v", path, err)
+						}
+						var st syscall.Stat_t
+						err = syscall.Stat(path, &st)
+						if err != nil || st.Mode&07777 != 0755 {
+							t.Fatalf("%s mode = %o, error = %v", path, st.Mode&07777, err)
+						}
+					}
+				})
+			}
+		})
 	}
 }
 
@@ -112,15 +114,14 @@ func TestFinishObjectClosesAfterChmodFailure(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	const oPath = 0x200000
-	fd, err := syscall.Open(path, oPath|syscall.O_CLOEXEC, 0)
+	fd, want, err := chmodFailureFD(path)
 	if err != nil {
 		t.Fatal(err)
 	}
 	f := os.NewFile(uintptr(fd), path)
 	defer f.Close()
 	err = finishObject(f, 0644)
-	if !errors.Is(err, syscall.EBADF) {
+	if !errors.Is(err, want) {
 		t.Fatalf("chmod error = %v", err)
 	}
 	var st syscall.Stat_t

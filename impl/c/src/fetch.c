@@ -10,6 +10,7 @@
  * response byte arrived is retried once on a new connection.
  */
 #include "sting/fetch.h"
+#include "platform.h"
 #include "sting/json.h"
 #include "proxy_env.h"
 
@@ -44,7 +45,13 @@
 static void set_errno(int e)
 {
 	char buf[128];
+#if defined(__GLIBC__) && defined(_GNU_SOURCE)
 	const char *s = strerror_r(e, buf, sizeof buf);
+#else
+	if (strerror_r(e, buf, sizeof buf) != 0)
+		snprintf(buf, sizeof buf, "Unknown error %d", e);
+	const char *s = buf;
+#endif
 	char out[128];
 	snprintf(out, sizeof out, "%s", s);
 	out[0] = (char)tolower((unsigned char)out[0]);
@@ -193,7 +200,7 @@ static int dial(const char *hostname, const char *port)
 	int err = ECONNREFUSED;
 	int fd = -1;
 	for (struct addrinfo *ai = res; ai; ai = ai->ai_next) {
-		fd = socket(ai->ai_family, ai->ai_socktype | SOCK_CLOEXEC | SOCK_NONBLOCK, ai->ai_protocol);
+		fd = st_socket_cloexec(ai->ai_family, ai->ai_socktype, ai->ai_protocol, true);
 		if (fd < 0) {
 			err = errno;
 			continue;

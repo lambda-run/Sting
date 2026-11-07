@@ -1,0 +1,19 @@
+# name	result	Darwin release (- means empty)
+minimum	accept	24.5.0
+later-minor	accept	24.6.0
+later-major	accept	25.0.0
+leading-zeroes	accept	0024.005.00
+older-major	reject	23.9.9
+older-minor	reject	24.4.9
+missing-patch	reject	24.5
+extra-component	reject	24.5.0.1
+empty-component	reject	24..0
+empty	reject	-
+negative-major	reject	-1.5.0
+positive-sign	reject	+24.5.0
+negative-patch	reject	24.5.-1
+trailing-text	reject	24.5.0x
+leading-space	reject	 24.5.0
+overflow-major	reject	2147483648.0.0
+overflow-minor	reject	24.2147483648.0
+overflow-patch	reject	24.5.2147483648

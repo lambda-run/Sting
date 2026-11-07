@@ -2,6 +2,7 @@
 #include "sting/auth_helper.h"
 #include "sting/json.h"
 #include "sting/config.h"
+#include "platform.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -13,7 +14,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/random.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -30,9 +30,7 @@ static int helper_path(char path[PATH_MAX])
 		strcpy(path, override);
 		return 0;
 	}
-	ssize_t n = readlink("/proc/self/exe", path, PATH_MAX - 1);
-	if (n < 0 || n == PATH_MAX - 1) { st_seterr("auth helper: cannot resolve executable path"); return -1; }
-	path[n] = 0;
+	if (st_executable_path(path, PATH_MAX) < 0) { st_seterr("auth helper: cannot resolve executable path"); return -1; }
 	char *slash = strrchr(path, '/');
 	if (!slash || (size_t)(slash - path) + sizeof "/sting-auth" > PATH_MAX) {
 		st_seterr("auth helper: invalid executable path"); return -1;
@@ -77,7 +75,7 @@ static void terminate(pid_t pid)
 
 static int capture_pipe(int fd[2])
 {
-	if (pipe2(fd, O_CLOEXEC) < 0)
+	if (st_pipe_cloexec(fd) < 0)
 		return -1;
 	/* File actions must not overwrite a source descriptor when stdio was closed. */
 	for (size_t i = 0; i < 2; i++) {
@@ -150,6 +148,18 @@ pid_t st_auth_helper_spawn(size_t count, const char *const args[], int *output,
 		if (!rc) rc = posix_spawn_file_actions_addclose(&actions, in[1]);
 		if (!rc) rc = posix_spawn_file_actions_addclose(&actions, out[1]);
 		if (!rc) rc = posix_spawn_file_actions_addclose(&actions, in[0]);
+#if defined(__APPLE__)
+		/* Darwin pipe()+fcntl cannot atomically set CLOEXEC. Close every fd
+		 * not explicitly named by these actions, even if another thread is
+		 * between pipe creation and flag setup. Keep diagnostic stderr only
+		 * when the caller actually has it open. stdin/stdout are named above. */
+		if (!rc) {
+			if (fcntl(STDERR_FILENO, F_GETFD, 0) >= 0)
+				rc = posix_spawn_file_actions_addinherit_np(&actions, STDERR_FILENO);
+			else if (errno != EBADF)
+				rc = errno;
+		}
+#endif
 		posix_spawnattr_t attr;
 		bool attr_ready = false;
 		if (!rc) {
@@ -165,7 +175,11 @@ pid_t st_auth_helper_spawn(size_t count, const char *const args[], int *output,
 		if (!rc) rc = posix_spawnattr_setsigmask(&attr, &mask);
 		if (!rc) rc = posix_spawnattr_setsigdefault(&attr, &defaults);
 		if (!rc) rc = posix_spawnattr_setpgroup(&attr, 0);
-		if (!rc) rc = posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF);
+		short spawn_flags = POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF;
+#if defined(__APPLE__)
+		spawn_flags |= POSIX_SPAWN_CLOEXEC_DEFAULT;
+#endif
+		if (!rc) rc = posix_spawnattr_setflags(&attr, spawn_flags);
 		if (!rc) rc = posix_spawn(&pid, path, &actions, &attr, argv, env);
 		if (attr_ready)
 			posix_spawnattr_destroy(&attr);
@@ -181,7 +195,7 @@ pid_t st_auth_helper_spawn(size_t count, const char *const args[], int *output,
 release_env:
 	free(argv); free(env);
 	if (private_env) {
-		explicit_bzero(private_env, private_n);
+		st_secure_zero(private_env, private_n);
 		free(private_env);
 	}
 	if (rc) {
@@ -243,7 +257,7 @@ int st_auth_helper_json(size_t count, const char *const args[], char **out)
 		st_arena_free(a);
 	}
 	if (!rc) { *out = st_xstrndup(b.p, b.n); rc = WEXITSTATUS(status); }
-	explicit_bzero(b.p, b.n); st_buf_free(&b);
+	st_secure_zero(b.p, b.n); st_buf_free(&b);
 	return rc;
 }
 
@@ -313,15 +327,12 @@ st_auth_gateway *st_auth_gateway_open(int per_account)
 		return g;
 	}
 	unsigned char random[32];
-	size_t used = 0;
-	while (used < sizeof random) {
-		ssize_t n = getrandom(random + used, sizeof random - used, 0);
-		if (n < 0 && errno == EINTR) continue;
-		if (n <= 0) { st_seterr("auth gateway randomness failed"); free(g); return NULL; }
-		used += (size_t)n;
+	if (st_random_bytes(random, sizeof random) < 0) {
+		st_secure_zero(random, sizeof random);
+		st_seterr("auth gateway randomness failed"); free(g); return NULL;
 	}
 	for (size_t i = 0; i < sizeof random; i++) snprintf(g->token + 2*i, 3, "%02x", random[i]);
-	explicit_bzero(random, sizeof random);
+	st_secure_zero(random, sizeof random);
 	const st_config *config = st_config_current();
 	st_buf anthropic = {0}, openai = {0}, codex = {0};
 	st_buf_printf(&anthropic, "anthropic=%s", config->providers.anthropic);
@@ -368,7 +379,7 @@ void st_auth_gateway_close(st_auth_gateway *g)
 		}
 	}
 	terminate(g->pid);
-	explicit_bzero(g->token, sizeof g->token); free(g->url); free(g);
+	st_secure_zero(g->token, sizeof g->token); free(g->url); free(g);
 }
 
 st_http *st_auth_gateway_request(st_auth_gateway *g, st_loop *loop, const char *path,
@@ -384,7 +395,7 @@ st_http *st_auth_gateway_request(st_auth_gateway *g, st_loop *loop, const char *
 		for (const unsigned char *p = (const unsigned char *)session; *p; p++)
 			if (*p < 0x20 || *p == 0x7f) {
 				st_seterr("auth gateway: invalid session identifier");
-				explicit_bzero(hdr.p, hdr.n); st_buf_free(&hdr); st_buf_free(&url); return NULL;
+				st_secure_zero(hdr.p, hdr.n); st_buf_free(&hdr); st_buf_free(&url); return NULL;
 			}
 		st_buf_printf(&hdr, "x-session-id: %s\r\n", session);
 	}
@@ -393,6 +404,6 @@ st_http *st_auth_gateway_request(st_auth_gateway *g, st_loop *loop, const char *
 		.idle_timeout_ns = 600LL*1000000000, .head_timeout_ns = streamed ? 60LL*1000000000 : 0,
 		.total_timeout_ns = streamed ? 0 : 15LL*60*1000000000};
 	st_http *http = st_http_start(loop, &req, handler);
-	explicit_bzero(hdr.p, hdr.n); st_buf_free(&hdr); st_buf_free(&url);
+	st_secure_zero(hdr.p, hdr.n); st_buf_free(&hdr); st_buf_free(&url);
 	return http;
 }

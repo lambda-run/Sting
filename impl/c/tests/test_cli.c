@@ -115,7 +115,14 @@ static void test_delegation(void)
 	expect(ARGS("sting", "--set", "a=b", "--config=x", "--set=c=d", "--config", "y", "-c", "echo \"$0|$*\"", "z",
 		    "--model"),
 	       NULL, 0, "z|--model\n", "");
-	expect(ARGS("sting", "-c", "shopt login_shell; echo $0"), NULL, 0, "login_shell    \toff\nbash\n", "");
+	{ /* shopt pads to the longest option name, which differs by bash
+	 * version (macOS ships 3.2); the state and $0 are the real contract. */
+	struct res shopt;
+	run(&shopt, ARGS("sting", "-c", "shopt login_shell; echo $0"), NULL, NULL);
+	CHECK(shopt.status == 0);
+	CHECK(!strncmp(shopt.out.p, "login_shell", 11) && strstr(shopt.out.p, "off\n") &&
+	      !strcmp(shopt.out.p + shopt.out.n - 5, "bash\n"));
+	res_free(&shopt); }
 	/* A login shell (argv[0] with a dash, as login, sshd and tmux start it). */
 	expect(ARGS("-sting", "-c", "shopt -q login_shell && echo login; echo $0"), NULL, 0, "login\n-bash\n", "");
 	expect(ARGS("sting", "-lc", "shopt -q login_shell && echo login"), NULL, 0, "login\n", "");

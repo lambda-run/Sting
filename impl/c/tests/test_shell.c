@@ -2,15 +2,24 @@
 #include "sting/base.h"
 #include "sting/loop.h"
 #include "sting/shell.h"
+#include "shell_platform.h"
 
 #include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#if defined(__APPLE__)
+#include <libproc.h>
+#include <sys/proc_info.h>
+#endif
+
+extern char **environ;
 
 static int failures;
 #define CHECK(c)                                                                  \
@@ -123,12 +132,40 @@ static void finish(struct t *t)
 static int count_fds(void)
 {
 	int n = 0;
-	DIR *d = opendir("/proc/self/fd");
+	DIR *d = opendir(ST_SHELL_FD_PATH);
+	if (!d) {
+		CHECK(d != NULL);
+		return -1;
+	}
 	for (struct dirent *e; (e = readdir(d));)
 		n += e->d_name[0] != '.';
 	closedir(d);
 	return n - 1; /* the DIR itself */
 }
+
+#if defined(__APPLE__)
+/* Darwin has no /proc/PID/fd symlinks. Inspect the real child through
+ * libproc: its idle PTY shell needs tty/pipe descriptors, not a regular
+ * bootstrap file (including an unlinked one at an unexpected fd). */
+static void check_no_bootstrap_fd(st_shell *sh)
+{
+	struct proc_fdinfo fds[64];
+	int pid = st_shell_pid(sh);
+	int bytes = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, fds, sizeof fds);
+	CHECK(bytes > 0 && bytes < (int)sizeof fds);
+	if (bytes <= 0 || bytes >= (int)sizeof fds)
+		return;
+	for (size_t i = 0; i < (size_t)bytes / sizeof fds[0]; i++) {
+		if (fds[i].proc_fdtype == PROX_FDTYPE_VNODE) {
+			struct vnode_fdinfowithpath info;
+			int got = proc_pidfdinfo(pid, fds[i].proc_fd, PROC_PIDFDVNODEPATHINFO, &info, sizeof info);
+			CHECK(got == sizeof info);
+			if (got == sizeof info)
+				CHECK(!S_ISREG(info.pvip.vip_vi.vi_stat.vst_mode));
+		}
+	}
+}
+#endif
 
 static void test_pty_basics(void)
 {
@@ -173,13 +210,18 @@ static void test_pty_basics(void)
 	CHECK(run(&t, "stty size") == 0 && !strcmp(t.out.p, "40 120\r\n"));
 	/* Env. */
 	CHECK(run(&t, "echo $STING ${#STING_NONCE} $STING_NO_USER_RC") == 0 && !strcmp(t.out.p, "1 16 1\r\n"));
-	/* No fd leaks into commands: only 0 1 2 (+ ls's own directory fd). */
-	CHECK(run(&t, "ls /proc/self/fd | tr '\\n' ' '") == 0);
-	CHECK(!strcmp(t.out.p, "0 1 2 3 "));
+	/* A child shell uses builtins so observer directory fds don't alter
+	 * the count (Darwin ls retains an extra directory descriptor). */
+	CHECK(run(&t, "sh -c 'for f in " ST_SHELL_FD_PATH "/*; do if test -e \"$f\"; then printf \"%s \" \"${f##*/}\"; fi; done'") == 0);
+	CHECK(!strcmp(t.out.p, "0 1 2 "));
 	/* Nor into bash itself beyond its tty (255) and the two record fds. */
+#if defined(__linux__)
 	CHECK(run(&t, "for f in /proc/$$/fd/*; do readlink $f; done | grep -c -e memfd -e sting-rc") == 0);
 	CHECK(!strcmp(t.out.p, "0\r\n"));
-	CHECK(run(&t, "[ -e /proc/$$/fd/5 ] && echo open || echo closed") == 0);
+#elif defined(__APPLE__)
+	check_no_bootstrap_fd(t.sh);
+#endif
+	CHECK(run(&t, "[ -e " ST_SHELL_FD_PATH "/5 ] && echo open || echo closed") == 0);
 	CHECK(!strcmp(t.out.p, "closed\r\n"));
 	/* exit ends the shell with bash's status. */
 	CHECK(st_shell_run(t.sh, "exit 3") == 0);
@@ -241,9 +283,9 @@ static void test_pipe(void)
 	}
 	CHECK(bad == 0);
 	/* Big output, many reads. */
-	CHECK(run(&t, "seq 1 200000 | wc -l") == 0 && !strcmp(t.out.p, "200000\n"));
+	CHECK(run(&t, "seq 1 200000 | wc -l | tr -d '[:blank:]'") == 0 && !strcmp(t.out.p, "200000\n"));
 	CHECK(run(&t, "seq 1 50000") == 0 && t.out.n == 288894);
-	CHECK(run(&t, "ls /proc/self/fd | tr '\\n' ' '") == 0 && !strcmp(t.out.p, "0 1 2 3 "));
+	CHECK(run(&t, "sh -c 'for f in " ST_SHELL_FD_PATH "/*; do if test -e \"$f\"; then printf \"%s \" \"${f##*/}\"; fi; done'") == 0 && !strcmp(t.out.p, "0 1 2 "));
 	finish(&t);
 }
 
@@ -516,7 +558,7 @@ static void test_startup_files(void)
 	CHECK(t.sh && run_for(t.loop, 5000));
 	if (t.sh)
 		CHECK(run(&t, "shopt -q login_shell && echo login; shopt -oq posix && echo posix; echo \"$0\"; "
-			      "cat ~/log 2>/dev/null | wc -l") == 0 &&
+			      "cat ~/log 2>/dev/null | wc -l | tr -d '[:blank:]'") == 0 &&
 		      !strcmp(t.out.p, "bash\n0\n"));
 	finish(&t);
 
@@ -549,6 +591,70 @@ static void test_startup_files(void)
 	CHECK(rmdir(home) == 0);
 }
 
+static void test_host_spawn_paths_and_descriptors(void)
+{
+	char *bash = st_shell_program("bash", environ, NULL);
+	CHECK(bash != NULL);
+	if (!bash)
+		return;
+	char home[PATH_MAX];
+	const char *tmp = getenv("TMPDIR");
+	snprintf(home, sizeof home, "%s/sting spawn-XXXXXX", tmp && *tmp ? tmp : "/tmp");
+	CHECK(mkdtemp(home) != NULL);
+	char executable[PATH_MAX + sizeof "/bash"];
+	snprintf(executable, sizeof executable, "%s/bash", home);
+	CHECK(symlink(bash, executable) == 0);
+	char home_env[PATH_MAX + 6];
+	snprintf(home_env, sizeof home_env, "HOME=%s", home);
+	char *env[] = {home_env, "PATH=.:/usr/bin:/bin", "TERM=xterm", NULL};
+	int source = open("/dev/null", O_RDONLY);
+	CHECK(source >= 0);
+	int inherited = fcntl(source, F_DUPFD, 64); /* deliberately not CLOEXEC */
+	CHECK(inherited >= 64);
+	close(source);
+	for (int login = 0; login < 2; login++) {
+		struct t t = {0};
+		t.loop = st_loop_new();
+		st_shell_opts options = {.pty = login != 0, .dir = home, .env = env,
+			.bash = login ? "./bash" : NULL,
+			.startup = login ? ST_STARTUP_LOGIN_NOPROFILE : ST_STARTUP_RC,
+			.ud = &t, .on_output = on_output, .on_done = on_done, .on_exit = on_exit_};
+		t.sh = st_shell_start(t.loop, &options);
+		t.want = 1;
+		CHECK(t.sh != NULL);
+		if (t.sh) {
+			CHECK(run_for(t.loop, 5000));
+			CHECK(run(&t, "echo selected-child-bash") == 0);
+			CHECK(!strcmp(t.out.p, login ? "selected-child-bash\r\n" : "selected-child-bash\n"));
+			char command[256];
+			snprintf(command, sizeof command, "[ -e " ST_SHELL_FD_PATH "/%d ] && echo leaked || echo closed", inherited);
+			CHECK(run(&t, command) == 0);
+			CHECK(!strcmp(t.out.p, login ? "closed\r\n" : "closed\n"));
+			if (login) {
+				CHECK(run(&t, "shopt -q login_shell && echo login") == 0);
+				CHECK(!strcmp(t.out.p, "login\r\n"));
+				CHECK(run(&t, "[ \"$HISTFILE\" = \"$HOME/.bash_history\" ] && echo private-history") == 0);
+				CHECK(!strcmp(t.out.p, "private-history\r\n"));
+			}
+		}
+		finish(&t);
+	}
+	close(inherited);
+	/* An explicit child PATH must not fall back to the parent's Bash. */
+	st_loop *loop = st_loop_new();
+	char *bad_env[] = {"PATH=/nonexistent", NULL};
+	st_shell_opts bad = {.env = bad_env};
+	CHECK(st_shell_start(loop, &bad) == NULL);
+	CHECK(strstr(st_errmsg(), "exec bash") != NULL);
+	st_loop_free(loop);
+	unlink(executable);
+	char history[PATH_MAX + sizeof "/.bash_history"];
+	snprintf(history, sizeof history, "%s/.bash_history", home);
+	unlink(history);
+	CHECK(rmdir(home) == 0);
+	free(bash);
+}
+
 int main(void)
 {
 	signal(SIGPIPE, SIG_IGN);
@@ -559,6 +665,7 @@ int main(void)
 	test_free_in_callback();
 	test_user_rc();
 	test_spawn_failure();
+	test_host_spawn_paths_and_descriptors();
 	test_startup_files();
 	if (failures) {
 		fprintf(stderr, "test_shell: %d failure(s)\n", failures);

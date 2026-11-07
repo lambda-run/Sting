@@ -38,7 +38,7 @@ func importTree(b *testing.B, s *Store, t Tier, dir string) *Manifest {
 		if err != nil {
 			return err
 		}
-		mode := st.Mode & 07777
+		mode := uint32(st.Mode) & 07777
 		switch st.Mode & syscall.S_IFMT {
 		case syscall.S_IFDIR:
 			tr.Set(Entry{Type: TypeDir, Mode: mode, Path: rel})

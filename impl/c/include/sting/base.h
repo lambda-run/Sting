@@ -35,6 +35,9 @@ void *st_xmalloc(size_t n);
 void *st_xcalloc(size_t count, size_t size);
 void *st_xrealloc(void *p, size_t n);
 char *st_xstrndup(const char *s, size_t n);
+/* Wipe this live byte range using volatile writes (including under LTO).
+ * NULL is valid only for n == 0. Does not erase copies elsewhere. */
+void st_secure_zero(void *p, size_t n);
 
 /* ---- growable byte buffer; p is always NUL-terminated after any put ---- */
 typedef struct {

@@ -43,7 +43,10 @@ func newTestStore(t testing.TB, ram bool) *Store {
 	cache := t.TempDir()
 	t.Setenv("XDG_CACHE_HOME", cache)
 	t.Cleanup(func() { forceRemove(cache) })
-	shm := privateShm(t)
+	var shm string
+	if ram {
+		shm = privateShm(t)
+	}
 	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
 	o := Options{Store: "disk", Keep: 5, IndexTTL: 3600, RAMStoreMaxBytes: 1 << 40}
 	if ram {
@@ -269,6 +272,8 @@ func TestTierLocations(t *testing.T) {
 		t.Setenv("XDG_CACHE_HOME", t.TempDir())
 		t.Setenv("XDG_RUNTIME_DIR", "")
 		var warn bytes.Buffer
+		// The diagnostic is once per process; repeated test rounds share it.
+		noticeOnce = sync.Once{}
 		s, err := Open(Options{Store: "ram", RAMStoreMaxPercent: 25}, &warn)
 		if err != nil || s.HasRAM() {
 			t.Fatalf("%v", err)
@@ -298,7 +303,7 @@ func TestPutObject(t *testing.T) {
 		var st syscall.Stat_t
 		p := s.ObjectPath(RAM, o.Sum, c.mode)
 		err := syscall.Lstat(p, &st)
-		if err != nil || st.Mode&07777 != c.mode {
+		if err != nil || uint32(st.Mode)&07777 != c.mode {
 			t.Fatalf("%s: mode %o %v", p, st.Mode&07777, err)
 		}
 		if !strings.HasSuffix(p, "-"+string(appendMode(nil, c.mode))) || filepath.Base(filepath.Dir(p)) != ObjectName(o.Sum, c.mode)[:2] {
@@ -355,7 +360,7 @@ func TestRenameNoReplace(t *testing.T) {
 	a, b := filepath.Join(d, "a"), filepath.Join(d, "b")
 	os.WriteFile(a, []byte("A"), 0644)
 	os.WriteFile(b, []byte("B"), 0644)
-	err := renameNoReplace(-100, a, -100, b)
+	err := renameNoReplace(atCwd, a, atCwd, b)
 	if !errors.Is(err, syscall.EEXIST) {
 		t.Fatalf("%v", err)
 	}
@@ -363,7 +368,7 @@ func TestRenameNoReplace(t *testing.T) {
 	if string(got) != "B" {
 		t.Fatal("replaced")
 	}
-	err = renameNoReplace(-100, a, -100, filepath.Join(d, "c"))
+	err = renameNoReplace(atCwd, a, atCwd, filepath.Join(d, "c"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -433,20 +438,22 @@ func statOf(root, p string) *syscall.Stat_t {
 
 func TestMaterialize(t *testing.T) {
 	for _, tier := range []Tier{RAM, Disk} {
-		s := newTestStore(t, true)
-		m, id := sampleTree(t, s, tier)
-		path, err := s.Materialize(id, tier)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if path != s.TreePath(tier, id) {
-			t.Fatal(path)
-		}
-		checkTree(t, s, tier, m, path)
-		again, err := s.Materialize(id, tier)
-		if err != nil || again != path {
-			t.Fatal(err)
-		}
+		t.Run(tier.String(), func(t *testing.T) {
+			s := newTestStore(t, tier == RAM)
+			m, id := sampleTree(t, s, tier)
+			path, err := s.Materialize(id, tier)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if path != s.TreePath(tier, id) {
+				t.Fatal(path)
+			}
+			checkTree(t, s, tier, m, path)
+			again, err := s.Materialize(id, tier)
+			if err != nil || again != path {
+				t.Fatal(err)
+			}
+		})
 	}
 }
 
@@ -463,7 +470,7 @@ func TestMaterializeConcurrent(t *testing.T) {
 			os.Mkdir(tmp, 0700)
 			err := Farm(m, s.objfd[RAM], tmp)
 			if err == nil {
-				err = renameNoReplace(-100, tmp, -100, s.TreePath(RAM, id))
+				err = renameNoReplace(atCwd, tmp, atCwd, s.TreePath(RAM, id))
 				if errors.Is(err, syscall.EEXIST) {
 					_, err = forceRemove(tmp)
 				}
@@ -953,8 +960,11 @@ func TestGC(t *testing.T) {
 	for _, id := range []string{t1, t2, t3, t4} {
 		s.Materialize(id, RAM)
 	}
-	os.WriteFile(filepath.Join(s.Root(Disk), "tmp", "1-1-0000000000000000-dead"), []byte("x"), 0644)
-	os.WriteFile(filepath.Join(s.Root(RAM), "roots", "1-1-"+e4), nil, 0644)
+	// PID 1 can really have starttime 1 in a freshly booted VM. Use our
+	// own PID with a guaranteed mismatched incarnation instead.
+	dead := self() + "0-"
+	os.WriteFile(filepath.Join(s.Root(Disk), "tmp", dead+"0000000000000000-dead"), []byte("x"), 0644)
+	os.WriteFile(filepath.Join(s.Root(RAM), "roots", dead+e4), nil, 0644)
 	logPath := s.TempPath(Disk, "log")
 	os.WriteFile(logPath, []byte("log"), 0644)
 	s.PublishLog(e4, logPath)
@@ -985,7 +995,7 @@ func TestGC(t *testing.T) {
 	if !ok {
 		t.Fatal("apk key of a kept manifest swept")
 	}
-	if fileExists(s.LogPath(e4)) || fileExists(filepath.Join(s.Root(Disk), "tmp", "1-1-0000000000000000-dead")) || fileExists(filepath.Join(s.Root(RAM), "roots", "1-1-"+e4)) {
+	if fileExists(s.LogPath(e4)) || fileExists(filepath.Join(s.Root(Disk), "tmp", dead+"0000000000000000-dead")) || fileExists(filepath.Join(s.Root(RAM), "roots", dead+e4)) {
 		t.Fatal("log, tmp entry or dead root kept")
 	}
 	if !s.hasObject(RAM, objRel(sha256.Sum256([]byte("1")), 0644)) || s.hasObject(Disk, objRel(sha256.Sum256([]byte("4")), 0644)) {
@@ -1234,7 +1244,7 @@ func TestRAMTierDiskFileAndSweep(t *testing.T) {
 	alive := fakeRAMTier(t, parent, "0000000000000005", gone+"\n")
 	os.WriteFile(filepath.Join(alive, "roots", self()+"-"+strings.Repeat("e", 64)), nil, 0644)
 	deadRoot := fakeRAMTier(t, parent, "0000000000000006", gone+"\n")
-	os.WriteFile(filepath.Join(deadRoot, "roots", "1-1-"+strings.Repeat("e", 64)), nil, 0644)
+	os.WriteFile(filepath.Join(deadRoot, "roots", self()+"0-"+strings.Repeat("e", 64)), nil, 0644)
 	locked := fakeRAMTier(t, parent, "0000000000000007", gone+"\n")
 	lf, err := os.OpenFile(filepath.Join(locked, "lock"), os.O_RDWR, 0)
 	if err != nil {

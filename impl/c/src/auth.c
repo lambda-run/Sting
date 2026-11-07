@@ -32,7 +32,7 @@ void st_cred_clear(st_cred *c)
 		return;
 	free(c->provider);
 	if (c->token)
-		explicit_bzero(c->token, strlen(c->token));
+		st_secure_zero(c->token, strlen(c->token));
 	free(c->token);
 	free(c->account_id);
 	free(c->source);
@@ -193,7 +193,7 @@ int st_auth_sources(const char *provider, st_cred **out, size_t *n)
 	st_cred *resolved = NULL;
 	size_t nr = 0;
 	rc = parse_credentials(text, provider, &resolved, &nr);
-	explicit_bzero(text, strlen(text));
+	st_secure_zero(text, strlen(text));
 	free(text);
 	if (rc < 0)
 		return -1;
@@ -245,7 +245,7 @@ static void destroy_op(st_auth_op *op)
 	st_cred_clear(&op->cred);
 	free(op->session);
 	if (op->output.p)
-		explicit_bzero(op->output.p, op->output.n);
+		st_secure_zero(op->output.p, op->output.n);
 	st_buf_free(&op->output);
 	free(op);
 }

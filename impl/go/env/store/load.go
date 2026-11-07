@@ -483,7 +483,7 @@ func (s *Store) makeRoom(needFn func() int64) (bool, error) {
 		}
 		var st syscall.Stat_t
 		if syscall.Lstat(filepath.Join(s.root[RAM], "trees", d.Name()), &st) == nil {
-			cands = append(cands, cand{d.Name(), st.Mtim.Nano()})
+			cands = append(cands, cand{d.Name(), statMtime(&st)})
 		}
 	}
 	sort.Slice(cands, func(i, j int) bool { return cands[i].mtime < cands[j].mtime })
@@ -518,7 +518,7 @@ func (s *Store) dropSingleObjects() {
 			if fstatat(s.objfd[RAM], rel, &st) != nil || st.Nlink != 1 || !s.hasObject(Disk, rel) {
 				continue
 			}
-			_ = syscall.Unlinkat(s.objfd[RAM], rel)
+			_ = unlinkat(s.objfd[RAM], rel)
 		}
 	}
 }

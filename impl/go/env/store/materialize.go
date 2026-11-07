@@ -10,7 +10,6 @@ import (
 	"strings"
 	"sync"
 	"syscall"
-	"unsafe"
 )
 
 // Workers is the number of materialization threads (spec/env.md 2.7).
@@ -88,7 +87,7 @@ func (s *Store) materialize(m *Manifest, t Tier, dst string) error {
 		err = s.syncDisk()
 	}
 	if err == nil {
-		err = renameNoReplace(-100, tmp, -100, dst)
+		err = renameNoReplace(atCwd, tmp, atCwd, dst)
 		if errnoIs(err, syscall.EEXIST) {
 			_, err = forceRemove(tmp)
 			return err
@@ -205,20 +204,6 @@ func cpath(buf []byte, s string) ([]byte, bool) {
 	return buf, strings.IndexByte(s, 0) < 0
 }
 
-// atCall runs a *at system call on NUL-terminated paths without entering
-// the scheduler (tmpfs and local directory operations do not block long).
-func atCall(trap uintptr, a0 uintptr, p1 []byte, a2 uintptr, p3 []byte, a4 uintptr) error {
-	var u3 uintptr
-	if p3 != nil {
-		u3 = uintptr(unsafe.Pointer(&p3[0]))
-	}
-	_, _, e := syscall.RawSyscall6(trap, a0, uintptr(unsafe.Pointer(&p1[0])), a2, u3, a4, 0)
-	if e != 0 {
-		return e
-	}
-	return nil
-}
-
 // dir creates the children of directory d and queues its subdirectories.
 // buf holds the worker's scratch path buffers.
 func (f *farm) dir(d int32, buf *[2][]byte) {
@@ -232,14 +217,10 @@ func (f *farm) dir(d int32, buf *[2][]byte) {
 			var err error
 			switch e.Type {
 			case TypeDir:
-				err = atCall(syscall.SYS_MKDIRAT, uintptr(fd), name, 0700, nil, 0)
+				err = farmMkdir(fd, name)
 				if err == nil {
 					var nfd int
-					r, _, errno := syscall.RawSyscall6(syscall.SYS_OPENAT, uintptr(fd), uintptr(unsafe.Pointer(&name[0])), syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0, 0, 0)
-					nfd = int(r)
-					if errno != 0 {
-						err = errno
-					}
+					nfd, err = farmOpenDir(fd, name)
 					if err == nil {
 						c := f.dirOf[i]
 						f.fds[c] = nfd
@@ -255,7 +236,7 @@ func (f *farm) dir(d int32, buf *[2][]byte) {
 				b = hex.AppendEncode(b, e.Sum[1:])
 				b = append(appendMode(append(b, '-'), e.Mode), 0)
 				buf[1], ok2 = b, true
-				err = atCall(syscall.SYS_LINKAT, uintptr(f.objfd), b, uintptr(fd), name, 0)
+				err = farmLink(f.objfd, b, fd, name)
 				if err == syscall.EMLINK {
 					err = copyAt(f.objfd, string(b[:len(b)-1]), fd, string(name[:len(name)-1]), e.Mode)
 				}
@@ -264,10 +245,7 @@ func (f *farm) dir(d int32, buf *[2][]byte) {
 				}
 			case TypeSymlink:
 				buf[1], ok2 = cpath(buf[1], e.Target)
-				_, _, errno := syscall.RawSyscall(syscall.SYS_SYMLINKAT, uintptr(unsafe.Pointer(&buf[1][0])), uintptr(fd), uintptr(unsafe.Pointer(&name[0])))
-				if errno != 0 {
-					err = errno
-				}
+				err = farmSymlink(buf[1], fd, name)
 			}
 			if !ok1 || (e.Type != TypeDir && !ok2) {
 				err = syscall.EINVAL
@@ -284,13 +262,23 @@ func (f *farm) dir(d int32, buf *[2][]byte) {
 	}
 	mode := f.dirMode(d)
 	if mode != 0700 && !f.failed() {
-		_, _, errno := syscall.RawSyscall(syscall.SYS_FCHMOD, uintptr(fd), uintptr(mode), 0)
-		if errno != 0 {
+		err := farmChmod(fd, mode)
+		if err != nil {
 			path := "."
 			if d != 0 {
 				path = f.m.Entries[f.dirs[d]].Path
 			}
-			f.fail(&os.PathError{Op: "chmod", Path: path, Err: errno})
+			f.fail(&os.PathError{Op: "chmod", Path: path, Err: err})
+		}
+	}
+	if !f.failed() {
+		err := finishDirectory(fd)
+		if err != nil {
+			path := "."
+			if d != 0 {
+				path = f.m.Entries[f.dirs[d]].Path
+			}
+			f.fail(&os.PathError{Op: "sync directory", Path: path, Err: err})
 		}
 	}
 	syscall.Close(fd)
@@ -310,7 +298,7 @@ func copyAt(objfd int, rel string, dirfd int, name string, mode uint32) error {
 		return err
 	}
 	defer src.Close()
-	dfd, err := syscall.Openat(dirfd, name, syscall.O_WRONLY|syscall.O_CREAT|syscall.O_EXCL|syscall.O_CLOEXEC, 0600)
+	dfd, err := openat(dirfd, name, syscall.O_WRONLY|syscall.O_CREAT|syscall.O_EXCL|syscall.O_CLOEXEC, 0600)
 	if err != nil {
 		return err
 	}
@@ -318,6 +306,9 @@ func copyAt(objfd int, rel string, dirfd int, name string, mode uint32) error {
 	_, err = io.Copy(dst, src)
 	if err == nil {
 		err = syscall.Fchmod(dfd, mode)
+	}
+	if err == nil {
+		err = finishObjectData(dst)
 	}
 	cerr := dst.Close()
 	if err == nil {

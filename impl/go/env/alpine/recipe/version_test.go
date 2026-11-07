@@ -1,4 +1,4 @@
-package alpine
+package recipe
 
 import (
 	"bytes"
@@ -60,9 +60,16 @@ func TestVersionValidateAndMatch(t *testing.T) {
 // The pinned apk-tools clone's version.data, when present, must pass.
 func TestVersionData(t *testing.T) {
 	_, file, _, _ := runtime.Caller(0)
-	p := filepath.Join(filepath.Dir(file), "../../../../reference/ram-env/repos/alpine__apk-tools/test/unit/version.data")
+	p := filepath.Join(filepath.Dir(file), "../../../../../reference/ram-env/repos/alpine__apk-tools/test/unit/version.data")
+	explicit := os.Getenv("STING_APK_VERSION_DATA")
+	if explicit != "" {
+		p = explicit
+	}
 	data, err := os.ReadFile(p)
 	if err != nil {
+		if explicit != "" {
+			t.Fatal(err)
+		}
 		t.Skip("apk-tools clone not available")
 	}
 	var out bytes.Buffer

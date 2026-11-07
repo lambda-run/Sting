@@ -7,6 +7,7 @@
  * calls and are therefore written out against the resolved SSL_ctrl.
  */
 #include "sting/http.h"
+#include "openssl_platform.h"
 
 #include <dlfcn.h>
 #include <errno.h>
@@ -31,6 +32,8 @@ FN(SSL_CTX_ctrl);
 FN(SSL_CTX_set_options);
 FN(SSL_CTX_set_verify);
 FN(SSL_CTX_load_verify_dir);
+FN(SSL_CTX_load_verify_file);
+FN(SSL_CTX_set_default_verify_paths);
 FN(SSL_new);
 FN(SSL_free);
 FN(SSL_set_fd);
@@ -104,9 +107,9 @@ static char crypto_err[256];
 
 static void load_crypto(void)
 {
-	void *crypto = dlopen("libcrypto.so.3", RTLD_NOW | RTLD_LOCAL);
+	void *crypto = dlopen(ST_OPENSSL_CRYPTO, RTLD_NOW | RTLD_LOCAL);
 	if (!crypto) {
-		snprintf(crypto_err, sizeof crypto_err, "cannot load OpenSSL 3 (libcrypto.so.3): %s", dlerror());
+		snprintf(crypto_err, sizeof crypto_err, "cannot load OpenSSL 3 (%s): %s", ST_OPENSSL_CRYPTO, dlerror());
 		return;
 	}
 #define SYM(name)                                                                                  \
@@ -156,11 +159,10 @@ static int crypto_init(void)
 
 static int load(void)
 {
-	/* OpenSSL 3.0.2 sonames on this host: /usr/lib/x86_64-linux-gnu/libssl.so.3, libcrypto.so.3. */
-	void *crypto = dlopen("libcrypto.so.3", RTLD_NOW | RTLD_LOCAL);
-	void *ssl = crypto ? dlopen("libssl.so.3", RTLD_NOW | RTLD_LOCAL) : NULL;
+	void *crypto = dlopen(ST_OPENSSL_CRYPTO, RTLD_NOW | RTLD_LOCAL);
+	void *ssl = crypto ? dlopen(ST_OPENSSL_SSL, RTLD_NOW | RTLD_LOCAL) : NULL;
 	if (!ssl) {
-		snprintf(init_err, sizeof init_err, "tls: cannot load OpenSSL 3 (libssl.so.3): %s", dlerror());
+		snprintf(init_err, sizeof init_err, "tls: cannot load OpenSSL 3 (%s): %s", ST_OPENSSL_SSL, dlerror());
 		return -1;
 	}
 #define SYM(lib, name)                                                                             \
@@ -178,6 +180,8 @@ static int load(void)
 	SYM(ssl, SSL_CTX_set_options);
 	SYM(ssl, SSL_CTX_set_verify);
 	SYM(ssl, SSL_CTX_load_verify_dir);
+	SYM(ssl, SSL_CTX_load_verify_file);
+	SYM(ssl, SSL_CTX_set_default_verify_paths);
 	SYM(ssl, SSL_new);
 	SYM(ssl, SSL_free);
 	SYM(ssl, SSL_set_fd);
@@ -190,7 +194,6 @@ static int load(void)
 	SYM(ssl, SSL_get_verify_result);
 	SYM(crypto, ERR_get_error);
 	SYM(crypto, ERR_error_string_n);
-	SYM(crypto, ERR_clear_error);
 	SYM(crypto, X509_verify_cert_error_string);
 	if (crypto_init() < 0) {
 		snprintf(init_err, sizeof init_err, "tls: %s", st_errmsg());
@@ -207,7 +210,10 @@ static int load(void)
 		snprintf(init_err, sizeof init_err, "tls: SSL_CTX_new failed");
 		return -1;
 	}
-	p_SSL_CTX_ctrl(ctx, SSL_CTRL_SET_MIN_PROTO_VERSION, TLS1_2_VERSION, NULL);
+	if (!p_SSL_CTX_ctrl(ctx, SSL_CTRL_SET_MIN_PROTO_VERSION, TLS1_2_VERSION, NULL)) {
+		snprintf(init_err, sizeof init_err, "tls: cannot enforce TLS 1.2 minimum");
+		return -1;
+	}
 	/* Bodies are framed by HTTP (content-length/chunked), so a peer that
 	 * closes without close_notify is an EOF, not an error. */
 	p_SSL_CTX_set_options(ctx, SSL_OP_IGNORE_UNEXPECTED_EOF | SSL_OP_NO_COMPRESSION);
@@ -216,25 +222,51 @@ static int load(void)
 			       SSL_MODE_RELEASE_BUFFERS,
 		       NULL);
 	p_SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, NULL);
-	/* Hashed directory lookup: certificates are read per issuer hash when a
-	 * chain needs them, never the whole bundle. */
+	/* Explicit trust paths never fall back to the machine's default roots. */
 	const char *dir = getenv("SSL_CERT_DIR");
-	if (!dir || !*dir)
-		dir = "/etc/ssl/certs";
-	if (!p_SSL_CTX_load_verify_dir(ctx, dir)) {
+	const char *file = getenv("SSL_CERT_FILE");
+	bool custom_dir = dir && *dir, custom_file = file && *file;
+	if (custom_dir && !p_SSL_CTX_load_verify_dir(ctx, dir)) {
 		snprintf(init_err, sizeof init_err, "tls: cannot use CA directory %s", dir);
 		return -1;
+	}
+	if (custom_file && !p_SSL_CTX_load_verify_file(ctx, file)) {
+		snprintf(init_err, sizeof init_err, "tls: cannot use CA file %s", file);
+		return -1;
+	}
+	if (!custom_dir && !custom_file) {
+#if defined(__APPLE__)
+		/* Homebrew OpenSSL's compiled defaults include its maintained PEM
+		 * bundle; macOS does not supply Linux's populated hashed directory.
+		 * This does not import certificates from the macOS Keychain. */
+		if (!p_SSL_CTX_set_default_verify_paths(ctx)) {
+			snprintf(init_err, sizeof init_err, "tls: cannot use OpenSSL default CA paths");
+			return -1;
+		}
+#else
+		/* Keep Linux's on-demand hashed-directory lookup and footprint. */
+		if (!p_SSL_CTX_load_verify_dir(ctx, "/etc/ssl/certs")) {
+			snprintf(init_err, sizeof init_err, "tls: cannot use CA directory /etc/ssl/certs");
+			return -1;
+		}
+#endif
 	}
 	catch_sigpipe();
 	return 0;
 }
 
+static pthread_once_t tls_once = PTHREAD_ONCE_INIT;
+static int tls_state;
+
+static void load_tls_once(void)
+{
+	tls_state = load();
+}
+
 int st_tls_init(void)
 {
-	static int state; /* 0 untried, 1 ok, -1 failed */
-	if (!state)
-		state = load() == 0 ? 1 : -1;
-	if (state < 0) {
+	pthread_once(&tls_once, load_tls_once);
+	if (tls_state < 0) {
 		st_seterr("%s", init_err);
 		return -1;
 	}

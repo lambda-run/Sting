@@ -35,6 +35,9 @@
 #include "sting/config.h"
 #include "sting/http.h"
 #include "sting/json.h"
+#include "sting/memory.h"
+#include "sting/signals.h"
+#include "sting/term.h"
 
 #define MAX_TOOL_ARGS (1u << 20)
 #define MAX_RETRIES 3
@@ -1663,7 +1666,7 @@ static void send_request(st_llm_call *c)
 			      .idle_timeout_ns = 600LL * 1000000000};
 	st_http_handler h = {.ud = c, .on_head = on_head, .on_body = on_body, .on_done = on_done};
 	c->http = st_http_start(c->loop, &rq, &h);
-	explicit_bzero(hdr.p, hdr.n);
+	st_secure_zero(hdr.p, hdr.n);
 	st_buf_free(&hdr);
 	st_buf_free(&body);
 	if (!c->http) {
@@ -1753,25 +1756,36 @@ typedef struct {
 	bool json, in_thinking;
 	char op[ST_ID_LEN + 1];
 	int rc;
-	int sigpipe[2];
+	st_signals *signals;
+	st_out *output;
+	bool finished, cancelled, output_failed;
 } cli;
 
-static void cli_write(const char *p, size_t n)
+static void cli_stop_if_ready(void *ud)
 {
-	while (n) {
-		ssize_t w = write(1, p, n);
-		if (w < 0 && errno == EINTR)
-			continue;
-		if (w <= 0)
-			return;
-		p += w;
-		n -= (size_t)w;
-	}
+	cli *k = ud;
+	if (k->finished && (k->cancelled || k->output_failed || !st_out_pending(k->output)))
+		st_loop_stop(k->loop);
 }
 
-static void cli_puts(const char *s)
+static void cli_output_error(void *ud, int error)
 {
-	cli_write(s, strlen(s));
+	cli *k = ud;
+	k->output_failed = true;
+	k->rc = 1;
+	fprintf(stderr, "sting llm: stdout: %s\n", strerror(error));
+	if (k->call) st_llm_cancel(k->call);
+	cli_stop_if_ready(k);
+}
+
+static void cli_write(cli *k, const char *p, size_t n)
+{
+	st_out_write(k->output, p, n);
+}
+
+static void cli_puts(cli *k, const char *s)
+{
+	cli_write(k, s, strlen(s));
 }
 
 static void cli_envelope(cli *k, st_kind kind, const void *body)
@@ -1780,7 +1794,7 @@ static void cli_envelope(cli *k, st_kind kind, const void *body)
 	st_envelope *e = st_envelope_new(from, to, k->op, kind, body);
 	st_buf b = {0};
 	if (st_envelope_encode(e, &b) == 0)
-		cli_write(b.p, b.n);
+		cli_write(k, b.p, b.n);
 	else
 		fprintf(stderr, "sting llm: %s\n", st_errmsg());
 	st_buf_free(&b);
@@ -1797,11 +1811,11 @@ static void cli_delta(void *ud, const char *channel, const char *text, size_t n)
 	}
 	bool thinking = !strcmp(channel, "thinking");
 	if (thinking && !k->in_thinking)
-		cli_puts("\x1b[2m");
+		cli_puts(k, "\x1b[2m");
 	else if (!thinking && k->in_thinking)
-		cli_puts("\x1b[0m\n");
+		cli_puts(k, "\x1b[0m\n");
 	k->in_thinking = thinking;
-	cli_write(text, n);
+	cli_write(k, text, n);
 }
 
 static void cli_tool(void *ud, const st_tool_call *t)
@@ -1813,7 +1827,7 @@ static void cli_tool(void *ud, const st_tool_call *t)
 	}
 	st_buf b = {0};
 	st_buf_printf(&b, "\n⏺ %.*s %.*s\n", (int)t->name.n, t->name.p, (int)t->args.n, t->args.p);
-	cli_write(b.p, b.n);
+	cli_write(k, b.p, b.n);
 	st_buf_free(&b);
 }
 
@@ -1822,52 +1836,60 @@ static void cli_finish(void *ud, const st_done *d, const st_message *m, const st
 	cli *k = ud;
 	k->call = NULL;
 	if (k->in_thinking && !k->json)
-		cli_puts("\x1b[0m");
+		cli_puts(k, "\x1b[0m");
 	if (err) {
 		if (k->json) {
 			cli_envelope(k, ST_KIND_ERROR, err);
 		} else {
-			cli_puts("\n");
+			cli_puts(k, "\n");
 			fprintf(stderr, "sting llm: llm: %.*s: %.*s\n", (int)err->code.n, err->code.p, (int)err->message.n,
 				err->message.p);
 		}
 		k->rc = 1;
 	} else if (k->json) {
 		cli_envelope(k, ST_KIND_DONE, d);
-		k->rc = 0;
+		k->rc = k->output_failed ? 1 : 0;
 	} else {
-		cli_puts("\n");
+		cli_puts(k, "\n");
 		fprintf(stderr, "[%.*s stop=%.*s in=%lld out=%lld cache_read=%lld cache_write=%lld]\n", (int)d->model.n,
 			d->model.p, (int)d->stop.n, d->stop.p, (long long)d->usage.input_tokens,
 			(long long)d->usage.output_tokens, (long long)d->usage.cache_read_tokens,
 			(long long)d->usage.cache_write_tokens);
-		k->rc = 0;
+		k->rc = k->output_failed ? 1 : 0;
 	}
-	st_loop_stop(k->loop);
+	k->finished = true;
+	if (!k->cancelled) st_out_flush(k->output);
+	cli_stop_if_ready(k);
 }
 
-static int cli_sigfd = -1;
-
-static void on_sigint(int sig)
-{
-	char b = 1;
-	ssize_t w = write(cli_sigfd, &b, 1);
-	(void)w;
-	(void)sig;
-}
-
-static void on_sigpipe_fd(st_loop *l, int fd, uint32_t ev, void *ud)
+static void on_cli_signal(st_loop *l, int fd, uint32_t ev, void *ud)
 {
 	cli *k = ud;
-	char b[16];
-	ssize_t r = read(fd, b, sizeof b);
-	(void)r;
-	if (k->call)
+	int sig, result;
+	bool cancel = false;
+	while ((result = st_signals_next(k->signals, &sig)) == 1)
+		cancel = true;
+	if (result < 0) {
+		fprintf(stderr, "sting llm: cannot read signals: %s\n", strerror(errno));
+		cancel = true;
+	}
+	if (cancel) { k->cancelled = true; k->rc = 1; }
+	if (cancel && k->call)
 		st_llm_cancel(k->call);
+	cli_stop_if_ready(k);
 }
 
 static void print_rss(const char *when)
 {
+#if defined(__APPLE__)
+	int64_t rss, peak;
+	if (st_memory_sample(&rss, &peak) < 0) {
+		fprintf(stderr, "[rss %s: self sample unavailable: %s]\n", when, st_errmsg());
+		return;
+	}
+	fprintf(stderr, "[rss %s: resident_size=%lld KiB ru_maxrss=%lld KiB; self only, excludes helpers/VM; sources: %s; %s]\n",
+		when, (long long)rss, (long long)peak, ST_MEMORY_RSS_SOURCE, ST_MEMORY_PEAK_SOURCE);
+#else
 	FILE *f = fopen("/proc/self/status", "r");
 	if (!f)
 		return;
@@ -1884,6 +1906,7 @@ static void print_rss(const char *when)
 	}
 	fclose(f);
 	fprintf(stderr, "[rss %s: VmRSS=%s VmHWM=%s RssAnon=%s RssFile=%s]\n", when, rss, hwm, anon, file);
+#endif
 }
 
 static const char *flag_value(int argc, char **argv, int *i, const char *name)
@@ -1937,14 +1960,27 @@ int cmd_llm(int argc, char **argv)
 	}
 	cli k = {.json = json, .rc = 1};
 	st_new_id(k.op);
-	k.loop = st_loop_new();
-	if (pipe2(k.sigpipe, O_CLOEXEC | O_NONBLOCK) == 0) {
-		cli_sigfd = k.sigpipe[1];
-		struct sigaction sa = {.sa_handler = on_sigint};
-		sigemptyset(&sa.sa_mask);
-		sigaction(SIGINT, &sa, NULL);
-		st_loop_add_fd(k.loop, k.sigpipe[0], ST_EV_READ, on_sigpipe_fd, &k);
+	sigset_t set;
+	sigemptyset(&set);
+	sigaddset(&set, SIGINT);
+	sigaddset(&set, SIGTERM);
+	sigaddset(&set, SIGHUP);
+	k.signals = st_signals_new(&set);
+	if (!k.signals) {
+		fprintf(stderr, "sting llm: cannot own signals: %s\n", strerror(errno));
+		st_buf_free(&prompt);
+		return 1;
 	}
+	k.loop = st_loop_new();
+	if (st_loop_add_fd(k.loop, st_signals_fd(k.signals), ST_EV_READ, on_cli_signal, &k) < 0) {
+		fprintf(stderr, "sting llm: cannot watch signals: %s\n", st_errmsg());
+		goto cleanup;
+	}
+	k.output = st_out_new(k.loop, STDOUT_FILENO);
+	st_out_protect_pipe(k.output);
+	st_out_on_error(k.output, cli_output_error, &k);
+	st_out_on_drain(k.output, cli_stop_if_ready, &k);
+	if (st_out_error(k.output)) goto cleanup;
 	st_part part = {.type = S("text"), .text = {prompt.p, prompt.n}};
 	st_message msg = {.role = S("user"), .parts = &part, .n_parts = 1};
 	st_model_request req = {.model = S(model), .system = S(system), .messages = &msg, .n_messages = 1,
@@ -1960,10 +1996,13 @@ int cmd_llm(int argc, char **argv)
 		if (rss)
 			print_rss("after call");
 	}
+cleanup:
+	st_out_free(k.output);
+	st_loop_del_fd(k.loop, st_signals_fd(k.signals));
 	st_loop_free(k.loop);
-	if (cli_sigfd >= 0) {
-		close(k.sigpipe[0]);
-		close(k.sigpipe[1]);
+	if (st_signals_close(k.signals, true) < 0) {
+		fprintf(stderr, "sting llm: cannot release signals: %s\n", strerror(errno));
+		k.rc = 1;
 	}
 	st_buf_free(&prompt);
 	return k.rc;

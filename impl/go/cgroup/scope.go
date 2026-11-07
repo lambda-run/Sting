@@ -1,3 +1,5 @@
+//go:build linux
+
 // Package cgroup gives the sandboxes of a session the memory limits of
 // spec/env.md section 8.5: a delegated transient scope from the systemd
 // user manager (requested over D-Bus, standard library only), a template

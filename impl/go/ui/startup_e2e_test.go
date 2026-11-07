@@ -23,7 +23,7 @@ import (
 func stingEnv(t *testing.T, home string, extra ...string) []string {
 	env := append([]string{
 		"HOME=" + home, "PATH=" + os.Getenv("PATH"), "TERM=xterm-256color", "LANG=C.UTF-8", "USER=tester",
-		"XDG_RUNTIME_DIR=" + t.TempDir(), "XDG_STATE_HOME=" + t.TempDir(), "XDG_CONFIG_DIRS=" + t.TempDir(),
+		"XDG_RUNTIME_DIR=" + sockDir(t), "XDG_STATE_HOME=" + t.TempDir(), "XDG_CONFIG_DIRS=" + t.TempDir(),
 	}, rttest.ProcessEnv(t)...)
 	return append(env, extra...)
 }

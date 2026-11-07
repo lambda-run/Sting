@@ -151,7 +151,7 @@ func (s *Store) setRef(f *os.File, name string, g Generation) error {
 	if err != nil {
 		return err
 	}
-	return f.Sync()
+	return finishTextData(f)
 }
 
 // UpdateRef points ref name at envID with reason ("build", "commit

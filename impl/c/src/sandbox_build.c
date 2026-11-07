@@ -167,13 +167,16 @@ static int open_file_at(int dirfd, const char *path, const char *name, st_buf *e
 		return -1;
 	}
 	struct stat st;
-	if (fstat(fd, &st) < 0 || S_ISDIR(st.st_mode) || S_ISLNK(st.st_mode)) {
+	if (fstat(fd, &st) < 0) {
 		int e = errno;
 		close(fd);
-		if (S_ISDIR(st.st_mode) || S_ISLNK(st.st_mode))
-			st_buf_printf(err, "%s: not a file", path);
-		else
-			st_buf_printf(err, "%s: %s", path, sb_errtext(e, t));
+		st_buf_printf(err, "%s: %s", path, sb_errtext(e, t));
+		errno = e;
+		return -1;
+	}
+	if (S_ISDIR(st.st_mode) || S_ISLNK(st.st_mode)) {
+		close(fd);
+		st_buf_printf(err, "%s: not a file", path);
 		return -1;
 	}
 	return fd;

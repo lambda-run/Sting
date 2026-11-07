@@ -1,7 +1,6 @@
 package ui
 
 import (
-	"bufio"
 	"bytes"
 	"encoding/json"
 	"fmt"
@@ -12,13 +11,13 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
 	"syscall"
 	"testing"
 	"time"
-	"unsafe"
 
 	"github.com/lambda-run/Sting/judge"
 	"github.com/lambda-run/Sting/sandbox/rt/rttest"
@@ -129,23 +128,6 @@ func fakeAnthropic(t *testing.T) *httptest.Server {
 }
 
 // pty opens a pseudo-terminal pair (test copy of shell.openPTY).
-func openTestPTY(t *testing.T, rows, cols uint16) (*os.File, *os.File) {
-	m, err := os.OpenFile("/dev/ptmx", os.O_RDWR|syscall.O_NOCTTY, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var unlock int32
-	syscall.Syscall(syscall.SYS_IOCTL, m.Fd(), syscall.TIOCSPTLCK, uintptr(unsafe.Pointer(&unlock)))
-	var n uint32
-	syscall.Syscall(syscall.SYS_IOCTL, m.Fd(), syscall.TIOCGPTN, uintptr(unsafe.Pointer(&n)))
-	s, err := os.OpenFile("/dev/pts/"+strconv.Itoa(int(n)), os.O_RDWR|syscall.O_NOCTTY, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	ws := [4]uint16{rows, cols, 0, 0}
-	syscall.Syscall(syscall.SYS_IOCTL, s.Fd(), syscall.TIOCSWINSZ, uintptr(unsafe.Pointer(&ws)))
-	return m, s
-}
 
 type ttyLog struct {
 	mu  sync.Mutex
@@ -191,23 +173,8 @@ func tailStr(s string, n int) string {
 	return s
 }
 
-func rssKB(pid int, field string) int {
-	f, err := os.Open("/proc/" + strconv.Itoa(pid) + "/status")
-	if err != nil {
-		return -1
-	}
-	defer f.Close()
-	sc := bufio.NewScanner(f)
-	for sc.Scan() {
-		v, ok := strings.CutPrefix(sc.Text(), field+":")
-		if ok {
-			n, _ := strconv.Atoi(strings.TrimSuffix(strings.TrimSpace(v), " kB"))
-			return n
-		}
-	}
-	return -1
-}
-
+// rssKB reads a process RSS field: /proc/<pid>/status on Linux, the Darwin
+// proc_info equivalents in rss_darwin_test.go.
 // buildSting builds this module's binary, or returns $STING_BIN: the end-
 // to-end tests drive any implementation of the spec (the C build too).
 func buildSting(t *testing.T) string {
@@ -233,15 +200,15 @@ func TestEndToEndPTY(t *testing.T) {
 	srv := fakeAnthropic(t)
 	defer srv.Close()
 	home := t.TempDir()
-	project := t.TempDir()
+	project := sockDir(t)
 	os.WriteFile(filepath.Join(project, "README"), []byte("project\n"), 0o644)
 	m, s := openTestPTY(t, 40, 120)
 	defer m.Close()
-	cmd := exec.Command(bin)
+	cmd := exec.Command(bin, frontendArgs()...)
 	cmd.Dir = project
 	cmd.Env = []string{
 		"HOME=" + home, "PATH=" + os.Getenv("PATH"), "TERM=xterm-256color", "LANG=C.UTF-8", "USER=tester",
-		"XDG_RUNTIME_DIR=" + t.TempDir(), "ANTHROPIC_API_KEY=test-key",
+		"XDG_RUNTIME_DIR=" + sockDir(t), "ANTHROPIC_API_KEY=test-key",
 		"STING_ANTHROPIC_BASE_URL=" + srv.URL, "STING_MODEL=anthropic/claude-test",
 	}
 	cmd.Env = append(cmd.Env, rttest.ProcessEnv(t)...)
@@ -331,19 +298,23 @@ func TestServeAndAttach(t *testing.T) {
 	bin := buildSting(t)
 	srv := fakeAnthropic(t)
 	defer srv.Close()
-	project := t.TempDir()
+	project := sockDir(t)
+	r, err := filepath.EvalSymlinks(project)
+	if err == nil {
+		project = r
+	}
 	env := []string{
 		"HOME=" + t.TempDir(), "PATH=" + os.Getenv("PATH"), "TERM=xterm-256color", "LANG=C.UTF-8", "USER=tester",
-		"XDG_RUNTIME_DIR=" + t.TempDir(), "ANTHROPIC_API_KEY=test-key",
+		"XDG_RUNTIME_DIR=" + sockDir(t), "ANTHROPIC_API_KEY=test-key",
 		"STING_ANTHROPIC_BASE_URL=" + srv.URL, "STING_MODEL=anthropic/claude-test",
 	}
 	env = append(env, rttest.ProcessEnv(t)...)
-	serve := exec.Command(bin, "serve", "--session", "t1")
+	serve := exec.Command(bin, append([]string{"serve", "--session", "t1"}, frontendArgs()...)...)
 	serve.Dir = project
 	serve.Env = env
 	var serveLog ttyLog
 	serve.Stdout, serve.Stderr = &serveLog, &serveLog
-	err := serve.Start()
+	err = serve.Start()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -446,9 +417,9 @@ func TestLiveSmoke(t *testing.T) {
 	bin := buildSting(t)
 	m, s := openTestPTY(t, 40, 140)
 	defer m.Close()
-	cmd := exec.Command(bin)
+	cmd := exec.Command(bin, frontendArgs()...)
 	cmd.Dir = t.TempDir()
-	cmd.Env = append(os.Environ(), "XDG_RUNTIME_DIR="+t.TempDir(), "XDG_STATE_HOME="+t.TempDir(), "TERM=xterm-256color")
+	cmd.Env = append(os.Environ(), "XDG_RUNTIME_DIR="+sockDir(t), "XDG_STATE_HOME="+t.TempDir(), "TERM=xterm-256color")
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = s, s, s
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Setctty: true, Ctty: 0}
 	err := cmd.Start()
@@ -477,4 +448,14 @@ func TestLiveSmoke(t *testing.T) {
 	cmd.Wait()
 	t.Logf("screen:\n%s", tailStr(log.plain()[mark:], 2500))
 	t.Logf("RSS idle %d kB, peak sampled during the live stream %d kB", idle, peak)
+}
+
+// frontendArgs are the interactive binary's arguments on this platform.
+// Darwin has no sandbox backend yet (the Linux guest), so agent tasks run
+// in the explicitly warned --no-sandbox host mode; nothing is stubbed.
+func frontendArgs() []string {
+	if runtime.GOOS == "darwin" {
+		return []string{"--no-sandbox"}
+	}
+	return nil
 }

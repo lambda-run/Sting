@@ -17,6 +17,10 @@ import Virtualization
 
 @main
 struct VZLaunch {
+    // vsock port for the guest→host 127.0.0.1 forwarder; the guest's loopback
+    // proxy dials VMADDR_CID_HOST:netFwdPort carrying the target port.
+    static let netFwdPort: UInt32 = 1026
+
     static func main() {
         do {
             let cfg = try Config.parse(CommandLine.arguments)
@@ -36,8 +40,10 @@ struct VZLaunch {
         var memoryMiB: UInt64 = 4096
         var vsockPort: UInt32 = 1024
         var vsockUnix: String?
-        var efi = false
         var nvram: URL?
+        var efi = false
+        var identifier: URL = URL(fileURLWithPath:
+            NSHomeDirectory() + "/.local/share/sting/vmvz/vz-identifier")
         var cmdline: String =
             "console=ttyS0 panic=1 oops=panic printk.devkmsg=on quiet"
 
@@ -121,8 +127,29 @@ struct VZLaunch {
         }
         vm.cpuCount = c.cpus
         vm.memorySize = c.memoryMiB * 1024 * 1024
-        // NO VZNetworkDevice — the guest has no network by construction.
+        // NO VZNetworkDevice: guest↔host 127.0.0.1 is bridged over the vsock
+        // NetForwardListener, not a NIC.
         vm.entropyDevices = [VZVirtioEntropyDeviceConfiguration()]
+
+        // The VZ EFI firmware needs a platform configuration and a graphics
+        // device (GOP) to run its boot path — without a display the firmware
+        // never scans the ESP (Lima attaches both for headless guests too).
+        let mid: VZGenericMachineIdentifier
+        if let data = try? Data(contentsOf: c.identifier),
+            let m = VZGenericMachineIdentifier(dataRepresentation: data) {
+            mid = m
+        } else {
+            mid = VZGenericMachineIdentifier()
+            try? mid.dataRepresentation.write(to: c.identifier)
+        }
+        let platform = VZGenericPlatformConfiguration()
+        platform.machineIdentifier = mid
+        vm.platform = platform
+
+        let gpu = VZVirtioGraphicsDeviceConfiguration()
+        gpu.scanouts = [VZVirtioGraphicsScanoutConfiguration(
+            widthInPixels: 1280, heightInPixels: 800)]
+        vm.graphicsDevices = [gpu]
 
         let serial = VZVirtioConsoleDeviceSerialPortConfiguration()
         serial.attachment = VZFileHandleSerialPortAttachment(
@@ -165,10 +192,17 @@ struct VZLaunch {
 
         // vsock bridge: the guest listens on c.vsockPort; the host dials
         // per-operation connections on demand through socketDevice.
+        let socketDevice = machine.socketDevices[0] as! VZVirtioSocketDevice
         if let vsockUnix = c.vsockUnix {
             try VsockBridge(unixPath: vsockUnix, port: c.vsockPort,
-                            device: machine.socketDevices[0] as! VZVirtioSocketDevice).serve()
+                            device: socketDevice).serve()
         }
+        // guest→host 127.0.0.1 forwarder: the guest's loopback proxy dials
+        // VMADDR_CID_HOST:netFwdPort carrying the target port; each accepted
+        // connection is forwarded to the host's own 127.0.0.1 listener.
+        let fwd = NetForwardListener()
+        socketDevice.setSocketListener(fwd.listener, forPort: Self.netFwdPort)
+        fwd.listener.delegate = fwd
 
         // Own the VM until a stop signal; dispatchMain pumps VZ callbacks.
         signal(SIGTERM) { _ in exit(0) }
@@ -333,4 +367,65 @@ final class VsockBridge {
         }
     }
 
+}
+
+// MARK: - guest→host 127.0.0.1 forwarder
+// The guest runs a loopback proxy bound to 127.0.0.1 on its ephemeral range;
+// each accepted connection is bridged over vsock to VZLaunch.netFwdPort. The
+// first two bytes the guest sends are the target port (big-endian) — this
+// listener connect()s the host's 127.0.0.1:<port> and pumps both directions.
+final class NetForwardListener: NSObject, VZVirtioSocketListenerDelegate {
+    let listener = VZVirtioSocketListener()
+
+    func listener(_ listener: VZVirtioSocketListener,
+                  shouldAcceptNewConnection connection: VZVirtioSocketConnection,
+                  from socketDevice: VZVirtioSocketDevice) -> Bool {
+        let fd = connection.fileDescriptor
+        DispatchQueue.global().async {
+            defer { _ = connection } // keep conn alive for the bridge
+            self.bridge(fd)
+        }
+        return true
+    }
+
+    func bridge(_ vfd: Int32) {
+        var hdr = [UInt8](repeating: 0, count: 2)
+        var got = 0
+        while got < 2 {
+            let n = hdr.withUnsafeMutableBufferPointer { bp in
+                read(vfd, bp.baseAddress! + got, 2 - got)
+            }
+            if n <= 0 { close(vfd); return }
+            got += n
+        }
+        let port = (UInt16(hdr[0]) << 8) | UInt16(hdr[1])
+        let h = socket(AF_INET, SOCK_STREAM, 0)
+        var sa = sockaddr_in()
+        sa.sin_family = sa_family_t(AF_INET); sa.sin_port = port.bigEndian
+        sa.sin_addr.s_addr = in_addr_t(0x0100007f) // 127.0.0.1 network order
+        let c = withUnsafeMutablePointer(to: &sa) { p in
+            p.withMemoryRebound(to: sockaddr.self, capacity: 1) { sp in
+                connect(h, sp, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard c == 0 else { close(h); close(vfd); return }
+        var buf = [UInt8](repeating: 0, count: 1 << 15)
+        var fds = [pollfd(), pollfd()]
+        while true {
+            fds[0] = pollfd(fd: vfd, events: Int16(POLLIN), revents: 0)
+            fds[1] = pollfd(fd: h, events: Int16(POLLIN), revents: 0)
+            if poll(&fds, 2, -1) < 0 { break }
+            var eof = 0
+            if fds[0].revents & Int16(POLLIN | POLLHUP) != 0 {
+                let n = read(vfd, &buf, buf.count)
+                if n > 0 { _ = write(h, buf, n) } else { eof += 1 }
+            }
+            if fds[1].revents & Int16(POLLIN | POLLHUP) != 0 {
+                let n = read(h, &buf, buf.count)
+                if n > 0 { _ = write(vfd, buf, n) } else { eof += 1 }
+            }
+            if eof > 0 { break }
+        }
+        close(h); close(vfd)
+    }
 }

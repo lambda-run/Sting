@@ -7,6 +7,7 @@
   "packages": ["ai", "catalog", "utils", "wire", "omptype", "natives"],
   "upstream_lock": "bun.lock inside the source archive is unmodified",
   "helper_lock": "bun.lock pins the released native addon and its registry integrity",
+  "platform_pins": "platforms.json selects pinned Linux x64 baseline, Linux arm64 and Darwin arm64 packages/compile targets; bun.lock retains registry SHA-512 integrity for each",
   "build_time_patches": [
     {
       "file": "packages/ai/src/utils/leaked-thinking-stream.ts",
@@ -41,13 +42,13 @@
   "helper_entrypoint": "entry.ts: shared CLI parsing and dependency-free redaction; explicit remote PTY dispatch before lazy initialization of the complete local engine",
   "remote_cli_lifecycle": "bridge.ts owns SIGINT/SIGTERM, terminal restoration and socket closure while connecting or open; no local credential engine or grant export in host-owned mode",
   "bundled_runtime": ["Bun", "all upstream registry login and custom provider hooks"],
-  "adjacent_runtime": ["full unchanged pi-natives Linux x64 baseline addon"],
+  "adjacent_runtime": ["full unchanged platform-specific pi-natives addon; historical Linux pin retained in native_addon, all current platform hashes in platforms.json"],
   "aot_flags": {"bytecode": true, "format": "esm", "minify": false, "autoload_dotenv": false, "autoload_bunfig": false},
   "private_resolver": "resolve-server --stdio; native-owned FIFO/socket descriptors only; bounded semantic NDJSON; no HTTP endpoint or browser bridge",
   "inference_retry_policy": "retry-policy.ts: inference-only generic retry ownership at the finite API transport boundaries; real auth and protocol/semantic recovery retained",
   "attempt_accounting": "attempts.ts and attempt-patches.ts: actual request-local generation, transport and control dispatch totals; no credential/URL/body payloads retained; not billing or server-internal model-call counts",
   "runtime_requirements": {
-    "os": "Linux x64 glibc",
+    "os": "Linux x64/arm64 glibc or macOS arm64; see platforms.json",
     "browser_sso": "Chromium executable through STING_AUTH_CHROMIUM or chromium/chromium-browser/google-chrome/google-chrome-stable on PATH, with a graphical session; every browser login uses a new private profile",
     "oauth_callback": "provider-defined loopback callback ports or the actual upstream manual/device login flow",
     "trusted_extensions": "explicit filesystem modules selected by STING_AUTH_CONFIG extensions; not static frontend code"

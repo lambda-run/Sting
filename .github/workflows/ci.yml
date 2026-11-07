@@ -6,6 +6,114 @@ on:
 permissions:
   contents: read
 jobs:
+  macos-terminal:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-14, macos-15]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: impl/go/go.mod
+          cache-dependency-path: impl/go/go.sum
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.0
+      - name: Modern Bash for the shared shell bootstrap
+        run: |
+          brew install bash openssl@3
+          echo "$(brew --prefix bash)/bin" >> "$GITHUB_PATH"
+      - name: Portable root build graph
+        run: python3 tools/test-build-portability.py
+      - name: Native C event loop, host shell and sessions (not full application support)
+        run: make -C impl/c test-platform-loop test-platform-loop-sanitize test-platform-shell test-platform-shell-sanitize test-platform-session test-platform-session-sanitize
+      - name: Native C frontend signal lifecycle
+        run: make -C impl/c test-platform-signals test-platform-signals-sanitize
+      - name: Native executable path and socket primitives
+        run: make -C impl/c test-platform-primitives test-platform-primitives-sanitize
+      - name: Native self-process RSS and benchmark memory output (not VM/deployment accounting)
+        run: make -C impl/c test-platform-memory test-platform-memory-sanitize
+      - name: Pinned TOML conformance reference
+        run: |
+          suite=reference/shell-config/repos/toml-lang__toml-test
+          git init "$suite"
+          git -C "$suite" fetch --depth=1 https://github.com/toml-lang/toml-test ff49d109861c1ad25af53f687f2aef19ab650600
+          git -C "$suite" checkout --detach FETCH_HEAD
+      - name: Native production attach PTY lifecycle and classifier/TOML prerequisites
+        run: make -C impl/c test-platform-attach test-platform-attach-sanitize test-platform-term test-platform-term-sanitize test-platform-classify test-platform-classify-sanitize test-platform-toml test-platform-toml-sanitize test-platform-bash-diagnostics test-platform-bash-diagnostics-sanitize
+      - name: Native raw terminal guard concurrency
+        run: make -C impl/c test-platform-term-guards-thread
+      - name: Complete native Darwin authentication package and isolated lifecycle
+        run: make test-auth
+      - name: Native C auth-helper launcher and packaged-provider inventory
+        run: make -C impl/c test-platform-auth-helper test-platform-auth-helper-sanitize test-platform-auth-helper-thread
+      - name: Native C persistent credential resolver (private transport and cleanup)
+        run: make -C impl/c test-platform-auth-resolver test-platform-auth-resolver-sanitize test-platform-auth-resolver-thread
+      - name: Native C public auth bridge (local TLS/WebSocket/PTY fixtures)
+        run: make -C impl/c test-platform-auth-bridge test-platform-auth-bridge-sanitize test-platform-auth-bridge-thread
+      - name: Native Go/C typed VM requests (schemas and local-policy checks only)
+        run: make -C impl/c test-platform-vmrequest test-platform-vmrequest-sanitize
+      - name: Native Go/C typed VM replies (claims, not completed dispatch)
+        run: make -C impl/c test-platform-vmreply test-platform-vmreply-sanitize
+      - name: Native Go/C channel credit accounting (no wire extension or exec)
+        run: make -C impl/c test-platform-vmwindow test-platform-vmwindow-sanitize test-platform-vmwindows test-platform-vmwindows-sanitize
+      - name: Native C model adapters and LLM CLI lifecycle (local fixtures only)
+        run: make -C impl/c test-platform-llm test-platform-llm-sanitize test-platform-llm-thread
+      - name: Native C complete production benchmark workloads (local fixtures only)
+        run: make -C impl/c test-platform-bench test-platform-bench-sanitize
+      - name: Native C verified HTTPS and crypto (not full frontend support)
+        run: make -C impl/c test-platform-tls test-platform-tls-sanitize test-platform-tls-thread test-platform-http test-platform-http-sanitize
+      - name: Go/C pinned TLS broker transport interoperability (not full backend support)
+        run: make test-vmtls-interop test-vmtls-interop-sanitize test-vmtls-interop-thread
+      - name: Bounded broker framing (not broker security acceptance)
+        run: |
+          make -C impl/c test-platform-vmwire test-platform-vmwire-sanitize
+          make -C impl/c test-platform-vmwire2 test-platform-vmwire2-sanitize
+          make -C impl/c test-platform-vmhello test-platform-vmhello-sanitize
+          make -C impl/c test-platform-vmhello2 test-platform-vmhello2-sanitize
+          make -C impl/c test-platform-vmadmit test-platform-vmadmit-sanitize
+          cd impl/go
+          go vet ./internal/vmwire
+          go test -race -count=1 ./internal/vmwire
+      - name: Native Go terminal, host shell and sessions (not full application support)
+        working-directory: impl/go
+        run: |
+          go vet ./term ./shell ./session ./auth ./llm/h1 ./config ./env/alpine/recipe
+          go test -race -count=1 -timeout 120s ./term ./shell ./session ./auth ./llm/h1 ./config ./env/alpine/recipe
+          CGO_ENABLED=0 go test -count=1 ./config ./env/alpine/recipe
+          CGO_ENABLED=0 go test -count=1 -timeout 120s ./session
+      - name: Pinned APK recipe reference (configuration is not package execution)
+        run: |
+          suite=reference/ram-env/repos/alpine__apk-tools
+          git init "$suite"
+          git -C "$suite" fetch --depth=1 https://github.com/alpinelinux/apk-tools 44dcdfc255c26a4e19a4a27f66a54169cce5ca72
+          git -C "$suite" checkout --detach FETCH_HEAD
+          test "$(git -C "$suite" rev-parse HEAD)" = 44dcdfc255c26a4e19a4a27f66a54169cce5ca72
+          cd impl/go
+          STING_APK_VERSION_DATA="$GITHUB_WORKSPACE/$suite/test/unit/version.data" go test -race -count=1 ./config ./env/alpine/recipe
+      - name: Native Go local provider and benchmark fixtures (not deployment metrics)
+        working-directory: impl/go
+        run: |
+          go vet ./llm ./bench
+          go test -race -count=1 -timeout 120s ./llm ./bench
+      - name: Native C beneath lookup (older Darwin must fail closed)
+        run: make -C impl/c test-platform-fs test-platform-fs-sanitize test-platform-fs-thread
+      - name: C reader metadata/read failure ownership and diagnostics
+        run: make test-c-file-errors
+      - name: Native filesystem publication and beneath primitives (not full store support)
+        working-directory: impl/go
+        run: |
+          go vet ./internal/fsat
+          go test -race -count=1 ./internal/fsat
+          CGO_ENABLED=0 go test -count=1 ./internal/fsat
+      - name: Native Go disk store (Linux RAM tier is not claimed)
+        working-directory: impl/go
+        run: |
+          go vet ./env/store
+          go test -race -count=1 -timeout 120s ./env/store
+          CGO_ENABLED=0 go test -count=1 -timeout 120s ./env/store
   checks:
     runs-on: ubuntu-latest
     steps:
@@ -26,11 +134,31 @@ jobs:
           fi
       - name: Fetch pinned external test suites
         run: python3 tools/fetch-test-references.py
+      - name: Pinned TOML conformance reference
+        run: |
+          suite=reference/shell-config/repos/toml-lang__toml-test
+          git init "$suite"
+          git -C "$suite" fetch --depth=1 https://github.com/toml-lang/toml-test ff49d109861c1ad25af53f687f2aef19ab650600
+          git -C "$suite" checkout --detach FETCH_HEAD
+      - name: Portable root build graph
+        run: python3 tools/test-build-portability.py
+      - name: Isolated VM source snapshot filtering and extraction
+        run: python3 tools/test-macos-vm-sync.py
+      - name: Interrupted VM toolchain provisioning and recovery
+        run: python3 tools/test-macos-vm-provision.py
       - name: Go checks
         run: make check-go
       - name: C tests
         run: make test-c
+      - name: C executable path and socket sanitizers
+        run: make -C impl/c test-platform-primitives-sanitize
+      - name: C production attach PTY and parser sanitizers
+        run: make -C impl/c test-platform-attach-sanitize test-platform-term-sanitize test-platform-classify-sanitize test-platform-toml-sanitize test-platform-bash-diagnostics-sanitize
+      - name: C event-loop, shell and session sanitizer checks
+        run: make -C impl/c test-platform-signals-sanitize test-platform-loop-sanitize test-platform-shell-sanitize test-platform-session-sanitize test-platform-vmwire-sanitize test-platform-vmwire2-sanitize test-platform-vmhello-sanitize test-platform-vmhello2-sanitize test-platform-vmadmit-sanitize test-platform-vmwindow-sanitize test-platform-vmwindows-sanitize test-platform-fs-sanitize test-platform-tls test-platform-tls-sanitize test-platform-http-sanitize
       - name: Complete shared authentication lifecycle
         run: make test-auth
+      - name: Go/C pinned TLS transport sanitizer interoperability
+        run: make test-vmtls-interop-sanitize
       - name: Shared conformance and binary parity
         run: make conformance

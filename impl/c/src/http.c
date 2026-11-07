@@ -7,6 +7,7 @@
  * Buffers are bounded: 16 KiB read buffer, 64 KiB response head.
  */
 #include "sting/http.h"
+#include "platform.h"
 #include "proxy_env.h"
 
 #include <ctype.h>
@@ -408,7 +409,7 @@ static void try_connect(st_http *h)
 {
 	while (h->ai_cur) {
 		struct addrinfo *a = h->ai_cur;
-		h->fd = socket(a->ai_family, a->ai_socktype | SOCK_NONBLOCK | SOCK_CLOEXEC, a->ai_protocol);
+		h->fd = st_socket_cloexec(a->ai_family, a->ai_socktype, a->ai_protocol, true);
 		if (h->fd < 0) {
 			h->ai_cur = a->ai_next;
 			continue;

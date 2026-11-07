@@ -1338,12 +1338,16 @@ static int open_regular(int dirfd, const char *rel)
 	if (fd < 0)
 		return -1;
 	struct stat st;
-	if (fstat(fd, &st) < 0 || !S_ISREG(st.st_mode)) {
+	if (fstat(fd, &st) < 0) {
+		int e = errno;
 		char t[128];
-		if (S_ISREG(st.st_mode))
-			st_seterr("sandbox: commit: open %s: %s", rel, sb_errtext(errno, t));
-		else
-			st_seterr("sandbox: commit: open %s: not a regular file", rel);
+		st_seterr("sandbox: commit: open %s: %s", rel, sb_errtext(e, t));
+		close(fd);
+		errno = e;
+		return -1;
+	}
+	if (!S_ISREG(st.st_mode)) {
+		st_seterr("sandbox: commit: open %s: not a regular file", rel);
 		close(fd);
 		return -1;
 	}

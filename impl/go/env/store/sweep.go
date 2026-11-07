@@ -25,7 +25,7 @@ func (s *Store) writeDiskFile() error {
 	tmp := s.TempPath(RAM, "")
 	err = os.WriteFile(tmp, []byte(s.root[Disk]+"\n"), 0644)
 	if err == nil {
-		err = renameNoReplace(-100, tmp, -100, p)
+		err = renameNoReplace(atCwd, tmp, atCwd, p)
 		if errnoIs(err, syscall.EEXIST) {
 			err = nil // a concurrent opener wrote it
 		}

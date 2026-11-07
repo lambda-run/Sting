@@ -165,11 +165,38 @@ void st_mark_ignored(const char *dir, st_change *c, size_t n, const bool *dirs);
  * not ignored. dest NULL = lower. Returns count applied or -1 with
  * st_err. */
 long st_sandbox_apply(st_sandbox *sb, const char *const *paths, size_t n_paths, const char *dest);
+/* Guest→guest variant: publish this sandbox's changes into another guest
+ * sandbox (the throwaway check tree). Returns count applied or -1. */
+long st_sandbox_apply_to(st_sandbox *sb, st_sandbox *dest_sb);
 /* Kills every process in the sandbox (the init's PID namespace ends; its
  * cgroup leaf is killed and removed), releases its layers and, for
  * st_sandbox_new, its template. Does not wait for the init or consume the
  * registered command statuses; callers obtain them with st_wait_child.
  * NULL is a no-op. */
 void st_sandbox_free(st_sandbox *sb);
+
+/* The Darwin guest backend: st_sandbox_is_guest reports whether file tools
+ * must reach the workspace through execs rather than host fd ops (the ws
+ * lives in the guest VM, not on the host filesystem). */
+bool st_sandbox_is_guest(const st_sandbox *sb);
+/* The workspace path the guest file tools see (view); host lower for host. */
+const char *st_sandbox_view(const st_sandbox *sb);
+/* guest_exec runs argv in the workspace with the guest's PATH, capturing
+ * stdout into out; returns the exit status, or -1 on transport failure.
+ * guest_read writes up to cap bytes of the file's content into out
+ * (cat/head); guest_write writes n bytes to rel (cat > rel via stdin) and
+ * applies mode; guest_stat fills st_buf with `stat -c %F|%s|%a` output;
+ * the rest map to mkdir -p, rm -rf, ln -s, mv, chmod, readlink. */
+int st_sandbox_guest_exec(st_sandbox *sb, char *const argv[], const uint8_t *stdin_data,
+			  size_t stdin_n, st_buf *out);
+int st_sandbox_guest_read(st_sandbox *sb, const char *rel, st_buf *out, size_t cap);
+int st_sandbox_guest_write(st_sandbox *sb, const char *rel, const uint8_t *data, size_t n, unsigned mode);
+int st_sandbox_guest_stat(st_sandbox *sb, const char *rel, st_buf *out);
+int st_sandbox_guest_mkdir(st_sandbox *sb, const char *rel, unsigned mode);
+int st_sandbox_guest_rm(st_sandbox *sb, const char *rel);
+int st_sandbox_guest_mv(st_sandbox *sb, const char *from, const char *to);
+int st_sandbox_guest_chmod(st_sandbox *sb, const char *rel, unsigned mode);
+int st_sandbox_guest_readlink(st_sandbox *sb, const char *rel, st_buf *out);
+int st_sandbox_guest_ln(st_sandbox *sb, const char *target, const char *rel);
 
 #endif

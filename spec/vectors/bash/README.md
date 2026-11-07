@@ -13,6 +13,14 @@ sting ast [--recover] [file|-]                                                  
 
 The generator is deterministic. Two runs over the same reference clones produce byte-identical `corpus.jsonl`, `core.jsonl` and `coverage.tsv`, and it rewrites `core.jsonl` identically to the committed file. `go test ./classify` re-encodes every `core.jsonl` input and fails on any byte difference. It also classifies every `core.jsonl` input, plus every `corpus.jsonl` input when that file has been generated (skipped with `-short`).
 
+`make -C impl/c test-platform-bash-diagnostics` (and its `-sanitize` counterpart)
+also runs the portable C corpus checker and actual C↔Go parser-record comparisons
+for long ASCII/UTF-8 diagnostics. The focused C fixture exercises stack/arena
+formatting boundaries, failed formatting, null configuration, varargs copying and
+first-error ownership; current-position diagnostics must not truncate at 1023
+bytes. The Go-only differential test skips explicitly unless its C peer is set;
+the Make gates supply the real ordinary/sanitized peer and are required by CI.
+
 | File | Contents |
 | --- | --- |
 | `corpus.jsonl` (generated) | 2700 records (2114 parse, 586 fail): every input below, first occurrence wins |

@@ -90,7 +90,8 @@ static void coms_append(st_arena *a, st_bcomments *dst, const st_bcomments *src)
 /* s[k:] for the accumulated comments */
 static void coms_drop(st_bcomments *l, uint32_t k)
 {
-	l->v += k;
+	if (k)
+		l->v += k;
 	l->n -= k;
 	l->cap -= k;
 }
@@ -223,26 +224,37 @@ static void p_err_pass(bparser *p, st_bpos pos, const char *text, bool incomplet
 
 static bool p_incomplete(bparser *p) { return p->open_nodes > 0 || p->lb_n > 0; }
 
+/* Format once into stack storage or retry into arena storage without truncating
+ * diagnostics. A failed formatter must never expose uninitialized bytes. */
+static const char *p_format_err(bparser *p, const char *fmt, va_list args)
+{
+	if (!fmt) return "missing parser diagnostic format";
+	char buf[1024];
+	va_list ap;
+	va_copy(ap, args);
+	int n = vsnprintf(buf, sizeof buf, fmt, ap);
+	va_end(ap);
+	if (n < 0) return "failed to format parser diagnostic";
+	if (n >= (int)sizeof buf) {
+		char *big = st_arena_alloc(p->a, (size_t)n + 1);
+		va_copy(ap, args);
+		int written = vsnprintf(big, (size_t)n + 1, fmt, ap);
+		va_end(ap);
+		if (written != n) return "failed to format parser diagnostic";
+		return big;
+	}
+	return st_arena_strndup(p->a, buf, (size_t)n);
+}
+
 /* Parser.posErr, parser.go:1033 */
 void p_pos_err(bparser *p, st_bpos pos, const char *fmt, ...)
 {
 	if (p->err->failed)
 		return;
-	char buf[1024];
 	va_list ap;
 	va_start(ap, fmt);
-	int n = vsnprintf(buf, sizeof buf, fmt, ap);
+	const char *text = p_format_err(p, fmt, ap);
 	va_end(ap);
-	const char *text;
-	if (n >= (int)sizeof buf) {
-		char *big = st_arena_alloc(p->a, (size_t)n + 1);
-		va_start(ap, fmt);
-		vsnprintf(big, (size_t)n + 1, fmt, ap);
-		va_end(ap);
-		text = big;
-	} else {
-		text = st_arena_strndup(p->a, buf, (size_t)(n < 0 ? 0 : n));
-	}
 	p_err_pass(p, pos, text, p->tok == _EOF && p_incomplete(p), false);
 }
 
@@ -250,14 +262,11 @@ void p_cur_err(bparser *p, const char *fmt, ...)
 {
 	if (p->err->failed)
 		return;
-	char buf[1024];
 	va_list ap;
 	va_start(ap, fmt);
-	int n = vsnprintf(buf, sizeof buf, fmt, ap);
+	const char *text = p_format_err(p, fmt, ap);
 	va_end(ap);
-	if (n >= (int)sizeof buf)
-		n = sizeof buf - 1;
-	p_pos_err(p, p->pos, "%s", buf);
+	p_err_pass(p, p->pos, text, p->tok == _EOF && p_incomplete(p), false);
 }
 
 /* Parser.checkLang failure in Bash, parser.go:1051 / LangError.Error:1008 */

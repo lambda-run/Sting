@@ -18,10 +18,12 @@
 #include "sting/loop.h"
 
 /* ---- TLS (src/tls.c) ----
- * libssl.so.3/libcrypto.so.3 are dlopen'ed on first use; the binary has no
+ * OpenSSL 3 (.so on Linux, configured .dylib paths on Darwin) is loaded on
+ * first use; the binary has no
  * link-time OpenSSL dependency. TLS 1.2+, SNI, hostname and chain
- * verification against the hashed CA directory ($SSL_CERT_DIR or
- * /etc/ssl/certs), loaded per issuer on demand. */
+ * verification. Explicit SSL_CERT_DIR/SSL_CERT_FILE replace defaults (both
+ * are loaded if set); otherwise Linux uses /etc/ssl/certs on demand and
+ * Darwin uses OpenSSL's compiled default paths, not the macOS Keychain. */
 typedef struct st_tls st_tls;
 
 #define ST_IO_AGAIN (-2) /* would block: wait for st_tls_want() */

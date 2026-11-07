@@ -632,13 +632,13 @@ static const char *proxy_req(int port, const char *req)
 {
 	static char buf[65536];
 	buf[0] = '\0';
-	int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+	int fd = st_socket_cloexec(AF_INET, SOCK_STREAM, 0, false);
 	struct sockaddr_in sa = {.sin_family = AF_INET, .sin_port = htons((uint16_t)port),
 				 .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
 	for (int i = 0; i < 100 && connect(fd, (struct sockaddr *)&sa, sizeof sa) < 0; i++) {
 		close(fd);
 		usleep(50000);
-		fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+		fd = st_socket_cloexec(AF_INET, SOCK_STREAM, 0, false);
 	}
 	ssize_t w = send(fd, req, strlen(req), MSG_NOSIGNAL);
 	(void)w;
@@ -1211,7 +1211,7 @@ int main(int argc, char **argv)
 	if (argc > 1 && getenv("STING_TEST_AUTH_ACTIVE"))
 		return auth_fixture_main(argc, argv);
 	auth_fixture_setup();
-	snprintf(home, sizeof home, "/tmp/sting-test-llm-XXXXXX");
+	snprintf(home, sizeof home, "%s/sting-test-llm-XXXXXX", getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp");
 	CHECK(mkdtemp(home) != NULL);
 	setenv("HOME", home, 1);
 	setenv("XDG_CONFIG_DIRS", home, 1); /* no system configuration */

@@ -211,6 +211,10 @@ macOS/Metal front end, ZFS-in-RAM backend (not needed: environments are content-
 ## Development checks
 
 Go requires Go 1.26; C requires a C17 compiler and OpenSSL development headers.
+Native macOS port progress, verified focused checks and remaining limitations
+are documented in [docs/macos.md](docs/macos.md). The complete shared auth
+helper, Go terminal/host-shell/session tests and C event-loop/host-shell/session tests run on Apple Silicon; this is not yet
+full macOS application or sandbox support.
 Both require Linux, Make and Bash; source builds of the shared auth package also require pinned Bun 1.4.0. Run from the repository root:
 
 ```sh

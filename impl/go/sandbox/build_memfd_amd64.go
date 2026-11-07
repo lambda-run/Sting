@@ -1,3 +1,5 @@
+//go:build linux && amd64
+
 package sandbox
 
 // memfd_create(2) on linux/amd64: 319

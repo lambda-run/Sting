@@ -3,7 +3,6 @@ package shell
 import (
 	"bytes"
 	"context"
-	"github.com/lambda-run/Sting/sandbox"
 	"os"
 	"path/filepath"
 	"slices"
@@ -219,7 +218,7 @@ func TestFullScreenProgram(t *testing.T) {
 
 func TestNoFdLeakPTY(t *testing.T) {
 	s := startPTY(t, 24, 80)
-	out, _ := run(t, s, "ls /proc/self/fd")
+	out, _ := run(t, s, listUserFDs())
 	checkFds(t, out)
 }
 
@@ -229,18 +228,24 @@ func TestNoFdLeakPipe(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.Close()
-	res, err := s.Exec(context.Background(), "ls /proc/self/fd", 0)
+	res, err := s.Exec(context.Background(), listUserFDs(), 0)
 	if err != nil {
 		t.Fatal(err)
 	}
 	checkFds(t, string(res.Output))
 }
 
-// checkFds expects 0, 1, 2 and the one directory fd ls opens itself.
+// Probe in a child shell using builtins: unlike ls, this does not retain
+// observer directory descriptors (Darwin ls retains two, Linux ls one).
+func listUserFDs() string {
+	return "sh -c 'for fd in " + inheritedFDPath + "/*; do if test -e \"$fd\"; then printf \"%s\\n\" \"${fd##*/}\"; fi; done'"
+}
+
+// checkFds expects only the user command's standard streams.
 func checkFds(t *testing.T, out string) {
 	t.Helper()
 	fds := strings.Fields(out)
-	if len(fds) != 4 || fds[0] != "0" || fds[1] != "1" || fds[2] != "2" {
+	if len(fds) != 3 || fds[0] != "0" || fds[1] != "1" || fds[2] != "2" {
 		t.Fatalf("fds in user command: %q", out)
 	}
 }
@@ -270,6 +275,12 @@ func TestExecPipe(t *testing.T) {
 
 func TestExecTimeoutRestarts(t *testing.T) {
 	dir := t.TempDir()
+	// Bash starting in a directory resolves macOS's /var -> /private/var
+	// alias; use its physical name when checking the restarted shell.
+	dir, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
 	s, err := Start(Options{Env: testEnv(t), Dir: t.TempDir()})
 	if err != nil {
 		t.Fatal(err)
@@ -425,37 +436,6 @@ func TestManySequentialCommands(t *testing.T) {
 	}
 }
 
-func TestSandboxSpawner(t *testing.T) {
-	err := sandbox.Supported()
-	if err != nil {
-		t.Skip("no RAM sandbox on this host: ", err)
-	}
-	dir := t.TempDir()
-	sb, err := sandbox.New(dir, sandbox.Options{SizeBytes: 16 << 20})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer sb.Close()
-	s, err := Start(Options{Spawner: sb, Dir: dir, Env: testEnv(t)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer s.Close()
-	out, err := exec(s, "ls /proc/self/fd")
-	if err != nil {
-		t.Fatal(err)
-	}
-	checkFds(t, out)
-	out, err = exec(s, "echo hi > made-in-ram && cat made-in-ram")
-	if err != nil || out != "hi\n" {
-		t.Fatalf("%q %v", out, err)
-	}
-	_, err = os.Stat(filepath.Join(dir, "made-in-ram"))
-	if !os.IsNotExist(err) {
-		t.Fatalf("sandboxed write reached the disk: %v", err)
-	}
-}
-
 func TestTypeaheadRecovered(t *testing.T) {
 	s := startPTY(t, 24, 80)
 	err := s.Run("sleep 0.5")
@@ -494,14 +474,14 @@ func TestStartupModeArgvEnv(t *testing.T) {
 		add  []string // environment entries after STING_NONCE
 		env  bool     // the inherited ENV survives
 	}{
-		{Options{PTY: true}, "bash --rcfile /proc/self/fd/5 -i", nil, true},
-		{Options{PTY: true, RCFile: "rc"}, "bash --rcfile /proc/self/fd/5 -i", []string{"STING_RCFILE=rc"}, true},
-		{Options{PTY: true, NoRC: true, RCFile: "rc"}, "bash --posix -i", []string{"ENV=/proc/self/fd/5", "STING_INJECT=norc", "STING_ORIG_ENV=/e", "HISTFILE=/h/.bash_history", "STING_UNEXPORT_HISTFILE=1"}, false},
-		{Options{PTY: true, Login: true, NoRC: true}, "-bash --posix -i", []string{"ENV=/proc/self/fd/5", "STING_INJECT=login", "STING_ORIG_ENV=/e", "HISTFILE=/h/.bash_history", "STING_UNEXPORT_HISTFILE=1"}, false},
-		{Options{PTY: true, Login: true, NoProfile: true}, "-bash --posix -i", []string{"ENV=/proc/self/fd/5", "STING_INJECT=login-noprofile", "STING_ORIG_ENV=/e", "HISTFILE=/h/.bash_history", "STING_UNEXPORT_HISTFILE=1"}, false},
+		{Options{PTY: true}, "bash --rcfile " + rcPath + " -i", nil, true},
+		{Options{PTY: true, RCFile: "rc"}, "bash --rcfile " + rcPath + " -i", []string{"STING_RCFILE=rc"}, true},
+		{Options{PTY: true, NoRC: true, RCFile: "rc"}, "bash --posix -i", []string{"ENV=" + rcPath, "STING_INJECT=norc", "STING_ORIG_ENV=/e", "HISTFILE=/h/.bash_history", "STING_UNEXPORT_HISTFILE=1"}, false},
+		{Options{PTY: true, Login: true, NoRC: true}, "-bash --posix -i", []string{"ENV=" + rcPath, "STING_INJECT=login", "STING_ORIG_ENV=/e", "HISTFILE=/h/.bash_history", "STING_UNEXPORT_HISTFILE=1"}, false},
+		{Options{PTY: true, Login: true, NoProfile: true}, "-bash --posix -i", []string{"ENV=" + rcPath, "STING_INJECT=login-noprofile", "STING_ORIG_ENV=/e", "HISTFILE=/h/.bash_history", "STING_UNEXPORT_HISTFILE=1"}, false},
 		// Agent shells never read user files, whatever the options.
-		{Options{Login: true, RCFile: "rc"}, "bash --rcfile /proc/self/fd/5 -i", []string{"STING_NO_USER_RC=1", "TERM=dumb"}, true},
-		{Options{PTY: true, NoUserRC: true, Login: true}, "bash --rcfile /proc/self/fd/5 -i", []string{"STING_NO_USER_RC=1"}, true},
+		{Options{Login: true, RCFile: "rc"}, "bash --rcfile " + rcPath + " -i", []string{"STING_NO_USER_RC=1", "TERM=dumb"}, true},
+		{Options{PTY: true, NoUserRC: true, Login: true}, "bash --rcfile " + rcPath + " -i", []string{"STING_NO_USER_RC=1"}, true},
 	}
 	for _, c := range cases {
 		c.opts.Env = base

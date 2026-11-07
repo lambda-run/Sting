@@ -19,7 +19,8 @@
 
 #define RESOLVER_FRAME_MAX (1u << 20)
 #define RESOLVER_TIMEOUT_NS (120LL * 1000000000)
-#define RESOLVER_MAX_ID 9007199254740991LL
+/* The packaged resolve-server schema accepts uint32, not all JS-safe ints. */
+#define RESOLVER_MAX_ID 4294967295LL
 
 extern char **environ;
 
@@ -45,7 +46,7 @@ static void free_environment(void)
 	if (!backend.environment)
 		return;
 	for (size_t i = 0; backend.environment[i]; i++) {
-		explicit_bzero(backend.environment[i], strlen(backend.environment[i]));
+		st_secure_zero(backend.environment[i], strlen(backend.environment[i]));
 		free(backend.environment[i]);
 	}
 	free(backend.environment);
@@ -147,6 +148,16 @@ static int start_backend(void)
 		close_backend();
 		return -1;
 	}
+#if defined(__APPLE__)
+	/* XNU's pipe-write SIGPIPE is process-directed. A thread mask alone
+	 * cannot protect other unblocked threads. This is our owned write fd;
+	 * suppress the signal on its file description before any exchange. */
+	if (fcntl(backend.input, F_SETNOSIGPIPE, 1) < 0) {
+		st_seterr("auth: cannot protect sting-auth resolver pipe writes");
+		close_backend();
+		return -1;
+	}
+#endif
 	int output_flags = fcntl(backend.output, F_GETFL);
 	int input_flags = fcntl(backend.input, F_GETFL);
 	if (output_flags < 0 || input_flags < 0 ||
@@ -187,6 +198,7 @@ static int wait_ready(int fd, short events, int64_t deadline)
 	}
 }
 
+#if !defined(__APPLE__)
 static int block_sigpipe(exchange *call)
 {
 	sigset_t pipe, pending;
@@ -198,13 +210,20 @@ static int block_sigpipe(exchange *call)
 		return -1;
 	}
 	call->pipe_blocked = true;
-	sigpending(&pending);
+	if (sigpending(&pending) < 0) {
+		pthread_sigmask(SIG_SETMASK, &call->previous_mask, NULL);
+		call->pipe_blocked = false;
+		st_seterr("auth: cannot inspect pending resolver pipe signals");
+		return -1;
+	}
 	call->pipe_pending = sigismember(&pending, SIGPIPE) == 1;
 	return 0;
 }
+#endif
 
 static void clear_exchange(exchange *call)
 {
+#if !defined(__APPLE__)
 	if (call->pipe_blocked) {
 		if (call->pipe_generated && !call->pipe_pending) {
 			sigset_t pipe;
@@ -216,10 +235,11 @@ static void clear_exchange(exchange *call)
 		}
 		pthread_sigmask(SIG_SETMASK, &call->previous_mask, NULL);
 	}
+#endif
 	if (call->request.p)
-		explicit_bzero(call->request.p, call->request.n);
+		st_secure_zero(call->request.p, call->request.n);
 	if (call->response.p)
-		explicit_bzero(call->response.p, call->response.n);
+		st_secure_zero(call->response.p, call->response.n);
 	st_buf_free(&call->request);
 	st_buf_free(&call->response);
 	st_arena_free(call->arena);
@@ -236,8 +256,10 @@ static void cancel_exchange(void *ud)
 
 static int write_request(exchange *call, int64_t deadline)
 {
+#if !defined(__APPLE__)
 	if (block_sigpipe(call) < 0)
 		return -1;
+#endif
 	for (size_t offset = 0; offset < call->request.n;) {
 		if (wait_ready(backend.input, POLLOUT, deadline) < 0)
 			return -1;
@@ -286,9 +308,8 @@ static int read_response(exchange *call, int64_t deadline)
 	}
 }
 
-static int resolve_locked(exchange *call, const char *provider, const char *session, char **out)
+static int resolve_locked(exchange *call, const char *provider, const char *session, char **out, int64_t deadline)
 {
-	int64_t deadline = st_mono_ns() + RESOLVER_TIMEOUT_NS;
 	size_t provider_n = strlen(provider), session_n = session ? strlen(session) : 0;
 	if (provider_n > RESOLVER_FRAME_MAX || session_n > RESOLVER_FRAME_MAX - provider_n) {
 		st_seterr("auth: sting-auth resolver request exceeds 1 MiB");
@@ -348,8 +369,40 @@ static int resolve_locked(exchange *call, const char *provider, const char *sess
 	return 0;
 }
 
+/* Return with cancellation disabled only when ownership has been acquired, so
+ * the caller can register its cleanup before exposing any cancellation point.
+ * Waiting owns nothing: cancellation/expiry must not close the active helper.
+ * A short bounded sleep avoids a busy loop and works on Darwin as well as
+ * Linux (pthread_mutex_clocklock is not portable). */
+static int acquire_resolver(int64_t deadline, int *original_cancel)
+{
+	for (;;) {
+		pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, original_cancel);
+		int64_t remaining = deadline - st_mono_ns();
+		if (remaining <= 0) {
+			pthread_setcancelstate(*original_cancel, NULL);
+			st_seterr("auth: sting-auth resolver timed out waiting for owner");
+			return -1;
+		}
+		int rc = pthread_mutex_trylock(&resolver_lock);
+		if (!rc)
+			return 0;
+		pthread_setcancelstate(*original_cancel, NULL);
+		if (rc != EBUSY) {
+			st_seterr("auth: cannot acquire sting-auth resolver: %s", strerror(rc));
+			return -1;
+		}
+		struct timespec delay = {.tv_nsec = remaining < 10000000 ? remaining : 10000000};
+		if (nanosleep(&delay, NULL) < 0 && errno != EINTR) {
+			st_seterr("auth: cannot wait for sting-auth resolver: %s", strerror(errno));
+			return -1;
+		}
+	}
+}
+
 int st_auth_resolver_json(const char *provider, const char *session, char **out)
 {
+	int64_t deadline = st_mono_ns() + RESOLVER_TIMEOUT_NS;
 	*out = NULL;
 	if (!provider || !*provider) {
 		st_seterr("auth: missing resolver provider");
@@ -361,13 +414,13 @@ int st_auth_resolver_json(const char *provider, const char *session, char **out)
 		return -1;
 	}
 	int original_cancel;
-	pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &original_cancel);
-	pthread_mutex_lock(&resolver_lock);
+	if (acquire_resolver(deadline, &original_cancel) < 0)
+		return -1;
 	exchange call = {0};
 	int rc;
 	pthread_cleanup_push(cancel_exchange, &call);
 	pthread_setcancelstate(original_cancel, NULL);
-	rc = resolve_locked(&call, provider, session, out);
+	rc = resolve_locked(&call, provider, session, out, deadline);
 	pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, NULL);
 	if (rc < 0)
 		close_backend();

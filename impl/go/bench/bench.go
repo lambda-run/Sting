@@ -88,8 +88,8 @@ func Run(ctx context.Context, opt Options, out func(Result)) error {
 			out(Result{Name: name, Value: v, Unit: unit, Conditions: c})
 		}
 	}
-	// The kernel's VmHWM is maintained from cached per-thread counters and
-	// can lag a VmRSS read; the peak reports the larger of the two.
+	// Current/peak reads are not atomic. Linux's VmHWM can lag a VmRSS
+	// sample; preserve the larger kernel peak/observed RSS on either platform.
 	var maxRSS int64
 	sample := func() (int64, int64, error) {
 		rss, hwm, err := ProcStatus()
@@ -156,49 +156,23 @@ func Run(ctx context.Context, opt Options, out func(Result)) error {
 	if err != nil {
 		return err
 	}
-	emit("rss_peak_kb", float64(max(hwm, maxRSS)), "kB", cond("phase", "end of run: max(VmHWM, highest VmRSS sampled)",
-		"vmhwm_kb", strconv.FormatInt(hwm, 10), "vmrss_kb", strconv.FormatInt(rss, 10), "max_sampled_vmrss_kb", strconv.FormatInt(maxRSS, 10)))
+	emit("rss_peak_kb", float64(max(hwm, maxRSS)), "kB", cond("phase", memoryPeakPhase,
+		memoryPeakKey, strconv.FormatInt(hwm, 10), memoryRSSKey, strconv.FormatInt(rss, 10), memorySampleKey, strconv.FormatInt(maxRSS, 10)))
 	return nil
-}
-
-// ProcStatus returns VmRSS and VmHWM in kB from /proc/self/status.
-func ProcStatus() (rss, hwm int64, err error) {
-	f, err := os.Open("/proc/self/status")
-	if err != nil {
-		return 0, 0, err
-	}
-	defer f.Close()
-	sc := bufio.NewScanner(f)
-	for sc.Scan() {
-		line := sc.Text()
-		k, v, ok := strings.Cut(line, ":")
-		if !ok || (k != "VmRSS" && k != "VmHWM") {
-			continue
-		}
-		n, perr := strconv.ParseInt(strings.TrimSuffix(strings.TrimSpace(v), " kB"), 10, 64)
-		if perr != nil {
-			return 0, 0, fmt.Errorf("bench: parse %s: %w", k, perr)
-		}
-		if k == "VmRSS" {
-			rss = n
-		} else {
-			hwm = n
-		}
-	}
-	if rss == 0 || hwm == 0 {
-		return 0, 0, errors.New("bench: VmRSS/VmHWM missing from /proc/self/status")
-	}
-	return rss, hwm, sc.Err()
 }
 
 func baseConditions() map[string]string {
 	m := map[string]string{
-		"go":         runtime.Version(),
-		"os_arch":    runtime.GOOS + "/" + runtime.GOARCH,
-		"gomaxprocs": strconv.Itoa(runtime.GOMAXPROCS(0)),
-		"cpus":       strconv.Itoa(runtime.NumCPU()),
-		"gogc":       envOr("GOGC", "100 (default)"),
-		"gomemlimit": envOr("GOMEMLIMIT", "unset"),
+		"go":                runtime.Version(),
+		"os_arch":           runtime.GOOS + "/" + runtime.GOARCH,
+		"gomaxprocs":        strconv.Itoa(runtime.GOMAXPROCS(0)),
+		"cpus":              strconv.Itoa(runtime.NumCPU()),
+		"gogc":              envOr("GOGC", "100 (default)"),
+		"gomemlimit":        envOr("GOMEMLIMIT", "unset"),
+		"rss_source":        memoryRSSSource,
+		"peak_rss_source":   memoryPeakSource,
+		"memory_unit_bytes": "1024",
+		"memory_scope":      "current frontend process only; excludes VM, helpers and deployment",
 	}
 	bi, ok := debug.ReadBuildInfo()
 	if ok {

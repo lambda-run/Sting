@@ -4,12 +4,18 @@
   "workspaces": {
     "": {
       "name": "sting-auth",
-      "dependencies": {
+      "optionalDependencies": {
+        "@oh-my-pi/pi-natives-darwin-arm64": "18.8.3",
+        "@oh-my-pi/pi-natives-linux-arm64": "18.8.3",
         "@oh-my-pi/pi-natives-linux-x64": "18.8.3",
       },
     },
   },
   "packages": {
+    "@oh-my-pi/pi-natives-darwin-arm64": ["@oh-my-pi/pi-natives-darwin-arm64@18.8.3", "", { "os": "darwin", "cpu": "arm64" }, "sha512-qiu9/Nbnvl0i34q8yEqq1qYQZO1nxHEidE/iMoMFIEHGjZfJE5BGQpa3hlCuDqfIB/31m6di3692HnleHuEr+A=="],
+
+    "@oh-my-pi/pi-natives-linux-arm64": ["@oh-my-pi/pi-natives-linux-arm64@18.8.3", "", { "os": "linux", "cpu": "arm64" }, "sha512-6vT1Z7PH2mulj7S6H9ogJobR044zTd/iy1wyruIwmQumjzdfruXzJbJ09yDdGjk32wRp7POvO0+gzACNY+abzg=="],
+
     "@oh-my-pi/pi-natives-linux-x64": ["@oh-my-pi/pi-natives-linux-x64@18.8.3", "", { "os": "linux", "cpu": "x64" }, "sha512-BuYScTM0C+lxdVqOI1fX8etrXAeddkoSeW6sQrgjOTtLajwJlAA8fQkq3V1aU6sc0O+BHu/BD6HrRTOecJHm8w=="],
   }
 }

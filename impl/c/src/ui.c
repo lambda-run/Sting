@@ -33,7 +33,7 @@
 #include <string.h>
 #include <fcntl.h>
 #include <sys/mman.h>
-#include <sys/signalfd.h>
+#include "sting/signals.h"
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
@@ -1416,6 +1416,13 @@ static void app_resize(app *a)
 
 /* ---- run ---- */
 
+static void app_output_error(void *ud, int error)
+{
+	app *a = ud;
+	fprintf(stderr, "sting: terminal output: %s\n", strerror(error));
+	host_quit(a->h, 1);
+}
+
 static int app_setup(app *a, const st_config *loaded, const host_opts *opts)
 {
 	host_opts o = *opts;
@@ -1461,6 +1468,7 @@ static int app_setup(app *a, const st_config *loaded, const host_opts *opts)
 	a->ed = st_editor_new(hist, app_route, a);
 	free(hist);
 	a->out = st_out_new(a->loop, 1);
+	st_out_on_error(a->out, app_output_error, a);
 	a->scr = (screen){.loop = a->loop, .out = a->out, .rows = rows, .cols = cols, .ed = a->ed,
 			  .prompt = app_prompt, .pud = a, .row_ok = true};
 	a->view = (view){.scr = &a->scr, .track = &a->track, .self = host_principal(a->h), .fg_agent = DEFAULT_AGENT};
@@ -1592,6 +1600,7 @@ typedef struct {
 	int code;      /* -1 while running */
 	uint64_t esc_timer;
 	int sigfd;
+	st_signals *signals;
 } attach;
 
 static void at_finish(attach *t, int code)
@@ -1599,6 +1608,13 @@ static void at_finish(attach *t, int code)
 	if (t->code < 0)
 		t->code = code;
 	st_loop_stop(t->loop);
+}
+
+static void at_output_error(void *ud, int error)
+{
+	attach *t = ud;
+	fprintf(stderr, "sting attach: terminal output: %s\n", strerror(error));
+	at_finish(t, 1);
 }
 
 static void at_prompt(void *ud)
@@ -1840,13 +1856,17 @@ static void at_stdin(st_loop *l, int fd, uint32_t ev, void *ud)
 static void at_signal(st_loop *l, int fd, uint32_t ev, void *ud)
 {
 	attach *t = ud;
-	struct signalfd_siginfo si;
-	while (read(fd, &si, sizeof si) == (ssize_t)sizeof si) {
+	int sig, result;
+	while ((result = st_signals_next(t->signals, &sig)) == 1) {
 		uint16_t r, c;
-		if (si.ssi_signo == SIGWINCH && st_term_size(1, &r, &c) == 0) {
+		if (sig == SIGWINCH && st_term_size(1, &r, &c) == 0) {
 			scr_resize(&t->scr, r, c);
 			scr_redraw(&t->scr);
 		}
+	}
+	if (result < 0) {
+		t->code = 1;
+		st_loop_stop(l);
 	}
 }
 
@@ -1941,18 +1961,26 @@ int cmd_attach(int argc, char **argv)
 		st_loop_free(t.loop);
 		return 1;
 	}
-	uint16_t rows = 24, cols = 80, r, c;
-	if (st_term_size(1, &r, &c) == 0 && r && c)
-		rows = r, cols = c;
 	sigset_t set;
 	sigemptyset(&set);
 	sigaddset(&set, SIGWINCH);
-	sigprocmask(SIG_BLOCK, &set, NULL);
-	t.sigfd = signalfd(-1, &set, SFD_CLOEXEC | SFD_NONBLOCK);
-	if (t.sigfd >= 0)
-		st_loop_add_fd(t.loop, t.sigfd, ST_EV_READ, at_signal, &t);
+	t.signals = st_signals_new(&set);
+	t.sigfd = t.signals ? st_signals_fd(t.signals) : -1;
+	if (!t.signals || st_loop_add_fd(t.loop, t.sigfd, ST_EV_READ, at_signal, &t) < 0) {
+		fprintf(stderr, "sting attach: %s\n", st_errmsg());
+		st_envelope_destroy(w);
+		st_client_close(t.cl);
+		st_signals_close(t.signals, true);
+		st_loop_free(t.loop);
+		return 1;
+	}
+	uint16_t rows = 24, cols = 80, r, c;
+	if (st_term_size(1, &r, &c) == 0 && r && c)
+		rows = r, cols = c;
 	if (st_term_raw(0) < 0) {
 		fprintf(stderr, "sting attach: %s\n", st_errmsg());
+		st_loop_del_fd(t.loop, t.sigfd);
+		st_signals_close(t.signals, true);
 		st_envelope_destroy(w);
 		st_client_close(t.cl);
 		st_loop_free(t.loop);
@@ -1973,6 +2001,7 @@ int cmd_attach(int argc, char **argv)
 	t.track.cwd = wcwd;
 	t.ed = st_editor_new(NULL, at_route, &t);
 	t.out = st_out_new(t.loop, 1);
+	st_out_on_error(t.out, at_output_error, &t);
 	t.scr = (screen){.loop = t.loop, .out = t.out, .rows = rows, .cols = cols, .ed = t.ed, .prompt = at_prompt,
 			 .pud = &t, .row_ok = true};
 	t.view = (view){.scr = &t.scr, .track = &t.track, .self = t.self, .fg_agent = DEFAULT_AGENT};
@@ -1990,8 +2019,12 @@ int cmd_attach(int argc, char **argv)
 	scr_redraw(&t.scr);
 	scr_settle(&t.scr);
 	st_out_flush(t.out);
-	st_loop_add_fd(t.loop, 0, ST_EV_READ, at_stdin, &t);
-	host_trim_start(t.loop);
+	if (st_loop_add_fd(t.loop, 0, ST_EV_READ, at_stdin, &t) < 0) {
+		fprintf(stderr, "sting attach: %s\n", st_errmsg());
+		t.code = 1;
+	} else {
+		host_trim_start(t.loop);
+	}
 	while (t.code < 0)
 		st_loop_run(t.loop);
 	t.scr.want_ed = false;
@@ -2002,7 +2035,7 @@ int cmd_attach(int argc, char **argv)
 	st_client_close(t.cl);
 	if (t.sigfd >= 0) {
 		st_loop_del_fd(t.loop, t.sigfd);
-		close(t.sigfd);
+		st_signals_close(t.signals, true);
 	}
 	st_out_free(t.out);
 	st_editor_free(t.ed);

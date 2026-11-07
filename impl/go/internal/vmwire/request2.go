@@ -2,6 +2,8 @@ package vmwire
 
 import (
 	"encoding/binary"
+	"fmt"
+	"os"
 )
 
 const RequestPrefixSize2 = 80
@@ -86,11 +88,13 @@ func (r BrokerRequest2) Encode() ([]byte, error) {
 func DecodeRequest2(p []byte) (BrokerRequest2, error) {
 	bad := func() (BrokerRequest2, error) { return BrokerRequest2{}, ErrRequest }
 	if len(p) < RequestPrefixSize2 || len(p) > MaxRequestSize2 || p[0] != 2 || nonzero(p[2:4]) || nonzero(p[68:80]) {
+		fmt.Fprintf(os.Stderr, "DBGdec hdr len=%d ver=%d r24=%v r6880=%v\n", len(p), p[0], nonzero(p[2:4]), nonzero(p[68:80]))
 		return bad()
 	}
 	body, plan := uint64(binary.BigEndian.Uint32(p[4:8])), uint64(binary.BigEndian.Uint32(p[64:68]))
 	request := binary.BigEndian.Uint64(p[56:64])
 	if request == 0 || body > MaxExecBytes || plan > MaxPlanSize2 || body+plan != uint64(len(p)-RequestPrefixSize2) {
+		fmt.Fprintf(os.Stderr, "DBGdec sz req=%d body=%d plan=%d sum=%d want=%d\n", request, body, plan, body+plan, len(p)-RequestPrefixSize2)
 		return bad()
 	}
 	op := BrokerRequest{Operation: Operation(p[1])}
@@ -99,17 +103,22 @@ func DecodeRequest2(p []byte) (BrokerRequest2, error) {
 	copy(op.Target[:], p[40:56])
 	op, err := decodeRequestBody(op, p[RequestPrefixSize2:RequestPrefixSize2+int(body)])
 	if err != nil {
+		fmt.Fprintf(os.Stderr, "DBGdec body op=%d err=%v\n", op.Operation, err)
+	}
+	if err != nil {
 		return bad()
 	}
 	r := BrokerRequest2{Request: request, Operation: op}
 	if plan != 0 {
 		r.Plan, err = DecodeChannelPlan2(p[RequestPrefixSize2+int(body):])
 		if err != nil {
+			fmt.Fprintf(os.Stderr, "DBGdec plan err=%v\n", err)
 			return bad()
 		}
 	}
 	_, err = r.planBytes()
 	if err != nil {
+		fmt.Fprintf(os.Stderr, "DBGdec planbytes err=%v\n", err)
 		return bad()
 	}
 	return r, nil
@@ -117,21 +126,26 @@ func DecodeRequest2(p []byte) (BrokerRequest2, error) {
 
 func (r BrokerRequest2) Check(policy RequestPolicy, expectedRequest uint64, budget ChannelBudget) error {
 	if !budget.valid() {
+		fmt.Fprintf(os.Stderr, "DBGchk budget invalid\n")
 		return ErrRequest
 	}
 	if r.Request != expectedRequest {
+		fmt.Fprintf(os.Stderr, "DBGchk reqnum got=%d want=%d\n", r.Request, expectedRequest)
 		return ErrRequest
 	}
 	if e := r.Operation.Check(policy); e != nil {
+		fmt.Fprintf(os.Stderr, "DBGchk opcheck op=%d\n", r.Operation.Operation)
 		return ErrRequest
 	}
 	_, err := r.planBytes()
 	if err != nil {
+		fmt.Fprintf(os.Stderr, "DBGchk planbytes\n")
 		return ErrRequest
 	}
 	if r.Operation.Operation == ExecSandbox {
 		_, err = r.Plan.LocalChannels(ChannelKey{Binding: policy.Binding, Target: r.Operation.Target, Request: expectedRequest}, budget, false)
 		if err != nil {
+			fmt.Fprintf(os.Stderr, "DBGchk localchannels\n")
 			return ErrRequest
 		}
 	}

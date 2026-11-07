@@ -90,7 +90,14 @@ typedef void (*st_check_run_cb)(void *ud, st_check_outcome *runs, size_t n);
 /* Turns a fresh throwaway into the tree to test: root is an O_PATH fd of
  * the project inside it, view the host path of the same directory. 0, or
  * -1 with st_err. */
-typedef int (*st_check_tree_fn)(void *ud, int root, const char *view);
+/* st_root confines file tools to the project: a host directory descriptor
+ * for a host sandbox, or a guest st_sandbox whose workspace ops run over the
+ * v2 wire for the Darwin guest backend. */
+typedef struct st_root {
+	struct st_sandbox *gsb; /* guest backend: path ops run via execs; NULL = host fd */
+	int fd;                 /* host: a confined directory descriptor (-1 = none) */
+} st_root;
+typedef int (*st_check_tree_fn)(void *ud, st_root root, const char *view);
 /* Makes a fresh throwaway over the project (the judge's sandboxes of
  * spec/env.md 8.7); NULL with st_err. */
 typedef st_sandbox *(*st_check_sandbox_fn)(void *ud);

@@ -15,10 +15,10 @@ type pending struct {
 	created  bool // set by the rename
 }
 
-// groupCommit lets concurrent disk-tier writers share one syncfs: every
+// groupCommit lets concurrent disk-tier writers share a durability barrier: every
 // request queued while a syncfs runs is made durable by the next one
-// (spec/env.md 2.7: one syncfs per batch, after every file of the batch is
-// written and before any of them is renamed).
+// (on Linux, one syncfs per batch; Darwin additionally flushes staged files
+// individually, spec/env.md 2.7).
 type groupCommit struct {
 	mu      sync.Mutex
 	queue   []*commitReq
@@ -32,7 +32,7 @@ type commitReq struct {
 }
 
 // publish renames staged objects of tier t into objects/; in the disk tier
-// one syncfs, shared with concurrent publishers, precedes the renames.
+// a platform barrier, shared with concurrent publishers, precedes the renames.
 func (s *Store) publish(t Tier, items []*pending) error {
 	if len(items) == 0 {
 		return nil

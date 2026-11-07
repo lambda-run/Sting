@@ -21,9 +21,9 @@ import (
 	"sync"
 	"syscall"
 	"unicode/utf8"
-	"unsafe"
 
 	"github.com/lambda-run/Sting/term"
+	"golang.org/x/sys/unix"
 )
 
 const bridgeLimit = 1 << 20
@@ -370,10 +370,7 @@ func (s *bridgeSocket) message() ([]byte, error) {
 // poll does not change the caller's descriptor flags or close caller-owned IO.
 // Its short wait makes signal/context cancellation interrupt backpressure too.
 func bridgePoll(ctx context.Context, fd int, events int16) error {
-	p := struct {
-		fd              int32
-		events, revents int16
-	}{fd: int32(fd), events: events}
+	p := []unix.PollFd{{Fd: int32(fd), Events: events}}
 	for {
 		{
 			err := ctx.Err()
@@ -381,15 +378,15 @@ func bridgePoll(ctx context.Context, fd int, events int16) error {
 				return err
 			}
 		}
-		n, _, e := syscall.Syscall(syscall.SYS_POLL, uintptr(unsafe.Pointer(&p)), 1, 50)
+		n, e := unix.Poll(p, 50)
 		if e == syscall.EINTR {
 			continue
 		}
-		if e != 0 {
+		if e != nil {
 			return e
 		}
 		if n != 0 {
-			if p.revents&32 != 0 {
+			if p[0].Revents&unix.POLLNVAL != 0 {
 				return syscall.EBADF
 			}
 			return nil

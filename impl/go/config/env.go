@@ -3,10 +3,10 @@ package config
 import (
 	"encoding/base64"
 	"strings"
-	"syscall"
 
-	"github.com/lambda-run/Sting/env/alpine"
+	"github.com/lambda-run/Sting/env/alpine/recipe"
 	"github.com/lambda-run/Sting/env/nix/storepath"
+	"golang.org/x/sys/unix"
 )
 
 // listProblem is one problem with an array of strings: an element's
@@ -63,8 +63,8 @@ func checkAlpine(v string) string {
 
 // machine is uname -m (APK_ARCH when repositories are expanded).
 func machine() string {
-	var u syscall.Utsname
-	err := syscall.Uname(&u)
+	var u unix.Utsname
+	err := unix.Uname(&u)
 	if err != nil {
 		return ""
 	}
@@ -81,7 +81,7 @@ func machine() string {
 // checkRepositories expands env.repositories as spec/env.md section 3.1
 // does; element problems first, then whole-key problems.
 func checkRepositories(c *Config, vals []string) []listProblem {
-	_, elemErrs, keyErr := alpine.ExpandRepositories(vals, c.Env.Mirror, c.Env.Alpine, machine())
+	_, elemErrs, keyErr := recipe.ExpandRepositories(vals, c.Env.Mirror, c.Env.Alpine, machine())
 	var ps []listProblem
 	for _, e := range elemErrs {
 		ps = append(ps, listProblem{e.Index, e.Msg})
@@ -100,7 +100,7 @@ func checkPackage(v string) string {
 		if ok {
 			return ""
 		}
-	} else if alpine.ParseWorldDep(v) == nil {
+	} else if recipe.ParseWorldDep(v) == nil {
 		return ""
 	}
 	return quote(v) + " is not a package (name[@tag][op version], nix:<attribute> or nix:/nix/store/<hash>-<name>)"

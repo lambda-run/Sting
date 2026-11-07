@@ -31,6 +31,7 @@ typedef struct {
 	const st_vmtls_identity *identity;
 	st_vmhello_binding binding;
 	uint8_t target[16];
+	uint8_t project[32], environment[32], baseline[32]; /* create/diff digests */
 	uint32_t memory;
 	uint32_t pids;
 	uint32_t channel_budget;
@@ -59,14 +60,21 @@ st_vmexec *st_vmclient_exec(st_vmclient *, const st_vmrequest *,
 
 /* Channel ops on the exec owner; each returns 0 or -1 fencing the owner. */
 int st_vmexec_grant(st_vmexec *, uint32_t channel, uint32_t bytes);
+bool st_vmexec_recv_room(st_vmexec *, uint32_t channel, uint32_t *);
 int st_vmexec_send_data(st_vmexec *, uint32_t channel, const uint8_t *, size_t);
 int st_vmexec_send_end(st_vmexec *, uint32_t channel);
 int st_vmexec_send_drained(st_vmexec *, uint32_t channel);
-/* Receive one channel frame into event; 0 ok, -1 fences the owner. */
+/* Receive one channel frame into event; 0 ok, -1 fences the owner.
+ * deadline == 0: the wire's receive fence; > 0: the caller's exact cap
+ * (persistent execs bound far past the fence — e.g. the lease TTL). */
 int st_vmexec_recv(st_vmexec *, st_vmdata2_event *event);
+int st_vmexec_recv_deadline(st_vmexec *, st_vmdata2_event *event, int64_t deadline);
 bool st_vmexec_settled(const st_vmexec *);
 /* Read the completion reply after settlement; outcome into reply. */
 int st_vmexec_reply(st_vmexec *, st_vmreply *out);
+/* The exec's transport fd, for polling alongside a local channel; -1 when
+ * the data phase is gone. Readiness is advisory: TLS holds buffered state. */
+int st_vmexec_fd(const st_vmexec *);
 void st_vmexec_close(st_vmexec *);
 
 /* Capture-style convenience: exec a command, stream its stdout to out

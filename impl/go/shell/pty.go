@@ -2,7 +2,6 @@ package shell
 
 import (
 	"os"
-	"strconv"
 	"syscall"
 	"unsafe"
 )
@@ -25,37 +24,6 @@ func ioctl(f *os.File, req uint, arg unsafe.Pointer) error {
 		return errno
 	}
 	return nil
-}
-
-// openPTY allocates a pseudo-terminal pair the way posix_openpt/grantpt/
-// unlockpt/ptsname do on Linux (same ioctls as
-// reference/go-plan/repos/creack__pty/pty_linux.go:13-55): open /dev/ptmx,
-// clear the lock with TIOCSPTLCK, read the index with TIOCGPTN, open
-// /dev/pts/N. Both ends are close-on-exec; the slave is dup2'ed onto the
-// child's fds 0-2 by the spawner.
-func openPTY() (master, slave *os.File, err error) {
-	master, err = os.OpenFile("/dev/ptmx", os.O_RDWR|syscall.O_NOCTTY|syscall.O_CLOEXEC, 0)
-	if err != nil {
-		return nil, nil, err
-	}
-	var unlock int32
-	err = ioctl(master, syscall.TIOCSPTLCK, unsafe.Pointer(&unlock))
-	if err != nil {
-		master.Close()
-		return nil, nil, err
-	}
-	var n uint32
-	err = ioctl(master, syscall.TIOCGPTN, unsafe.Pointer(&n))
-	if err != nil {
-		master.Close()
-		return nil, nil, err
-	}
-	slave, err = os.OpenFile("/dev/pts/"+strconv.FormatUint(uint64(n), 10), os.O_RDWR|syscall.O_NOCTTY|syscall.O_CLOEXEC, 0)
-	if err != nil {
-		master.Close()
-		return nil, nil, err
-	}
-	return master, slave, nil
 }
 
 // foregroundPgrp returns the PTY's foreground process group (TIOCGPGRP on
@@ -91,7 +59,7 @@ func (s *Shell) TakeTypeahead() ([]byte, error) {
 	}
 	defer f.Close()
 	var t syscall.Termios
-	err = ioctl(f, syscall.TCGETS, unsafe.Pointer(&t))
+	err = ioctl(f, getTermiosRequest, unsafe.Pointer(&t))
 	if err != nil {
 		return nil, err
 	}
@@ -100,7 +68,7 @@ func (s *Shell) TakeTypeahead() ([]byte, error) {
 	raw := t
 	raw.Lflag &^= syscall.ICANON
 	raw.Cc[syscall.VMIN], raw.Cc[syscall.VTIME] = 0, 0
-	err = ioctl(f, syscall.TCSETS, unsafe.Pointer(&raw))
+	err = ioctl(f, setTermiosRequest, unsafe.Pointer(&raw))
 	if err != nil {
 		return nil, err
 	}
@@ -113,7 +81,7 @@ func (s *Shell) TakeTypeahead() ([]byte, error) {
 		}
 		out = append(out, buf[:n]...)
 	}
-	err = ioctl(f, syscall.TCSETS, unsafe.Pointer(&t))
+	err = ioctl(f, setTermiosRequest, unsafe.Pointer(&t))
 	return out, err
 }
 
