@@ -73,6 +73,11 @@ type Broker struct {
 	binding      vmwire.Binding
 	store        *Store
 	pendingReply *vmwire.ReplyServer2
+	// execOutcome retains the live channel owner of a failed exec so
+	// execReply can still emit ReplyFailed on the connection instead of
+	// dropping it: the admission exchange's session is already consumed.
+	execData    *vmwire.ChannelData2
+	execSession *vmwire.ChannelSession2
 }
 
 // New takes the admitted-request server, the lease registry, the
@@ -339,11 +344,13 @@ func (b *Broker) execDispatch(ctx context.Context, req2 vmwire.BrokerRequest2,
 	// The exec owns the session now; the admission lease's role is done, so
 	// park it — a later conn may Issue while this exec's channels run.
 	b.lease.Park()
+	// Retain the session: a dispatch failure before the data owner exists
+	// is still owed a ReplyFailed over this connection.
+	b.execSession = session
 	b.store.mu.Lock()
 	sb := b.store.sandboxes[req.Target]
 	b.store.mu.Unlock()
 	if sb == nil {
-		session.Close()
 		fmt.Fprintf(os.Stderr, "DBGexecD sb-nil target=%x\n", req.Target[:4])
 		return 0, 0, 0, false, ErrDispatch
 	}
@@ -353,6 +360,8 @@ func (b *Broker) execDispatch(ctx context.Context, req2 vmwire.BrokerRequest2,
 		fmt.Fprintf(os.Stderr, "DBGexecD chdata req=%d err=%v\n", req2.Request, err)
 		return 0, 0, 0, false, err
 	}
+	b.execSession = nil
+	b.execData = d
 	status, derr := b.runExec(ctx, d, sb, req.Exec, agreement)
 	if derr != nil {
 		fmt.Fprintf(os.Stderr, "DBGexecD runexec req=%d err=%v\n", req2.Request, derr)
@@ -364,6 +373,7 @@ func (b *Broker) execDispatch(ctx context.Context, req2 vmwire.BrokerRequest2,
 		fmt.Fprintf(os.Stderr, "DBGexecD replysrv req=%d err=%v\n", req2.Request, err)
 		return 0, 0, 0, false, err
 	}
+	b.execData = nil
 	b.pendingReply = rs
 	return code, signal, term, true, nil
 }
@@ -377,10 +387,30 @@ func (b *Broker) execReply(ctx context.Context, req2 vmwire.BrokerRequest2,
 	b.pendingReply = nil
 	if rs == nil {
 		// execDispatch failed before a channel reply could be set up — the
-		// client is still owed an outcome. Fall back to the session reply so
-		// the op completes Failed rather than silently dropping the conn and
-		// leaving the client blocked on a reply that never arrives.
+		// client is still owed an outcome. The admission exchange's session
+		// was consumed by TakeSession, so Reply must go over the exec's own
+		// channel owner: emit ReplyFailed, then fence the owner — the conn
+		// still dies (the session is single-use) but only after the peer got
+		// a protocol-level end instead of an unexplained transport loss.
 		reply.Outcome = vmwire.ReplyFailed
+		if d := b.execData; d != nil {
+			b.execData = nil
+			serr := d.SendOutcome(ctx, reply)
+			d.Close()
+			if serr != nil {
+				return serr
+			}
+			return b.lease.Settled(req2.Request)
+		}
+		if s := b.execSession; s != nil {
+			b.execSession = nil
+			serr := s.SendOutcome(ctx, req2.Request, reply)
+			s.Close()
+			if serr != nil {
+				return serr
+			}
+			return b.lease.Settled(req2.Request)
+		}
 		if err := b.server.Reply(ctx, reply); err != nil {
 			return err
 		}
@@ -399,19 +429,24 @@ func (b *Broker) runExec(ctx context.Context, d *vmwire.ChannelData2, sb *sandbo
 	req *vmwire.ExecRequest, agreement *vmwire.AdmissionAgreement2) (int, error) {
 	bf, err := vmwire.NewChannelBuffered2(d, agreement)
 	if err != nil {
-		d.Close()
 		return -1, err
 	}
 	stdinR, stdinW, err := os.Pipe()
 	if err != nil {
-		d.Close()
+		return -1, err
+	}
+	// The stdin write end must never block the serialized wire loop: a child
+	// that stops reading stdin would otherwise stall every frame operation,
+	// letting the peer's send deadlines expire and fencing the connection.
+	if err := syscall.SetNonblock(int(stdinW.Fd()), true); err != nil {
+		stdinR.Close()
+		stdinW.Close()
 		return -1, err
 	}
 	stdoutR, stdoutW, err := os.Pipe()
 	if err != nil {
 		stdinR.Close()
 		stdinW.Close()
-		d.Close()
 		return -1, err
 	}
 	stderrR, stderrW, err := os.Pipe()
@@ -420,7 +455,6 @@ func (b *Broker) runExec(ctx context.Context, d *vmwire.ChannelData2, sb *sandbo
 		stdinW.Close()
 		stdoutR.Close()
 		stdoutW.Close()
-		d.Close()
 		return -1, err
 	}
 	// req.Cwd is root-relative; inside the sandbox the writable overlay is
@@ -434,7 +468,6 @@ func (b *Broker) runExec(ctx context.Context, d *vmwire.ChannelData2, sb *sandbo
 		stdinW.Close()
 		stdoutR.Close()
 		stderrR.Close()
-		d.Close()
 		return -1, err
 	}
 	// The wire owner serializes every frame operation on this goroutine;
@@ -476,8 +509,9 @@ func (b *Broker) runExec(ctx context.Context, d *vmwire.ChannelData2, sb *sandbo
 	// Serialized wire loop: pump credited outbound frames, drain inbound
 	// stdin into the child, then receive one inbound frame. The peer drives
 	// the phase with data, credit, EOF and drained frames.
+	var pendingStdin []byte
 	drainStdin := func() error {
-		for {
+		for len(pendingStdin) == 0 {
 			n := bf.Buffered(req.Stdin)
 			if n == 0 {
 				return nil
@@ -492,13 +526,25 @@ func (b *Broker) runExec(ctx context.Context, d *vmwire.ChannelData2, sb *sandbo
 			if len(data) == 0 {
 				return nil
 			}
-			_, err = stdinW.Write(data)
+			pendingStdin = data
+		}
+		for len(pendingStdin) > 0 {
+			n, err := stdinW.Write(pendingStdin)
+			pendingStdin = pendingStdin[n:]
 			if err != nil {
+				if errors.Is(err, syscall.EAGAIN) || errors.Is(err, syscall.EWOULDBLOCK) {
+					// The child is not reading right now: retry the
+					// remainder on the next pass instead of stalling
+					// the wire loop behind a full pipe.
+					return nil
+				}
 				// The child may have exited: a closed stdin pipe is not a
-				// wire fault — stop draining rather than killing the exec.
+				// wire fault — drop the rest rather than killing the exec.
+				pendingStdin = nil
 				return nil
 			}
 		}
+		return nil
 	}
 	wg.Add(1)
 	go func() {
@@ -631,17 +677,14 @@ func (b *Broker) runExec(ctx context.Context, d *vmwire.ChannelData2, sb *sandbo
 	for err := range errs {
 		if err != nil {
 			p.Signal(syscall.SIGKILL)
-			d.Close()
 			return -1, err
 		}
 	}
 	if werr != nil {
-		d.Close()
 		return -1, werr
 	}
 	if !bf.ChannelsSettled() {
 		p.Signal(syscall.SIGKILL)
-		d.Close()
 		return -1, ErrDispatch
 	}
 	return status, nil
