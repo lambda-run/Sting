@@ -232,9 +232,11 @@ st_vmreply2_pending *st_vmreply2_receive(st_loop *loop, st_vmreply2 *r,
 	st_vmreply2_pending *p = st_xcalloc(1, sizeof *p);
 	p->loop = loop; p->owner = r; p->receive_done = done; p->ud = ud; p->fd = fd;
 	p->receiving = true;
-	p->deadline = st_mono_ns() + 5000000000LL;
+	/* The caller's deadline is the absolute bound (it may legitimately be
+	 * far past the 5s data fence for a long-running exec's reply); the
+	 * admission grant's expiry is the only hard cap on top of it. */
+	p->deadline = deadline ? deadline : st_mono_ns() + 5000000000LL;
 	if (r->expires && r->expires < p->deadline) p->deadline = r->expires;
-	if (deadline && deadline < p->deadline) p->deadline = deadline;
 	if (st_loop_add_fd(loop, fd, ST_EV_READ, ready, p) < 0) { free(p); bad(); return NULL; }
 	p->watched = true; p->timer = st_loop_timer(loop, 0, expired, p);
 	return p;

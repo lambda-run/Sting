@@ -37,6 +37,9 @@ struct st_vmexec {
 	st_vmclient *c;
 	st_vmdata2 *d;
 	const st_vmagreement2 *agreement;
+	/* The caller's bound on the exec's lifetime — propagated to the
+	 * completion reply wait so it isn't capped by the 5s data fence. */
+	int64_t deadline;
 	/* Retained receive buffer: st_vmexec_recv copies each Data payload here
 	 * so the returned event stays valid until the next recv on this exec. */
 	uint8_t copy[ST_VMWIRE_MAX_DATA];
@@ -365,6 +368,8 @@ int st_vmexec_recv_deadline(st_vmexec *ex, st_vmdata2_event *event, int64_t dead
 {
 	d2_job j = {0};
 	j.copy = ex->copy;
+	if (deadline)
+		ex->deadline = deadline;
 	if (d2_op(ex, st_vmdata2_receive(ex->c->loop, ex->d, deadline, d2_done, &j), &j) < 0)
 		return -1;
 	if (event) {
@@ -425,7 +430,7 @@ int st_vmexec_reply(st_vmexec *ex, st_vmreply *out)
 		return -1;
 	reply_job j = {0};
 	st_vmreply2_pending *p =
-		st_vmreply2_receive(ex->c->loop, r, 0, reply_done, &j);
+		st_vmreply2_receive(ex->c->loop, r, ex->deadline, reply_done, &j);
 	if (!p || drive(ex->c->loop) < 0 || j.calls != 1) {
 		st_vmreply2_pending_free(p);
 		st_vmreply2_free(r);
@@ -518,9 +523,12 @@ int st_vmclient_exec_capture(st_vmclient *c, const st_vmrequest *op,
 		return -1;
 	}
 	bool drained[4] = {0};
+	/* The exec's bound — long-running captures must outlive the 5s data
+	 * fence; also seeds ex->deadline so the completion reply shares it. */
+	const int64_t deadline = st_mono_ns() + 3600LL * 1000000000;
 	while (!st_vmexec_settled(ex)) {
 		st_vmdata2_event ev;
-		if (st_vmexec_recv(ex, &ev) < 0) {
+		if (st_vmexec_recv_deadline(ex, &ev, deadline) < 0) {
 			st_vmexec_close(ex);
 			return -1;
 		}
