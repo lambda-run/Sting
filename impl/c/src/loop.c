@@ -80,7 +80,6 @@ static void tasks_push(struct tasks *t, st_task_cb cb, void *ud)
 
 static void wake_read(st_loop *l, int fd, uint32_t ev, void *ud)
 {
-	fprintf(stderr, "DBGwake read fd=%d\n", fd);
 	uint64_t v;
 	while (read(fd, &v, sizeof v) == (ssize_t)sizeof v)
 		;
@@ -499,9 +498,7 @@ int st_loop_run(st_loop *l)
 		for (int i = 0; i < n && !l->stop; i++) {
 			int fd = (int)(uint32_t)evs[i].data;
 			uint32_t gen = (uint32_t)(evs[i].data >> 32);
-			fprintf(stderr, "DBGloop ev fd=%d gen=%u n=%d\n", fd, gen, n);
 			if ((size_t)fd >= l->nfds || !l->fds[fd] || l->fds[fd]->gen != gen) {
-				fprintf(stderr, "DBGloop skip fd=%d nfds=%d\n", fd, (int)l->nfds);
 				continue; /* removed (or replaced) earlier in this batch */
 			}
 			struct fdreg *r = l->fds[fd];

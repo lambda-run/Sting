@@ -654,9 +654,6 @@ static void test_tool_turns(void)
 	harness h;
 	run_task(&h, &cfg, "write hi into f.txt");
 	run_loop(&h);
-	fprintf(stderr, "DBGnreq=%d final=%s req0=%.200s\nDBGlog=%.*s\n", srv.n_requests,
-		h.final ? h.final : "(null)", srv.n_requests > 0 ? request(0) : "(none)",
-		(int)(h.log.n > 2000 ? 2000 : h.log.n), h.log.p ? h.log.p : "");
 	CHECK(!strcmp(h.final, "done"));
 	CHECK(srv.n_requests == 6);
 	/* the model saw the bash output with exit status and cwd */
@@ -664,11 +661,6 @@ static void test_tool_turns(void)
 	CHECK(strstr(request(1), "[exit 0, cwd ") != NULL);
 	CHECK(strstr(request(2), "created sub/g.txt (8 bytes, 2 lines)") != NULL);
 	CHECK(strstr(request(3), "edited sub/g.txt at line 2 (-1 +1 lines)") != NULL);
-	if (!strstr(request(4), "     1\\tone\\n     2\\tthree\\n")) {
-		const char *r4 = request(4);
-		const char *rd = strstr(r4, "\"name\":\"read\"");
-		fprintf(stderr, "DBGreq4-read=%.500s\n", rd ? rd : "(no read call)");
-	}
 	CHECK(strstr(request(4), "     1\\tone\\n     2\\tthree\\n") != NULL);
 	/* the judge call is fresh, forced and strict */
 	const char *jr = request(5);
@@ -1074,9 +1066,6 @@ static bool net_probe(bool no_net)
 	harness h;
 	run_task(&h, &cfg, "probe the network");
 	run_loop(&h);
-	fprintf(stderr, "DBGprobe no_net=%d final=%s log=%.*s\n", no_net,
-		h.final ? h.final : "(null)", (int)(h.log.n > 1200 ? 1200 : h.log.n),
-		h.log.p ? h.log.p : "");
 	CHECK(!strcmp(h.final, "done"));
 	bool told = strstr(request(0), "You have NO network") != NULL;
 	CHECK(told == no_net);
@@ -1182,10 +1171,6 @@ static void test_evidence_bounded(void)
 	run_loop(&h);
 	CHECK(!strcmp(h.final, "done"));
 	const char *jr = request(1);
-	fprintf(stderr, "DBGjr nreq=%zu jr0len=%zu jr1len=%zu\n",
-		srv.n_requests, strlen(request(0)), strlen(jr));
-	const char *cmds = strstr(jr, "Commands run after the last file edit");
-	fprintf(stderr, "DBGcmds %.900s\n", cmds ? cmds : "(no commands section)");
 	size_t limit = 2 * (8 << 10) + (16 << 10) + (24 << 10) + (32 << 10) + (128 << 10) + (8 << 10) +
 		       (16 << 10); /* evidence bound + system prompt, rubric and schema */
 	CHECK(strlen(jr) <= limit);
@@ -1366,7 +1351,6 @@ static void test_spec_checks(void)
 	run_loop(&h);
 	CHECK(!strcmp(h.final, "done"));
 	CHECK(srv.n_requests == 6); /* 4 agent turns, 2 judge calls */
-	fprintf(stderr, "DBGnvreqs=%zu nrequests=%zu\n", srv.n_vreqs, srv.n_requests);
 	CHECK(srv.n_vreqs == 1);    /* the second claim reused the checks */
 	/* the verifier saw the docstring and the signature, not the body */
 	const char *vp = vrequest(0);

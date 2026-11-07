@@ -51,11 +51,6 @@ st_vmreply2 *st_vmreply2_new(st_vmdata2 *d, const st_vmagreement2 *a, int64_t ex
 	if (!d || !a || !ak || !dk || memcmp(ak, dk, sizeof *dk) ||
 	    st_vmagreement2_operation(a) != ST_VMREQUEST_EXEC ||
 	    !st_vmdata2_channels_settled(d) || (expires && st_mono_ns() >= expires)) {
-		fprintf(stderr, "DBGreply2 d=%d a=%d ak=%d dk=%d keyeq=%d op=%d settled=%d\n",
-			d != NULL, a != NULL, ak != NULL, dk != NULL,
-			ak && dk ? memcmp(ak, dk, sizeof *dk) : -99,
-			a ? st_vmagreement2_operation(a) : -1,
-			d ? st_vmdata2_channels_settled(d) : -1);
 		bad(); return NULL;
 	}
 	st_vmreply2 *r = st_xcalloc(1, sizeof *r);

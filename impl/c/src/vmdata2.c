@@ -168,9 +168,6 @@ static bool receive_header(st_vmdata2_pending *p, const st_vmwire_header *h)
 	case ST_VMWIRE_DATA: {
 		bool dir = direction == ST_VMWINDOWS_RECEIVE && h->length && h->length <= ST_VMWIRE_MAX_DATA;
 		bool ok = dir && st_vmwindows_step(d->windows, &d->key, h->channel, ST_VMWINDOWS_ACCEPT_DATA, h->length) == 0;
-		if (!ok)
-			fprintf(stderr, "DBGhdr-accept ch=%u len=%u dir=%d limit=%u err=%s\n",
-				h->channel, h->length, direction, p->limit, st_errmsg());
 		return ok;
 	}
 	case ST_VMWIRE_END:
@@ -345,7 +342,6 @@ st_vmdata2_pending *st_vmdata2_send_data(st_loop *loop, st_vmdata2 *d, uint32_t 
 	    !lane(d, channel, ST_VMWINDOWS_SEND, &direction, &limit) ||
 	    st_vmwindows_step(d->windows, &d->key, channel, ST_VMWINDOWS_PREPARE_DATA, (uint32_t)size) < 0 ||
 	    prepare_send(p, ST_VMWIRE_DATA, channel, data, size, ST_VMWINDOWS_COMMIT_WRITE, 0) < 0) {
-		fprintf(stderr, "DBGfence send_data ch=%u n=%zu err=%s\n", channel, size, st_errmsg());
 		fence(d); free(p->tx); free(p); return NULL;
 	}
 	return arm_send(p);
@@ -363,7 +359,6 @@ st_vmdata2_pending *st_vmdata2_grant_credit(st_loop *loop, st_vmdata2 *d, uint32
 	    st_vmwindows_step(d->windows, &d->key, channel, ST_VMWINDOWS_PREPARE_CREDIT, bytes) < 0 ||
 	    prepare_send(p, ST_VMWIRE2_CREDIT, channel, payload, sizeof payload,
 		ST_VMWINDOWS_COMMIT_CREDIT, bytes) < 0) {
-		fprintf(stderr, "DBGfence grant ch=%u n=%u err=%s\n", channel, bytes, st_errmsg());
 		fence(d); free(p->tx); free(p); return NULL;
 	}
 	return arm_send(p);
@@ -378,7 +373,6 @@ st_vmdata2_pending *st_vmdata2_send_end(st_loop *loop, st_vmdata2 *d, uint32_t c
 	if (!lane(d, channel, ST_VMWINDOWS_SEND, &direction, &limit) ||
 	    st_vmwindows_step(d->windows, &d->key, channel, ST_VMWINDOWS_PREPARE_END, 0) < 0 ||
 	    prepare_send(p, ST_VMWIRE_END, channel, NULL, 0, ST_VMWINDOWS_COMMIT_WRITE, 0) < 0) {
-		fprintf(stderr, "DBGfence send_end ch=%u err=%s\n", channel, st_errmsg());
 		fence(d); free(p->tx); free(p); return NULL;
 	}
 	return arm_send(p);
@@ -393,7 +387,6 @@ st_vmdata2_pending *st_vmdata2_send_drained(st_loop *loop, st_vmdata2 *d, uint32
 	if (!lane(d, channel, ST_VMWINDOWS_RECEIVE, &direction, &limit) ||
 	    st_vmwindows_step(d->windows, &d->key, channel, ST_VMWINDOWS_PREPARE_DRAINED, 0) < 0 ||
 	    prepare_send(p, ST_VMWIRE2_DRAINED, channel, NULL, 0, ST_VMWINDOWS_COMMIT_DRAINED, 0) < 0) {
-		fprintf(stderr, "DBGfence drained ch=%u err=%s\n", channel, st_errmsg());
 		fence(d); free(p->tx); free(p); return NULL;
 	}
 	return arm_send(p);

@@ -172,14 +172,13 @@ static st_vmtls *new_tls(int fd, bool server, const st_vmtls_identity *id, unsig
 	EVP_PKEY *key = NULL;
 	BIO *bio = NULL;
 	pthread_once(&once, load_symbols);
-	if (!loaded) { fprintf(stderr, "DBGvmtls !loaded pid=%d\n", getpid()); error = "vmwire: TLS runtime unavailable"; goto bad; }
+	if (!loaded) { error = "vmwire: TLS runtime unavailable"; goto bad; }
 	if (!id || !valid_name(id->peer_name) ||
 	    !single_pem(id->certificate, id->certificate_n, "CERTIFICATE") ||
 	    !single_pem(id->peer_certificate, id->peer_certificate_n, "CERTIFICATE") ||
 	    !(single_pem(id->private_key, id->private_key_n, "PRIVATE KEY") ||
 	      single_pem(id->private_key, id->private_key_n, "RSA PRIVATE KEY") ||
 	      single_pem(id->private_key, id->private_key_n, "EC PRIVATE KEY"))) {
-		fprintf(stderr, "DBGvmtls single_pem/name fail pid=%d\n", getpid());
 		goto bad;
 	}
 	p_ERR_clear_error();
@@ -199,8 +198,6 @@ static st_vmtls *new_tls(int fd, bool server, const st_vmtls_identity *id, unsig
 	if (!cert || !key || !peer || p_X509_check_host(peer, id->peer_name, 0,
 	    X509_CHECK_FLAG_NEVER_CHECK_SUBJECT | X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS, NULL) != 1 ||
 	    !p_X509_digest(peer, p_EVP_sha256(), t->pin, &digest_n) || digest_n != sizeof t->pin) {
-		fprintf(stderr, "DBGvmtls cert/key/peer fail cert=%p key=%p peer=%p pid=%d\n",
-			(void *)cert, (void *)key, (void *)peer, getpid());
 		goto bad;
 	}
 	strcpy(t->name, id->peer_name);
@@ -215,7 +212,6 @@ static st_vmtls *new_tls(int fd, bool server, const st_vmtls_identity *id, unsig
 	    !p_SSL_CTX_use_PrivateKey(t->ctx, key) || !p_SSL_CTX_check_private_key(t->ctx) ||
 	    !p_X509_STORE_add_cert(p_SSL_CTX_get_cert_store(t->ctx), peer) ||
 	    !p_X509_VERIFY_PARAM_set_flags(p_SSL_CTX_get0_param(t->ctx), X509_V_FLAG_PARTIAL_CHAIN)) {
-		fprintf(stderr, "DBGvmtls SSL_CTX fail ctx=%p pid=%d\n", (void *)t->ctx, getpid());
 		goto bad;
 	}
 	p_SSL_CTX_set_options(t->ctx, SSL_OP_NO_TICKET | SSL_OP_NO_RENEGOTIATION | SSL_OP_NO_COMPRESSION);
@@ -225,7 +221,6 @@ static st_vmtls *new_tls(int fd, bool server, const st_vmtls_identity *id, unsig
 	t->ssl = p_SSL_new(t->ctx);
 	int flags = fcntl(fd, F_GETFL), fdflags = fcntl(fd, F_GETFD);
 	if (!t->ssl || flags < 0 || fdflags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
-		fprintf(stderr, "DBGvmtls ssl/fcntl fail ssl=%p pid=%d\n", (void *)t->ssl, getpid());
 		goto bad;
 	}
 	if (
@@ -266,10 +261,6 @@ static int again_or_fail(st_vmtls *t, int n)
 		t->want = e == SSL_ERROR_WANT_READ ? ST_EV_READ : ST_EV_WRITE;
 		return ST_VMTLS_AGAIN;
 	}
-	char es[256] = "?";
-	p_ERR_error_string_n(p_ERR_get_error(), es, sizeof es);
-	fprintf(stderr, "DBGtls handshake n=%d err=%d verify=%ld ssl=%s pid=%d\n",
-		n, e, p_SSL_get_verify_result(t->ssl), es, getpid());
 	return fail(t, "vmwire: TLS peer authentication or transport failed");
 }
 
@@ -323,14 +314,6 @@ int st_vmtls_handshake(st_vmtls *t)
 		p_X509_digest(peer, p_EVP_sha256(), actual, &size) && size == sizeof actual &&
 		p_CRYPTO_memcmp(t->pin, actual, sizeof actual) == 0;
 	p_X509_free(peer);
-	if (!ok)
-		fprintf(stderr, "DBGtls peer=%p v1_3=%d reused=%d verify=%ld alpn=%u host=%d pin=%d pid=%d\n",
-			(void *)peer, peer && p_SSL_version(t->ssl) == TLS1_3_VERSION,
-			peer && !p_SSL_session_reused(t->ssl),
-			peer ? p_SSL_get_verify_result(t->ssl) : -1L, alpn_n,
-			peer ? p_X509_check_host(peer, t->name, 0,
-				X509_CHECK_FLAG_NEVER_CHECK_SUBJECT | X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS, NULL) : -1,
-			peer ? p_CRYPTO_memcmp(t->pin, actual, sizeof actual) : -1, getpid());
 	if (!ok) return fail(t, "vmwire: TLS peer authentication failed");
 	t->ready = true;
 	return 0;

@@ -86,14 +86,11 @@ int st_poll_wait(int poller, struct st_poll_event *events, int capacity, int tim
 		capacity = (int)ST_ARRAY_LEN(native);
 	struct timespec timeout = {timeout_ms / 1000, (timeout_ms % 1000) * 1000000L};
 	int n = kevent(poller, NULL, 0, native, capacity, timeout_ms < 0 ? NULL : &timeout);
-	fprintf(stderr, "DBGpoll kevent n=%d tm=%d\n", n, timeout_ms);
 	if (n < 0)
 		return -1;
 	int count = 0;
 	for (int i = 0; i < n; i++) {
 		uint64_t data = (uint64_t)(uintptr_t)native[i].udata;
-		fprintf(stderr, "DBGpoll native fd=%ld data=%llx filter=%d\n",
-			(long)native[i].ident, (unsigned long long)data, native[i].filter);
 		uint32_t mask = native[i].filter == EVFILT_READ ? ST_EV_READ : ST_EV_WRITE;
 		if (native[i].flags & EV_EOF)
 			mask |= ST_EV_HUP;
