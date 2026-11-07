@@ -193,8 +193,6 @@ static int default_identity(st_vmtls_identity *id)
 	id->peer_certificate_n = n;
 	id->peer_name = "broker.sting.invalid";
 	if (!id->certificate || !id->private_key || !id->peer_certificate) {
-		fprintf(stderr, "DBGid home=%s cert=%d key=%d peer=%d\n", root,
-			id->certificate != NULL, id->private_key != NULL, id->peer_certificate != NULL);
 		free((void *)id->certificate);
 		free((void *)id->private_key);
 		free((void *)id->peer_certificate);
@@ -221,8 +219,6 @@ static void ws_path(const st_sandbox *sb, char *out, size_t n)
 static st_vmclient *sandbox_conn(const st_sandbox *sb)
 {
 	st_vmclient *c = st_vmclient_connect(&sb->cfg);
-	if (!c)
-		fprintf(stderr, "DBGconn pid=%d: %s\n", (int)getpid(), st_errmsg());
 	return c;
 }
 
@@ -991,7 +987,7 @@ static pid_t spawn_shell(st_sandbox *sb, char *const argv[], char *const envp[],
 		if (spawn_exec(&req, nav, envp, dir, sb->lower) < 0)
 			_exit(1);
 		st_vmexec *ex = st_vmclient_exec(c, &req, exec_lanes, 3);
-		if (!ex) { fprintf(stderr, "DBGspawn exec-admit: %s\n", st_errmsg()); _exit(1); }
+		if (!ex) _exit(1);
 		st_vmexec_grant(ex, 2, ST_VMWINDOW_MAX);
 		st_vmexec_grant(ex, 3, ST_VMWINDOW_MAX);
 		/* fds[3] = cmdR → ch1; ch3 → fds[4] = stateW. One process drives
@@ -1031,11 +1027,9 @@ static pid_t spawn_shell(st_sandbox *sb, char *const argv[], char *const envp[],
 				{n_fds > 1 ? fds[1] : -1, outq_pend ? POLLOUT : 0, 0},
 				{stateW, stateq_pend ? POLLOUT : 0, 0},
 			};
-			if (sfd < 0) { fprintf(stderr, "DBGpump sfd<0\n"); break; }
-			if (poll(pfds, 4, -1) < 0 && errno != EINTR) {
-				fprintf(stderr, "DBGpump poll: %s\n", strerror(errno));
+			if (sfd < 0) break;
+			if (poll(pfds, 4, -1) < 0 && errno != EINTR)
 				break;
-			}
 			if (outq_pend && (pfds[2].revents & (POLLOUT | POLLERR | POLLHUP))) {
 				ssize_t w = write(fds[1], outq.p + outq_off, outq.n - outq_off);
 				if (w > 0) outq_off += (size_t)w;
@@ -1063,10 +1057,8 @@ static pid_t spawn_shell(st_sandbox *sb, char *const argv[], char *const envp[],
 				}
 				ssize_t rn = read(cmdR, buf, cap);
 				if (rn > 0) {
-					if (st_vmexec_send_data(ex, 1, (uint8_t *)buf, (size_t)rn) < 0) {
-						fprintf(stderr, "DBGpump send_data\n");
+					if (st_vmexec_send_data(ex, 1, (uint8_t *)buf, (size_t)rn) < 0)
 						break;
-					}
 					send_credit -= (uint64_t)rn;
 				} else if (rn == 0 || (rn < 0 && errno != EAGAIN && errno != EINTR)) {
 					st_vmexec_send_end(ex, 1);
@@ -1080,15 +1072,12 @@ static pid_t spawn_shell(st_sandbox *sb, char *const argv[], char *const envp[],
 				continue;
 			st_vmdata2_event ev;
 			if (st_vmexec_recv_deadline(ex, &ev,
-			    st_mono_ns() + 3600LL * 1000000000) < 0) {
-				fprintf(stderr, "DBGpump recv: %s\n", st_errmsg());
+			    st_mono_ns() + 3600LL * 1000000000) < 0)
 				break;
-			}
 			if (ev.kind == ST_VMWIRE2_CREDIT && ev.channel == 1) {
 				send_credit += ev.credit;
 				continue;
 			}
-			fprintf(stderr, "DBGpump ev kind=%d ch=%u n=%zu\n", ev.kind, ev.channel, ev.size);
 			if (ev.kind == ST_VMWIRE_DATA && ev.size && ev.channel == 2 && n_fds > 1 && fds[1] >= 0) {
 				uint32_t room;
 				st_buf_put(&outq, ev.data, ev.size);
@@ -1096,15 +1085,13 @@ static pid_t spawn_shell(st_sandbox *sb, char *const argv[], char *const envp[],
 				 * credit: re-grant the freed room (limit-credit-buffered) so a
 				 * stream longer than the 64 KiB window keeps flowing without
 				 * over-topping the producer's pending send. */
-				if (st_vmexec_recv_room(ex, 2, &room) && room &&
-					st_vmexec_grant(ex, 2, room) < 0)
-					fprintf(stderr, "DBGgrant-fail2 room=%u: %s\n", room, st_errmsg());
+				if (st_vmexec_recv_room(ex, 2, &room) && room)
+					st_vmexec_grant(ex, 2, room);
 			} else if (ev.kind == ST_VMWIRE_DATA && ev.size && ev.channel == 3 && stateW >= 0) {
 				uint32_t room;
 				st_buf_put(&stateq, ev.data, ev.size);
-				if (st_vmexec_recv_room(ex, 3, &room) && room &&
-					st_vmexec_grant(ex, 3, room) < 0)
-					fprintf(stderr, "DBGgrant-fail3 room=%u: %s\n", room, st_errmsg());
+				if (st_vmexec_recv_room(ex, 3, &room) && room)
+					st_vmexec_grant(ex, 3, room);
 			} else if (ev.kind == ST_VMWIRE_END && ev.channel < 4 && !drained[ev.channel]) {
 				drained[ev.channel] = true;
 				st_vmexec_send_drained(ex, ev.channel);
@@ -1113,11 +1100,7 @@ static pid_t spawn_shell(st_sandbox *sb, char *const argv[], char *const envp[],
 		if (!fed_end)
 			st_vmexec_send_end(ex, 1);
 		st_vmreply reply;
-		if (st_vmexec_reply(ex, &reply) < 0)
-			fprintf(stderr, "DBGspawn reply-fail: %s\n", st_errmsg());
-		else
-			fprintf(stderr, "DBGspawn reply outcome=%u term=%u exit=%d\n",
-				reply.outcome, reply.termination, reply.exit_code);
+		st_vmexec_reply(ex, &reply);
 		/* Best-effort final drain of queued output before the child exits. */
 		if (outq_off < outq.n && n_fds > 1 && fds[1] >= 0)
 			write(fds[1], outq.p + outq_off, outq.n - outq_off);
@@ -1682,7 +1665,6 @@ int st_sandbox_guest_exec(st_sandbox *sb, char *const argv[], const uint8_t *std
 	if (stdin_data && stdin_n) {
 		int wc = wait_input_credit(ex);
 		int sd = wc == 0 ? st_vmexec_send_data(ex, 1, stdin_data, stdin_n) : -1;
-		fprintf(stderr, "DBGexec-stdin wc=%d sd=%d n=%zu\n", wc, sd, stdin_n);
 		if (wc < 0 || sd < 0) {
 			st_vmexec_close(ex);
 			st_vmclient_close(c);
@@ -1694,14 +1676,10 @@ int st_sandbox_guest_exec(st_sandbox *sb, char *const argv[], const uint8_t *std
 	bool drained[4] = {0};
 	while (!st_vmexec_settled(ex)) {
 		st_vmdata2_event ev;
-		if (st_vmexec_recv_deadline(ex, &ev, st_mono_ns() + 3600LL * 1000000000) < 0) {
-			fprintf(stderr, "DBGexec-pump break: %s\n", st_errmsg());
+		if (st_vmexec_recv_deadline(ex, &ev, st_mono_ns() + 3600LL * 1000000000) < 0)
 			break;
-		}
-		if (ev.kind == ST_VMWIRE_DATA && ev.size && (ev.channel == 2 || ev.channel == 3) && out) {
-			fprintf(stderr, "DBGdata ch=%d n=%zu: %.80s\n", ev.channel, ev.size, (char *)ev.data);
+		if (ev.kind == ST_VMWIRE_DATA && ev.size && (ev.channel == 2 || ev.channel == 3) && out)
 			st_buf_put(out, ev.data, ev.size);
-		}
 		if (ev.kind == ST_VMWIRE_END && ev.channel < 4 && !drained[ev.channel]) {
 			drained[ev.channel] = true;
 			st_vmexec_send_drained(ex, ev.channel);
@@ -1709,8 +1687,6 @@ int st_sandbox_guest_exec(st_sandbox *sb, char *const argv[], const uint8_t *std
 	}
 	st_vmreply reply;
 	st_vmexec_reply(ex, &reply);
-	fprintf(stderr, "DBGexec-reply outcome=%d term=%d code=%d outn=%zu\n",
-		(int)reply.outcome, (int)reply.termination, (int)reply.exit_code, out ? out->n : 0);
 	st_vmexec_close(ex);
 	st_vmclient_close(c);
 	return reply.outcome == ST_VMREPLY_SUCCESS && reply.termination == ST_VMREPLY_EXITED
@@ -1744,7 +1720,6 @@ static int guest_read(st_sandbox *sb, const char *rel, st_buf *out, size_t cap)
 	st_buf_put(&cmd, " 2>&1 ", 6);
 	shq_into(&cmd, rel);
 	int rc = guest_sh(sb, cmd.p, NULL, 0, out);
-	fprintf(stderr, "DBGread sb=%p tgt=%s rel=%s rc=%d n=%zu\n", (void *)sb, sb->target_hex, rel, rc, out ? out->n : 0);
 	free(cmd.p);
 	return rc;
 }
@@ -1763,7 +1738,6 @@ static int guest_write(st_sandbox *sb, const char *rel, const uint8_t *data, siz
 	st_buf_put(&cmd, m, strlen(m));
 	shq_into(&cmd, rel);
 	int rc = guest_sh(sb, cmd.p, data, n, NULL);
-	fprintf(stderr, "DBGwrite sb=%p tgt=%s rel=%s rc=%d\n", (void *)sb, sb->target_hex, rel, rc);
 	free(cmd.p);
 	return rc;
 }
@@ -1789,7 +1763,6 @@ int st_sandbox_guest_stat(st_sandbox *sb, const char *rel, st_buf *out)
 	st_buf_put(&cmd, "' && stat -c '%F|%s|%a|%Y' ", 27);
 	shq_into(&cmd, rel);
 	int rc = guest_sh(sb, cmd.p, NULL, 0, out);
-	fprintf(stderr, "DBGstat cmd=%s rc=%d out=%s\n", cmd.p, rc, out && out->p ? out->p : "(null)");
 	free(cmd.p);
 	return rc;
 }

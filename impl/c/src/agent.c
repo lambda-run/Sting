@@ -1967,15 +1967,9 @@ static void publish_changes(struct agent *a, const char *op)
 	st_change *ch = NULL;
 	size_t n = 0;
 	if (a->ws && ws_diff(a->ws, &ch, &n) < 0) {
-		fprintf(stderr, "DBGpub diff-fail: %s\n", st_errmsg());
 		emit_error(a, op, "sandbox", st_errmsg(), false);
 		return;
 	}
-	fprintf(stderr, "DBGpub entries=%zu:", n);
-	for (size_t i = 0; i < n; i++)
-		fprintf(stderr, " %.*s:%.*s:%lld%d", (int)ch[i].path.n, ch[i].path.p,
-			(int)ch[i].op.n, ch[i].op.p, (long long)ch[i].size, ch[i].ignored);
-	fprintf(stderr, "\n");
 	c.entries = ch;
 	c.n_entries = n;
 	emit(a, op, ST_KIND_CHANGES, &c);
@@ -2149,15 +2143,6 @@ static void tool_read(struct agent *a, const st_json *args)
 	st_buf data = {0};
 	if (w->root.gsb) {
 		int gr = st_sandbox_guest_read(w->root.gsb, rel, &data, ST_JUDGE_MAX_FILE);
-		fprintf(stderr, "DBGtool_read gsb=%p rel=%s gr=%d n=%zu\n", (void *)w->root.gsb, rel, gr, data.n);
-		if (gr != 0) {
-			st_buf ls = {0};
-			st_sandbox_guest_exec(w->root.gsb,
-				(char *const[]){"/bin/sh","-c","id 2>&1; umask 2>&1; pwd 2>&1; ls -la 2>&1; ls -ld . sub sub/g.txt 2>&1; stat -c '%a %U %G %n' . sub sub/g.txt 2>&1",NULL},
-				NULL,0,&ls);
-			fprintf(stderr, "DBGws=%s\n", ls.p ? ls.p : "(none)");
-			st_buf_free(&ls);
-		}
 		if (gr < 0) {
 			err_result(a, "open", rel);
 			st_buf_free(&data);
@@ -2229,7 +2214,6 @@ static void tool_read(struct agent *a, const st_json *args)
 		st_buf_printf(&out, "[%lld more lines; continue with offset %lld]\n",
 			      (long long)(line - last), (long long)(last + 1));
 	}
-	fprintf(stderr, "DBGread rel=%s out=%.120s\n", rel, out.p ? out.p : "(null)");
 	complete_tool(a, "ok", out.p, out.n, capped > 0);
 	st_buf_free(&out);
 }
@@ -2488,7 +2472,6 @@ static void bash_send(struct agent *a)
 	if (st_shell_run(a->ws->sh, cmd) < 0) {
 		char m[600];
 		snprintf(m, sizeof m, "%s", st_errmsg());
-		fprintf(stderr, "DBGbsend fail cmd=%.30s err=%s\n", cmd, m);
 		st_arena_free(ar);
 		bash_end(a, "error", -1, "\n[shell error: %s]", m);
 		return;
@@ -2856,9 +2839,6 @@ static struct vjob *vjob_start(struct agent *a, struct check_cache *cache, const
 	}
 	st_judge_verifier_prompt(j->task.p ? j->task.p : "", j->task.n, a->ws->dir, &j->files,
 				 &j->key);
-	uint8_t kh[32]; st_sha256(j->key.p, j->key.n, kh);
-	fprintf(stderr, "DBGkey n=%zu sha=%02x%02x%02x%02x dir=%s\n",
-		j->key.n, kh[0], kh[1], kh[2], kh[3], a->ws->dir);
 	if (cache && cache->set && cache->key.n == j->key.n &&
 	    (!j->key.n || !memcmp(cache->key.p, j->key.p, j->key.n))) {
 		j->bad = results_dup(cache->bad, cache->n_bad);
@@ -2869,8 +2849,6 @@ static struct vjob *vjob_start(struct agent *a, struct check_cache *cache, const
 	meter_begin(a->meter);
 	j->ver = st_judge_spec_checks(a->loop, j->model, j->task.p ? j->task.p : "", j->task.n,
 				      a->ws->dir, &j->files, vjob_verified, j);
-	fprintf(stderr, "DBGver reach ver=%p hit=%d spec=%d supp=%d\n",
-		(void *)j->ver, (int)hit, (int)a->spec_checks, st_sandbox_supported());
 	if (!j->ver) {
 		meter_end(a->meter, NULL);
 		rc = -1;
@@ -3094,12 +3072,6 @@ static void evidence_rest(st_buf *b, const struct run *r, const st_change *ch, s
 		const struct logent *l = &r->log[i];
 		if (!strcmp(l->name, "bash") && l->seq > last_edit && strcmp(l->status, "denied"))
 			commands++;
-	}
-	fprintf(stderr, "DBGeval n_log=%zu last_edit=%d commands=%zu\n", r->n_log, last_edit, commands);
-	for (size_t i = 0; i < r->n_log && i < 3; i++) {
-		const struct logent *l = &r->log[i];
-		fprintf(stderr, "DBGlog[%zu] name=%s seq=%d exit=%d out_n=%zu cmd=%.40s\n",
-			i, l->name, l->seq, l->exit, l->output_n, l->cmd ? l->cmd : "(null)");
 	}
 	entries e = {0};
 	for (size_t i = r->n_log; i > 0; i--) {

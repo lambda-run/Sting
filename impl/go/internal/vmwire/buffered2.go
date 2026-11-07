@@ -2,8 +2,6 @@ package vmwire
 
 import (
 	"context"
-	"fmt"
-	"os"
 )
 
 // laneQueue is one owned bounded byte queue. Every chunk is independently
@@ -81,11 +79,9 @@ type ChannelBuffered2 struct {
 
 func NewChannelBuffered2(d *ChannelData2, agreement *AdmissionAgreement2) (*ChannelBuffered2, error) {
 	if !d.live() {
-		fmt.Fprintf(os.Stderr, "DBGbf dead\n")
 		return nil, ErrWindow
 	}
 	if agreement == nil || agreement.key != d.key {
-		fmt.Fprintf(os.Stderr, "DBGbf keymismatch ag=%+v d=%+v\n", agreement, d.key)
 		return nil, ErrWindow
 	}
 	b := &ChannelBuffered2{data: d, key: d.key}
@@ -95,7 +91,6 @@ func NewChannelBuffered2(d *ChannelData2, agreement *AdmissionAgreement2) (*Chan
 	for _, id := range d.windows.lanes() {
 		dir, limit, ok := d.windows.lane(id)
 		if !ok {
-			fmt.Fprintf(os.Stderr, "DBGbf lane!ok id=%d\n", id)
 			return nil, ErrWindow
 		}
 		switch dir {
@@ -225,11 +220,9 @@ func (b *ChannelBuffered2) Receive(ctx context.Context, control func(ChannelEven
 		if e.Kind == Data {
 			q, ok := b.in[e.Channel]
 			if !ok {
-				fmt.Fprintf(os.Stderr, "DBGin no-lane ch=%d n=%d in=%v\n", e.Channel, len(e.Data), b.in)
 				return ErrWindow
 			}
 			if !q.push(e.Data) {
-				fmt.Fprintf(os.Stderr, "DBGin over ch=%d n=%d total=%d limit=%d\n", e.Channel, len(e.Data), q.total, q.limit)
 				return ErrWindow
 			}
 			return nil

@@ -179,8 +179,6 @@ func (b *Broker) serveOne(ctx context.Context, receipt *vmwire.ReceivedRequest2,
 		return ErrDispatch
 	}
 	// Dispatch the operation against the real sandbox boundary.
-	fmt.Fprintf(os.Stderr, "DBGop enter op=%d req=%d\n", op, req2.Request)
-	defer func() { fmt.Fprintf(os.Stderr, "DBGop exit op=%d req=%d\n", op, req2.Request) }()
 	var code uint8
 	var term vmwire.Termination
 	var manifest []byte
@@ -279,7 +277,6 @@ func (b *Broker) controlDispatch(ctx context.Context, request uint64,
 		sb, err := sandbox.New(lower, sandbox.Options{NoNet: noNet})
 		if err != nil {
 			b.store.mu.Unlock()
-			fmt.Fprintf(os.Stderr, "DBGnew noNet=%v err=%v\n", noNet, err)
 			derr = err
 			break
 		}
@@ -344,24 +341,20 @@ func (b *Broker) execDispatch(ctx context.Context, req2 vmwire.BrokerRequest2,
 	b.store.mu.Unlock()
 	if sb == nil {
 		session.Close()
-		fmt.Fprintf(os.Stderr, "DBGexecD sb-nil target=%x\n", req.Target[:4])
 		return 0, 0, 0, false, ErrDispatch
 	}
 	key := vmwire.ChannelKey{Binding: req.Binding, Target: req.Target, Request: req2.Request}
 	d, err := vmwire.NewChannelData2(session, key)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "DBGexecD chdata req=%d err=%v\n", req2.Request, err)
 		return 0, 0, 0, false, err
 	}
 	status, derr := b.runExec(ctx, d, sb, req.Exec, agreement)
 	if derr != nil {
-		fmt.Fprintf(os.Stderr, "DBGexecD runexec req=%d err=%v\n", req2.Request, derr)
 		return 0, 0, 0, false, derr
 	}
 	code, signal, term := execStatus(status)
 	rs, err := vmwire.NewReplyServer2(d, agreement, expires)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "DBGexecD replysrv req=%d err=%v\n", req2.Request, err)
 		return 0, 0, 0, false, err
 	}
 	b.pendingReply = rs
@@ -520,7 +513,6 @@ func (b *Broker) runExec(ctx context.Context, d *vmwire.ChannelData2, sb *sandbo
 			if !credited && stdinCap != 0 {
 				err := bf.Grant(sendCtx, req.Stdin, stdinCap)
 				if err != nil {
-					fmt.Fprintf(os.Stderr, "DBGbf grant ch=%d cap=%d err=%v\n", req.Stdin, stdinCap, err)
 					errs <- err
 					return
 				}
@@ -539,7 +531,6 @@ func (b *Broker) runExec(ctx context.Context, d *vmwire.ChannelData2, sb *sandbo
 					select {
 					case oc := <-outChan:
 						if err := bf.Enqueue(oc.ch, oc.data); err != nil {
-							fmt.Fprintf(os.Stderr, "DBGbf enqueue ch=%d n=%d err=%v\n", oc.ch, len(oc.data), err)
 							errs <- err
 							return
 						}
@@ -551,7 +542,6 @@ func (b *Broker) runExec(ctx context.Context, d *vmwire.ChannelData2, sb *sandbo
 			drained:
 				pumped, err := bf.Pump(sendCtx)
 				if err != nil {
-					fmt.Fprintf(os.Stderr, "DBGbf pump err=%v\n", err)
 					errs <- err
 					return
 				}
@@ -565,7 +555,6 @@ func (b *Broker) runExec(ctx context.Context, d *vmwire.ChannelData2, sb *sandbo
 						endSent[ch] = true
 						err := bf.End(sendCtx, ch)
 						if err != nil {
-							fmt.Fprintf(os.Stderr, "DBGbf end ch=%d err=%v\n", ch, err)
 							errs <- err
 							return
 						}
@@ -582,7 +571,6 @@ func (b *Broker) runExec(ctx context.Context, d *vmwire.ChannelData2, sb *sandbo
 				if stdinEOF {
 					err = bf.Drained(sendCtx, req.Stdin)
 					if err != nil {
-						fmt.Fprintf(os.Stderr, "DBGbf drained ch=%d err=%v\n", req.Stdin, err)
 						errs <- err
 						return
 					}
