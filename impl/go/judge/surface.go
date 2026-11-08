@@ -55,7 +55,7 @@ func surface(path string, lines [][]byte) string {
 }
 
 // docstring keeps the Python docstring block right after a def/class line:
-// a """…""" / '''…''' / "…" / '…' literal is specification the verifier needs,
+// a """…""" / ”'…”' / "…" / '…' literal is specification the verifier needs,
 // not an implementation body. Returns the last docstring line index.
 func docstring(b *strings.Builder, lines [][]byte, i int) int {
 	j := i + 1
