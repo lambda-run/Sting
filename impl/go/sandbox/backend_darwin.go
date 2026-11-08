@@ -8,15 +8,17 @@
 package sandbox
 
 import (
+	"archive/tar"
 	"bytes"
-	"crypto/rand"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"os"
 	"path/filepath"
@@ -107,8 +109,8 @@ func loadDeployment() (*BackendConfig, error) {
 		return nil, err
 	}
 	var d struct {
-		Sock        string `json:"sock"`
-		Binding     struct {
+		Sock    string `json:"sock"`
+		Binding struct {
 			Session     string `json:"session"`
 			Incarnation string `json:"incarnation"`
 		} `json:"binding"`
@@ -246,8 +248,8 @@ func New(lower string, opts Options) (*Sandbox, error) {
 	vcfg := vmclient.Config{
 		Sock: cfg.Sock, Identity: identity, Binding: cfg.Binding,
 		Required: vmwire.Contract2{Contract: contract,
-			ChannelBudget: vmwire.ChannelBudget{AggregateBytes: 131072,
-				PerChannelBytes: 65536, Channels: 3}},
+			ChannelBudget: vmwire.ChannelBudget{AggregateBytes: 3 * vmwire.MaxChannelWindow,
+				PerChannelBytes: vmwire.MaxChannelWindow, Channels: 3}},
 		Policy: vmwire.RequestPolicy{Binding: cfg.Binding, Target: target,
 			Project: project, Environment: env, Baseline: base,
 			Contract: contract, Allowed: vmwire.AllOperations},
@@ -259,14 +261,26 @@ func New(lower string, opts Options) (*Sandbox, error) {
 	if err != nil {
 		return nil, fmt.Errorf("sandbox: %w", err)
 	}
+	// Env sandboxes are seeded from a named guest env instead of an upload.
+	// The lease registry admits one live lease per binding, so a second
+	// concurrent conn can never Issue while this one is open: Load and
+	// Create serialize on the same session like any control ops.
+	if opts.EnvID != "" {
+		if _, lerr := conn.Load(ctx, target, opts.EnvID); lerr != nil {
+			conn.Close()
+			return nil, fmt.Errorf("sandbox: env %q: %w", opts.EnvID, lerr)
+		}
+	}
 	_, cerr := conn.Create(ctx, target, project, env)
 	conn.Close()
 	if cerr != nil {
 		return nil, fmt.Errorf("sandbox: %w", cerr)
 	}
-	// Upload the host project's captured manifest into the workspace.
-	if err := sb.upload(ctx); err != nil {
-		return nil, fmt.Errorf("sandbox: upload: %w", err)
+	if opts.EnvID == "" {
+		// Upload the host project's captured manifest into the workspace.
+		if err := sb.upload(ctx); err != nil {
+			return nil, fmt.Errorf("sandbox: upload: %w", err)
+		}
 	}
 	return sb, nil
 }
@@ -283,39 +297,17 @@ func (s *Sandbox) upload(ctx context.Context) error {
 	if len(m.Entries) == 0 {
 		return nil // empty project: nothing to seed
 	}
-	var buf strings.Builder
-	for _, e := range m.Entries {
-		switch e.Kind {
-		case vmupload.EntryDir:
-			fmt.Fprintf(&buf, "mkdir -p %s; ", shellQ(e.Path))
-		case vmupload.EntrySymlink:
-			fmt.Fprintf(&buf, "ln -sf %s %s; ", shellQ(e.Target), shellQ(e.Path))
-		}
-	}
-	if buf.Len() > 0 {
-		if err := s.execShell(ctx, "cd "+s.wsPath()+" && "+buf.String()); err != nil {
-			return err
-		}
-	}
-	for _, e := range m.Entries {
-		if e.Kind != vmupload.EntryFile {
-			continue
-		}
-		if err := s.uploadFile(ctx, e); err != nil {
-			return err
-		}
-	}
-	return nil
+	// One exec carries the whole tree as a tar stream on the stdin lane:
+	// per-file execs cost a full admission roundtrip each and a large
+	// manifest's provisioning script does not fit an exec argv.
+	return s.uploadTree(ctx)
 }
 
-// uploadFile streams one regular file into the workspace: the exec's stdin
-// lane carries its bytes to `cat > path`, then chmod applies the mode.
-func (s *Sandbox) uploadFile(ctx context.Context, e vmupload.Entry) error {
-	f, err := os.Open(filepath.Join(s.lower, filepath.FromSlash(e.Path)))
-	if err != nil {
-		return err
-	}
-	defer f.Close()
+// uploadTree streams the project as one ustar archive into `busybox tar -x`
+// in the guest workspace. The lane's credit refill keeps the stream bounded:
+// sendStream only writes inside committed peer credit while the broker
+// re-grants drained bytes.
+func (s *Sandbox) uploadTree(ctx context.Context) error {
 	conn, err := s.conn(ctx)
 	if err != nil {
 		return err
@@ -323,14 +315,12 @@ func (s *Sandbox) uploadFile(ctx context.Context, e vmupload.Entry) error {
 	defer conn.Close()
 	ed, err := conn.Exec(ctx, vmwire.BrokerRequest{Binding: s.cfg.Binding,
 		Target: s.target, Operation: vmwire.ExecSandbox,
-		Exec: &vmwire.ExecRequest{Stdin: 1, Stdout: 2, Stderr: 3,
-			Cwd: "",
+		Exec: &vmwire.ExecRequest{Stdin: 1, Stdout: 2, Stderr: 3, Cwd: "",
 			Argv: []string{"/bin/sh", "-c",
-				"cd " + s.wsPath() + " && cat > " + shellQ(e.Path) + " && chmod " +
-					fmt.Sprintf("%o", e.Mode&0777) + " " + shellQ(e.Path)},
+				"cd " + shellQ(s.wsPath()) + " && exec busybox tar -xf -"},
 			Env: []vmwire.EnvEntry{{Name: "PATH", Value: "/bin:/sbin"}}}},
 		[]vmwire.WindowChannel{
-			{ID: 1, Capacity: 65536, Direction: vmwire.WindowSend},
+			{ID: 1, Capacity: vmwire.MaxChannelWindow, Direction: vmwire.WindowSend},
 			{ID: 2, Capacity: 8192, Direction: vmwire.WindowReceive},
 			{ID: 3, Capacity: 16384, Direction: vmwire.WindowReceive},
 		})
@@ -339,33 +329,89 @@ func (s *Sandbox) uploadFile(ctx context.Context, e vmupload.Entry) error {
 	}
 	_ = ed.GrantCredit(ctx, 2, 8192)
 	_ = ed.GrantCredit(ctx, 3, 16384)
-	if err := waitCredit(ed, 1); err != nil {
+	tw := tar.NewWriter(&laneWriter{ctx: ctx, ed: ed, ch: 1})
+	err = s.tarTree(tw)
+	cerr := tw.Close()
+	_ = ed.SendEnd(ctx, 1)
+	if err != nil {
 		return err
 	}
-	buf := make([]byte, 32768)
-	for {
-		n, rerr := f.Read(buf)
-		if n > 0 {
-			if err := ed.SendData(ctx, 1, buf[:n]); err != nil {
-				return err
-			}
-		}
-		if rerr != nil {
-			break
-		}
+	if cerr != nil {
+		return cerr
 	}
-	_ = ed.SendEnd(ctx, 1)
 	if err := drain(ed); err != nil {
 		return fmt.Errorf("sandbox: drain: %w", err)
 	}
-	reply, err := ed.WaitReply(ctx, time.Now().Add(time.Minute))
+	reply, err := ed.WaitReply(ctx, time.Now().Add(2*time.Minute))
 	if err != nil {
 		return err
 	}
 	if reply.Outcome != vmwire.ReplySuccess || reply.ExitCode != 0 {
-		return fmt.Errorf("sandbox: upload %s: %v/%d", e.Path, reply.Outcome, reply.ExitCode)
+		return fmt.Errorf("sandbox: upload: %v/%d", reply.Outcome, reply.ExitCode)
 	}
 	return nil
+}
+
+// tarTree writes the project root as ustar into w, matching the manifest
+// walk: lexical order, symlinks preserved as links, regular files only.
+func (s *Sandbox) tarTree(tw *tar.Writer) error {
+	root := s.lower
+	return filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(root, path)
+		if err != nil || rel == "." {
+			return err
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		var link string
+		if info.Mode()&os.ModeSymlink != 0 {
+			link, err = os.Readlink(path)
+			if err != nil {
+				return err
+			}
+		}
+		if !d.IsDir() && !info.Mode().IsRegular() && info.Mode()&os.ModeSymlink == 0 {
+			return fmt.Errorf("sandbox: upload: unsupported entry %s", rel)
+		}
+		hdr, err := tar.FileInfoHeader(info, link)
+		if err != nil {
+			return err
+		}
+		hdr.Name = filepath.ToSlash(rel)
+		if err := tw.WriteHeader(hdr); err != nil {
+			return err
+		}
+		if !info.Mode().IsRegular() {
+			return nil
+		}
+		f, err := os.Open(path)
+		if err != nil {
+			return err
+		}
+		_, err = io.Copy(tw, f)
+		f.Close()
+		return err
+	})
+}
+
+// laneWriter adapts one channel lane to io.Writer for the tar streamer,
+// credit-bounded through sendStream on every chunk.
+type laneWriter struct {
+	ctx context.Context
+	ed  *vmclient.ExecData
+	ch  uint32
+}
+
+func (w *laneWriter) Write(p []byte) (int, error) {
+	if err := sendStream(w.ctx, w.ed, w.ch, p); err != nil {
+		return 0, err
+	}
+	return len(p), nil
 }
 
 func shellQ(s string) string { return "'" + strings.ReplaceAll(s, "'", "'\\''") + "'" }
@@ -418,10 +464,8 @@ func (s *Sandbox) materializeFiles(ctx context.Context, spec proc.Spec, argv []s
 		_ = ed.GrantCredit(ctx, 2, 8192)
 		_ = ed.GrantCredit(ctx, 3, 16384)
 		rc := 0
-		if err := waitCredit(ed, 1); err != nil {
-			rc = 1
-		} else if len(data) > 0 {
-			if err := ed.SendData(ctx, 1, data); err != nil {
+		if len(data) > 0 {
+			if err := sendStream(ctx, ed, 1, data); err != nil {
 				rc = 1
 			}
 		}
@@ -468,10 +512,12 @@ func (s *Sandbox) execShell(ctx context.Context, cmd string) error {
 		return err
 	}
 	defer conn.Close()
+	// The script rides the stdin lane, not argv: exec requests cap at
+	// MaxExecBytes, which a large manifest's mkdir/ln provisioning exceeds.
 	ed, err := conn.Exec(ctx, vmwire.BrokerRequest{Binding: s.cfg.Binding,
 		Target: s.target, Operation: vmwire.ExecSandbox,
 		Exec: &vmwire.ExecRequest{Stdin: 1, Stdout: 2, Stderr: 3, Cwd: "",
-			Argv: []string{"/bin/sh", "-c", cmd},
+			Argv: []string{"/bin/sh"},
 			Env:  []vmwire.EnvEntry{{Name: "PATH", Value: "/bin:/sbin"}}}},
 		[]vmwire.WindowChannel{
 			{ID: 1, Capacity: 4096, Direction: vmwire.WindowSend},
@@ -483,6 +529,9 @@ func (s *Sandbox) execShell(ctx context.Context, cmd string) error {
 	}
 	_ = ed.GrantCredit(ctx, 2, 8192)
 	_ = ed.GrantCredit(ctx, 3, 16384)
+	if err := sendStream(ctx, ed, 1, []byte(cmd)); err != nil {
+		return err
+	}
 	_ = ed.SendEnd(ctx, 1)
 	if err := drain(ed); err != nil {
 		return fmt.Errorf("sandbox: drain: %w", err)
@@ -497,10 +546,40 @@ func (s *Sandbox) execShell(ctx context.Context, cmd string) error {
 	return nil
 }
 
+// sendStream writes data onto one channel lane within the peer's committed
+// credit, waiting for further Credit2 grants as the peer drains — the wire
+// forbids a Data frame beyond the granted send window.
+func sendStream(ctx context.Context, ed *vmclient.ExecData, ch uint32, data []byte) error {
+	for off := 0; off < len(data); {
+		for {
+			if avail, ok := ed.SendCredit(ch); ok && avail > 0 {
+				m := len(data) - off
+				if uint32(m) > avail {
+					m = int(avail)
+				}
+				if m > vmwire.MaxData {
+					m = vmwire.MaxData
+				}
+				if err := ed.SendData(ctx, ch, data[off:off+m]); err != nil {
+					return err
+				}
+				off += m
+				break
+			}
+			if err := waitCredit(ed, ch); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 // waitCredit polls until the peer grants send credit on channel — the
 // wire forbids a Data frame before the peer's Credit2 grants window.
 func waitCredit(ed *vmclient.ExecData, ch uint32) error {
-	deadline := time.Now().Add(10 * time.Second)
+	// The child may pause consuming stdin for a long stretch while it
+	// writes a large extracted file; the bound only fences a dead peer.
+	deadline := time.Now().Add(5 * time.Minute)
 	for time.Now().Before(deadline) {
 		got := false
 		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
@@ -526,22 +605,37 @@ func waitCredit(ed *vmclient.ExecData, ch uint32) error {
 // reply from an unsettled data owner. It polls idle-tolerantly: a quiet gap
 // while the peer finishes work is ErrIdle, not a fence.
 func drain(ed *vmclient.ExecData) error {
+	ctx := context.Background()
 	drained := map[uint32]bool{}
+	regrant := map[uint32]uint32{}
 	for !ed.ChannelsSettled() {
-		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
-		rerr := ed.Poll(ctx, func(ev vmwire.ChannelEvent2) error {
+		pollCtx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+		rerr := ed.Poll(pollCtx, func(ev vmwire.ChannelEvent2) error {
+			if ev.Kind == vmwire.Data {
+				regrant[ev.Channel] += uint32(len(ev.Data))
+			}
 			if ev.Kind == vmwire.End {
+				delete(regrant, ev.Channel)
 				drained[ev.Channel] = true
 			}
 			return nil
 		})
 		cancel()
-		for ch := range drained {
-			delete(drained, ch)
-			_ = ed.SendDrained(context.Background(), ch)
-		}
 		if rerr != nil && !errors.Is(rerr, vmwire.ErrIdle) {
 			return rerr
+		}
+		// Delivered bytes free receive capacity but do not re-grant it —
+		// the peer's send window stalls at the initial credit without a
+		// fresh Credit2, silently deadlocking any output past one window.
+		for ch, n := range regrant {
+			if err := ed.GrantCredit(ctx, ch, n); err != nil {
+				return err
+			}
+			delete(regrant, ch)
+		}
+		for ch := range drained {
+			delete(drained, ch)
+			_ = ed.SendDrained(ctx, ch)
 		}
 	}
 	return nil
@@ -675,7 +769,7 @@ func (s *Sandbox) Spawn(spec proc.Spec) (proc.Process, error) {
 			Argv: argv, Env: env}},
 		[]vmwire.WindowChannel{
 			{ID: 1, Capacity: 4096, Direction: vmwire.WindowSend},
-			{ID: 2, Capacity: 8192, Direction: vmwire.WindowReceive},
+			{ID: 2, Capacity: vmwire.MaxChannelWindow, Direction: vmwire.WindowReceive},
 			{ID: 3, Capacity: 16384, Direction: vmwire.WindowReceive},
 		})
 	if err != nil {
@@ -711,25 +805,23 @@ func (s *Sandbox) guestExec(argv []string, stdin []byte) ([]byte, error) {
 			Argv: argv, Env: []vmwire.EnvEntry{{Name: "PATH", Value: "/bin:/sbin:/usr/bin:/usr/sbin"}}}},
 		[]vmwire.WindowChannel{
 			{ID: 1, Capacity: 4096, Direction: vmwire.WindowSend},
-			{ID: 2, Capacity: 8192, Direction: vmwire.WindowReceive},
+			{ID: 2, Capacity: vmwire.MaxChannelWindow, Direction: vmwire.WindowReceive},
 			{ID: 3, Capacity: 16384, Direction: vmwire.WindowReceive},
 		})
 	if err != nil {
 		return nil, err
 	}
-	_ = ed.GrantCredit(ctx, 2, 8192)
+	_ = ed.GrantCredit(ctx, 2, vmwire.MaxChannelWindow)
 	_ = ed.GrantCredit(ctx, 3, 16384)
 	var outBuf, errBuf bytes.Buffer
 	if len(stdin) > 0 {
-		if err := waitCredit(ed, 1); err != nil {
-			return nil, err
-		}
-		if err := ed.SendData(ctx, 1, stdin); err != nil {
+		if err := sendStream(ctx, ed, 1, stdin); err != nil {
 			return nil, err
 		}
 	}
 	_ = ed.SendEnd(ctx, 1)
 	drained := map[uint32]bool{}
+	regrant := map[uint32]uint32{}
 	for !ed.ChannelsSettled() {
 		pollCtx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
 		rerr := ed.Poll(pollCtx, func(ev vmwire.ChannelEvent2) error {
@@ -739,20 +831,28 @@ func (s *Sandbox) guestExec(argv []string, stdin []byte) ([]byte, error) {
 				} else if ev.Channel == 3 {
 					errBuf.Write(ev.Data)
 				}
+				regrant[ev.Channel] += uint32(len(ev.Data))
 			}
 			if ev.Kind == vmwire.End {
+				delete(regrant, ev.Channel)
 				drained[ev.Channel] = true
 			}
 			return nil
 		})
 		cancel()
+		if rerr != nil && !errors.Is(rerr, vmwire.ErrIdle) {
+			return nil, rerr
+		}
+		for ch, n := range regrant {
+			if err := ed.GrantCredit(ctx, ch, n); err != nil {
+				return nil, err
+			}
+			delete(regrant, ch)
+		}
 		for ch := range drained {
 			delete(drained, ch)
 			ch := ch
 			_ = ed.SendDrained(ctx, ch)
-		}
-		if rerr != nil && !errors.Is(rerr, vmwire.ErrIdle) {
-			return nil, rerr
 		}
 	}
 	reply, err := ed.WaitReply(ctx, time.Now().Add(time.Minute))
@@ -783,6 +883,29 @@ func (s *Sandbox) diff() ([]types.Change, error) {
 	}
 	defer conn.Close()
 	return conn.DiffEntries(context.Background(), s.target, s.cfg.Policy.Baseline)
+}
+
+// Commit snapshots the sandbox's guest workspace into the guest's named
+// env store; a later New with opts.EnvID loads it. See spec/env.md 8.6.
+func (s *Sandbox) Commit(ctx context.Context, name string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return ErrClosed
+	}
+	conn, err := s.conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	reply, err := conn.Commit(ctx, s.target, name)
+	if err != nil {
+		return err
+	}
+	if reply.Outcome != vmwire.ReplySuccess {
+		return fmt.Errorf("sandbox: commit %q: outcome %d", name, reply.Outcome)
+	}
+	return nil
 }
 
 // Apply publishes the guest's changes onto the host project after baseline
@@ -1043,7 +1166,7 @@ func (p *remoteProcess) edCall(f func() error) error {
 func newRemoteProcess(ed *vmclient.ExecData, spec proc.Spec, conn *vmclient.Conn, stdinF, outF, errF *os.File) (*remoteProcess, error) {
 	p := &remoteProcess{ed: ed, conn: conn, done: make(chan struct{})}
 	ctx := context.Background()
-	_ = ed.GrantCredit(ctx, 2, 8192)
+	_ = ed.GrantCredit(ctx, 2, vmwire.MaxChannelWindow)
 	_ = ed.GrantCredit(ctx, 3, 16384)
 	go p.pump(stdinF, outF, errF)
 	return p, nil
@@ -1082,6 +1205,7 @@ func (p *remoteProcess) pump(stdinF, outF, errF *os.File) {
 		_ = p.edCall(func() error { return p.ed.SendEnd(ctx, 1) })
 	}()
 	drained := map[uint32]bool{}
+	regrant := map[uint32]uint32{}
 	for !p.ed.ChannelsSettled() {
 		pollCtx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
 		rerr := p.edCall(func() error {
@@ -1096,14 +1220,21 @@ func (p *remoteProcess) pump(stdinF, outF, errF *os.File) {
 					if w != nil {
 						w.Write(ev.Data)
 					}
+					regrant[ev.Channel] += uint32(len(ev.Data))
 				}
 				if ev.Kind == vmwire.End {
+					delete(regrant, ev.Channel)
 					drained[ev.Channel] = true
 				}
 				return nil
 			})
 		})
 		cancel()
+		for ch, n := range regrant {
+			delete(regrant, ch)
+			ch, n := ch, n
+			_ = p.edCall(func() error { return p.ed.GrantCredit(ctx, ch, n) })
+		}
 		for ch := range drained {
 			delete(drained, ch)
 			ch := ch

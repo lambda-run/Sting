@@ -683,8 +683,11 @@ func TestChannelData2CompletedOperationDisarmsCancellation(t *testing.T) {
 	receiveEvent2(t, p.server, Credit2, 2)
 	p.craw.mu.Lock()
 	defer p.craw.mu.Unlock()
-	if len(p.craw.writeDeadlines) == 0 || !p.craw.writeDeadlines[len(p.craw.writeDeadlines)-1].IsZero() {
-		t.Fatal("successful send retained its deadline")
+	/* A completed send must never arm a write deadline on the TLS conn —
+	 * a deadline firing mid-record emits a partial ciphertext and poisons
+	 * the conn. The caller's ctx AfterFunc (o.raw.Close) bounds the write. */
+	if len(p.craw.writeDeadlines) != 0 {
+		t.Fatal("successful send armed a write deadline on the TLS conn")
 	}
 }
 func TestChannelData2SimultaneousEOFAndDrainSettlement(t *testing.T) {

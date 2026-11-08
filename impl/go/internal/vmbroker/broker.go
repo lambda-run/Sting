@@ -21,6 +21,7 @@ import (
 	"github.com/lambda-run/Sting/internal/vmwire"
 	"github.com/lambda-run/Sting/proc"
 	"github.com/lambda-run/Sting/sandbox"
+	"math"
 	"os"
 	"path/filepath"
 	"sync"
@@ -208,8 +209,7 @@ func (b *Broker) Serve(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		err = b.serveOne(ctx, receipt, grant.Expires)
-		if err != nil {
+		if err = b.serveOne(ctx, receipt, grant.Expires); err != nil {
 			return err
 		}
 	}
@@ -576,6 +576,11 @@ func (b *Broker) runExec(ctx context.Context, d *vmwire.ChannelData2, sb *sandbo
 	// the phase with data, credit, EOF and drained frames.
 	var pendingStdin []byte
 	var held *outChunk
+	// drained counts bytes written into the child's stdin pipe since the
+	// last re-grant; they free credit the client may refill up to the lane
+	// capacity, so the broker re-grants them rather than capping stdin at
+	// one initial window.
+	var drained uint64
 	drainStdin := func() error {
 		for len(pendingStdin) == 0 {
 			n := bf.Buffered(req.Stdin)
@@ -597,6 +602,7 @@ func (b *Broker) runExec(ctx context.Context, d *vmwire.ChannelData2, sb *sandbo
 		for len(pendingStdin) > 0 {
 			n, err := stdinW.Write(pendingStdin)
 			pendingStdin = pendingStdin[n:]
+			drained += uint64(n)
 			if err != nil {
 				if errors.Is(err, syscall.EAGAIN) || errors.Is(err, syscall.EWOULDBLOCK) {
 					// The child is not reading right now: retry the
@@ -629,12 +635,23 @@ func (b *Broker) runExec(ctx context.Context, d *vmwire.ChannelData2, sb *sandbo
 			defer cancel()
 			return op(sctx)
 		}
+		/* A wire error must kill the child, not sit queued: the child may be
+		 * blocked on a pipe this loop serves, so p.Wait would otherwise
+		 * deadlock and the conn would go silently dead — the peer then
+		 * expires its own credit/receive bound with no clue why. */
+		fail := func(err error) {
+			p.Signal(syscall.SIGKILL)
+			select {
+			case errs <- err:
+			default:
+			}
+		}
 		for !bf.ChannelsSettled() {
 			// Grant stdin credit once so the client can stream input.
 			if !credited && stdinCap != 0 {
 				err := send(func(c context.Context) error { return bf.Grant(c, req.Stdin, stdinCap) })
 				if err != nil {
-					errs <- err
+					fail(err)
 					return
 				}
 				credited = true
@@ -670,7 +687,7 @@ func (b *Broker) runExec(ctx context.Context, d *vmwire.ChannelData2, sb *sandbo
 							held = &oc
 							break drainout
 						}
-						errs <- err
+						fail(err)
 						return
 					}
 					held = nil
@@ -680,7 +697,7 @@ func (b *Broker) runExec(ctx context.Context, d *vmwire.ChannelData2, sb *sandbo
 				pumped, err := bf.Pump(pctx)
 				pcancel()
 				if err != nil {
-					errs <- err
+					fail(err)
 					return
 				}
 				if pumped {
@@ -693,7 +710,7 @@ func (b *Broker) runExec(ctx context.Context, d *vmwire.ChannelData2, sb *sandbo
 						endSent[ch] = true
 						err := send(func(c context.Context) error { return bf.End(c, ch) })
 						if err != nil {
-							errs <- err
+							fail(err)
 							return
 						}
 						done = false
@@ -703,13 +720,33 @@ func (b *Broker) runExec(ctx context.Context, d *vmwire.ChannelData2, sb *sandbo
 				// interactive children consume it while still running; only
 				// the END frame (stdinEOF) closes it.
 				if err := drainStdin(); err != nil {
-					errs <- err
+					fail(err)
 					return
 				}
+				// Refill the client's send window with the bytes just drained
+				// into the child: stdin streams larger than one lane window
+				// must keep receiving credit as the child consumes them.
+				if drained != 0 {
+					n := uint32(min(drained, math.MaxUint32))
+					drained -= uint64(n)
+					if err := send(func(c context.Context) error { return bf.Grant(c, req.Stdin, n) }); err != nil {
+						fail(err)
+						return
+					}
+					done = false
+				}
 				if stdinEOF {
+					/* Drained claims the whole inbound lane reached the
+					 * child: a still-buffered lane or retained pendingStdin
+					 * would be truncated by the close below, so the claim
+					 * and the EOF both wait for a fully-drained lane. */
+					if bf.Buffered(req.Stdin) != 0 || len(pendingStdin) != 0 {
+						done = false
+						continue
+					}
 					err = send(func(c context.Context) error { return bf.Drained(c, req.Stdin) })
 					if err != nil {
-						errs <- err
+						fail(err)
 						return
 					}
 					// All inbound stdin is drained into the child's pipe:
@@ -738,7 +775,7 @@ func (b *Broker) runExec(ctx context.Context, d *vmwire.ChannelData2, sb *sandbo
 			})
 			cancel()
 			if err != nil && !errors.Is(err, vmwire.ErrIdle) {
-				errs <- err
+				fail(err)
 				return
 			}
 		}

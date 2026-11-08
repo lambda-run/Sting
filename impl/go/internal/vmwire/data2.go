@@ -60,6 +60,13 @@ func NewChannelData2(s *ChannelSession2, key ChannelKey) (*ChannelData2, error) 
 	return d, nil
 }
 
+// SendCredit returns the committed peer credit available for a data send on
+// channel: the bytes the peer has granted and not yet been charged. A caller
+// must not send more than this without waiting for a Credit2 grant.
+func (d *ChannelData2) SendCredit(channel uint32) (uint32, bool) {
+	return d.windows.sendCredit(channel)
+}
+
 func (d *ChannelData2) owned() bool { return d != nil && d.self == d }
 func (d *ChannelData2) live() bool  { return d.owned() && !d.closed && d.session != nil }
 
@@ -133,16 +140,18 @@ func (d *ChannelData2) end(final time.Time, ctx context.Context, disarm func(), 
 	now := time.Now()
 	d.busy = false
 	d.idle = false
-	if poll && ctx.Err() != nil {
+	if poll && (ctx.Err() != nil || !now.Before(final)) {
 		// A poll-context expiry is routine: the frame was delivered whole
-		// and the transport stays live for the next poll.
+		// and the transport stays live for the next poll. The ε-narrowed
+		// read deadline (final) can pass a beat before ctx.Err() latches,
+		// so either signal counts as the routine poll bound.
 		return nil
 	}
 	if ctx.Err() != nil {
 		d.fail()
 		return ctx.Err()
 	}
-	if !now.Before(final) {
+	if !final.IsZero() && !now.Before(final) {
 		d.fail()
 		return context.DeadlineExceeded
 	}
@@ -151,8 +160,15 @@ func (d *ChannelData2) end(final time.Time, ctx context.Context, disarm func(), 
 
 func (d *ChannelData2) failNow(final time.Time, ctx context.Context, disarm func(), err error) error {
 	disarm()
+	idle := d.idle
 	d.busy = false
 	d.idle = false
+	// A poll-bounded receive treats its own deadline as routine idle even
+	// when it fires mid-frame — mirroring begin/end — never fencing the
+	// owner on a deadline the caller set just to interleave other work.
+	if idle && (ctx.Err() != nil || !time.Now().Before(final)) {
+		return ErrIdle
+	}
 	d.fail()
 	if ctx.Err() != nil {
 		return ctx.Err()
@@ -423,7 +439,7 @@ func (d *ChannelData2) send(ctx context.Context, channel uint32, kind dataSend2,
 	frame := make([]byte, 0, HeaderSize+len(payload))
 	frame = append(frame, header[:]...)
 	frame = append(frame, payload...)
-	if werr := o.sendControl(frame, final); werr != nil {
+	if werr := o.sendControl(frame); werr != nil {
 		return d.failNow(final, ctx, disarm, ErrWindow)
 	}
 	d.sequence++
@@ -438,7 +454,9 @@ func (d *ChannelData2) send(ctx context.Context, channel uint32, kind dataSend2,
 	if err != nil {
 		return d.failNow(final, ctx, disarm, ErrWindow)
 	}
-	return d.end(final, ctx, disarm, false)
+	// A completed send is not fenced by the channel cap: the frame wrote
+	// fully, so a slow-but-live peer must not cost the owner its session.
+	return d.end(time.Time{}, ctx, disarm, false)
 }
 
 // SendData writes one bounded Data frame for a local Send lane using currently
@@ -515,7 +533,6 @@ func sendSessionFrame(parent context.Context, s *ChannelSession2, sequence uint6
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
-	deadline, _ := ctx.Deadline()
 	callbackDone := make(chan struct{})
 	stop := context.AfterFunc(ctx, func() { o.raw.Close(); close(callbackDone) })
 	disarmed := false
@@ -529,7 +546,7 @@ func sendSessionFrame(parent context.Context, s *ChannelSession2, sequence uint6
 	}
 	defer disarm()
 	frame := append(header[:], payload...)
-	if o.sendControl(frame, deadline) != nil {
+	if o.sendControl(frame) != nil {
 		return ErrWindow
 	}
 	return nil

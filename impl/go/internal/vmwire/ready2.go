@@ -42,19 +42,14 @@ type readyOwnership2 struct {
 
 /* sendControl writes one whole control/data frame on o.conn under sendMu so
  * it cannot interleave with another writer or with a graceful conn Close.
- * The caller's deadline bounds the write and is disarmed before the lock is
- * released, so a successful send never leaves a stale fence armed. */
-func (o *readyOwnership2) sendControl(frame []byte, deadline time.Time) error {
+ * No deadline is armed on the TLS conn: a deadline firing mid-record emits a
+ * partial ciphertext and poisons the conn permanently; every caller already
+ * arms an o.raw.Close abort for a truly dead peer, so the write waits on the
+ * caller's ctx rather than a wall clock. */
+func (o *readyOwnership2) sendControl(frame []byte) error {
 	o.sendMu.Lock()
 	defer o.sendMu.Unlock()
-	if err := o.conn.SetWriteDeadline(deadline); err != nil {
-		return err
-	}
-	werr := writeControl(o.conn, frame)
-	if werr != nil {
-		return werr
-	}
-	return o.conn.SetWriteDeadline(time.Time{})
+	return writeControl(o.conn, frame)
 }
 
 /* closeConn gracefully closes o.conn under sendMu: it waits for any in-flight

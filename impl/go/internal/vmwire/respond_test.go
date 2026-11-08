@@ -269,7 +269,7 @@ func TestControlServerUnsupportedExecAndBudgets(t *testing.T) {
 }
 
 func TestControlServerDeadlineFaultsAndInputOwnership(t *testing.T) {
-	for _, failAt := range []int{0, 1, 2} {
+	for _, failAt := range []int{0, 1} {
 		s, r, raw, done := pendingControlServer(t)
 		reply := ownedReply(r, ReplyCompleted, ReplySuccess)
 		// Returned request metadata must not remain the reply association source.
@@ -277,9 +277,9 @@ func TestControlServerDeadlineFaultsAndInputOwnership(t *testing.T) {
 		r.Request.Operation = ExecSandbox
 		r.Header.Request++
 		raw.mu.Lock()
-		start := len(raw.writeDeadlines)
+		start := raw.writes
 		if failAt != 0 {
-			raw.failWriteDeadline = start + failAt
+			raw.failWrite = start + failAt
 		}
 		raw.mu.Unlock()
 		err := s.Send(context.Background(), reply)
@@ -288,14 +288,18 @@ func TestControlServerDeadlineFaultsAndInputOwnership(t *testing.T) {
 				t.Fatal("reply association borrowed returned object", err)
 			}
 			raw.mu.Lock()
-			deadlines := append([]time.Time(nil), raw.writeDeadlines...)
+			deadlines := len(raw.writeDeadlines)
 			raw.mu.Unlock()
-			if len(deadlines) != start+2 || deadlines[start].IsZero() || !deadlines[start+1].IsZero() {
-				t.Fatal("write deadline retained")
+			/* A reply send must never arm a write deadline on the TLS conn —
+			 * a deadline firing mid-record emits a partial ciphertext and
+			 * poisons the conn. The caller's ctx AfterFunc (o.raw.Close)
+			 * bounds the write. */
+			if deadlines != 0 {
+				t.Fatal("reply send armed a write deadline on the TLS conn")
 			}
 		} else {
 			if err != ErrExchange || s.receiver != nil {
-				t.Fatal("deadline fault published successful send", err)
+				t.Fatal("write fault published successful send", err)
 			}
 		}
 		<-done

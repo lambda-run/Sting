@@ -137,15 +137,10 @@ func (s *ControlServer) Send(parent context.Context, reply BrokerReply) (result 
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
-	err = o.conn.SetWriteDeadline(deadline)
-	if err != nil {
-		return ErrExchange
-	}
+	/* No SetWriteDeadline on o.conn: a deadline firing mid-record emits a
+	 * partial ciphertext and poisons the conn permanently; the ctx AfterFunc
+	 * (o.raw.Close) already bounds the write. */
 	err = writeControl(o.conn, append(encoded[:], payload...))
-	if err != nil {
-		return ErrExchange
-	}
-	err = o.conn.SetWriteDeadline(time.Time{})
 	if err != nil {
 		return ErrExchange
 	}

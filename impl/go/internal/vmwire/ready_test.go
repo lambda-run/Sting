@@ -26,6 +26,8 @@ type observedConn struct {
 	failReadDeadline  int
 	failWriteDeadline int
 	failDeadline      int
+	writes            int
+	failWrite         int
 	writeGate         <-chan struct{}
 	closed            chan struct{}
 	once              sync.Once
@@ -52,7 +54,12 @@ func (c *observedConn) SetDeadline(deadline time.Time) error {
 func (c *observedConn) Write(p []byte) (int, error) {
 	c.mu.Lock()
 	gate := c.writeGate
+	c.writes++
+	fail := c.failWrite != 0 && c.failWrite == c.writes
 	c.mu.Unlock()
+	if fail {
+		return 0, errors.New("injected write failure")
+	}
 	if gate != nil {
 		select {
 		case <-gate:

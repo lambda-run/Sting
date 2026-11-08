@@ -9,7 +9,9 @@
 package rt
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"sync"
 
@@ -19,8 +21,6 @@ import (
 	"github.com/lambda-run/Sting/sandbox"
 	"github.com/lambda-run/Sting/shell"
 )
-
-var errEnv = errors.New("sandbox: env sandboxes need the guest env backend, which is not implemented on darwin yet")
 
 // Runtime carries the session's sandbox registry; there is no template or
 // env store on Darwin — every sandbox is a fresh guest workspace.
@@ -47,12 +47,9 @@ func New(conf *config.Config, o Options) *Runtime {
 // Begin is a no-op: the guest backend needs no build step.
 func (r *Runtime) Begin() {}
 
-// Ready reports whether the guest backend is reachable and, in env mode,
-// the env store is usable (it is not, on Darwin).
+// Ready reports whether the guest backend is reachable; env mode uses the
+// guest's named env store rather than a Linux template/env-store.
 func (r *Runtime) Ready() error {
-	if r.env {
-		return errEnv
-	}
 	return sandbox.Supported()
 }
 
@@ -62,7 +59,10 @@ func (r *Runtime) IsEnv() bool { return r.env }
 // Status is the env line for /env: honest backend/env state on Darwin.
 func (r *Runtime) Status() string {
 	if r.env {
-		return "env: " + errEnv.Error()
+		if err := sandbox.Supported(); err != nil {
+			return "env: guest env store\nsandbox: " + err.Error()
+		}
+		return "env: guest env store (named snapshots)\nsandbox: guest backend ready"
 	}
 	if err := sandbox.Supported(); err != nil {
 		return "env: none (sandbox.root = \"host\")\nsandbox: " + err.Error()
@@ -84,6 +84,16 @@ func absDir(dir string) (string, error) {
 
 // Agent returns a sandbox over dir with the agent shell running in it. There
 // is no warm pool on Darwin: each call builds a fresh guest workspace.
+// envOpts applies the session's named env (o.EnvID -> the guest env store's
+// LoadSandbox) when the caller did not already select one; an empty name
+// means a fresh guest workspace, matching env.md section 9.
+func (r *Runtime) envOpts(o sandbox.Options) sandbox.Options {
+	if r.env && r.o.Env != "" && o.EnvID == "" {
+		o.EnvID = r.o.Env
+	}
+	return o
+}
+
 func (r *Runtime) Agent(dir string, o sandbox.Options) (*sandbox.Sandbox, *shell.Shell, error) {
 	if err := r.Ready(); err != nil {
 		return nil, nil, err
@@ -92,7 +102,7 @@ func (r *Runtime) Agent(dir string, o sandbox.Options) (*sandbox.Sandbox, *shell
 	if err != nil {
 		return nil, nil, err
 	}
-	sb, err := sandbox.New(abs, o)
+	sb, err := sandbox.New(abs, r.envOpts(o))
 	if err != nil {
 		return nil, nil, err
 	}
@@ -117,19 +127,22 @@ func (r *Runtime) Sandbox(dir string, o sandbox.Options) (*sandbox.Sandbox, erro
 	if err != nil {
 		return nil, err
 	}
-	return sandbox.New(abs, o)
+	return sandbox.New(abs, r.envOpts(o))
 }
 
-// Commit reports env/commit unavailability on Darwin (no env store).
+// Commit snapshots the agent's sandbox into the guest's named env store.
 func (r *Runtime) Commit(sb *sandbox.Sandbox, agent, name string) (string, error) {
-	return "", errEnv
+	if err := sb.Commit(context.Background(), name); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("committed %s as %s", agent, name), nil
 }
 
 // Judge returns a fresh network-isolated sandbox over dir for the judge's
 // pre/post checks; env-tree reuse does not exist on Darwin.
 func (r *Runtime) Judge(dir string, agent *sandbox.Sandbox, post bool) (*sandbox.Sandbox, error) {
 	b, pct, _ := config.ParseSize(r.conf.Sandbox.Size)
-	return r.Sandbox(dir, sandbox.Options{SizeBytes: b, SizePercent: pct, NoNet: true})
+	return r.Sandbox(dir, r.envOpts(sandbox.Options{SizeBytes: b, SizePercent: pct, NoNet: true}))
 }
 
 // Parked is 0: there is no pool on Darwin.

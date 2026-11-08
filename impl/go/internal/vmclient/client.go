@@ -108,6 +108,18 @@ func (c *Conn) CreateFlags(ctx context.Context, target [16]byte, project, env [3
 			Project: project, Environment: env, Flags: flags}})
 }
 
+// Commit admits a snapshot of target's workspace into the guest's named env.
+func (c *Conn) Commit(ctx context.Context, target [16]byte, name string) (vmwire.BrokerReply, error) {
+	return c.Admit(ctx, vmwire.BrokerRequest{Binding: c.binding, Target: target,
+		Operation: vmwire.CommitSandbox, Env: &vmwire.EnvRequest{Name: name}})
+}
+
+// Load admits seeding target's workspace from the guest's named env.
+func (c *Conn) Load(ctx context.Context, target [16]byte, name string) (vmwire.BrokerReply, error) {
+	return c.Admit(ctx, vmwire.BrokerRequest{Binding: c.binding, Target: target,
+		Operation: vmwire.LoadSandbox, Env: &vmwire.EnvRequest{Name: name}})
+}
+
 // Binding returns the session's authenticated binding.
 func (c *Conn) Binding() vmwire.Binding { return c.binding }
 
@@ -146,33 +158,55 @@ func (c *Conn) execCapture(ctx context.Context, target [16]byte, argv []string) 
 			Argv: argv, Env: []vmwire.EnvEntry{{Name: "PATH", Value: "/bin:/sbin"}}}},
 		[]vmwire.WindowChannel{
 			{ID: 1, Capacity: 4096, Direction: vmwire.WindowSend},
-			{ID: 2, Capacity: 65536, Direction: vmwire.WindowReceive},
+			{ID: 2, Capacity: vmwire.MaxChannelWindow, Direction: vmwire.WindowReceive},
 			{ID: 3, Capacity: 16384, Direction: vmwire.WindowReceive},
 		})
 	if err != nil {
 		return nil, err
 	}
 	var stdout strings.Builder
-	_ = ed.GrantCredit(ctx, 2, 65536)
-	_ = ed.GrantCredit(ctx, 3, 16384)
-	_ = ed.SendEnd(ctx, 1)
+	if err := ed.GrantCredit(ctx, 2, vmwire.MaxChannelWindow); err != nil {
+		return nil, err
+	}
+	if err := ed.GrantCredit(ctx, 3, 16384); err != nil {
+		return nil, err
+	}
+	if err := ed.SendEnd(ctx, 1); err != nil {
+		return nil, err
+	}
 	drained := map[uint32]bool{}
+	regrant := map[uint32]uint32{}
 	for !ed.ChannelsSettled() {
-		rerr := ed.Receive(ctx, func(ev vmwire.ChannelEvent2) error {
-			if ev.Kind == vmwire.Data && ev.Channel == 2 {
-				stdout.Write(ev.Data)
+		pollCtx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+		rerr := ed.Poll(pollCtx, func(ev vmwire.ChannelEvent2) error {
+			if ev.Kind == vmwire.Data {
+				if ev.Channel == 2 {
+					stdout.Write(ev.Data)
+				}
+				regrant[ev.Channel] += uint32(len(ev.Data))
 			}
 			if ev.Kind == vmwire.End {
+				delete(regrant, ev.Channel)
 				drained[ev.Channel] = true
 			}
 			return nil
 		})
+		cancel()
+		if rerr != nil && !errors.Is(rerr, vmwire.ErrIdle) {
+			return nil, rerr
+		}
+		// Released receive capacity must be re-granted or the peer's send
+		// window stalls at the initial credit — a large stdout silently
+		// deadlocks the lane.
+		for ch, n := range regrant {
+			if err := ed.GrantCredit(ctx, ch, n); err != nil {
+				return nil, err
+			}
+			delete(regrant, ch)
+		}
 		for ch := range drained {
 			delete(drained, ch)
 			_ = ed.SendDrained(ctx, ch)
-		}
-		if rerr != nil {
-			return nil, rerr
 		}
 	}
 	if _, err := ed.WaitReply(ctx, time.Now().Add(time.Minute)); err != nil {
@@ -263,6 +297,9 @@ func (e *ExecData) SendEnd(ctx context.Context, ch uint32) error {
 func (e *ExecData) SendDrained(ctx context.Context, ch uint32) error {
 	return e.d.SendDrained(ctx, ch)
 }
+
+// SendCredit returns the committed peer credit for a data send on ch.
+func (e *ExecData) SendCredit(ch uint32) (uint32, bool) { return e.d.SendCredit(ch) }
 func (e *ExecData) SendData(ctx context.Context, ch uint32, b []byte) error {
 	return e.d.SendData(ctx, ch, b)
 }

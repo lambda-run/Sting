@@ -168,7 +168,7 @@ func (s *AdmissionServer2) Respond(parent context.Context, accept bool) (decisio
 	if ctx.Err() != nil {
 		return 0, ctx.Err()
 	}
-	if o.sendControl(append(header[:], payload[:]...), deadline) != nil {
+	if o.sendControl(append(header[:], payload[:]...)) != nil {
 		return 0, ErrExchange
 	}
 	disarm()
@@ -341,7 +341,7 @@ func (c *AdmissionClient2) Admit(parent context.Context, grant RequestGrant, ope
 		return 0, ctx.Err()
 	}
 	o.reader.setDeadline(deadline)
-	if o.sendControl(append(header[:], payload...), deadline) != nil {
+	if o.sendControl(append(header[:], payload...)) != nil {
 		return 0, ErrExchange
 	}
 	c.last, c.sequence = id, c.sequence+1
@@ -472,7 +472,7 @@ func (s *AdmissionServer2) Reply(parent context.Context, reply BrokerReply) (res
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
-	err = o.sendControl(append(header[:], payload...), deadline)
+	err = o.sendControl(append(header[:], payload...))
 	if err != nil {
 		return ErrExchange
 	}

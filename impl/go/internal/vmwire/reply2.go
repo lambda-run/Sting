@@ -143,11 +143,10 @@ func (s *ReplyServer2) Send(ctx context.Context, reply BrokerReply) error {
 		}
 	}
 	defer disarm()
+	/* No SetWriteDeadline on o.conn: a deadline firing mid-record emits a
+	 * partial ciphertext and poisons the conn permanently; the ctx AfterFunc
+	 * (o.raw.Close) already bounds the write at the grant expiry. */
 	o.sendMu.Lock()
-	if err = o.conn.SetWriteDeadline(deadline); err != nil {
-		o.sendMu.Unlock()
-		return s.failWith(err)
-	}
 	for used := 0; used < len(frame); {
 		var n int
 		n, err = o.conn.Write(frame[used:])
@@ -157,11 +156,7 @@ func (s *ReplyServer2) Send(ctx context.Context, reply BrokerReply) error {
 		}
 		used += n
 	}
-	err = o.conn.SetWriteDeadline(time.Time{})
 	o.sendMu.Unlock()
-	if err != nil {
-		return s.failWith(err)
-	}
 	disarm()
 	if ctx.Err() != nil {
 		return s.failWith(ctx.Err())

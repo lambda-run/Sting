@@ -35,7 +35,7 @@ type Lease2 struct {
 	policy      RequestPolicy
 	expires     time.Time
 	terminated  bool
-	parked      bool // admission handed its session to an exec: no longer admission-authority
+	parked      bool  // admission handed its session to an exec: no longer admission-authority
 	reason      uint8 // 0 live, 1 revoked, 2 expired, 3 disconnected
 	outstanding map[uint64]Operation
 }
@@ -191,8 +191,7 @@ func (l *Lease2) Admitted(request uint64, op Operation) error {
 	if !l.liveLocked() || request == 0 || op < CreateSandbox || op > LoadSandbox {
 		return ErrLease
 	}
-	_, dup := l.outstanding[request]
-	if dup {
+	if _, dup := l.outstanding[request]; dup {
 		return ErrLease
 	}
 	l.outstanding[request] = op
