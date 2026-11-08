@@ -660,8 +660,7 @@ static int env_interactive(st_sandbox *sb, char *const argv[])
 				if (n <= 0) {
 					st_vmexec_send_end(ex, 1);
 					stdin_open = false;
-				} else if (wait_input_credit(ex) < 0 ||
-					   st_vmexec_send_data(ex, 1, buf, (size_t)n) < 0) {
+				} else if (st_vmexec_send_data(ex, 1, buf, (size_t)n) < 0) {
 					break;
 				}
 			}
