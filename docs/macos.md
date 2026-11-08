@@ -137,7 +137,7 @@ the sandbox path:
   `Issue`/admission/`r.Check` keep a strict nonzero-namespace + prefix
   guarantee (pinned single-instance deployments are unchanged).
 
-### C sandbox backend over the guest (implemented; agent integration WIP)
+### C sandbox backend over the guest (implemented; agent integration verified)
 
 The C frontend's Darwin backend is `src/backend_darwin.c` (compiled only
 on Darwin — the Linux-only guest-side sources are selected out by the
