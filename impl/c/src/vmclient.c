@@ -167,7 +167,10 @@ st_vmclient *st_vmclient_connect(const st_vmclient_config *cfg)
 		return NULL;
 	}
 	c->loop = loop;
-	c->tls = tls;
+	/* The session owns the shared TLS stream (sess->stream->tls == tls): the
+	 * admission client frees it on close, so c->tls must stay NULL or
+	 * st_vmclient_close would free the same st_vmtls twice. */
+	(void)tls;
 	/* The admission client owns the session; c->sess is assigned only during
 	 * an exec's data phase (after take_session returns it). */
 	c->ac = ac;
@@ -273,6 +276,9 @@ static int admit(st_vmclient *c, const st_vmrequest *op,
 		ex->d = d;
 		ex->agreement = ag;
 		ex->c = c;
+		/* Bound every channel op by the exec's lifetime, not the 5s data
+		 * fence — a wedged send otherwise frees the data phase mid-write. */
+		ex->deadline = st_mono_ns() + 3600LL * 1000000000;
 		*exec_out = ex;
 		return 0;
 	}
@@ -335,6 +341,8 @@ static int d2_op(st_vmexec *ex, st_vmdata2_pending *p, d2_job *j)
 	if (drive(ex->c->loop) < 0 || j->calls != 1)
 		return -1;
 	st_vmdata2_pending_free(p);
+	if (j->result == ST_VMDATA2_IDLE)
+		return 1;
 	if (j->result != ST_VMDATA2_RECEIVED && j->result != ST_VMDATA2_SENT) {
 		/* finish() frees the data phase on a failed op: ex->d is dangling. */
 		if (!j->owner)
@@ -347,22 +355,22 @@ static int d2_op(st_vmexec *ex, st_vmdata2_pending *p, d2_job *j)
 int st_vmexec_grant(st_vmexec *ex, uint32_t ch, uint32_t bytes)
 {
 	d2_job j = {0};
-	return d2_op(ex, st_vmdata2_grant_credit(ex->c->loop, ex->d, ch, bytes, 0, d2_done, &j), &j);
+	return d2_op(ex, st_vmdata2_grant_credit(ex->c->loop, ex->d, ch, bytes, ex->deadline, d2_done, &j), &j);
 }
 int st_vmexec_send_data(st_vmexec *ex, uint32_t ch, const uint8_t *b, size_t n)
 {
 	d2_job j = {0};
-	return d2_op(ex, st_vmdata2_send_data(ex->c->loop, ex->d, ch, b, n, 0, d2_done, &j), &j);
+	return d2_op(ex, st_vmdata2_send_data(ex->c->loop, ex->d, ch, b, n, ex->deadline, d2_done, &j), &j);
 }
 int st_vmexec_send_end(st_vmexec *ex, uint32_t ch)
 {
 	d2_job j = {0};
-	return d2_op(ex, st_vmdata2_send_end(ex->c->loop, ex->d, ch, 0, d2_done, &j), &j);
+	return d2_op(ex, st_vmdata2_send_end(ex->c->loop, ex->d, ch, ex->deadline, d2_done, &j), &j);
 }
 int st_vmexec_send_drained(st_vmexec *ex, uint32_t ch)
 {
 	d2_job j = {0};
-	return d2_op(ex, st_vmdata2_send_drained(ex->c->loop, ex->d, ch, 0, d2_done, &j), &j);
+	return d2_op(ex, st_vmdata2_send_drained(ex->c->loop, ex->d, ch, ex->deadline, d2_done, &j), &j);
 }
 int st_vmexec_recv_deadline(st_vmexec *ex, st_vmdata2_event *event, int64_t deadline)
 {
@@ -383,6 +391,29 @@ int st_vmexec_recv_deadline(st_vmexec *ex, st_vmdata2_event *event, int64_t dead
 int st_vmexec_recv(st_vmexec *ex, st_vmdata2_event *event)
 {
 	return st_vmexec_recv_deadline(ex, event, 0);
+}
+
+/* Non-fencing receive for a multiplexed pump: returns 1 on idle (no frame
+ * consumed) so the caller can interleave local fds instead of blocking in
+ * drive() for a complete frame; 0 on a received frame; -1 on a fenced owner. */
+int st_vmexec_poll(st_vmexec *ex, st_vmdata2_event *event)
+{
+	d2_job j = {0};
+	j.copy = ex->copy;
+	if (!ex->deadline)
+		ex->deadline = st_mono_ns() + 3600LL * 1000000000;
+	int rc = d2_op(ex, st_vmdata2_poll(ex->c->loop, ex->d,
+	    st_mono_ns() + 20LL * 1000000, d2_done, &j), &j);
+	if (rc < 0)
+		return -1;
+	if (rc > 0)
+		return 1;
+	if (event) {
+		*event = j.event;
+		if (event->size)
+			event->data = j.copy;
+	}
+	return 0;
 }
 
 bool st_vmexec_settled(const st_vmexec *ex)

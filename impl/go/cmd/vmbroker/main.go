@@ -21,7 +21,6 @@ import (
 	"os"
 	"os/exec"
 	"time"
-	"unsafe"
 
 	"github.com/lambda-run/Sting/internal/vmbroker"
 	"github.com/lambda-run/Sting/internal/vmwire"
@@ -209,36 +208,20 @@ func relayLoopback(c net.Conn) {
 		return
 	}
 	defer up.Close()
-	go io.Copy(up, c)
-	io.Copy(c, up)
-}
-
-// origDstPort returns the original destination port of a REDIRECTed loopback
-// connection — the port the sandbox actually asked for.
-func origDstPort(c net.Conn) (uint16, error) {
-	tc, ok := c.(*net.TCPConn)
-	if !ok {
-		return 0, nil
-	}
-	f, err := tc.SyscallConn()
-	var port uint16
-	var gerr error
-	err = f.Control(func(fd uintptr) {
-		var sa unix.RawSockaddrInet4
-		l := uint32(unsafe.Sizeof(sa))
-		_, _, errno := unix.Syscall6(unix.SYS_GETSOCKOPT, fd,
-			unix.SOL_IP, unix.SO_ORIGINAL_DST,
-			uintptr(unsafe.Pointer(&sa)), uintptr(unsafe.Pointer(&l)), 0)
-		if errno != 0 {
-			gerr = errno
-			return
+	// Propagate each direction's EOF: the returning io.Copy alone leaves
+	// the peer conn open, so a guest that closes first (a bare probe
+	// whose subshell exits) would pin the upstream conn — and the
+	// server's handler goroutine — forever. CloseWrite keeps a half-close
+	// reading the remaining response where the peer supports it.
+	go func() {
+		io.Copy(up, c)
+		if tc, ok := up.(*net.TCPConn); ok {
+			tc.CloseWrite()
+		} else {
+			up.Close()
 		}
-		port = (sa.Port >> 8) | (sa.Port << 8)
-	})
-	if err != nil {
-		return 0, err
-	}
-	return port, gerr
+	}()
+	io.Copy(c, up)
 }
 
 // vsockAddr is a placeholder net.Addr — the wire layer never inspects

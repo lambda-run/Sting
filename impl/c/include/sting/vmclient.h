@@ -69,6 +69,8 @@ int st_vmexec_send_drained(st_vmexec *, uint32_t channel);
  * (persistent execs bound far past the fence — e.g. the lease TTL). */
 int st_vmexec_recv(st_vmexec *, st_vmdata2_event *event);
 int st_vmexec_recv_deadline(st_vmexec *, st_vmdata2_event *event, int64_t deadline);
+/* Non-fencing poll: 1 idle, 0 frame received, -1 fenced. */
+int st_vmexec_poll(st_vmexec *, st_vmdata2_event *event);
 bool st_vmexec_settled(const st_vmexec *);
 /* Read the completion reply after settlement; outcome into reply. */
 int st_vmexec_reply(st_vmexec *, st_vmreply *out);

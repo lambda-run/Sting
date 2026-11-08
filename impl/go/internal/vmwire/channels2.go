@@ -84,5 +84,10 @@ func (s *ChannelSession2) Close() error {
 	s.closed = true
 	s.admission.Abort()
 	s.owner.decoder.decoder.failed = true
-	return s.owner.raw.Close()
+	/* Close the TLS conn (not the raw socket) so a healthy teardown emits
+	 * close_notify: a bare raw.Close() leaves OpenSSL reporting the conn as
+	 * truncated (unexpected eof) even though the queued ciphertext arrived.
+	 * On a fenced/broken peer the close_notify write fails fast and the raw
+	 * close still fences the transport, so error fencing is preserved. */
+	return s.owner.closeConn()
 }

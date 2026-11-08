@@ -2,6 +2,7 @@ package vmwire
 
 import (
 	"context"
+	"errors"
 )
 
 // laneQueue is one owned bounded byte queue. Every chunk is independently
@@ -117,17 +118,26 @@ func (b *ChannelBuffered2) Close() error {
 	return b.data.Close()
 }
 
+// ErrQueueFull reports that a send lane's bounded backlog is at its immutable
+// capacity — a backpressure condition, not a protocol fault. The caller holds
+// the chunk and retries once Pump drains credit-bounded room.
+var ErrQueueFull = errors.New("vmwire: channel send backlog full")
+
 // Enqueue appends an owned copy of data to a send lane's bounded queue. It
 // refuses a missing/send-direction lane, an empty payload and any fill past
-// the immutable lane capacity; the owner stays live on refusal.
+// the immutable lane capacity; the owner stays live on refusal. A full queue
+// returns ErrQueueFull so the caller can defer instead of fencing the owner.
 
 func (b *ChannelBuffered2) Enqueue(channel uint32, data []byte) error {
 	if !b.live() {
 		return ErrFailed
 	}
 	q, ok := b.out[channel]
-	if !ok || !q.push(data) {
+	if !ok {
 		return ErrWindow
+	}
+	if !q.push(data) {
+		return ErrQueueFull
 	}
 	return nil
 }

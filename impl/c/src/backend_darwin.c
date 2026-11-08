@@ -975,7 +975,20 @@ static pid_t spawn_shell(st_sandbox *sb, char *const argv[], char *const envp[],
 		return -1;
 	}
 	if (pid == 0) {
-		/* Helper: run the exec and bridge the shell's pipes to the lanes. */
+		/* Helper: run the exec and bridge the shell's pipes to the lanes.
+		 * The pump lives for the shell's whole lifetime; every fd
+		 * inherited at fork stays pinned until it exits. A stray copy
+		 * of a request/listener socket keeps a peer-visible conn
+		 * ESTABLISHED after the parent's close — the peer waits for an
+		 * EOF that never comes. Keep only stdio and the pipe set the
+		 * caller passed for this shell. */
+		for (int fd = 3; fd < getdtablesize(); fd++) {
+			bool keep = false;
+			for (int i = 0; i < n_fds && !keep; i++)
+				keep = fds[i] == fd;
+			if (!keep)
+				close(fd);
+		}
 		st_vmclient *c = sandbox_conn(sb);
 		if (!c) _exit(1);
 		char **nav = calloc(64, sizeof *nav);
@@ -1068,12 +1081,15 @@ static pid_t spawn_shell(st_sandbox *sb, char *const argv[], char *const envp[],
 				}
 				continue;
 			}
-			if (!(pfds[0].revents & (POLLIN | POLLHUP | POLLERR)))
-				continue;
+			/* OpenSSL buffers decrypted plaintext poll() cannot see on sfd:
+			 * st_vmexec_poll drains any complete frame every pass and idles
+			 * out non-fencing instead of blocking for a full frame. */
 			st_vmdata2_event ev;
-			if (st_vmexec_recv_deadline(ex, &ev,
-			    st_mono_ns() + 3600LL * 1000000000) < 0)
+			int rr = st_vmexec_poll(ex, &ev);
+			if (rr < 0)
 				break;
+			if (rr > 0)
+				continue; /* idle: loop back and keep the pipes moving */
 			if (ev.kind == ST_VMWIRE2_CREDIT && ev.channel == 1) {
 				send_credit += ev.credit;
 				continue;

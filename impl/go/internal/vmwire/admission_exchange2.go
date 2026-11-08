@@ -133,17 +133,23 @@ func (s *AdmissionServer2) Respond(parent context.Context, accept bool) (decisio
 		return 0, ErrExchange
 	}
 	o := s.receiver.session.owner
-	deadline := time.Now().Add(ExchangeTimeout)
-	if s.expires.Before(deadline) {
-		deadline = s.expires
+	/* Bound the reply send by the operation's grant expiry, not a fixed
+	 * emission fence: the client may legitimately take longer than
+	 * ExchangeTimeout to drain it under backpressure, and o.raw.Close()
+	 * firing mid-write emits a partial record that poisons the conn. */
+	deadline := s.expires
+	ctx := parent
+	cancel := context.CancelFunc(func() {})
+	if !deadline.IsZero() {
+		ctx, cancel = context.WithDeadline(parent, deadline)
+	} else if dl, ok := parent.Deadline(); ok {
+		deadline = dl
 	}
-	ctx, cancel := context.WithDeadline(parent, deadline)
 	defer cancel()
-	deadline, _ = ctx.Deadline()
 	defer func() {
 		if ctx.Err() != nil {
 			result = ctx.Err()
-		} else if !time.Now().Before(deadline) {
+		} else if !deadline.IsZero() && !time.Now().Before(deadline) {
 			result = context.DeadlineExceeded
 		}
 	}()
@@ -162,13 +168,7 @@ func (s *AdmissionServer2) Respond(parent context.Context, accept bool) (decisio
 	if ctx.Err() != nil {
 		return 0, ctx.Err()
 	}
-	if o.conn.SetWriteDeadline(deadline) != nil {
-		return 0, ErrExchange
-	}
-	if writeControl(o.conn, append(header[:], payload[:]...)) != nil {
-		return 0, ErrExchange
-	}
-	if o.conn.SetWriteDeadline(time.Time{}) != nil {
+	if o.sendControl(append(header[:], payload[:]...), deadline) != nil {
 		return 0, ErrExchange
 	}
 	disarm()
@@ -306,17 +306,22 @@ func (c *AdmissionClient2) Admit(parent context.Context, grant RequestGrant, ope
 	if err != nil {
 		return 0, ErrExchange
 	}
-	deadline := time.Now().Add(ExchangeTimeout)
-	if grant.Expires.Before(deadline) {
-		deadline = grant.Expires
+	/* Bound the request send by the operation's grant expiry, not a fixed
+	 * emission fence: a stalled write under backpressure must not have
+	 * o.raw.Close() fire mid-record and emit a partial frame. */
+	deadline := grant.Expires
+	ctx := parent
+	cancel := context.CancelFunc(func() {})
+	if !deadline.IsZero() {
+		ctx, cancel = context.WithDeadline(parent, deadline)
+	} else if dl, ok := parent.Deadline(); ok {
+		deadline = dl
 	}
-	ctx, cancel := context.WithDeadline(parent, deadline)
 	defer cancel()
-	deadline, _ = ctx.Deadline()
 	defer func() {
 		if ctx.Err() != nil {
 			result = ctx.Err()
-		} else if !time.Now().Before(deadline) {
+		} else if !deadline.IsZero() && !time.Now().Before(deadline) {
 			result = context.DeadlineExceeded
 		}
 	}()
@@ -335,11 +340,8 @@ func (c *AdmissionClient2) Admit(parent context.Context, grant RequestGrant, ope
 	if ctx.Err() != nil {
 		return 0, ctx.Err()
 	}
-	if o.conn.SetWriteDeadline(deadline) != nil {
-		return 0, ErrExchange
-	}
 	o.reader.setDeadline(deadline)
-	if writeControl(o.conn, append(header[:], payload...)) != nil {
+	if o.sendControl(append(header[:], payload...), deadline) != nil {
 		return 0, ErrExchange
 	}
 	c.last, c.sequence = id, c.sequence+1
@@ -364,9 +366,6 @@ func (c *AdmissionClient2) Admit(parent context.Context, grant RequestGrant, ope
 		if err != nil || c.session.Reserve(ref.Key, lanes) != nil {
 			return 0, ErrExchange
 		}
-	}
-	if o.conn.SetWriteDeadline(time.Time{}) != nil {
-		return 0, ErrExchange
 	}
 	o.reader.setDeadline(time.Time{})
 	disarm()
@@ -438,17 +437,23 @@ func (s *AdmissionServer2) Reply(parent context.Context, reply BrokerReply) (res
 		return ErrExchange
 	}
 	o := s.receiver.session.owner
-	deadline := time.Now().Add(ExchangeTimeout)
-	if !s.expires.IsZero() && s.expires.Before(deadline) {
-		deadline = s.expires
+	/* Bound the reply send by the operation's grant expiry, not a fixed
+	 * emission fence: the client may legitimately take longer than
+	 * ExchangeTimeout to drain it under backpressure, and o.raw.Close()
+	 * firing mid-write emits a partial record that poisons the conn. */
+	deadline := s.expires
+	ctx := parent
+	cancel := context.CancelFunc(func() {})
+	if !deadline.IsZero() {
+		ctx, cancel = context.WithDeadline(parent, deadline)
+	} else if dl, ok := parent.Deadline(); ok {
+		deadline = dl
 	}
-	ctx, cancel := context.WithDeadline(parent, deadline)
 	defer cancel()
-	deadline, _ = ctx.Deadline()
 	defer func() {
 		if ctx.Err() != nil {
 			result = ctx.Err()
-		} else if !time.Now().Before(deadline) {
+		} else if !deadline.IsZero() && !time.Now().Before(deadline) {
 			result = context.DeadlineExceeded
 		}
 	}()
@@ -467,15 +472,7 @@ func (s *AdmissionServer2) Reply(parent context.Context, reply BrokerReply) (res
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
-	err = o.conn.SetWriteDeadline(deadline)
-	if err != nil {
-		return ErrExchange
-	}
-	err = writeControl(o.conn, append(header[:], payload...))
-	if err != nil {
-		return ErrExchange
-	}
-	err = o.conn.SetWriteDeadline(time.Time{})
+	err = o.sendControl(append(header[:], payload...), deadline)
 	if err != nil {
 		return ErrExchange
 	}

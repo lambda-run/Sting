@@ -18,7 +18,10 @@ typedef struct {
 
 enum st_vmdata2_result {
 	ST_VMDATA2_RECEIVED = 1, ST_VMDATA2_SENT,
-	ST_VMDATA2_REJECTED, ST_VMDATA2_EXPIRED
+	ST_VMDATA2_REJECTED, ST_VMDATA2_EXPIRED,
+	/* Poll deadline hit with zero bytes consumed: a non-fencing idle the
+	 * caller may retry; the owner stays live. */
+	ST_VMDATA2_IDLE
 };
 
 typedef void (*st_vmdata2_done)(st_loop *, enum st_vmdata2_result,
@@ -50,6 +53,10 @@ bool st_vmdata2_recv_room(const st_vmdata2 *, uint32_t channel, uint32_t *);
  * the owner still caller-owned; asynchronous rejection/expiry frees the owner
  * and invokes the callback with NULL. RECEIVED transfers no retained data. */
 st_vmdata2_pending *st_vmdata2_receive(st_loop *, st_vmdata2 *, int64_t deadline,
+	st_vmdata2_done, void *);
+/* Receive like st_vmdata2_receive but a deadline hit with no bytes consumed
+ * returns non-fencing ST_VMDATA2_IDLE. */
+st_vmdata2_pending *st_vmdata2_poll(st_loop *, st_vmdata2 *, int64_t deadline,
 	st_vmdata2_done, void *);
 /* One bounded Data write on a send lane using current peer credit. Commit and
  * sequence advance only after the whole header+payload write succeeds. */

@@ -6,6 +6,7 @@ import (
 	"crypto/tls"
 	"io"
 	"net"
+	"sync"
 	"time"
 )
 
@@ -30,6 +31,55 @@ type readyOwnership2 struct {
 	agreement Contract2
 	server    bool
 	taken     bool // serialized with all other stream access
+	/* sendMu serializes every o.conn write (writeControl/o.conn.Write) and
+	 * the graceful o.conn.Close. Without it a session Close racing an
+	 * in-flight writeControl truncates a TLS record mid-ciphertext, which
+	 * the peer reports as decode_error. Closing the conn under the same
+	 * mutex lets any in-flight record finish first, so teardown emits a
+	 * clean close_notify rather than a torn record. */
+	sendMu sync.Mutex
+}
+
+/* sendControl writes one whole control/data frame on o.conn under sendMu so
+ * it cannot interleave with another writer or with a graceful conn Close.
+ * The caller's deadline bounds the write and is disarmed before the lock is
+ * released, so a successful send never leaves a stale fence armed. */
+func (o *readyOwnership2) sendControl(frame []byte, deadline time.Time) error {
+	o.sendMu.Lock()
+	defer o.sendMu.Unlock()
+	if err := o.conn.SetWriteDeadline(deadline); err != nil {
+		return err
+	}
+	werr := writeControl(o.conn, frame)
+	if werr != nil {
+		return werr
+	}
+	return o.conn.SetWriteDeadline(time.Time{})
+}
+
+/* closeConn gracefully closes o.conn under sendMu: it waits for any in-flight
+ * writeControl to finish its record, then emits close_notify before the raw
+ * close, so a healthy peer sees a clean EOF rather than unexpected eof. Falls
+ * back to raw.Close if conn is already gone. The wait is bounded: a wedged
+ * write on a dead-but-open peer would otherwise hold sendMu until its send
+ * fence fires (potentially a full grant TTL), stalling the serve loop and
+ * the next connection's lease handover, so a grace timer breaks it. */
+func (o *readyOwnership2) closeConn() error {
+	timer := time.AfterFunc(2*time.Second, func() {
+		if o.raw != nil {
+			o.raw.Close()
+		}
+	})
+	o.sendMu.Lock()
+	defer o.sendMu.Unlock()
+	timer.Stop()
+	if o.conn != nil {
+		return o.conn.Close()
+	}
+	if o.raw != nil {
+		return o.raw.Close()
+	}
+	return nil
 }
 
 // inspect validates without consuming, so a serialized bound owner can finish

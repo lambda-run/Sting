@@ -5,6 +5,7 @@
 #include "sting/base.h"
 #include "vmchannels2_private.h"
 #include "vmdata2_private.h"
+#include "vmwindows_private.h"
 #include "sting/vmagreement2.h"
 #include <stdlib.h>
 #include <string.h>
@@ -36,6 +37,12 @@ struct st_vmreply2_pending {
 	uint8_t raw[ST_VMWIRE_HEADER];
 	size_t raw_used, payload_used;
 	uint8_t payload[ST_VMREPLY_SIZE];
+	/* A trailing channel frame may still be in flight when the reply read
+	 * starts (the wire orders it before the reply): step it through the
+	 * session windows and skip it rather than fencing the connection. */
+	bool skipping;
+	st_vmwire_header ch;
+	uint8_t skip[ST_VMWIRE_MAX_DATA];
 	st_vmreply reply;
 	void (*receive_done)(st_loop *, enum st_vmreply2_result, st_vmreply2 *,
 		const st_vmreply *, void *);
@@ -173,15 +180,72 @@ st_vmreply2_pending *st_vmreply2_send(st_loop *loop, st_vmreply2 *r, const st_vm
 	p->watched = true; p->timer = st_loop_timer(loop, 0, expired, p);
 	return p;
 }
+/* Mirror st_vmdata2's receive_header: validate the lane + header policy and
+ * charge byte actions to the session windows up front. */
+static bool channel_header(st_vmreply2_pending *p, const st_vmwire_header *h)
+{
+	st_vmdata2 *d = p->owner->data;
+	const st_vmwindows_key *key = d ? st_vmdata2_key(d) : NULL;
+	st_vmwindows *w = d ? st_vmdata2_windows(d) : NULL;
+	if (!key || !w || h->request != key->request || !h->channel) return false;
+	uint8_t direction; uint32_t limit;
+	if (!st_vmwindows_lane(w, h->channel, &direction, &limit)) return false;
+	switch (h->kind) {
+	case ST_VMWIRE_DATA:
+		return direction == ST_VMWINDOWS_RECEIVE && h->length &&
+			h->length <= ST_VMWIRE_MAX_DATA &&
+			st_vmwindows_step(w, key, h->channel, ST_VMWINDOWS_ACCEPT_DATA,
+			h->length) == 0;
+	case ST_VMWIRE_END:
+		return direction == ST_VMWINDOWS_RECEIVE && !h->length &&
+			st_vmwindows_step(w, key, h->channel, ST_VMWINDOWS_RECEIVE_END, 0) == 0;
+	case ST_VMWIRE2_CREDIT:
+		return direction == ST_VMWINDOWS_SEND && h->length == 8 && limit;
+	case ST_VMWIRE2_DRAINED:
+		return direction == ST_VMWINDOWS_SEND && !h->length &&
+			st_vmwindows_step(w, key, h->channel, ST_VMWINDOWS_ACCEPT_DRAINED, 0) == 0;
+	default:
+		return false;
+	}
+}
+
+/* Mirror st_vmdata2's complete(): post-read steps for a skipped payload. */
+static int channel_complete(st_vmreply2_pending *p)
+{
+	st_vmdata2 *d = p->owner->data;
+	const st_vmwindows_key *key = st_vmdata2_key(d);
+	st_vmwindows *w = st_vmdata2_windows(d);
+	switch (p->ch.kind) {
+	case ST_VMWIRE_DATA:
+		return st_vmwindows_step(w, key, p->ch.channel,
+			ST_VMWINDOWS_RELEASE_DATA, (uint32_t)p->ch.length);
+	case ST_VMWIRE2_CREDIT: {
+		uint64_t n;
+		if (st_vmwire2_credit_frame(&n, &p->ch, p->skip, p->ch.length,
+		    key->request, p->ch.channel, ST_VMWIRE2_MAX_CREDIT) < 0)
+			return -1;
+		return st_vmwindows_step(w, key, p->ch.channel,
+			ST_VMWINDOWS_GRANT_CREDIT, (uint32_t)n);
+	}
+	default:
+		return 0;
+	}
+}
+
 static void receive_step(st_vmreply2_pending *p)
 {
 	if (p->watched) { st_loop_del_fd(p->loop, p->fd); p->watched = false; }
 	st_vmtls *tls = p->owner->data ? st_vmdata2_stream(p->owner->data)->tls : p->owner->session->stream->tls;
 	for (;;) {
 		if (st_mono_ns() >= p->deadline) { finish(p, ST_VMREPLY2_EXPIRED); return; }
-		bool header = p->raw_used < ST_VMWIRE_HEADER;
-		uint8_t *dst = header ? p->raw + p->raw_used : p->payload + p->payload_used;
-		size_t need = header ? ST_VMWIRE_HEADER - p->raw_used : ST_VMREPLY_SIZE - p->payload_used;
+		uint8_t *dst; size_t need; int phase;
+		if (p->raw_used < ST_VMWIRE_HEADER) {
+			dst = p->raw + p->raw_used; need = ST_VMWIRE_HEADER - p->raw_used; phase = 0;
+		} else if (p->skipping) {
+			dst = p->skip + p->payload_used; need = p->ch.length - p->payload_used; phase = 1;
+		} else {
+			dst = p->payload + p->payload_used; need = ST_VMREPLY_SIZE - p->payload_used; phase = 2;
+		}
 		ssize_t n = st_vmtls_read(tls, dst, need);
 		if (n == ST_VMTLS_AGAIN) {
 			if (st_loop_add_fd(p->loop, p->fd, st_vmtls_want(tls), ready, p) < 0) { finish(p, ST_VMREPLY2_REJECTED); return; }
@@ -190,14 +254,30 @@ static void receive_step(st_vmreply2_pending *p)
 			return;
 		}
 		if (n <= 0 || (size_t)n > need) { finish(p, ST_VMREPLY2_REJECTED); return; }
-		if (header) {
+		if (phase == 0) {
 			p->raw_used += (size_t)n;
 			if (p->raw_used < ST_VMWIRE_HEADER) continue;
 			st_vmwire_header h;
-			if (st_vmwire2_decode(&h, p->raw, sizeof p->raw) < 0 ||
-			    h.kind != ST_VMWIRE_REPLY || h.length != ST_VMREPLY_SIZE ||
-			    h.request != p->owner->key.request) { finish(p, ST_VMREPLY2_REJECTED); return; }
-		} else {
+			if (st_vmwire2_decode(&h, p->raw, sizeof p->raw) < 0) { finish(p, ST_VMREPLY2_REJECTED); return; }
+			if (h.kind == ST_VMWIRE_REPLY) {
+				if (h.length != ST_VMREPLY_SIZE ||
+				    h.request != p->owner->key.request) { finish(p, ST_VMREPLY2_REJECTED); return; }
+				continue;
+			}
+			if (!channel_header(p, &h)) { finish(p, ST_VMREPLY2_REJECTED); return; }
+			p->ch = h;
+			p->raw_used = 0; p->payload_used = 0;
+			if (h.length) p->skipping = true;
+			continue;
+		}
+		if (phase == 1) {
+			p->payload_used += (size_t)n;
+			if (p->payload_used < p->ch.length) continue;
+			if (channel_complete(p) < 0) { finish(p, ST_VMREPLY2_REJECTED); return; }
+			p->raw_used = 0; p->payload_used = 0; p->skipping = false;
+			continue;
+		}
+		{
 			p->payload_used += (size_t)n;
 			if (p->payload_used < ST_VMREPLY_SIZE) continue;
 			st_vmreply_expectation expect = {.binding = p->owner->key.binding,

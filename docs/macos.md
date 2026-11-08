@@ -294,9 +294,12 @@ loop — bash tool through `sting-sh`, file tools, transcript, judge and
 verifier — against the real guest backend, including `net_probe(true)`
 isolated and `net_probe(false)` reaching the host listener and the
 "NO network" agent notice; the suite is still in `LINUX_ONLY_TESTS` on
-Darwin and its guest-backend run is WIP — the serialized per-op session
-reconnects show instability under load, so full `test_agent` green is
-not yet claimed.
+Darwin and passes in full against the guest backend (the serialized
+per-op session reconnects are stable: teardown emits `close_notify`,
+guest-originated loopback conns propagate half-close both ways, and the
+shell pump child closes every inherited fd it does not own). It stays
+out of the default `make test` target on Darwin because it needs the
+live `sting-dev` guest, broker and socket bridge.
 
 ### Portable Go configuration
 

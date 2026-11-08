@@ -505,6 +505,7 @@ func (b *Broker) runExec(ctx context.Context, d *vmwire.ChannelData2, sb *sandbo
 	// stdin into the child, then receive one inbound frame. The peer drives
 	// the phase with data, credit, EOF and drained frames.
 	var pendingStdin []byte
+	var held *outChunk
 	drainStdin := func() error {
 		for len(pendingStdin) == 0 {
 			n := bf.Buffered(req.Stdin)
@@ -549,17 +550,19 @@ func (b *Broker) runExec(ctx context.Context, d *vmwire.ChannelData2, sb *sandbo
 		endSent := map[uint32]bool{}
 		stdinEOF := false
 		credited := false
-		settleDeadline := time.Now().Add(settleTimeout)
-		sendCtx, cancelSends := context.WithDeadline(ctx, settleDeadline)
-		defer cancelSends()
+		/* Each channel send gets a fresh settleTimeout budget — a per-send
+		 * wedged-write bound, not a shared settle-from-spawn cap that would
+		 * expire mid-write on a long exec and emit a partial record. Post-exit
+		 * settlement is additionally bounded by the caller's time.After. */
+		send := func(op func(context.Context) error) error {
+			sctx, cancel := context.WithTimeout(ctx, settleTimeout)
+			defer cancel()
+			return op(sctx)
+		}
 		for !bf.ChannelsSettled() {
-			if !time.Now().Before(settleDeadline) {
-				errs <- ErrDispatch
-				return
-			}
 			// Grant stdin credit once so the client can stream input.
 			if !credited && stdinCap != 0 {
-				err := bf.Grant(sendCtx, req.Stdin, stdinCap)
+				err := send(func(c context.Context) error { return bf.Grant(c, req.Stdin, stdinCap) })
 				if err != nil {
 					errs <- err
 					return
@@ -575,20 +578,37 @@ func (b *Broker) runExec(ctx context.Context, d *vmwire.ChannelData2, sb *sandbo
 					ended[ch] = true
 				default:
 				}
+				/* A lane's bounded backlog hitting capacity is backpressure,
+				 * not a protocol fault: hold the chunk, let Pump drain
+				 * credit-bounded room, and retry before taking new output.
+				 * outChan stays capped, so pumpOut blocks on the child's own
+				 * pipe and throttles it instead of fencing the conn. */
+			drainout:
 				for {
-					select {
-					case oc := <-outChan:
-						if err := bf.Enqueue(oc.ch, oc.data); err != nil {
-							errs <- err
-							return
+					var oc outChunk
+					if held != nil {
+						oc = *held
+					} else {
+						select {
+						case oc = <-outChan:
+						default:
+							break drainout
 						}
-						done = false
-					default:
-						goto drained
 					}
+					if err := bf.Enqueue(oc.ch, oc.data); err != nil {
+						if errors.Is(err, vmwire.ErrQueueFull) {
+							held = &oc
+							break drainout
+						}
+						errs <- err
+						return
+					}
+					held = nil
+					done = false
 				}
-			drained:
-				pumped, err := bf.Pump(sendCtx)
+				pctx, pcancel := context.WithTimeout(ctx, settleTimeout)
+				pumped, err := bf.Pump(pctx)
+				pcancel()
 				if err != nil {
 					errs <- err
 					return
@@ -601,7 +621,7 @@ func (b *Broker) runExec(ctx context.Context, d *vmwire.ChannelData2, sb *sandbo
 				for _, ch := range []uint32{req.Stdout, req.Stderr} {
 					if ended[ch] && !endSent[ch] && bf.Queued(ch) == 0 {
 						endSent[ch] = true
-						err := bf.End(sendCtx, ch)
+						err := send(func(c context.Context) error { return bf.End(c, ch) })
 						if err != nil {
 							errs <- err
 							return
@@ -617,7 +637,7 @@ func (b *Broker) runExec(ctx context.Context, d *vmwire.ChannelData2, sb *sandbo
 					return
 				}
 				if stdinEOF {
-					err = bf.Drained(sendCtx, req.Stdin)
+					err = send(func(c context.Context) error { return bf.Drained(c, req.Stdin) })
 					if err != nil {
 						errs <- err
 						return

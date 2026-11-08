@@ -1540,18 +1540,24 @@ static void test_run_checks(void)
 		CHECK(run_res[3].note && !strcmp(run_res[3].note, "stdout differs"));
 	}
 	runs_free();
-	/* total budget: the sleeper is stopped by it and nothing after runs */
-	run_checks(l, sb, checks, 4, 60LL * 1000000000, 1000000000LL);
+	/* total budget: the sleeper is stopped by it and nothing after runs.
+	 * The guest backend pays a conn/exec round trip per check-shell, so
+	 * two fast checks need a wider bound than a native fork+exec; 3 s
+	 * still lands mid-`sleep 5`, keeping the stopped/not-run split. */
+	int64_t budget = st_sandbox_is_guest(sb) ? 3LL * 1000000000 : 1000000000LL;
+	const char *bs = st_sandbox_is_guest(sb) ? "3s" : "1s";
+	run_checks(l, sb, checks, 4, 60LL * 1000000000, budget);
 	CHECK(run_res && run_n == 4);
 	if (run_res && run_n == 4) {
 		CHECK(run_res[0].status == ST_CHECK_PASS && run_res[1].status == ST_CHECK_PASS);
 		for (size_t i = 2; i < 4; i++)
 			CHECK(run_res[i].status == ST_CHECK_NOT_RUN && run_res[i].note &&
 			      strstr(run_res[i].note, "budget"));
-		CHECK(!strcmp(run_res[2].note ? run_res[2].note : "",
-			      "stopped: the 1s budget for all checks was used up"));
-		CHECK(!strcmp(run_res[3].note ? run_res[3].note : "",
-			      "the 1s budget for all checks was used up"));
+		char want[128];
+		snprintf(want, sizeof want, "stopped: the %s budget for all checks was used up", bs);
+		CHECK(!strcmp(run_res[2].note ? run_res[2].note : "", want));
+		snprintf(want, sizeof want, "the %s budget for all checks was used up", bs);
+		CHECK(!strcmp(run_res[3].note ? run_res[3].note : "", want));
 	}
 	runs_free();
 	/* no checks: nothing is built, the callback still comes */

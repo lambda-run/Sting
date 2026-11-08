@@ -119,18 +119,17 @@ func (s *ReplyServer2) Send(ctx context.Context, reply BrokerReply) error {
 	frame := make([]byte, HeaderSize+ReplySize)
 	copy(frame, encoded[:])
 	copy(frame[HeaderSize:], payload[:])
-	deadline := time.Now().Add(DataTimeout)
-	if !s.expires.IsZero() && s.expires.Before(deadline) {
-		deadline = s.expires
+	/* The reply send is bounded by the admission grant's expiry, not a fixed
+	 * data fence: a client may legitimately take longer than DataTimeout to
+	 * start reading the reply (agent processing between ops). */
+	deadline := s.expires
+	ctx, cancel := ctx, func() {}
+	if !deadline.IsZero() {
+		ctx, cancel = context.WithDeadline(ctx, deadline)
 	}
-	ctx, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
 	if ctx.Err() != nil {
 		return s.failWith(ctx.Err())
-	}
-	err = o.conn.SetWriteDeadline(deadline)
-	if err != nil {
-		return s.failWith(err)
 	}
 	callbackDone := make(chan struct{})
 	stop := context.AfterFunc(ctx, func() { o.raw.Close(); close(callbackDone) })
@@ -144,24 +143,31 @@ func (s *ReplyServer2) Send(ctx context.Context, reply BrokerReply) error {
 		}
 	}
 	defer disarm()
+	o.sendMu.Lock()
+	if err = o.conn.SetWriteDeadline(deadline); err != nil {
+		o.sendMu.Unlock()
+		return s.failWith(err)
+	}
 	for used := 0; used < len(frame); {
 		var n int
 		n, err = o.conn.Write(frame[used:])
 		if err != nil || n <= 0 || n > len(frame)-used {
+			o.sendMu.Unlock()
 			return s.failWith(err)
 		}
 		used += n
+	}
+	err = o.conn.SetWriteDeadline(time.Time{})
+	o.sendMu.Unlock()
+	if err != nil {
+		return s.failWith(err)
 	}
 	disarm()
 	if ctx.Err() != nil {
 		return s.failWith(ctx.Err())
 	}
-	if !time.Now().Before(deadline) {
+	if !deadline.IsZero() && !time.Now().Before(deadline) {
 		return s.failWith(context.DeadlineExceeded)
-	}
-	err = o.conn.SetWriteDeadline(time.Time{})
-	if err != nil {
-		return s.failWith(err)
 	}
 	*sequence = *sequence + 1
 	s.sent = true
@@ -282,11 +288,10 @@ func (c *ReplyClient2) Receive(ctx context.Context) (reply BrokerReply, result e
 	} else {
 		o = c.session.owner
 	}
-	deadline := time.Now().Add(DataTimeout)
-	if !c.expires.IsZero() && c.expires.Before(deadline) {
-		deadline = c.expires
+	ctx, cancel := ctx, func() {}
+	if !c.expires.IsZero() {
+		ctx, cancel = context.WithDeadline(ctx, c.expires)
 	}
-	ctx, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
 	if ctx.Err() != nil {
 		return BrokerReply{}, c.failWith(ctx.Err())
@@ -303,7 +308,9 @@ func (c *ReplyClient2) Receive(ctx context.Context) (reply BrokerReply, result e
 		}
 	}
 	defer disarm()
-	o.reader.setDeadline(deadline)
+	if !c.expires.IsZero() {
+		o.reader.setDeadline(c.expires)
+	}
 	frame, err := o.decoder.decoder.readFrameVersion(DecodeHeader2, func(h Header) error {
 		if h.Kind != Reply || h.Request != c.expect.Request {
 			return ErrExchange
@@ -321,7 +328,9 @@ func (c *ReplyClient2) Receive(ctx context.Context) (reply BrokerReply, result e
 	if err != nil || reply.Phase != ReplyCompleted {
 		return BrokerReply{}, c.failWith(err)
 	}
-	o.reader.setDeadline(time.Time{})
+	if !c.expires.IsZero() {
+		o.reader.setDeadline(time.Time{})
+	}
 	c.completed = true
 	return reply, nil
 }

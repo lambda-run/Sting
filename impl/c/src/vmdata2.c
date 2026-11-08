@@ -27,7 +27,7 @@ struct st_vmdata2_pending {
 	st_vmdata2_done done;
 	void *ud;
 	int fd;
-	bool watched, finished, header_done, sending;
+	bool watched, finished, header_done, sending, poll;
 	uint64_t timer;
 	int64_t deadline;
 	uint32_t channel, limit;
@@ -103,12 +103,19 @@ static void finish(st_vmdata2_pending *p, enum st_vmdata2_result result,
 {
 	detach(p);
 	st_vmdata2 *d = p->owner;
-	if (d && st_mono_ns() >= p->deadline) result = ST_VMDATA2_EXPIRED;
+	if (d && st_mono_ns() >= p->deadline) {
+		/* A poll that consumed no bytes idles non-fencing so the caller can
+		 * interleave other fds; mid-frame expiry still fences. */
+		result = (p->poll && p->raw_used == 0) ?
+		    ST_VMDATA2_IDLE : ST_VMDATA2_EXPIRED;
+	}
 	p->finished = true;
 	p->owner = NULL;
 	if (d) d->busy = false;
 	if (result == ST_VMDATA2_RECEIVED || result == ST_VMDATA2_SENT) {
 		p->done(p->loop, result, d, event, p->ud);
+	} else if (result == ST_VMDATA2_IDLE) {
+		p->done(p->loop, result, d, NULL, p->ud);
 	} else {
 		st_vmdata2_free(d);
 		p->done(p->loop, result, NULL, NULL, p->ud);
@@ -270,6 +277,17 @@ st_vmdata2_pending *st_vmdata2_receive(st_loop *loop, st_vmdata2 *d, int64_t dea
 	 * kernel fd is not readable. Start asynchronously on the loop, then arm
 	 * the absolute deadline only if TLS actually needs readiness. */
 	p->timer = st_loop_timer(loop, 0, receive_expired, p);
+	return p;
+}
+
+/* Poll variant of receive: a deadline hit with no bytes consumed returns the
+ * non-fencing ST_VMDATA2_IDLE so a full-duplex driver can interleave sends and
+ * local fds. Mid-frame expiry still fences identically to a strict receive. */
+st_vmdata2_pending *st_vmdata2_poll(st_loop *loop, st_vmdata2 *d, int64_t deadline,
+	st_vmdata2_done done, void *ud)
+{
+	st_vmdata2_pending *p = st_vmdata2_receive(loop, d, deadline, done, ud);
+	if (p) p->poll = true;
 	return p;
 }
 

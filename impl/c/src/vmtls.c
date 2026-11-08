@@ -30,7 +30,7 @@ FN(SSL_CTX_ctrl); FN(SSL_CTX_set_options); FN(SSL_CTX_set_verify);
 FN(SSL_CTX_set_num_tickets); FN(SSL_CTX_use_certificate); FN(SSL_CTX_use_PrivateKey);
 FN(SSL_CTX_check_private_key); FN(SSL_CTX_get_cert_store); FN(SSL_CTX_set_alpn_select_cb);
 FN(SSL_CTX_get0_param); FN(X509_VERIFY_PARAM_set_flags);
-FN(SSL_new); FN(SSL_free); FN(SSL_set_fd); FN(SSL_set1_host); FN(SSL_ctrl);
+FN(SSL_new); FN(SSL_free); FN(SSL_shutdown); FN(SSL_set_fd); FN(SSL_set1_host); FN(SSL_ctrl);
 FN(SSL_set_accept_state); FN(SSL_set_connect_state); FN(SSL_set_alpn_protos);
 FN(SSL_do_handshake); FN(SSL_get_error); FN(SSL_get_verify_result); FN(SSL_version);
 FN(SSL_get1_peer_certificate); FN(SSL_session_reused); FN(SSL_get0_alpn_selected);
@@ -55,7 +55,7 @@ static void load_symbols(void)
 	SYM(ssl, SSL_CTX_set_num_tickets); SYM(ssl, SSL_CTX_use_certificate); SYM(ssl, SSL_CTX_use_PrivateKey);
 	SYM(ssl, SSL_CTX_check_private_key); SYM(ssl, SSL_CTX_get_cert_store); SYM(ssl, SSL_CTX_set_alpn_select_cb);
 	SYM(ssl, SSL_CTX_get0_param); SYM(crypto, X509_VERIFY_PARAM_set_flags);
-	SYM(ssl, SSL_new); SYM(ssl, SSL_free); SYM(ssl, SSL_set_fd); SYM(ssl, SSL_set1_host); SYM(ssl, SSL_ctrl);
+	SYM(ssl, SSL_new); SYM(ssl, SSL_free); SYM(ssl, SSL_shutdown); SYM(ssl, SSL_set_fd); SYM(ssl, SSL_set1_host); SYM(ssl, SSL_ctrl);
 	SYM(ssl, SSL_set_accept_state); SYM(ssl, SSL_set_connect_state); SYM(ssl, SSL_set_alpn_protos);
 	SYM(ssl, SSL_do_handshake); SYM(ssl, SSL_get_error); SYM(ssl, SSL_get_verify_result); SYM(ssl, SSL_version);
 	SYM(ssl, SSL_get1_peer_certificate); SYM(ssl, SSL_session_reused); SYM(ssl, SSL_get0_alpn_selected);
@@ -261,7 +261,13 @@ static int again_or_fail(st_vmtls *t, int n)
 		t->want = e == SSL_ERROR_WANT_READ ? ST_EV_READ : ST_EV_WRITE;
 		return ST_VMTLS_AGAIN;
 	}
-	return fail(t, "vmwire: TLS peer authentication or transport failed");
+	char es[256]; es[0] = 0;
+	unsigned long ec = loaded ? p_ERR_get_error() : 0;
+	if (ec) p_ERR_error_string_n(ec, es, sizeof es);
+	char msg[320];
+	snprintf(msg, sizeof msg, "vmwire: TLS peer authentication or transport failed%s%s",
+		 es[0] ? ": " : "", es);
+	return fail(t, msg);
 }
 
 /* OpenSSL's socket BIO can write alerts even from read/handshake. Darwin
@@ -350,6 +356,10 @@ ssize_t st_vmtls_write(st_vmtls *t, const void *p, size_t n)
 void st_vmtls_free(st_vmtls *t)
 {
 	if (!t) return;
+	/* Notify the peer before dropping the socket: a bare close() reads as
+	 * an unexpected-EOF (truncated record) on the remote end and gets
+	 * reported as a transport error rather than a clean teardown. */
+	if (loaded && t->ssl && t->fd >= 0) p_SSL_shutdown(t->ssl);
 	if (loaded) { p_SSL_free(t->ssl); p_SSL_CTX_free(t->ctx); }
 	if (t->fd >= 0) close(t->fd);
 	free(t);
