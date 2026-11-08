@@ -204,7 +204,7 @@ func (c *Conn) execCapture(ctx context.Context, target [16]byte, argv []string) 
 				continue
 			}
 			if free := limit - credit - buffered; free > 0 {
-				if err := ed.GrantCredit(ctx, ch, free); err != nil {
+				if err := ed.GrantCredit(ctx, ch, free); err != nil && !errors.Is(err, vmwire.ErrQueueFull) {
 					return nil, err
 				}
 			}

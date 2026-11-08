@@ -143,20 +143,12 @@ func (s *ReplyServer2) Send(ctx context.Context, reply BrokerReply) error {
 		}
 	}
 	defer disarm()
-	/* No SetWriteDeadline on o.conn: a deadline firing mid-record emits a
-	 * partial ciphertext and poisons the conn permanently; the ctx AfterFunc
-	 * (o.raw.Close) already bounds the write at the grant expiry. */
-	o.sendMu.Lock()
-	for used := 0; used < len(frame); {
-		var n int
-		n, err = o.conn.Write(frame[used:])
-		if err != nil || n <= 0 || n > len(frame)-used {
-			o.sendMu.Unlock()
-			return s.failWith(err)
-		}
-		used += n
+	/* The reply frame goes through the outbox writer so it stays ordered
+	 * with queued data frames; sendControlSync waits for the write result,
+	 * preserving the admission path's synchronous fence on a write fault. */
+	if err = o.sendControlSync(ctx, frame); err != nil {
+		return s.failWith(err)
 	}
-	o.sendMu.Unlock()
 	disarm()
 	if ctx.Err() != nil {
 		return s.failWith(ctx.Err())

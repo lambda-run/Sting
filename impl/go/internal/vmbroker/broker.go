@@ -654,6 +654,9 @@ func (b *Broker) runExec(ctx context.Context, d *vmwire.ChannelData2, sb *sandbo
 			if !credited && stdinCap != 0 {
 				err := send(func(c context.Context) error { return bf.Grant(c, req.Stdin, stdinCap) })
 				if err != nil {
+					if errors.Is(err, vmwire.ErrQueueFull) {
+						continue
+					}
 					fail(err)
 					return
 				}
@@ -700,6 +703,10 @@ func (b *Broker) runExec(ctx context.Context, d *vmwire.ChannelData2, sb *sandbo
 				pumped, err := bf.Pump(pctx)
 				pcancel()
 				if err != nil {
+					if errors.Is(err, vmwire.ErrQueueFull) {
+						done = false
+						continue
+					}
 					fail(err)
 					return
 				}
@@ -713,6 +720,10 @@ func (b *Broker) runExec(ctx context.Context, d *vmwire.ChannelData2, sb *sandbo
 						endSent[ch] = true
 						err := send(func(c context.Context) error { return bf.End(c, ch) })
 						if err != nil {
+							if errors.Is(err, vmwire.ErrQueueFull) {
+								done = false
+								continue
+							}
 							fail(err)
 							return
 						}
@@ -733,6 +744,10 @@ func (b *Broker) runExec(ctx context.Context, d *vmwire.ChannelData2, sb *sandbo
 					n := uint32(min(drained, math.MaxUint32))
 					drained -= uint64(n)
 					if err := send(func(c context.Context) error { return bf.Grant(c, req.Stdin, n) }); err != nil {
+						if errors.Is(err, vmwire.ErrQueueFull) {
+							done = false
+							continue
+						}
 						fail(err)
 						return
 					}
@@ -749,6 +764,10 @@ func (b *Broker) runExec(ctx context.Context, d *vmwire.ChannelData2, sb *sandbo
 					}
 					err = send(func(c context.Context) error { return bf.Drained(c, req.Stdin) })
 					if err != nil {
+						if errors.Is(err, vmwire.ErrQueueFull) {
+							done = false
+							continue
+						}
 						fail(err)
 						return
 					}

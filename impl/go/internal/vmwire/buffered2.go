@@ -52,6 +52,16 @@ func (q *laneQueue) head() []byte {
 	return q.chunks[0]
 }
 
+// pushFront restores bytes popped by a send that could not queue — ordering
+// must hold or the peer decodes a torn stream.
+func (q *laneQueue) pushFront(data []byte) {
+	if len(data) == 0 {
+		return
+	}
+	q.chunks = append([][]byte{data}, q.chunks...)
+	q.total += uint64(len(data))
+}
+
 // ChannelBuffered2 owns bounded input/output buffers over one serialized
 // ChannelData2 owner. Per-lane queues are capped at the immutable admitted
 // capacity — credit never justifies unbounded output. Sends drain fairly
@@ -206,8 +216,15 @@ func (b *ChannelBuffered2) Pump(ctx context.Context) (bool, error) {
 		if uint64(len(head)) < n {
 			n = uint64(len(head))
 		}
-		err := b.data.SendData(ctx, id, q.pop(n))
+		data := q.pop(n)
+		err := b.data.SendData(ctx, id, data)
 		if err != nil {
+			if errors.Is(err, ErrQueueFull) {
+				// Outbox congestion: restore the popped bytes and let the
+				// caller drain inbound work — backpressure, not a fault.
+				q.pushFront(data)
+				return false, err
+			}
 			b.Close()
 			return false, err
 		}

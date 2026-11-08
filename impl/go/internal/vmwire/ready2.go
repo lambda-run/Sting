@@ -31,25 +31,110 @@ type readyOwnership2 struct {
 	agreement Contract2
 	server    bool
 	taken     bool // serialized with all other stream access
-	/* sendMu serializes every o.conn write (writeControl/o.conn.Write) and
-	 * the graceful o.conn.Close. Without it a session Close racing an
-	 * in-flight writeControl truncates a TLS record mid-ciphertext, which
-	 * the peer reports as decode_error. Closing the conn under the same
-	 * mutex lets any in-flight record finish first, so teardown emits a
-	 * clean close_notify rather than a torn record. */
-	sendMu sync.Mutex
+	/* outbox carries complete frames to a dedicated writer goroutine. A
+	 * synchronous sendControl would let a wedged socket write freeze the
+	 * data owner's consumer loop — starving r.ch until the peer's own
+	 * writer stalls, a full-duplex deadlock that the send fence could only
+	 * answer by killing the conn. sendControl returns ErrQueueFull instead
+	 * of blocking, so callers can drain inbound work and retry. */
+	outbox  chan outFrame
+	outDone chan struct{}
+	werr    sync.Mutex // guards werrv
+	werrv   error
 }
 
-/* sendControl writes one whole control/data frame on o.conn under sendMu so
- * it cannot interleave with another writer or with a graceful conn Close.
- * No deadline is armed on the TLS conn: a deadline firing mid-record emits a
- * partial ciphertext and poisons the conn permanently; every caller already
- * arms an o.raw.Close abort for a truly dead peer, so the write waits on the
- * caller's ctx rather than a wall clock. */
-func (o *readyOwnership2) sendControl(frame []byte) error {
-	o.sendMu.Lock()
-	defer o.sendMu.Unlock()
-	return writeControl(o.conn, frame)
+type outFrame struct {
+	data     []byte
+	ack      chan error // non-nil for sync sends: writer reports the write result
+	deadline time.Time  // zero = unbounded; otherwise a wedged write fences the conn
+}
+
+func (o *readyOwnership2) setWerr(err error) {
+	o.werr.Lock()
+	if o.werrv == nil {
+		o.werrv = err
+	}
+	o.werr.Unlock()
+}
+
+func (o *readyOwnership2) writerErr() error {
+	o.werr.Lock()
+	defer o.werr.Unlock()
+	return o.werrv
+}
+
+/* sendControl queues one whole frame for the writer goroutine — never a
+ * socket write on the caller's goroutine. ErrQueueFull signals the caller
+ * to service inbound work before retrying; a dead writer/conn reports
+ * ErrWindow so the owner's fail path fences it. */
+func (o *readyOwnership2) sendControl(ctx context.Context, frame []byte) error {
+	if o.writerErr() != nil {
+		return ErrWindow
+	}
+	deadline, _ := ctx.Deadline()
+	select {
+	case o.outbox <- outFrame{data: frame, deadline: deadline}:
+		return nil
+	case <-o.outDone:
+		return ErrWindow
+	default:
+		return ErrQueueFull
+	}
+}
+
+/* sendControlSync is sendControl plus a wait for the writer's ack — the
+ * admission/control path keeps its synchronous write semantics: a failed
+ * write fences immediately rather than surfacing on the next owner op. */
+func (o *readyOwnership2) sendControlSync(ctx context.Context, frame []byte) error {
+	if o.writerErr() != nil {
+		return ErrWindow
+	}
+	ack := make(chan error, 1)
+	deadline, _ := ctx.Deadline()
+	select {
+	case o.outbox <- outFrame{data: frame, ack: ack, deadline: deadline}:
+	case <-o.outDone:
+		return ErrWindow
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	select {
+	case err := <-ack:
+		return err
+	case <-o.outDone:
+		return ErrWindow
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+/* writeLoop drains outbox in FIFO order — the only goroutine that ever calls
+ * writeControl. A write failure latches werr and closes the raw conn so the
+ * session reader surfaces it to every owner through the normal stream path. */
+func (o *readyOwnership2) writeLoop() {
+	for {
+		select {
+		case f := <-o.outbox:
+			var arm *time.Timer
+			if !f.deadline.IsZero() {
+				arm = time.AfterFunc(time.Until(f.deadline), func() { o.raw.Close() })
+			}
+			err := writeControl(o.conn, f.data)
+			if arm != nil {
+				arm.Stop()
+			}
+			if f.ack != nil {
+				f.ack <- err
+			}
+			if err != nil {
+				o.setWerr(err)
+				o.raw.Close()
+				return
+			}
+		case <-o.outDone:
+			return
+		}
+	}
 }
 
 /* closeConn gracefully closes o.conn under sendMu: it waits for any in-flight
@@ -59,15 +144,23 @@ func (o *readyOwnership2) sendControl(frame []byte) error {
  * write on a dead-but-open peer would otherwise hold sendMu until its send
  * fence fires (potentially a full grant TTL), stalling the serve loop and
  * the next connection's lease handover, so a grace timer breaks it. */
+/* closeConn stops the writer then closes the conn. tls.Conn serializes
+ * close_notify against in-flight record writes internally, so no sendMu is
+ * held here — a wedged write is broken by the raw-close timer instead. */
 func (o *readyOwnership2) closeConn() error {
+	if o.outDone != nil {
+		select {
+		case <-o.outDone:
+		default:
+			close(o.outDone)
+		}
+	}
 	timer := time.AfterFunc(2*time.Second, func() {
 		if o.raw != nil {
 			o.raw.Close()
 		}
 	})
-	o.sendMu.Lock()
-	defer o.sendMu.Unlock()
-	timer.Stop()
+	defer timer.Stop()
 	if o.conn != nil {
 		return o.conn.Close()
 	}
@@ -173,6 +266,9 @@ func Establish2(ctx context.Context, raw net.Conn, server bool, identity TLSIden
 	// TLS's buffers is invisible to raw-fd polling.
 	o.reader = startSessionReader(conn)
 	decoder.decoder.r = o.reader
+	o.outbox = make(chan outFrame, 512)
+	o.outDone = make(chan struct{})
+	go o.writeLoop()
 	success = true
 	return &ReadyStream2{Conn: conn, Decoder: decoder, Agreement: agreement, NextSequence: sequence, owner: o}, nil
 }

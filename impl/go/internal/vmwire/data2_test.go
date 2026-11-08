@@ -515,20 +515,26 @@ func TestChannelData2StalledWriterCancellationFences(t *testing.T) {
 
 	blocked := make(chan struct{})
 	gate.setGate(blocked)
-	sequence := p.client.sequence
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
 	defer cancel()
 	start := time.Now()
+	// The frame queues onto the outbox immediately — the wedged write is
+	// fenced by the per-frame deadline the writer arms from the send ctx.
 	err = p.client.SendData(ctx, 1, []byte("hold"))
-	if !errors.Is(err, context.DeadlineExceeded) || p.client.live() {
-		t.Fatal("stalled write did not fence", err, p.client.live())
+	if err != nil {
+		t.Fatal("queued send returned error", err)
 	}
-	elapsed := time.Since(start)
-	if elapsed > 2*time.Second {
+	deadline := time.After(3 * time.Second)
+	for p.client.live() {
+		select {
+		case <-deadline:
+			t.Fatal("stalled write did not fence the conn")
+		case <-time.After(20 * time.Millisecond):
+			_ = p.client.Poll(context.Background(), func(ChannelEvent2) error { return nil })
+		}
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
 		t.Fatalf("stalled write exceeded local cap: %v", elapsed)
-	}
-	if p.client.sequence != sequence {
-		t.Fatalf("stalled write committed sequence %d", p.client.sequence)
 	}
 }
 func TestChannelData2PartialWriteFencesWithoutCommit(t *testing.T) {
@@ -546,14 +552,22 @@ func TestChannelData2PartialWriteFencesWithoutCommit(t *testing.T) {
 	}
 	rawFrame2(t, p.serverRaw, Header{Kind: Credit2, Length: 8, Channel: 1, Request: p.key.Request, Sequence: 3}, credit[:])
 	receiveEvent2(t, p.client, Credit2, 1)
-	sequence := p.client.sequence
 	fault.armed.Store(true)
+	// The frame queues first — the write fault is reported by the writer
+	// goroutine, which latches werr and closes the raw conn, so the next
+	// serialized op fences.
 	err = p.client.SendData(context.Background(), 1, []byte("x"))
-	if err != ErrWindow || p.client.live() {
-		t.Fatal("partial write did not fence", err, p.client.live())
+	if err != nil {
+		t.Fatal("queued send returned error", err)
 	}
-	if p.client.sequence != sequence {
-		t.Fatalf("partial write committed sequence %d", p.client.sequence)
+	deadline := time.After(3 * time.Second)
+	for p.client.live() {
+		select {
+		case <-deadline:
+			t.Fatal("partial write did not fence the conn")
+		case <-time.After(20 * time.Millisecond):
+			_ = p.client.Poll(context.Background(), func(ChannelEvent2) error { return nil })
+		}
 	}
 }
 func TestChannelData2LatePeerDataAfterEOFFences(t *testing.T) {

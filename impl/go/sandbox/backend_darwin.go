@@ -560,7 +560,7 @@ func sendStream(ctx context.Context, ed *vmclient.ExecData, ch uint32, data []by
 				if m > vmwire.MaxData {
 					m = vmwire.MaxData
 				}
-				if err := ed.SendData(ctx, ch, data[off:off+m]); err != nil {
+				if err := sendRetry(ctx, func(c context.Context) error { return ed.SendData(c, ch, data[off:off+m]) }); err != nil {
 					return err
 				}
 				off += m
@@ -572,6 +572,24 @@ func sendStream(ctx context.Context, ed *vmclient.ExecData, ch uint32, data []by
 		}
 	}
 	return nil
+}
+
+// sendRetry retries a bounded send while the peer's outbox is full:
+// ErrQueueFull is congestion, not a fence — the caller waits a beat and
+// resends. Inbound frames meanwhile accumulate in the session reader for
+// the caller's next Poll, so nothing is lost across phases.
+func sendRetry(ctx context.Context, op func(context.Context) error) error {
+	for {
+		err := op(ctx)
+		if !errors.Is(err, vmwire.ErrQueueFull) {
+			return err
+		}
+		select {
+		case <-time.After(2 * time.Millisecond):
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
 }
 
 // waitCredit polls until the peer grants send credit on channel — the
@@ -615,7 +633,7 @@ func refillReceive(ctx context.Context, ed *vmclient.ExecData, ended map[uint32]
 			continue
 		}
 		if free := limit - credit - buffered; free > 0 {
-			if err := ed.GrantCredit(ctx, ch, free); err != nil {
+			if err := ed.GrantCredit(ctx, ch, free); err != nil && !errors.Is(err, vmwire.ErrQueueFull) {
 				return err
 			}
 		}
@@ -1203,7 +1221,7 @@ func (p *remoteProcess) pump(stdinF, outF, errF *os.File) {
 				n, err := stdinF.Read(buf)
 				if n > 0 {
 					b := append([]byte(nil), buf[:n]...)
-					if p.edCall(func() error { return p.ed.SendData(ctx, 1, b) }) != nil {
+					if p.edCall(func() error { return sendRetry(ctx, func(c context.Context) error { return p.ed.SendData(c, 1, b) }) }) != nil {
 						break
 					}
 				}
@@ -1212,7 +1230,7 @@ func (p *remoteProcess) pump(stdinF, outF, errF *os.File) {
 				}
 			}
 		}
-		_ = p.edCall(func() error { return p.ed.SendEnd(ctx, 1) })
+		_ = p.edCall(func() error { return sendRetry(ctx, func(c context.Context) error { return p.ed.SendEnd(c, 1) }) })
 	}()
 	drained := map[uint32]bool{}
 	ended := map[uint32]bool{}
@@ -1248,7 +1266,7 @@ func (p *remoteProcess) pump(stdinF, outF, errF *os.File) {
 		for ch := range drained {
 			delete(drained, ch)
 			ch := ch
-			_ = p.edCall(func() error { return p.ed.SendDrained(ctx, ch) })
+			_ = p.edCall(func() error { return sendRetry(ctx, func(c context.Context) error { return p.ed.SendDrained(c, ch) }) })
 		}
 		if rerr != nil && !errors.Is(rerr, vmwire.ErrIdle) {
 			p.termErr = rerr

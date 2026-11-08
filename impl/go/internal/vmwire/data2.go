@@ -448,7 +448,18 @@ func (d *ChannelData2) send(ctx context.Context, channel uint32, kind dataSend2,
 	frame := make([]byte, 0, HeaderSize+len(payload))
 	frame = append(frame, header[:]...)
 	frame = append(frame, payload...)
-	if werr := o.sendControl(frame); werr != nil {
+	if werr := o.sendControl(ctx, frame); werr != nil {
+		if errors.Is(werr, ErrQueueFull) {
+			/* The outbox is full: roll back the staged window op and let the
+			 * caller drain inbound work before retrying. This is backpressure,
+			 * not a fence — fencing here would turn ordinary congestion into
+			 * conn death. */
+			d.windows.unstage(channel)
+			disarm()
+			d.busy = false
+			d.idle = false
+			return ErrQueueFull
+		}
 		return d.failNow(final, ctx, disarm, ErrWindow)
 	}
 	d.sequence++
@@ -555,7 +566,7 @@ func sendSessionFrame(parent context.Context, s *ChannelSession2, sequence uint6
 	}
 	defer disarm()
 	frame := append(header[:], payload...)
-	if o.sendControl(frame) != nil {
+	if o.sendControlSync(ctx, frame) != nil {
 		return ErrWindow
 	}
 	return nil
