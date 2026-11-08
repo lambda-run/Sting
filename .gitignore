@@ -43,5 +43,8 @@ __pycache__/
 /impl/c/build/
 vmvz/vzlaunch
 vmvz/image/
-vmvz/vzlaunch
+vmvz/sbtest
+vmvz/vzclient
+/impl/vmvz/
+/.claude/
 impl/go/internal/bin/
