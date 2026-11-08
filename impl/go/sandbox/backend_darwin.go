@@ -600,6 +600,29 @@ func waitCredit(ed *vmclient.ExecData, ch uint32) error {
 	return errors.New("sandbox: peer credit not granted")
 }
 
+// refillReceive grants every free byte of receive-window capacity on each
+// lane, so the peer's send window never starves while its queued output
+// outlives the consumer's delivered-data replenishment. Granting anything
+// past limit−credit−buffered would fence the owner, and granting on an
+// ended lane is a protocol fault, so ended lanes are skipped by name.
+func refillReceive(ctx context.Context, ed *vmclient.ExecData, ended map[uint32]bool) error {
+	for _, ch := range ed.ReceiveChannels() {
+		if ended[ch] {
+			continue
+		}
+		credit, buffered, limit, ok := ed.RecvWindow(ch)
+		if !ok {
+			continue
+		}
+		if free := limit - credit - buffered; free > 0 {
+			if err := ed.GrantCredit(ctx, ch, free); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 // drain consumes the channel data phase until lanes settle; a transport or
 // protocol error is returned rather than swallowed so callers never read a
 // reply from an unsettled data owner. It polls idle-tolerantly: a quiet gap
@@ -607,15 +630,12 @@ func waitCredit(ed *vmclient.ExecData, ch uint32) error {
 func drain(ed *vmclient.ExecData) error {
 	ctx := context.Background()
 	drained := map[uint32]bool{}
-	regrant := map[uint32]uint32{}
+	ended := map[uint32]bool{}
 	for !ed.ChannelsSettled() {
 		pollCtx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
 		rerr := ed.Poll(pollCtx, func(ev vmwire.ChannelEvent2) error {
-			if ev.Kind == vmwire.Data {
-				regrant[ev.Channel] += uint32(len(ev.Data))
-			}
 			if ev.Kind == vmwire.End {
-				delete(regrant, ev.Channel)
+				ended[ev.Channel] = true
 				drained[ev.Channel] = true
 			}
 			return nil
@@ -624,14 +644,8 @@ func drain(ed *vmclient.ExecData) error {
 		if rerr != nil && !errors.Is(rerr, vmwire.ErrIdle) {
 			return rerr
 		}
-		// Delivered bytes free receive capacity but do not re-grant it —
-		// the peer's send window stalls at the initial credit without a
-		// fresh Credit2, silently deadlocking any output past one window.
-		for ch, n := range regrant {
-			if err := ed.GrantCredit(ctx, ch, n); err != nil {
-				return err
-			}
-			delete(regrant, ch)
+		if err := refillReceive(ctx, ed, ended); err != nil {
+			return err
 		}
 		for ch := range drained {
 			delete(drained, ch)
@@ -821,7 +835,7 @@ func (s *Sandbox) guestExec(argv []string, stdin []byte) ([]byte, error) {
 	}
 	_ = ed.SendEnd(ctx, 1)
 	drained := map[uint32]bool{}
-	regrant := map[uint32]uint32{}
+	ended := map[uint32]bool{}
 	for !ed.ChannelsSettled() {
 		pollCtx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
 		rerr := ed.Poll(pollCtx, func(ev vmwire.ChannelEvent2) error {
@@ -831,10 +845,9 @@ func (s *Sandbox) guestExec(argv []string, stdin []byte) ([]byte, error) {
 				} else if ev.Channel == 3 {
 					errBuf.Write(ev.Data)
 				}
-				regrant[ev.Channel] += uint32(len(ev.Data))
 			}
 			if ev.Kind == vmwire.End {
-				delete(regrant, ev.Channel)
+				ended[ev.Channel] = true
 				drained[ev.Channel] = true
 			}
 			return nil
@@ -843,11 +856,8 @@ func (s *Sandbox) guestExec(argv []string, stdin []byte) ([]byte, error) {
 		if rerr != nil && !errors.Is(rerr, vmwire.ErrIdle) {
 			return nil, rerr
 		}
-		for ch, n := range regrant {
-			if err := ed.GrantCredit(ctx, ch, n); err != nil {
-				return nil, err
-			}
-			delete(regrant, ch)
+		if err := refillReceive(ctx, ed, ended); err != nil {
+			return nil, err
 		}
 		for ch := range drained {
 			delete(drained, ch)
@@ -1205,7 +1215,7 @@ func (p *remoteProcess) pump(stdinF, outF, errF *os.File) {
 		_ = p.edCall(func() error { return p.ed.SendEnd(ctx, 1) })
 	}()
 	drained := map[uint32]bool{}
-	regrant := map[uint32]uint32{}
+	ended := map[uint32]bool{}
 	for !p.ed.ChannelsSettled() {
 		pollCtx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
 		rerr := p.edCall(func() error {
@@ -1220,20 +1230,20 @@ func (p *remoteProcess) pump(stdinF, outF, errF *os.File) {
 					if w != nil {
 						w.Write(ev.Data)
 					}
-					regrant[ev.Channel] += uint32(len(ev.Data))
 				}
 				if ev.Kind == vmwire.End {
-					delete(regrant, ev.Channel)
+					ended[ev.Channel] = true
 					drained[ev.Channel] = true
 				}
 				return nil
 			})
 		})
 		cancel()
-		for ch, n := range regrant {
-			delete(regrant, ch)
-			ch, n := ch, n
-			_ = p.edCall(func() error { return p.ed.GrantCredit(ctx, ch, n) })
+		if rerr == nil || errors.Is(rerr, vmwire.ErrIdle) {
+			if err := p.edCall(func() error { return refillReceive(ctx, p.ed, ended) }); err != nil {
+				p.termErr = err
+				return
+			}
 		}
 		for ch := range drained {
 			delete(drained, ch)

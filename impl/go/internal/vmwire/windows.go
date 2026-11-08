@@ -191,6 +191,37 @@ func (w *ChannelWindows) lanes() []uint32 {
 	return ids
 }
 
+// recvWindow is a read-only snapshot of one receive lane's window counters;
+// a consumer granting limit−credit−buffered keeps the peer's send window
+// open without ever over-committing capacity.
+func (w *ChannelWindows) recvWindow(channel uint32) (credit, buffered, limit uint32, ok bool) {
+	dir, lim, ok := w.lane(channel)
+	if !ok || dir != WindowReceive {
+		return 0, 0, 0, false
+	}
+	for i := 0; i < w.count; i++ {
+		if w.slots[i].id == channel && w.slots[i].receive != nil {
+			r := w.slots[i].receive
+			return r.credit, r.buffered, lim, true
+		}
+	}
+	return 0, 0, 0, false
+}
+
+// receiveChannels lists the admitted receive-lane channel IDs in plan order.
+func (w *ChannelWindows) receiveChannels() []uint32 {
+	if !w.valid() {
+		return nil
+	}
+	var ids []uint32
+	for i := 0; i < w.count; i++ {
+		if w.slots[i].receive != nil {
+			ids = append(ids, w.slots[i].id)
+		}
+	}
+	return ids
+}
+
 // sendCredit is a read-only snapshot of one send lane's committed available
 // peer credit (0 when another frame is staged or the lane does not send).
 // It mutates nothing and grants no authority.

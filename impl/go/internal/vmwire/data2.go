@@ -67,6 +67,15 @@ func (d *ChannelData2) SendCredit(channel uint32) (uint32, bool) {
 	return d.windows.sendCredit(channel)
 }
 
+// RecvWindow returns one receive lane's committed window counters. A consumer
+// may grant at most limit−credit−buffered fresh credit without fencing.
+func (d *ChannelData2) RecvWindow(channel uint32) (credit, buffered, limit uint32, ok bool) {
+	return d.windows.recvWindow(channel)
+}
+
+// ReceiveChannels lists the admitted receive-lane channel IDs in plan order.
+func (d *ChannelData2) ReceiveChannels() []uint32 { return d.windows.receiveChannels() }
+
 func (d *ChannelData2) owned() bool { return d != nil && d.self == d }
 func (d *ChannelData2) live() bool  { return d.owned() && !d.closed && d.session != nil }
 

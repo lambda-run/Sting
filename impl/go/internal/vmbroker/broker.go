@@ -611,7 +611,10 @@ func (b *Broker) runExec(ctx context.Context, d *vmwire.ChannelData2, sb *sandbo
 					return nil
 				}
 				// The child may have exited: a closed stdin pipe is not a
-				// wire fault — drop the rest rather than killing the exec.
+				// wire fault. Credit the dropped bytes as drained anyway —
+				// starving the client's send window would leave its stream
+				// wedged mid-flight and the lanes would never settle.
+				drained += uint64(len(pendingStdin))
 				pendingStdin = nil
 				return nil
 			}

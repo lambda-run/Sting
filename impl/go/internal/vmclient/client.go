@@ -175,18 +175,15 @@ func (c *Conn) execCapture(ctx context.Context, target [16]byte, argv []string) 
 		return nil, err
 	}
 	drained := map[uint32]bool{}
-	regrant := map[uint32]uint32{}
+	ended := map[uint32]bool{}
 	for !ed.ChannelsSettled() {
 		pollCtx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
 		rerr := ed.Poll(pollCtx, func(ev vmwire.ChannelEvent2) error {
-			if ev.Kind == vmwire.Data {
-				if ev.Channel == 2 {
-					stdout.Write(ev.Data)
-				}
-				regrant[ev.Channel] += uint32(len(ev.Data))
+			if ev.Kind == vmwire.Data && ev.Channel == 2 {
+				stdout.Write(ev.Data)
 			}
 			if ev.Kind == vmwire.End {
-				delete(regrant, ev.Channel)
+				ended[ev.Channel] = true
 				drained[ev.Channel] = true
 			}
 			return nil
@@ -195,14 +192,22 @@ func (c *Conn) execCapture(ctx context.Context, target [16]byte, argv []string) 
 		if rerr != nil && !errors.Is(rerr, vmwire.ErrIdle) {
 			return nil, rerr
 		}
-		// Released receive capacity must be re-granted or the peer's send
-		// window stalls at the initial credit — a large stdout silently
-		// deadlocks the lane.
-		for ch, n := range regrant {
-			if err := ed.GrantCredit(ctx, ch, n); err != nil {
-				return nil, err
+		// The peer's send window must stay open on every free byte of
+		// receive capacity, not only on bytes data just released — queued
+		// peer output can outlive a drained window and never publish End.
+		for _, ch := range ed.ReceiveChannels() {
+			if ended[ch] {
+				continue
 			}
-			delete(regrant, ch)
+			credit, buffered, limit, ok := ed.RecvWindow(ch)
+			if !ok {
+				continue
+			}
+			if free := limit - credit - buffered; free > 0 {
+				if err := ed.GrantCredit(ctx, ch, free); err != nil {
+					return nil, err
+				}
+			}
 		}
 		for ch := range drained {
 			delete(drained, ch)
@@ -300,6 +305,10 @@ func (e *ExecData) SendDrained(ctx context.Context, ch uint32) error {
 
 // SendCredit returns the committed peer credit for a data send on ch.
 func (e *ExecData) SendCredit(ch uint32) (uint32, bool) { return e.d.SendCredit(ch) }
+func (e *ExecData) RecvWindow(ch uint32) (credit, buffered, limit uint32, ok bool) {
+	return e.d.RecvWindow(ch)
+}
+func (e *ExecData) ReceiveChannels() []uint32 { return e.d.ReceiveChannels() }
 func (e *ExecData) SendData(ctx context.Context, ch uint32, b []byte) error {
 	return e.d.SendData(ctx, ch, b)
 }
