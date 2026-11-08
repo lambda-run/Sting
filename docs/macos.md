@@ -161,6 +161,13 @@ on an AF_UNIX `--sock` path that a bridge exposes on the host. The Go
 frontend uses the identical chain (`internal/vmclient` →
 `net.Dial("unix", cfg.Sock)`); Go and C frontends share the broker.
 
+The `sting-dev` relay pair is `tools/macos-bridge-guest.py` (guest:
+TCP `:9123` → `/tmp/broker.sock`) and `tools/macos-bridge-host.py`
+(host: `/tmp/sting-vz.sock` → `127.0.0.1:9123`, which Lima's usernet
+forwards to the guest listener). Both halves must run their relay
+sockets in blocking mode after connecting — a leftover connect timeout
+would fire mid-stream as `socket.timeout` and half-close a live conn.
+
 **Deployment bootstrap (Go/C parity).** `load_deployment` reads
 `~/.local/share/sting/vmvz/deployment.json` — `sock`, `binding.session`,
 `binding.incarnation`, `target`, `project`, `environment` and `baseline`
