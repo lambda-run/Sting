@@ -167,6 +167,16 @@ TCP `:9123` → `/tmp/broker.sock`) and `tools/macos-bridge-host.py`
 forwards to the guest listener). Both halves must run their relay
 sockets in blocking mode after connecting — a leftover connect timeout
 would fire mid-stream as `socket.timeout` and half-close a live conn.
+When either pump leg dies both sockets close outright, so a dropped
+forward never leaves a peer writing into a conn nobody drains.
+
+Lima's usernet forwarder stalls under sustained bulk streams: a
+conn stays ESTABLISHED while bytes stop moving in both directions
+(the guest-side send wedges in `sock_alloc_send_pskb` and the peer
+never reads). The host bridge takes an optional `HOST PORT` pair so
+the leg can be carried by a reliable tunnel instead, e.g.
+`ssh -N -L 9124:127.0.0.1:9123 -F ~/.lima/sting-dev/ssh.config
+lima-sting-dev` then `tools/macos-bridge-host.py 127.0.0.1 9124`.
 
 **Deployment bootstrap (Go/C parity).** `load_deployment` reads
 `~/.local/share/sting/vmvz/deployment.json` — `sock`, `binding.session`,
