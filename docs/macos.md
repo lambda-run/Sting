@@ -228,8 +228,13 @@ as `/bin/sh -c` execs in the workspace. On the `st_rt` side,
 `st_rt_agent` runs `st_sandbox_new` on a detached worker and always
 delivers the callback on the loop via `st_loop_post` (cancel-safe);
 `st_rt_judge` creates a fresh sandbox for the verifier/throwaway trees.
-`st_rt_commit` and the `env`/`sandbox` commands still report "not yet
-wired" explicitly.
+`st_rt_commit` snapshots a target workspace into a named guest env —
+wire ops `CommitSandbox`(5)/`LoadSandbox`(6) snapshot
+`ws-<target>` (or a live sandbox's merged view, so exec writes in the
+tmpfs upper are captured) to `<workspaceRoot>/envs/<name>` — and
+`sting env run|shell|commit` plus `sting sandbox` drive those ops over
+fresh per-op sessions. `st_rt_lookup` tracks the session's named agent
+sandboxes; `st_rt_budget` reports the configured guest budget.
 
 **Broker dispatch.** `cmd/vmbroker` accepts each connection, performs
 the authenticated v2 hello (`Establish2` + `NewChannelSession2` +

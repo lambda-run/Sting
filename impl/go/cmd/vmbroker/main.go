@@ -42,7 +42,7 @@ var (
 	projectHex = flag.String("project", "", "32-byte project digest hex")
 	envHex     = flag.String("environment", "", "32-byte environment digest hex")
 	baseHex    = flag.String("baseline", "", "32-byte baseline digest hex")
-	allowed    = flag.Uint("allowed", 0x1f, "allowed operation mask")
+	allowed    = flag.Uint("allowed", 0x3f, "allowed operation mask")
 	memory     = flag.Uint64("memory", 1<<30, "memory bytes")
 	pids       = flag.Uint("pids", 64, "pid limit")
 	leaseTTL   = flag.Uint("lease-ttl", 3600, "lease TTL seconds")

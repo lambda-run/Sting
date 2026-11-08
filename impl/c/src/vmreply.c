@@ -18,13 +18,15 @@ static void put(uint8_t *p, uint64_t v, size_t n)
 }
 static bool valid(const st_vmreply *r)
 {
-	if (!r || !st_vmhello_binding_valid(&r->binding) || !nz(r->target, 16) || r->operation < ST_VMREQUEST_CREATE || r->operation > ST_VMREQUEST_DIFF) return false;
+	if (!r || !st_vmhello_binding_valid(&r->binding) || !nz(r->target, 16) || r->operation < ST_VMREQUEST_CREATE || r->operation > ST_VMREQUEST_LOAD) return false;
 	bool empty = !r->termination && !r->exit_code && !r->signal && !nz(r->manifest, 32) && !r->files && !r->bytes;
 	if (r->phase == ST_VMREPLY_ACCEPTED) return !r->outcome && empty;
 	if (r->phase != ST_VMREPLY_COMPLETED || r->outcome < ST_VMREPLY_SUCCESS || r->outcome > ST_VMREPLY_CANCELLED) return false;
 	if (r->outcome != ST_VMREPLY_SUCCESS) return empty;
 	switch (r->operation) {
-	case ST_VMREQUEST_CREATE: case ST_VMREQUEST_DESTROY: return empty;
+	case ST_VMREQUEST_CREATE: case ST_VMREQUEST_DESTROY:
+	case ST_VMREQUEST_COMMIT: case ST_VMREQUEST_LOAD:
+		return empty;
 	case ST_VMREQUEST_EXEC:
 		return !nz(r->manifest, 32) && !r->files && !r->bytes &&
 			((r->termination == ST_VMREPLY_EXITED && !r->signal) ||
@@ -62,7 +64,7 @@ int st_vmreply_header(const st_vmwire_header *h)
 int st_vmreply_frame(st_vmreply *out, const st_vmwire_header *h, const uint8_t *p, size_t n, const st_vmreply_expectation *e)
 {
 	if (st_vmreply_header(h) < 0 || !e || !e->request || h->request != e->request || !st_vmhello_binding_valid(&e->binding) || !nz(e->target, 16) ||
-	    e->operation < ST_VMREQUEST_CREATE || e->operation > ST_VMREQUEST_DIFF || e->max_files > ST_VMREPLY_MAX_FILES || e->max_bytes > INT64_MAX || !out) return bad();
+	    e->operation < ST_VMREQUEST_CREATE || e->operation > ST_VMREQUEST_LOAD || e->max_files > ST_VMREPLY_MAX_FILES || e->max_bytes > INT64_MAX || !out) return bad();
 	st_vmreply r;
 	int dr = st_vmreply_decode(&r, p, n);
 	if (dr < 0 || memcmp(&r.binding, &e->binding, sizeof r.binding) || memcmp(r.target, e->target, 16) ||

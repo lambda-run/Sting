@@ -27,6 +27,19 @@
 #include "sting/vmreply.h"
 #include "sting/vmwindows.h"
 #include "sting/vmhello.h"
+#include "sting/session.h"
+#include "sting/store.h"
+#include "host.h"
+#include <signal.h>
+#include <sys/wait.h>
+
+extern char **environ;
+
+static st_vmrequest mkreq(const st_sandbox *, uint8_t op);
+static int spawn_exec(st_vmrequest *req, char *const argv[], char *const envp[],
+	const char *dir, const char *ws_root);
+static int wait_input_credit(st_vmexec *ex);
+static const st_vmwindows_channel exec_lanes[3];
 
 /* Upload-time snapshot of one host path — Apply's baseline: the host file's
  * current digest is verified against this before a fetched change may
@@ -133,7 +146,7 @@ static const st_vmclient_config *backend_cfg(void)
 		snprintf(backend.sock, sizeof backend.sock, "%s", broker_sock);
 		memset(&backend.cfg, 0, sizeof backend.cfg);
 		backend.cfg.sock = backend.sock;
-		backend.cfg.allowed = 15u; /* ST_VMREQUEST_ALL */
+		backend.cfg.allowed = ST_VMREQUEST_ALL;
 		load_deployment(&backend.cfg, backend.sock, sizeof backend.sock);
 		backend.cfg.sock = backend.sock;
 		backend.loaded = true;
@@ -250,9 +263,12 @@ static int admit_control(st_vmclient *c, const st_vmrequest *req, st_vmreply *ou
 
 /* ---- the runtime (sting/rt.h): real sandbox lifecycle over the guest ---- */
 
+struct reg { char *name; st_sandbox *sb; };
 struct st_rt {
 	st_loop *loop;
 	st_vmclient_config cfg;
+	struct reg *agents; /* session's named agent sandboxes */
+	size_t n_agents;
 };
 
 st_rt *st_rt_new(st_loop *loop, const st_config *conf, const st_rt_opts *o)
@@ -274,7 +290,15 @@ void st_rt_when_ready(st_rt *r, st_rt_ready_fn fn, void *ud)
 	fn(ud, ST_RT_OK, NULL);
 }
 bool st_rt_is_env(const st_rt *r) { (void)r; return false; }
-void st_rt_free(st_rt *r) { free(r); }
+void st_rt_free(st_rt *r)
+{
+	if (!r)
+		return;
+	for (size_t i = 0; i < r->n_agents; i++)
+		free(r->agents[i].name);
+	free(r->agents);
+	free(r);
+}
 
 /* An agent workspace request: the guest sandbox is created off the loop
  * (the TLS connect and the project upload block on the broker) on a detached
@@ -389,30 +413,137 @@ int st_rt_parked(st_rt *r) { (void)r; return 0; }
 int st_rt_live(st_rt *r) { (void)r; return 0; }
 void st_rt_register(st_rt *r, const char *name, st_sandbox *sb)
 {
-	(void)r; (void)name; (void)sb;
+	for (size_t i = 0; i < r->n_agents; i++)
+		if (!strcmp(r->agents[i].name, name)) {
+			r->agents[i].sb = sb;
+			return;
+		}
+	struct reg *n = realloc(r->agents, (r->n_agents + 1) * sizeof *n);
+	if (!n)
+		return;
+	r->agents = n;
+	r->agents[r->n_agents].name = strdup(name);
+	r->agents[r->n_agents].sb = sb;
+	r->n_agents++;
 }
 void st_rt_unregister(st_rt *r, const char *name, st_sandbox *sb)
 {
-	(void)r; (void)name; (void)sb;
+	for (size_t i = 0; i < r->n_agents; i++) {
+		if (!strcmp(r->agents[i].name, name) && r->agents[i].sb == sb) {
+			free(r->agents[i].name);
+			r->agents[i] = r->agents[--r->n_agents];
+			return;
+		}
+	}
 }
 st_sandbox *st_rt_lookup(st_rt *r, const char *name)
 {
-	(void)r; (void)name;
+	for (size_t i = 0; r && i < r->n_agents; i++)
+		if (!strcmp(r->agents[i].name, name))
+			return r->agents[i].sb;
+	return NULL;
+}
+/* A commit/load env ref rides the control ops on sb's target: the broker
+ * snapshots ws-<target> into envs/<name> (commit) or seeds it back (load). */
+static int env_op(st_sandbox *sb, uint8_t op, const char *name)
+{
+	st_vmclient *c = sandbox_conn(sb);
+	if (!c)
+		return -1;
+	st_vmrequest req = mkreq(sb, op);
+	req.body.name = (st_vmrequest_bytes){(const uint8_t *)name, strlen(name)};
+	st_vmreply reply;
+	int rc = admit_control(c, &req, &reply);
+	st_vmclient_close(c);
+	return rc;
+}
+int st_rt_commit_sync(st_rt *r, st_sandbox *sb, const char *agent, const char *name,
+		      char **notice)
+{
+	(void)r;
+	*notice = NULL;
+	if (!sb || sb->closed) {
+		st_seterr("commit: no sandbox");
+		return -1;
+	}
+	if (!name || !*name)
+		name = ST_DEFAULT_REF;
+	if (env_op(sb, ST_VMREQUEST_COMMIT, name) < 0)
+		return -1;
+	st_buf b = {0};
+	st_buf_printf(&b, "committed %s as %s", agent, name);
+	*notice = b.p;
+	return 0;
+}
+/* Async commit mirrors st_rt_agent's req machine: the guest round-trip runs
+ * on a detached worker and the callback is always delivered on the loop. */
+struct commit_work {
+	_Atomic int state;
+	st_loop *loop;
+	st_rt_commit_cb cb;
+	void *ud;
+	st_sandbox *sb;
+	char *agent, *name, *notice, *err;
+};
+static void commit_work_free(struct commit_work *w)
+{
+	free(w->agent);
+	free(w->name);
+	free(w->notice);
+	free(w->err);
+	free(w);
+}
+static void commit_deliver(st_loop *l, void *ud)
+{
+	struct commit_work *w = ud;
+	(void)l;
+	if (atomic_load(&w->state) == REQ_CANCELLED) {
+		commit_work_free(w);
+		return;
+	}
+	st_rt_commit_cb cb = w->cb;
+	void *u = w->ud;
+	char *notice = w->notice, *err = w->err;
+	w->notice = w->err = NULL;
+	commit_work_free(w);
+	cb(u, notice, err);
+	free(notice);
+	free(err);
+}
+static void *commit_thread(void *ud)
+{
+	struct commit_work *w = ud;
+	if (!w->sb || st_rt_commit_sync(NULL, w->sb, w->agent, w->name, &w->notice) < 0)
+		w->err = strdup(st_errmsg());
+	int expect = REQ_RUNNING;
+	if (atomic_compare_exchange_strong(&w->state, &expect, REQ_POSTED))
+		st_loop_post(w->loop, commit_deliver, w);
+	else
+		commit_work_free(w);
 	return NULL;
 }
 void st_rt_commit(st_rt *r, st_sandbox *sb, const char *agent, const char *name,
 		  st_rt_commit_cb cb, void *ud)
 {
-	(void)r; (void)sb; (void)agent; (void)name;
-	cb(ud, NULL, "commit is not yet wired");
-}
-int st_rt_commit_sync(st_rt *r, st_sandbox *sb, const char *agent, const char *name,
-		      char **notice)
-{
-	(void)r; (void)sb; (void)agent; (void)name;
-	*notice = NULL;
-	st_seterr("commit is not yet wired");
-	return -1;
+	struct commit_work *w = calloc(1, sizeof *w);
+	if (!w) {
+		cb(ud, NULL, "out of memory");
+		return;
+	}
+	atomic_init(&w->state, REQ_RUNNING);
+	w->loop = r->loop;
+	w->cb = cb;
+	w->ud = ud;
+	w->sb = sb;
+	w->agent = strdup(agent);
+	w->name = name ? strdup(name) : NULL;
+	pthread_t th;
+	if (pthread_create(&th, NULL, commit_thread, w) != 0) {
+		commit_work_free(w);
+		cb(ud, NULL, "commit thread failed");
+		return;
+	}
+	pthread_detach(th);
 }
 st_sandbox *st_rt_judge(st_rt *r, const char *dir, st_sandbox *agent, bool post, int *kind)
 {
@@ -438,27 +569,247 @@ void st_rt_oom_message(st_sandbox *sb, st_buf *out)
 }
 int st_rt_budget(const st_config *conf, int64_t *out)
 {
-	(void)conf; (void)out;
-	return -1;
+	if (conf->sandbox.ram_budget_bytes > 0) {
+		*out = conf->sandbox.ram_budget_bytes;
+		return 0;
+	}
+	if (conf->sandbox.ram_budget_percent == 0) {
+		*out = 0;
+		return 0;
+	}
+	/* Host RAM is not the guest's: the percent applies to the per-sandbox
+	 * memory contract the client negotiates (the deployment's guest cap). */
+	*out = ((int64_t)1 << 30) * conf->sandbox.ram_budget_percent / 100;
+	return 0;
 }
 void (*st_rt_walk_hook)(const char *path, int upper);
+
+/* A sandbox seeded from a named guest env: LoadSandbox copies envs/<env>
+ * into ws-<target> before CreateSandbox attaches the sandbox to it. A NULL
+ * env means a fresh seeded workspace — `sting env run` without an env. */
+static st_sandbox *env_sandbox(const st_config *conf, const char *env)
+{
+	st_sandbox *sb = calloc(1, sizeof *sb);
+	if (!sb)
+		return NULL;
+	sb->cfg = *backend_cfg();
+	if (default_identity(&sb->id) < 0) {
+		free(sb);
+		return NULL;
+	}
+	arc4random_buf(sb->cfg.target + 8, 8);
+	for (int i = 0; i < 16; i++)
+		snprintf(sb->target_hex + i * 2, 3, "%02x", sb->cfg.target[i]);
+	sb->size = conf->sandbox.size_bytes > (int64_t)1 << 30
+		? conf->sandbox.size_bytes : (int64_t)1 << 30;
+	sb->no_net = !conf->sandbox.network;
+	sb->cfg.identity = &sb->id;
+	/* Per-op conns: one admit consumes the session, so LOAD and CREATE each
+	 * open a fresh serialized session. */
+	if (env && *env && env_op(sb, ST_VMREQUEST_LOAD, env) < 0) {
+		free_identity(&sb->id);
+		free(sb);
+		return NULL;
+	}
+	st_vmclient *c = sandbox_conn(sb);
+	if (!c) {
+		free_identity(&sb->id);
+		free(sb);
+		return NULL;
+	}
+	st_vmrequest cre = mkreq(sb, ST_VMREQUEST_CREATE);
+	st_vmreply reply;
+	int ok = admit_control(c, &cre, &reply);
+	st_vmclient_close(c);
+	if (ok < 0) {
+		free_identity(&sb->id);
+		free(sb);
+		return NULL;
+	}
+	return sb;
+}
+
+/* Interactive exec: stdin is pumped to channel 1 between exec polls so a
+ * real shell reads the terminal instead of a one-shot stdin buffer. */
+static int env_interactive(st_sandbox *sb, char *const argv[])
+{
+	st_vmclient *c = sandbox_conn(sb);
+	if (!c)
+		return -1;
+	st_vmrequest req = mkreq(sb, ST_VMREQUEST_EXEC);
+	spawn_exec(&req, argv, NULL, "", NULL);
+	st_vmexec *ex = st_vmclient_exec(c, &req, exec_lanes, 3);
+	if (!ex) {
+		st_vmclient_close(c);
+		return -1;
+	}
+	st_vmexec_grant(ex, 2, ST_VMWINDOW_MAX);
+	st_vmexec_grant(ex, 3, ST_VMWINDOW_MAX);
+	if (wait_input_credit(ex) < 0) {
+		st_vmexec_close(ex);
+		st_vmclient_close(c);
+		return -1;
+	}
+	bool stdin_open = true, drained[4] = {0};
+	while (!st_vmexec_settled(ex)) {
+		if (stdin_open) {
+			struct pollfd pfd = {STDIN_FILENO, POLLIN, 0};
+			if (poll(&pfd, 1, 10) > 0 && (pfd.revents & (POLLIN | POLLHUP | POLLERR))) {
+				uint8_t buf[8192];
+				ssize_t n = read(STDIN_FILENO, buf, sizeof buf);
+				if (n <= 0) {
+					st_vmexec_send_end(ex, 1);
+					stdin_open = false;
+				} else if (wait_input_credit(ex) < 0 ||
+					   st_vmexec_send_data(ex, 1, buf, (size_t)n) < 0) {
+					break;
+				}
+			}
+		}
+		st_vmdata2_event ev;
+		if (st_vmexec_poll(ex, &ev) < 0)
+			break;
+		if (ev.kind == ST_VMWIRE_DATA && ev.size && ev.channel == 2)
+			write(STDOUT_FILENO, ev.data, ev.size);
+		else if (ev.kind == ST_VMWIRE_DATA && ev.size && ev.channel == 3)
+			write(STDERR_FILENO, ev.data, ev.size);
+		else if (ev.kind == ST_VMWIRE_END && ev.channel < 4 && !drained[ev.channel]) {
+			drained[ev.channel] = true;
+			st_vmexec_send_drained(ex, ev.channel);
+		}
+	}
+	st_vmreply reply;
+	st_vmexec_reply(ex, &reply);
+	st_vmexec_close(ex);
+	st_vmclient_close(c);
+	return reply.outcome == ST_VMREPLY_SUCCESS && reply.termination == ST_VMREPLY_EXITED
+		? reply.exit_code : -1;
+}
+
 int st_env_run(const st_config *conf, const char *env, int argc, char **argv)
 {
-	(void)conf; (void)env; (void)argc; (void)argv;
-	fprintf(stderr, "sting: guest env run is not yet wired\n");
-	return 1;
+	(void)argc;
+	st_sandbox *sb = env_sandbox(conf, env);
+	if (!sb) {
+		fprintf(stderr, "sting: env: %s\n", st_errmsg());
+		return 1;
+	}
+	static const int fds[3] = {0, 1, 2};
+	pid_t pid = st_sandbox_spawn(sb, argv, NULL, "", fds, 3, false, false);
+	int ws = 0;
+	if (pid < 0) {
+		fprintf(stderr, "sting: %s\n", st_errmsg());
+		st_sandbox_free(sb);
+		return 127;
+	}
+	while (st_wait_child(pid, &ws, 0) < 0 && errno == EINTR) {
+	}
+	int status = WIFSIGNALED(ws) ? 128 + WTERMSIG(ws) : WEXITSTATUS(ws);
+	st_sandbox_free(sb);
+	return status;
 }
 int st_env_shell(const st_config *conf, const char *env)
 {
-	(void)conf; (void)env;
-	fprintf(stderr, "sting: guest env shell is not yet wired\n");
-	return 1;
+	st_sandbox *sb = env_sandbox(conf, env);
+	if (!sb) {
+		fprintf(stderr, "sting: env: %s\n", st_errmsg());
+		return 1;
+	}
+	char *argv[] = {"/bin/bash", "-l", NULL};
+	int rc = env_interactive(sb, argv);
+	st_sandbox_free(sb);
+	return rc < 0 ? 1 : rc;
+}
+
+/* `sting env commit` submits /commit to the running session, identical to
+ * rt.c: the session's host commits the agent's registered sandbox. */
+struct env_submit {
+	st_loop *loop;
+	char id[ST_ID_LEN + 1];
+	char *notice;
+	char *err;
+	bool over;
+};
+static void env_submit_event(void *ud, const st_envelope *env)
+{
+	struct env_submit *s = ud;
+	if (s->over)
+		return;
+	if (!env) {
+		s->over = true;
+		st_loop_stop(s->loop);
+		return;
+	}
+	if (!str_is(env->op, s->id) && !str_is(env->cause, s->id))
+		return;
+	if (env->kind == ST_KIND_NOTICE) {
+		size_t n = env->body.notice.text.n;
+		while (n && env->body.notice.text.p[n - 1] == '\n')
+			n--;
+		s->notice = strndup(env->body.notice.text.p, n);
+	} else if (env->kind == ST_KIND_ERROR) {
+		s->err = strdup(env->body.error.message.p);
+	} else {
+		return;
+	}
+	s->over = true;
+	st_loop_stop(s->loop);
 }
 int st_env_commit(const st_config *conf, const char *agent, const char *name)
 {
-	(void)conf; (void)agent; (void)name;
-	fprintf(stderr, "sting: guest env commit is not yet wired\n");
-	return 1;
+	(void)conf;
+	st_buf line = {0};
+	st_buf_printf(&line, "/commit %s%s%s", agent, name ? " " : "", name ? name : "");
+	char *path = ui_find_session(NULL);
+	if (!path) {
+		const char *m = st_errmsg();
+		if (!strncmp(m, "attach: ", 8))
+			m += 8;
+		fprintf(stderr, "sting: env: %s\n", m);
+		st_buf_free(&line);
+		return 1;
+	}
+	char user[128], pr[160];
+	snprintf(pr, sizeof pr, "human:%s", host_user_name(user, sizeof user));
+	struct env_submit s = {.loop = st_loop_new()};
+	st_hello h = {S(pr), S("sting/env"), S(STING_VERSION), S("")};
+	st_envelope *w = NULL;
+	st_client *cl = st_client_dial(s.loop, path, &h, &w, env_submit_event, &s);
+	free(path);
+	if (!cl) {
+		fprintf(stderr, "sting: env: %s\n", st_errmsg());
+		st_loop_free(s.loop);
+		st_buf_free(&line);
+		return 1;
+	}
+	char me[256];
+	snprintf(me, sizeof me, "%.*s", (int)w->body.welcome.principal.n, w->body.welcome.principal.p);
+	st_envelope_destroy(w);
+	st_input in = {S(line.p), S("")};
+	st_envelope *req = st_envelope_new(A(me[0] ? me : pr), A(ST_SESSION_DEFAULT_TARGET), NULL, ST_KIND_INPUT, &in);
+	snprintf(s.id, sizeof s.id, "%.*s", (int)req->id.n, req->id.p);
+	req->op = req->id;
+	int rc = 1;
+	if (st_client_send(cl, req) < 0) {
+		fprintf(stderr, "sting: env: %s\n", st_errmsg());
+	} else {
+		while (!s.over)
+			st_loop_run(s.loop);
+		if (s.notice) {
+			printf("%s\n", s.notice);
+			rc = 0;
+		} else if (s.err) {
+			fprintf(stderr, "sting: env: %s\n", s.err);
+		} else {
+			fprintf(stderr, "sting: env: the session ended before answering %s\n", line.p);
+		}
+	}
+	free(s.notice);
+	free(s.err);
+	st_client_close(cl);
+	st_loop_free(s.loop);
+	st_buf_free(&line);
+	return rc;
 }
 
 /* ---- sandboxes (sting/sandbox.h) over the guest broker ---- */
@@ -1822,15 +2173,182 @@ int st_sandbox_guest_mv(st_sandbox *sb, const char *from, const char *to)
 	free(cmd.p);
 	return rc;
 }
+static int env_err(const char *m)
+{
+	fprintf(stderr, "sting: env: %s\n", m);
+	return 1;
+}
+static int env_dispatch(const st_config *conf, int argc, char **argv);
 int cmd_env(int argc, char **argv)
 {
-	(void)argc; (void)argv;
-	return cmd_unavailable("env");
+	if (argc < 2)
+		return env_err("usage: sting env run [ENV] -- CMD... | shell [ENV] | commit AGENT [NAME]");
+	st_config *conf;
+	if (st_config_load(st_config_options(), &conf) < 0) {
+		fprintf(stderr, "sting: %s\n", st_errmsg());
+		return 2;
+	}
+	st_config_print_diags(conf, stderr, false);
+	st_config_set_current(conf);
+	int status = env_dispatch(conf, argc - 1, argv + 1);
+	st_config_set_current(NULL);
+	st_config_free(conf);
+	return status;
+}
+static int env_dispatch(const st_config *conf, int argc, char **argv)
+{
+	const char *sub = argv[0];
+	char **rest = argv + 1;
+	int n = argc - 1;
+	if (!strcmp(sub, "run")) {
+		const char *env = NULL;
+		if (n > 0 && strcmp(rest[0], "--")) {
+			env = rest[0];
+			rest++;
+			n--;
+		}
+		if (n < 2 || strcmp(rest[0], "--"))
+			return env_err("usage: sting env run [ENV] -- CMD...");
+		return st_env_run(conf, env, n - 1, rest + 1);
+	}
+	if (!strcmp(sub, "shell")) {
+		if (n > 1)
+			return env_err("usage: sting env shell [ENV]");
+		return st_env_shell(conf, n == 1 ? rest[0] : NULL);
+	}
+	if (!strcmp(sub, "commit")) {
+		if (n < 1 || n > 2)
+			return env_err("usage: sting env commit AGENT [NAME]");
+		return st_env_commit(conf, rest[0], n == 2 ? rest[1] : NULL);
+	}
+	/* The store subcommands (build/ls/show/diff/rollback/gc/verify) manage
+	 * the host content-addressed store, which the guest backend does not
+	 * carry: envs are broker-side named snapshots without manifest views. */
+	fprintf(stderr, "sting: env: %s is not supported on the guest sandbox backend\n", sub);
+	return 2;
+}
+static void sandbox_usage(const st_config *c)
+{
+	fprintf(stderr,
+		"usage: sting sandbox [--dir D] [--size S] [--apply] [--no-net] -- cmd [args...]\n"
+		"  -apply\n"
+		"    \twrite the changes to the directory after the command exits\n"
+		"  -dir string\n"
+		"    \tdirectory to overlay (default: current directory)\n"
+		"  -no-net\n"
+		"    \tno network: private guest sandbox netns (sandbox.network = false)\n"
+		"  -size string\n"
+		"    \tmemory cap: bytes with an optional k, M, G or T suffix (configuration: sandbox.size) (default \"%s\")\n",
+		c->sandbox.size);
 }
 int cmd_sandbox(int argc, char **argv)
 {
-	(void)argc; (void)argv;
-	return cmd_unavailable("sandbox");
+	const char *dir = "";
+	const st_config *conf = st_config_current();
+	st_sandbox_opts opts = {.size_bytes = conf->sandbox.size_bytes,
+				.size_percent = conf->sandbox.size_percent,
+				.no_net = !conf->sandbox.network};
+	bool apply = false;
+	int i = 1;
+	for (; i < argc && argv[i][0] == '-' && argv[i][1]; i++) {
+		if (!strcmp(argv[i], "--")) {
+			i++;
+			break;
+		}
+		const char *name = argv[i] + (argv[i][1] == '-' ? 2 : 1);
+		const char *eq = strchr(name, '=');
+		size_t nl = eq ? (size_t)(eq - name) : strlen(name);
+		const char *val = eq ? eq + 1 : NULL;
+		bool takes = (nl == 3 && !strncmp(name, "dir", 3)) || (nl == 4 && !strncmp(name, "size", 4));
+		if (takes && !val) {
+			if (i + 1 >= argc) {
+				fprintf(stderr, "flag needs an argument: -%.*s\n", (int)nl, name);
+				sandbox_usage(conf);
+				return 2;
+			}
+			val = argv[++i];
+		}
+		if ((nl == 1 && name[0] == 'h') || (nl == 4 && !strncmp(name, "help", 4))) {
+			sandbox_usage(conf);
+			return 2;
+		} else if (nl == 5 && !strncmp(name, "apply", 5) && !val) {
+			apply = true;
+		} else if (nl == 6 && !strncmp(name, "no-net", 6) && !val) {
+			opts.no_net = true;
+		} else if (nl == 3 && !strncmp(name, "dir", 3)) {
+			dir = val;
+		} else if (nl == 4 && !strncmp(name, "size", 4)) {
+			if (st_config_parse_size(val, &opts.size_bytes, &opts.size_percent) < 0) {
+				fprintf(stderr, "sting sandbox: --size: %s is not a size\n", val);
+				return 2;
+			}
+		} else {
+			fprintf(stderr, "flag provided but not defined: -%.*s\n", (int)nl, name);
+			sandbox_usage(conf);
+			return 2;
+		}
+	}
+	if (i >= argc) {
+		sandbox_usage(conf);
+		return 2;
+	}
+	char cwd[PATH_MAX];
+	if (!*dir) {
+		if (!getcwd(cwd, sizeof cwd)) {
+			fprintf(stderr, "sting: getwd: %s\n", strerror(errno));
+			return 1;
+		}
+		dir = cwd;
+	}
+	/* The command shares this process group and terminal: ^C and ^\ are
+	 * for it, not for us. */
+	struct sigaction ign = {.sa_handler = SIG_IGN}, oint, oquit;
+	sigemptyset(&ign.sa_mask);
+	sigaction(SIGINT, &ign, &oint);
+	sigaction(SIGQUIT, &ign, &oquit);
+	st_sandbox *sb = st_sandbox_new(dir, &opts);
+	if (!sb) {
+		sigaction(SIGINT, &oint, NULL);
+		sigaction(SIGQUIT, &oquit, NULL);
+		fprintf(stderr, "sting: %s\n", st_errmsg());
+		return 1;
+	}
+	static const int fds[3] = {0, 1, 2};
+	pid_t pid = st_sandbox_spawn(sb, argv + i, environ, st_sandbox_lower(sb), fds, 3, false, false);
+	int ws = 0;
+	if (pid < 0) {
+		sigaction(SIGINT, &oint, NULL);
+		sigaction(SIGQUIT, &oquit, NULL);
+		fprintf(stderr, "sting: %s\n", st_errmsg());
+		st_sandbox_free(sb);
+		return 127;
+	}
+	while (st_wait_child(pid, &ws, 0) < 0 && errno == EINTR) {
+	}
+	int status = WIFSIGNALED(ws) ? 128 + WTERMSIG(ws) : WEXITSTATUS(ws);
+	sigaction(SIGINT, &oint, NULL);
+	sigaction(SIGQUIT, &oquit, NULL);
+	st_change *ch;
+	size_t n;
+	if (st_sandbox_diff(sb, &ch, &n) < 0) {
+		fprintf(stderr, "sting: %s\n", st_errmsg());
+		st_sandbox_free(sb);
+		return 1;
+	}
+	for (size_t k = 0; k < n; k++)
+		fprintf(stderr, "%s %s%s\n", ch[k].op.p, ch[k].path.p, ch[k].ignored ? " (ignored)" : "");
+	st_changes_free(ch, n);
+	if (apply) {
+		long applied = st_sandbox_apply(sb, NULL, 0, NULL);
+		if (applied < 0) {
+			fprintf(stderr, "sting: %s\n", st_errmsg());
+			st_sandbox_free(sb);
+			return 1;
+		}
+		fprintf(stderr, "applied %ld to %s\n", applied, st_sandbox_lower(sb));
+	}
+	st_sandbox_free(sb);
+	return status;
 }
 int cmd_apk_test(int argc, char **argv)
 {

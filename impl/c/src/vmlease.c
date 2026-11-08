@@ -110,7 +110,7 @@ static int op_index(const st_vmlease2 *l, uint64_t request)
 }
 int st_vmlease2_admitted(st_vmlease2 *l, uint64_t request, uint8_t operation)
 {
-	if (!live(l) || !request || !operation || operation > ST_VMREQUEST_DIFF ||
+	if (!live(l) || !request || !operation || operation > ST_VMREQUEST_LOAD ||
 	    op_index(l, request) >= 0) {
 		st_seterr("vmwire: invalid lease admission"); return -1;
 	}

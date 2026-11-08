@@ -188,7 +188,7 @@ func (l *Lease2) Admitted(request uint64, op Operation) error {
 	r := l.registry
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if !l.liveLocked() || request == 0 || op < CreateSandbox || op > DiffSandbox {
+	if !l.liveLocked() || request == 0 || op < CreateSandbox || op > LoadSandbox {
 		return ErrLease
 	}
 	_, dup := l.outstanding[request]

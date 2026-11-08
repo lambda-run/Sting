@@ -37,6 +37,19 @@ static bool cwd(st_vmrequest_bytes b)
 	}
 	return true;
 }
+/* Env ref names (commit/load) are plain dir names: letters, digits, '.',
+ * '_' and '-', never leading '.' — the broker maps them under envs/. */
+static bool refname(st_vmrequest_bytes b)
+{
+	if (!b.size || b.size > 255 || !b.data || b.data[0] == '.') return false;
+	for (size_t i = 0; i < b.size; i++) {
+		uint8_t c = b.data[i];
+		if (!(c >= 'A' && c <= 'Z') && !(c >= 'a' && c <= 'z') && !(c >= '0' && c <= '9') &&
+		    c != '.' && c != '_' && c != '-') return false;
+	}
+	return true;
+}
+
 static bool name(st_vmrequest_bytes b)
 {
 	if (!b.size || b.size > 255 || !b.data) return false;
@@ -62,6 +75,9 @@ static int size(const st_vmrequest *r, size_t *out)
 	case ST_VMREQUEST_DIFF:
 		if (!nz(r->body.baseline, 32)) return bad();
 		*out = 32; return 0;
+	case ST_VMREQUEST_COMMIT: case ST_VMREQUEST_LOAD:
+		if (!refname(r->body.name)) return bad();
+		*out = 2 + r->body.name.size; return 0;
 	case ST_VMREQUEST_EXEC: {
 		const st_vmrequest_exec *e = &r->body.exec;
 		if (!e->argc || e->argc > ST_VMREQUEST_ITEMS || e->envc > ST_VMREQUEST_ITEMS || !e->argv[0].size ||
@@ -100,6 +116,7 @@ int st_vmrequest_check(const st_vmrequest *r, const st_vmrequest_policy *p)
 		    pe || ee) return bad();
 	}
 	if (r->operation == ST_VMREQUEST_DIFF && memcmp(r->body.baseline, p->baseline, 32)) return bad();
+	if ((r->operation == ST_VMREQUEST_COMMIT || r->operation == ST_VMREQUEST_LOAD) && !refname(r->body.name)) return bad();
 	return 0;
 }
 
@@ -116,6 +133,10 @@ int st_vmrequest_encode(st_buf *out, const st_vmrequest *r)
 		put(b+64, c->contract.capabilities, 8); put(b+72, c->contract.memory, 8); put(b+80, c->contract.pids, 4);
 		put(b+84, c->flags, 4);
 	} else if (r->operation == ST_VMREQUEST_DIFF) memcpy(b, r->body.baseline, 32);
+	else if (r->operation == ST_VMREQUEST_COMMIT || r->operation == ST_VMREQUEST_LOAD) {
+		put(b, r->body.name.size, 2);
+		memcpy(b+2, r->body.name.data, r->body.name.size);
+	}
 	else if (r->operation == ST_VMREQUEST_EXEC) {
 		const st_vmrequest_exec *e = &r->body.exec;
 		put(b, e->input, 4); put(b+4, e->output, 4); put(b+8, e->error, 4); b[12] = e->pty;
@@ -166,6 +187,11 @@ int st_vmrequest_decode_body(st_vmrequest *out, const st_vmhello_binding *bindin
 	} else if (r.operation == ST_VMREQUEST_DIFF) {
 		if (n != 32) return bad();
 		memcpy(r.body.baseline, b, 32);
+	} else if (r.operation == ST_VMREQUEST_COMMIT || r.operation == ST_VMREQUEST_LOAD) {
+		size_t kn;
+		if (n < 2 || (kn = (size_t)get(b, 2)) != n - 2) return bad();
+		r.body.name = (st_vmrequest_bytes){b+2, kn};
+		if (!refname(r.body.name)) return bad();
 	} else if (r.operation == ST_VMREQUEST_EXEC) {
 		if (n < 28 || b[12] > 1 || nz(b+13, 3) || nz(b+26, 2)) return bad();
 		st_vmrequest_exec *e = &r.body.exec;

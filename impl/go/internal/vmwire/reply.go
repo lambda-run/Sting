@@ -59,7 +59,7 @@ type ReplyExpectation struct {
 }
 
 func (r BrokerReply) valid() bool {
-	if !r.Binding.valid() || !nonzero(r.Target[:]) || r.Operation < CreateSandbox || r.Operation > DiffSandbox {
+	if !r.Binding.valid() || !nonzero(r.Target[:]) || r.Operation < CreateSandbox || r.Operation > LoadSandbox {
 		return false
 	}
 	empty := r.Termination == 0 && r.ExitCode == 0 && r.Signal == 0 && !nonzero(r.Manifest[:]) && r.Files == 0 && r.Bytes == 0
@@ -73,7 +73,7 @@ func (r BrokerReply) valid() bool {
 		return empty
 	}
 	switch r.Operation {
-	case CreateSandbox, DestroySandbox:
+	case CreateSandbox, DestroySandbox, CommitSandbox, LoadSandbox:
 		return empty
 	case ExecSandbox:
 		return !nonzero(r.Manifest[:]) && r.Files == 0 && r.Bytes == 0 &&
@@ -127,7 +127,7 @@ func CheckReplyHeader(h Header) error {
 
 func DecodeReplyFrame(h Header, p []byte, expected ReplyExpectation) (BrokerReply, error) {
 	if CheckReplyHeader(h) != nil || expected.Request == 0 || h.Request != expected.Request ||
-		!expected.Binding.valid() || !nonzero(expected.Target[:]) || expected.Operation < CreateSandbox || expected.Operation > DiffSandbox ||
+		!expected.Binding.valid() || !nonzero(expected.Target[:]) || expected.Operation < CreateSandbox || expected.Operation > LoadSandbox ||
 		expected.MaxFiles > MaxDiffFiles || expected.MaxBytes > math.MaxInt64 {
 		return BrokerReply{}, ErrReply
 	}

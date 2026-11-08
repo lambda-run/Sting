@@ -46,6 +46,67 @@ type Store struct {
 	SeedDir string
 }
 
+// envsRoot holds the named env snapshots CommitSandbox publishes and
+// LoadSandbox seeds: <workspaceRoot>/envs/<ref-name>/. Names are the wire's
+// envName grammar ([A-Za-z_][A-Za-z0-9_]{0,254}), so they map to plain dirs.
+func (st *Store) envDir(name string) string {
+	return filepath.Join(st.workspaceRoot, "envs", name)
+}
+
+// Commit snapshots a target's effective workspace into envs/<name>
+// atomically. Exec writes land in the sandbox's tmpfs upper, not the ws
+// lower, so a live sandbox's merged view is the source of truth; the ws
+// dir is the fallback for a target without a live sandbox.
+func (st *Store) Commit(target [16]byte, name string) error {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	var src string
+	if sb, live := st.sandboxes[target]; live {
+		p, err := sb.Path(".")
+		if err != nil {
+			return err
+		}
+		src = p
+	} else if ws, ok := st.workspaces[target]; ok {
+		src = ws
+	} else {
+		return ErrDispatch
+	}
+	dst := st.envDir(name)
+	tmp := dst + ".tmp"
+	os.RemoveAll(tmp)
+	if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
+		return err
+	}
+	if err := copyTree(src, tmp); err != nil {
+		os.RemoveAll(tmp)
+		return err
+	}
+	os.RemoveAll(dst)
+	return os.Rename(tmp, dst)
+}
+
+// Load copies envs/<name> into a target workspace created by CreateSandbox.
+// The target's sandbox must not be live: its lower is rewritten beneath it.
+func (st *Store) Load(target [16]byte, name string) error {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if _, live := st.sandboxes[target]; live {
+		return ErrDispatch
+	}
+	src := st.envDir(name)
+	if fi, err := os.Stat(src); err != nil || !fi.IsDir() {
+		return ErrDispatch
+	}
+	dst := st.workspaceDir(target)
+	os.RemoveAll(dst)
+	if err := copyTree(src, dst); err != nil {
+		return err
+	}
+	st.workspaces[target] = dst
+	return nil
+}
+
 // NewStore creates the shared table under workspaceRoot.
 func NewStore(workspaceRoot string) *Store {
 	if workspaceRoot == "" {
@@ -164,7 +225,8 @@ func (b *Broker) serveOne(ctx context.Context, receipt *vmwire.ReceivedRequest2,
 	op := req.Operation
 	target := req.Target
 	if op != vmwire.CreateSandbox && op != vmwire.DestroySandbox &&
-		op != vmwire.ExecSandbox && op != vmwire.DiffSandbox {
+		op != vmwire.ExecSandbox && op != vmwire.DiffSandbox &&
+		op != vmwire.CommitSandbox && op != vmwire.LoadSandbox {
 		_, err := b.server.Respond(ctx, false)
 		return err
 	}
@@ -213,7 +275,11 @@ func (b *Broker) serveOne(ctx context.Context, receipt *vmwire.ReceivedRequest2,
 	// per-sandbox network toggle the NoGuestNIC contract bit cannot express
 	// (RequiredIsolation mandates it).
 	noNet := req.Create == nil || req.Create.Flags&vmwire.ShareNetns == 0
-	_, _, manifest, files, bytes, _, derr = b.controlDispatch(ctx, req2.Request, op, target, agreement, expires, noNet)
+	var envName string
+	if req.Env != nil {
+		envName = req.Env.Name
+	}
+	_, _, manifest, files, bytes, _, derr = b.controlDispatch(ctx, req2.Request, op, target, agreement, expires, noNet, envName)
 	reply = vmwire.BrokerReply{Binding: req.Binding, Target: req.Target,
 		Operation: op, Phase: vmwire.ReplyCompleted}
 	if derr != nil {
@@ -240,7 +306,7 @@ func (b *Broker) serveOne(ctx context.Context, receipt *vmwire.ReceivedRequest2,
 // and builds its reply owner on the bound session.
 func (b *Broker) controlDispatch(ctx context.Context, request uint64,
 	op vmwire.Operation, target [16]byte, agreement *vmwire.AdmissionAgreement2,
-	expires time.Time, noNet bool) (
+	expires time.Time, noNet bool, envName string) (
 	uint8, vmwire.Termination, []byte, uint64, uint64, bool, error) {
 	var manifest []byte
 	var files, bytes uint64
@@ -291,6 +357,10 @@ func (b *Broker) controlDispatch(ctx context.Context, request uint64,
 		if !b.closeTarget(target) {
 			derr = ErrDispatch
 		}
+	case vmwire.CommitSandbox:
+		derr = b.store.Commit(target, envName)
+	case vmwire.LoadSandbox:
+		derr = b.store.Load(target, envName)
 	case vmwire.DiffSandbox:
 		b.store.mu.Lock()
 		sb, ok := b.store.sandboxes[target]

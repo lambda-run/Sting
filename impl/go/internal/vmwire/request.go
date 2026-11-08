@@ -19,9 +19,13 @@ const (
 	ExecSandbox
 	DestroySandbox
 	DiffSandbox
+	// CommitSandbox snapshots a target's workspace into a named guest env;
+	// LoadSandbox copies a named env's content into the target's workspace.
+	CommitSandbox
+	LoadSandbox
 )
 
-const AllOperations uint8 = 15
+const AllOperations uint8 = 63
 
 var ErrRequest = errors.New("vmwire: invalid or unsupported broker request")
 
@@ -51,12 +55,16 @@ type ExecRequest struct {
 	Env                   []EnvEntry // strictly byte-sorted, unique names
 }
 
+// EnvRequest carries the ref name a CommitSandbox/LoadSandbox applies to.
+type EnvRequest struct{ Name string }
+
 type BrokerRequest struct {
 	Binding
 	Target    [16]byte
 	Operation Operation
 	Create    *CreateRequest
 	Exec      *ExecRequest
+	Env       *EnvRequest
 	Baseline  [32]byte
 }
 
@@ -78,7 +86,8 @@ func (r BrokerRequest) Check(policy RequestPolicy) error {
 		policy.Allowed&^AllOperations != 0 || policy.Allowed&(1<<uint(r.Operation-1)) == 0 ||
 		r.Binding != policy.Binding || !bytes.Equal(r.Target[:8], policy.Target[:8]) ||
 		(r.Create != nil && (r.Create.Contract != policy.Contract || r.Create.Project != policy.Project || r.Create.Environment != policy.Environment)) ||
-		(r.Operation == DiffSandbox && r.Baseline != policy.Baseline) {
+		(r.Operation == DiffSandbox && r.Baseline != policy.Baseline) ||
+		((r.Operation == CommitSandbox || r.Operation == LoadSandbox) && (r.Env == nil || !envRefName(r.Env.Name))) {
 		return ErrRequest
 	}
 	return nil
@@ -107,6 +116,22 @@ func requestCwd(s string) bool {
 	return true
 }
 
+// envRefName validates a commit/load env ref: a plain directory name, no
+// slash — the broker maps it under <workspaceRoot>/envs/<name>.
+func envRefName(s string) bool {
+	if len(s) == 0 || len(s) > 255 || s[0] == '.' {
+		return false
+	}
+	for i := range len(s) {
+		b := s[i]
+		if !(b >= 'A' && b <= 'Z') && !(b >= 'a' && b <= 'z') && !(b >= '0' && b <= '9') &&
+			b != '.' && b != '_' && b != '-' {
+			return false
+		}
+	}
+	return true
+}
+
 func envName(s string) bool {
 	if len(s) == 0 || len(s) > 255 {
 		return false
@@ -126,22 +151,27 @@ func (r BrokerRequest) bodySize() (int, error) {
 	}
 	switch r.Operation {
 	case CreateSandbox:
-		if r.Create == nil || r.Exec != nil || nonzero(r.Baseline[:]) || !nonzero(r.Create.Project[:]) ||
+		if r.Create == nil || r.Exec != nil || r.Env != nil || nonzero(r.Baseline[:]) || !nonzero(r.Create.Project[:]) ||
 			!nonzero(r.Create.Environment[:]) || !r.Create.Contract.valid() {
 			return 0, ErrRequest
 		}
 		return 96, nil
 	case DestroySandbox:
-		if r.Create == nil && r.Exec == nil && !nonzero(r.Baseline[:]) {
+		if r.Create == nil && r.Exec == nil && r.Env == nil && !nonzero(r.Baseline[:]) {
 			return 0, nil
 		}
 	case DiffSandbox:
-		if r.Create == nil && r.Exec == nil && nonzero(r.Baseline[:]) {
+		if r.Create == nil && r.Exec == nil && r.Env == nil && nonzero(r.Baseline[:]) {
 			return 32, nil
+		}
+	case CommitSandbox, LoadSandbox:
+		if r.Create == nil && r.Exec == nil && r.Env != nil && !nonzero(r.Baseline[:]) &&
+			envRefName(r.Env.Name) {
+			return 2 + len(r.Env.Name), nil
 		}
 	case ExecSandbox:
 		e := r.Exec
-		if r.Create != nil || e == nil || nonzero(r.Baseline[:]) || len(e.Argv) == 0 || len(e.Argv) > MaxExecItems ||
+		if r.Create != nil || r.Env != nil || e == nil || nonzero(r.Baseline[:]) || len(e.Argv) == 0 || len(e.Argv) > MaxExecItems ||
 			len(e.Env) > MaxExecItems || e.Argv[0] == "" || !requestCwd(e.Cwd) || e.Stdin == 0 || e.Stdout == 0 || e.Stdin == e.Stdout {
 			return 0, ErrRequest
 		}
@@ -193,6 +223,9 @@ func (r BrokerRequest) MarshalBinary() ([]byte, error) {
 		binary.BigEndian.PutUint32(b[84:88], uint32(r.Create.Flags))
 	case DiffSandbox:
 		copy(b, r.Baseline[:])
+	case CommitSandbox, LoadSandbox:
+		binary.BigEndian.PutUint16(b[:2], uint16(len(r.Env.Name)))
+		copy(b[2:], r.Env.Name)
 	case ExecSandbox:
 		e := r.Exec
 		binary.BigEndian.PutUint32(b[:4], e.Stdin)
@@ -262,6 +295,11 @@ func decodeRequestBody(r BrokerRequest, b []byte) (BrokerRequest, error) {
 			return bad()
 		}
 		copy(r.Baseline[:], b)
+	case CommitSandbox, LoadSandbox:
+		if len(b) < 2 || int(binary.BigEndian.Uint16(b[:2])) != len(b)-2 || !envRefName(string(b[2:])) {
+			return bad()
+		}
+		r.Env = &EnvRequest{Name: string(b[2:])}
 	case ExecSandbox:
 		if len(b) < 28 || b[12] > 1 || nonzero(b[13:16]) || nonzero(b[26:28]) {
 			return bad()

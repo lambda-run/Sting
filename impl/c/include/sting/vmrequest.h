@@ -12,7 +12,10 @@
 #define ST_VMREQUEST_EXEC 2u
 #define ST_VMREQUEST_DESTROY 3u
 #define ST_VMREQUEST_DIFF 4u
-#define ST_VMREQUEST_ALL 15u
+/* Commit snapshots the workspace into a named guest env; Load seeds it back. */
+#define ST_VMREQUEST_COMMIT 5u
+#define ST_VMREQUEST_LOAD 6u
+#define ST_VMREQUEST_ALL 63u
 
 typedef struct { const uint8_t *data; size_t size; } st_vmrequest_bytes;
 typedef struct { st_vmrequest_bytes name, value; } st_vmrequest_env;
@@ -40,6 +43,7 @@ typedef struct {
 		st_vmrequest_create create;
 		st_vmrequest_exec exec;
 		uint8_t baseline[32];
+		st_vmrequest_bytes name; /* commit/load env ref name */
 	} body;
 } st_vmrequest;
 typedef struct {

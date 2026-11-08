@@ -48,7 +48,7 @@ func NewReplyServer2(d *ChannelData2, agreement *AdmissionAgreement2, expires ti
 // channel-data owner path.
 func NewReplyServer2Session(session *ChannelSession2, agreement *AdmissionAgreement2, expires time.Time) (*ReplyServer2, error) {
 	if !session.live() || agreement == nil || agreement.operation == ExecSandbox ||
-		agreement.operation < CreateSandbox || agreement.operation > DiffSandbox ||
+		agreement.operation < CreateSandbox || agreement.operation > LoadSandbox ||
 		(!expires.IsZero() && !time.Now().Before(expires)) {
 		return nil, ErrExchange
 	}
@@ -234,7 +234,7 @@ func NewReplyClient2(d *ChannelData2, agreement *AdmissionAgreement2, expires ti
 // completion read; the agreement must be a non-exec operation.
 func NewReplyClient2Session(session *ChannelSession2, agreement *AdmissionAgreement2, expires time.Time) (*ReplyClient2, error) {
 	if !session.live() || agreement == nil || agreement.operation == ExecSandbox ||
-		agreement.operation < CreateSandbox || agreement.operation > DiffSandbox ||
+		agreement.operation < CreateSandbox || agreement.operation > LoadSandbox ||
 		(!expires.IsZero() && !time.Now().Before(expires)) {
 		return nil, ErrExchange
 	}
