@@ -8,6 +8,12 @@ import (
 
 const DataTimeout = 5 * time.Second
 
+// writeFence bounds a wedged outbox write: a dead peer must fence, but a
+// busy relay may legitimately stall a burst for far longer than the per-call
+// send ctx — 15 minutes rides out congestion while still fencing a peer
+// that never drains.
+const writeFence = 15 * time.Minute
+
 // pollEpsilon keeps a caller-deadline read limit strictly before the context
 // deadline so an idle receive returns ErrIdle before the abort callback can
 // close the transport. It makes a short-deadline Receive a safe poll.
@@ -272,18 +278,12 @@ func (d *ChannelData2) receive(ctx context.Context, deliver func(ChannelEvent2) 
 			if dir != WindowReceive || h.Length == 0 || h.Length > MaxData {
 				return ErrWindow
 			}
-			err := d.windows.Step(d.key.Binding, d.key.Target, d.key.Request, h.Channel, WindowAcceptData, h.Length)
-			if err != nil {
-			}
-			return err
+			return d.windows.Step(d.key.Binding, d.key.Target, d.key.Request, h.Channel, WindowAcceptData, h.Length)
 		case End:
 			if dir != WindowReceive || h.Length != 0 {
 				return ErrWindow
 			}
-			err := d.windows.Step(d.key.Binding, d.key.Target, d.key.Request, h.Channel, WindowReceiveEnd, 0)
-			if err != nil {
-			}
-			return err
+			return d.windows.Step(d.key.Binding, d.key.Target, d.key.Request, h.Channel, WindowReceiveEnd, 0)
 		case Credit2:
 			if dir != WindowSend || h.Length != 8 || limit == 0 {
 				return ErrWindow
@@ -293,10 +293,7 @@ func (d *ChannelData2) receive(ctx context.Context, deliver func(ChannelEvent2) 
 			if dir != WindowSend || h.Length != 0 {
 				return ErrWindow
 			}
-			err := d.windows.Step(d.key.Binding, d.key.Target, d.key.Request, h.Channel, WindowAcceptDrained, 0)
-			if err != nil {
-			}
-			return err
+			return d.windows.Step(d.key.Binding, d.key.Target, d.key.Request, h.Channel, WindowAcceptDrained, 0)
 		default:
 			return ErrWindow
 		}
@@ -308,7 +305,10 @@ func (d *ChannelData2) receive(ctx context.Context, deliver func(ChannelEvent2) 
 			d.idle = false
 			return ErrIdle
 		}
-		return d.failNow(final, ctx, disarm, ErrWindow)
+		if !errors.Is(err, ErrWindow) {
+			err = ErrWindow
+		}
+		return d.failNow(final, ctx, disarm, err)
 	}
 	event := ChannelEvent2{Kind: frame.Kind, Channel: frame.Channel}
 	switch frame.Kind {
@@ -448,7 +448,7 @@ func (d *ChannelData2) send(ctx context.Context, channel uint32, kind dataSend2,
 	frame := make([]byte, 0, HeaderSize+len(payload))
 	frame = append(frame, header[:]...)
 	frame = append(frame, payload...)
-	if werr := o.sendControl(ctx, frame); werr != nil {
+	if werr := o.sendControl(ctx, time.Now().Add(writeFence), frame); werr != nil {
 		if errors.Is(werr, ErrQueueFull) {
 			/* The outbox is full: roll back the staged window op and let the
 			 * caller drain inbound work before retrying. This is backpressure,

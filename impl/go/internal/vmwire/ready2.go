@@ -67,11 +67,10 @@ func (o *readyOwnership2) writerErr() error {
  * socket write on the caller's goroutine. ErrQueueFull signals the caller
  * to service inbound work before retrying; a dead writer/conn reports
  * ErrWindow so the owner's fail path fences it. */
-func (o *readyOwnership2) sendControl(ctx context.Context, frame []byte) error {
+func (o *readyOwnership2) sendControl(ctx context.Context, deadline time.Time, frame []byte) error {
 	if o.writerErr() != nil {
 		return ErrWindow
 	}
-	deadline, _ := ctx.Deadline()
 	select {
 	case o.outbox <- outFrame{data: frame, deadline: deadline}:
 		return nil

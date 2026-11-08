@@ -518,23 +518,25 @@ func TestChannelData2StalledWriterCancellationFences(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
 	defer cancel()
 	start := time.Now()
-	// The frame queues onto the outbox immediately — the wedged write is
-	// fenced by the per-frame deadline the writer arms from the send ctx.
+	// The frame queues onto the outbox without blocking — a wedged peer
+	// write fences only at the generous writeFence bound or conn death, so
+	// closing the conn is what releases the writer here.
 	err = p.client.SendData(ctx, 1, []byte("hold"))
 	if err != nil {
 		t.Fatal("queued send returned error", err)
 	}
+	p.client.Close()
 	deadline := time.After(3 * time.Second)
 	for p.client.live() {
 		select {
 		case <-deadline:
-			t.Fatal("stalled write did not fence the conn")
+			t.Fatal("conn close did not release the stalled writer")
 		case <-time.After(20 * time.Millisecond):
 			_ = p.client.Poll(context.Background(), func(ChannelEvent2) error { return nil })
 		}
 	}
 	if elapsed := time.Since(start); elapsed > 2*time.Second {
-		t.Fatalf("stalled write exceeded local cap: %v", elapsed)
+		t.Fatalf("conn release exceeded local cap: %v", elapsed)
 	}
 }
 func TestChannelData2PartialWriteFencesWithoutCommit(t *testing.T) {
