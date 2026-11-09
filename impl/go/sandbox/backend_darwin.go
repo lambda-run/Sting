@@ -622,10 +622,13 @@ func waitCredit(ed *vmclient.ExecData, ch uint32) error {
 // lane, so the peer's send window never starves while its queued output
 // outlives the consumer's delivered-data replenishment. Granting anything
 // past limit−credit−buffered would fence the owner, and granting on an
-// ended lane is a protocol fault, so ended lanes are skipped by name.
-func refillReceive(ctx context.Context, ed *vmclient.ExecData, ended map[uint32]bool) error {
+// ended lane is a protocol fault, so ended lanes are skipped by ledger
+// flag — an earlier Poll may already have consumed the lane's End frame,
+// so callback-observed flags are not authoritative.
+func refillReceive(ctx context.Context, ed *vmclient.ExecData) error {
 	for _, ch := range ed.ReceiveChannels() {
-		if ended[ch] {
+		ended, _, _, ok := ed.RecvFlags(ch)
+		if !ok || ended {
 			continue
 		}
 		credit, buffered, limit, ok := ed.RecvWindow(ch)
@@ -641,33 +644,41 @@ func refillReceive(ctx context.Context, ed *vmclient.ExecData, ended map[uint32]
 	return nil
 }
 
+// drainAck sends the Drained acknowledge on every receive lane that has
+// settled but not yet committed its drained write — ledger flags drive it
+// because any earlier serialized Poll may have consumed the End frame.
+func drainAck(ctx context.Context, ed *vmclient.ExecData) error {
+	for _, ch := range ed.ReceiveChannels() {
+		_, settled, drained, ok := ed.RecvFlags(ch)
+		if ok && settled && !drained {
+			if err := ed.SendDrained(ctx, ch); err != nil && !errors.Is(err, vmwire.ErrQueueFull) {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 // drain consumes the channel data phase until lanes settle; a transport or
 // protocol error is returned rather than swallowed so callers never read a
 // reply from an unsettled data owner. It polls idle-tolerantly: a quiet gap
 // while the peer finishes work is ErrIdle, not a fence.
 func drain(ed *vmclient.ExecData) error {
 	ctx := context.Background()
-	drained := map[uint32]bool{}
-	ended := map[uint32]bool{}
 	for !ed.ChannelsSettled() {
 		pollCtx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
-		rerr := ed.Poll(pollCtx, func(ev vmwire.ChannelEvent2) error {
-			if ev.Kind == vmwire.End {
-				ended[ev.Channel] = true
-				drained[ev.Channel] = true
-			}
+		rerr := ed.Poll(pollCtx, func(vmwire.ChannelEvent2) error {
 			return nil
 		})
 		cancel()
 		if rerr != nil && !errors.Is(rerr, vmwire.ErrIdle) {
 			return rerr
 		}
-		if err := refillReceive(ctx, ed, ended); err != nil {
+		if err := refillReceive(ctx, ed); err != nil {
 			return err
 		}
-		for ch := range drained {
-			delete(drained, ch)
-			_ = ed.SendDrained(ctx, ch)
+		if err := drainAck(ctx, ed); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -852,8 +863,6 @@ func (s *Sandbox) guestExec(argv []string, stdin []byte) ([]byte, error) {
 		}
 	}
 	_ = ed.SendEnd(ctx, 1)
-	drained := map[uint32]bool{}
-	ended := map[uint32]bool{}
 	for !ed.ChannelsSettled() {
 		pollCtx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
 		rerr := ed.Poll(pollCtx, func(ev vmwire.ChannelEvent2) error {
@@ -864,23 +873,17 @@ func (s *Sandbox) guestExec(argv []string, stdin []byte) ([]byte, error) {
 					errBuf.Write(ev.Data)
 				}
 			}
-			if ev.Kind == vmwire.End {
-				ended[ev.Channel] = true
-				drained[ev.Channel] = true
-			}
 			return nil
 		})
 		cancel()
 		if rerr != nil && !errors.Is(rerr, vmwire.ErrIdle) {
 			return nil, rerr
 		}
-		if err := refillReceive(ctx, ed, ended); err != nil {
+		if err := refillReceive(ctx, ed); err != nil {
 			return nil, err
 		}
-		for ch := range drained {
-			delete(drained, ch)
-			ch := ch
-			_ = ed.SendDrained(ctx, ch)
+		if err := drainAck(ctx, ed); err != nil {
+			return nil, err
 		}
 	}
 	reply, err := ed.WaitReply(ctx, time.Now().Add(time.Minute))
@@ -1232,8 +1235,6 @@ func (p *remoteProcess) pump(stdinF, outF, errF *os.File) {
 		}
 		_ = p.edCall(func() error { return sendRetry(ctx, func(c context.Context) error { return p.ed.SendEnd(c, 1) }) })
 	}()
-	drained := map[uint32]bool{}
-	ended := map[uint32]bool{}
 	for !p.ed.ChannelsSettled() {
 		pollCtx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
 		rerr := p.edCall(func() error {
@@ -1249,24 +1250,19 @@ func (p *remoteProcess) pump(stdinF, outF, errF *os.File) {
 						w.Write(ev.Data)
 					}
 				}
-				if ev.Kind == vmwire.End {
-					ended[ev.Channel] = true
-					drained[ev.Channel] = true
-				}
 				return nil
 			})
 		})
 		cancel()
 		if rerr == nil || errors.Is(rerr, vmwire.ErrIdle) {
-			if err := p.edCall(func() error { return refillReceive(ctx, p.ed, ended) }); err != nil {
+			if err := p.edCall(func() error { return refillReceive(ctx, p.ed) }); err != nil {
 				p.termErr = err
 				return
 			}
-		}
-		for ch := range drained {
-			delete(drained, ch)
-			ch := ch
-			_ = p.edCall(func() error { return sendRetry(ctx, func(c context.Context) error { return p.ed.SendDrained(c, ch) }) })
+			if err := p.edCall(func() error { return drainAck(ctx, p.ed) }); err != nil {
+				p.termErr = err
+				return
+			}
 		}
 		if rerr != nil && !errors.Is(rerr, vmwire.ErrIdle) {
 			p.termErr = rerr

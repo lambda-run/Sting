@@ -740,7 +740,11 @@ func (b *Broker) runExec(ctx context.Context, d *vmwire.ChannelData2, sb *sandbo
 				// Refill the client's send window with the bytes just drained
 				// into the child: stdin streams larger than one lane window
 				// must keep receiving credit as the child consumes them.
-				if drained != 0 {
+				// Once the peer's EOF arrived the lane is ended — a grant on
+				// it is a protocol fault, not a refill, so the ledger's ended
+				// flag gates the re-grant.
+				laneEnded, _, _, laneOK := bf.RecvFlags(req.Stdin)
+				if drained != 0 && !(laneOK && laneEnded) {
 					n := uint32(min(drained, math.MaxUint32))
 					drained -= uint64(n)
 					if err := send(func(c context.Context) error { return bf.Grant(c, req.Stdin, n) }); err != nil {

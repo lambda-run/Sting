@@ -323,6 +323,13 @@ func (b *ChannelBuffered2) ChannelsSettled() bool {
 	return b.live() && b.data.ChannelsSettled()
 }
 
+// RecvFlags forwards the ledger's committed end/settle/drain flags for one
+// receive lane — the authoritative state a driver needs when a previous
+// receive callback may already have consumed the lane's End frame.
+func (b *ChannelBuffered2) RecvFlags(channel uint32) (ended, settled, drained, ok bool) {
+	return b.data.RecvFlags(channel)
+}
+
 // SettleState forwards the ledger's per-lane settle flags for diagnostics.
 func (b *ChannelBuffered2) SettleState() string {
 	if !b.live() {

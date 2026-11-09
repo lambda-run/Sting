@@ -39,6 +39,7 @@ type readyOwnership2 struct {
 	 * of blocking, so callers can drain inbound work and retry. */
 	outbox  chan outFrame
 	outDone chan struct{}
+	outOnce sync.Once
 	werr    sync.Mutex // guards werrv
 	werrv   error
 }
@@ -128,6 +129,7 @@ func (o *readyOwnership2) writeLoop() {
 			if err != nil {
 				o.setWerr(err)
 				o.raw.Close()
+				o.stopWriter()
 				return
 			}
 		case <-o.outDone:
@@ -146,14 +148,29 @@ func (o *readyOwnership2) writeLoop() {
 /* closeConn stops the writer then closes the conn. tls.Conn serializes
  * close_notify against in-flight record writes internally, so no sendMu is
  * held here — a wedged write is broken by the raw-close timer instead. */
-func (o *readyOwnership2) closeConn() error {
+// stopWriter closes outDone once, unblocking every outbox waiter and the
+// write loop.
+func (o *readyOwnership2) stopWriter() {
 	if o.outDone != nil {
-		select {
-		case <-o.outDone:
-		default:
-			close(o.outDone)
-		}
+		o.outOnce.Do(func() { close(o.outDone) })
 	}
+}
+
+// terminate marks the transport dead: the write loop is stopped and the
+// conn closed, so no goroutine or queued write outlives a stream that can
+// no longer be read. The session reader invokes it on its terminal error —
+// every conn-death path (peer close, raw close, write fault) surfaces there.
+func (o *readyOwnership2) terminate() {
+	o.stopWriter()
+	if o.conn != nil {
+		o.conn.Close()
+	} else if o.raw != nil {
+		o.raw.Close()
+	}
+}
+
+func (o *readyOwnership2) closeConn() error {
+	o.stopWriter()
 	timer := time.AfterFunc(2*time.Second, func() {
 		if o.raw != nil {
 			o.raw.Close()
@@ -263,7 +280,7 @@ func Establish2(ctx context.Context, raw net.Conn, server bool, identity TLSIden
 	// All framed reads go through a single stream goroutine: socket-level
 	// deadlines on tls.Conn poison it permanently and plaintext drained into
 	// TLS's buffers is invisible to raw-fd polling.
-	o.reader = startSessionReader(conn)
+	o.reader = startSessionReader(conn, o.terminate)
 	decoder.decoder.r = o.reader
 	o.outbox = make(chan outFrame, 512)
 	o.outDone = make(chan struct{})

@@ -327,8 +327,8 @@ int st_vmtls_handshake(st_vmtls *t)
 
 int64_t st_vmtls_deadline(const st_vmtls *t) { return t->deadline; }
 uint32_t st_vmtls_want(const st_vmtls *t) { return t->want; }
-unsigned st_vmtls_protocol(const st_vmtls *t) { return t ? t->protocol : 0; }
-int st_vmtls_role(const st_vmtls *t) { return t ? t->server : -1; }
+unsigned st_vmtls_protocol(const st_vmtls *t) { return t && t->ready && !t->failed ? t->protocol : 0; }
+int st_vmtls_role(const st_vmtls *t) { return t && t->ready && !t->failed ? t->server : -1; }
 
 int st_vmtls_authenticated_fd(const st_vmtls *t)
 {

@@ -26,8 +26,10 @@ type sessionReader struct {
 }
 
 // startSessionReader streams src continuously until it errors. Exactly one
-// goroutine ever reads src, preserving tls.Conn's one-reader rule.
-func startSessionReader(src io.Reader) *sessionReader {
+// goroutine ever reads src, preserving tls.Conn's one-reader rule. onDead
+// is invoked once on the stream's terminal error — the signal that tears
+// down the rest of the conn's machinery (write loop, raw transport).
+func startSessionReader(src io.Reader, onDead func()) *sessionReader {
 	r := &sessionReader{ch: make(chan []byte, 128), closed: make(chan struct{})}
 	go func() {
 		for {
@@ -43,6 +45,9 @@ func startSessionReader(src io.Reader) *sessionReader {
 			if err != nil {
 				r.err.Store(err)
 				close(r.ch)
+				if onDead != nil {
+					onDead()
+				}
 				return
 			}
 		}

@@ -82,6 +82,16 @@ func (d *ChannelData2) RecvWindow(channel uint32) (credit, buffered, limit uint3
 // ReceiveChannels lists the admitted receive-lane channel IDs in plan order.
 func (d *ChannelData2) ReceiveChannels() []uint32 { return d.windows.receiveChannels() }
 
+// RecvFlags returns one receive lane's committed end/settle/drain flags:
+// ended is the peer's byte EOF, settled is the byte settlement a Drained
+// acknowledge requires, drained is the committed local Drained full write.
+// A driver must consult these rather than End events seen by its own
+// callback — any serialized receive can consume the End frame, so only the
+// ledger's flags are authoritative.
+func (d *ChannelData2) RecvFlags(channel uint32) (ended, settled, drained, ok bool) {
+	return d.windows.recvFlags(channel)
+}
+
 func (d *ChannelData2) owned() bool { return d != nil && d.self == d }
 func (d *ChannelData2) live() bool  { return d.owned() && !d.closed && d.session != nil }
 
@@ -321,7 +331,7 @@ func (d *ChannelData2) receive(ctx context.Context, deliver func(ChannelEvent2) 
 		}
 		err = d.windows.Step(d.key.Binding, d.key.Target, d.key.Request, frame.Channel, WindowGrantCredit, uint32(n))
 		if err != nil {
-			return d.failNow(final, ctx, disarm, ErrWindow)
+			return d.failNow(final, ctx, disarm, err)
 		}
 		event.Credit = n
 	}
@@ -332,7 +342,7 @@ func (d *ChannelData2) receive(ctx context.Context, deliver func(ChannelEvent2) 
 	if frame.Kind == Data {
 		err = d.windows.Step(d.key.Binding, d.key.Target, d.key.Request, frame.Channel, WindowReleaseData, uint32(len(frame.Payload)))
 		if err != nil {
-			return d.failNow(final, ctx, disarm, ErrWindow)
+			return d.failNow(final, ctx, disarm, err)
 		}
 	}
 	o.reader.setDeadline(time.Time{})

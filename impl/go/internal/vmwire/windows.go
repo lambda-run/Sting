@@ -208,18 +208,42 @@ func (w *ChannelWindows) recvWindow(channel uint32) (credit, buffered, limit uin
 	return 0, 0, 0, false
 }
 
+// recvFlags reports one receive lane's committed end/settle/drain flags for
+// serialized drivers: ended is the peer's byte EOF, settled the byte
+// settlement a drained acknowledge requires, drained the committed local
+// Drained full write. Delivered-callback tracking cannot substitute for
+// these: any serialized receive consumes an End frame, so only the ledger's
+// flags are authoritative.
+func (w *ChannelWindows) recvFlags(channel uint32) (ended, settled, drained, ok bool) {
+	dir, _, ok := w.lane(channel)
+	if !ok || dir != WindowReceive {
+		return false, false, false, false
+	}
+	for i := 0; i < w.count; i++ {
+		if w.slots[i].id == channel && w.slots[i].receive != nil {
+			r := w.slots[i].receive
+			return r.ended, r.Settled(), r.drained, true
+		}
+	}
+	return false, false, false, false
+}
+
 // unstage rolls back a staged-but-uncommitted op on channel when a send
-// could not even be queued — without it pending would wedge the lane.
+// could not even be queued — without it the charged credit, the staged EOF
+// or the draining flag would wedge the lane's next Prepare.
 func (w *ChannelWindows) unstage(channel uint32) {
 	for i := 0; i < w.count; i++ {
 		if w.slots[i].id != channel {
 			continue
 		}
 		if s := w.slots[i].send; s != nil {
+			s.credit += s.pending
 			s.pending = 0
+			s.ending = false
 		}
 		if r := w.slots[i].receive; r != nil {
 			r.pending = 0
+			r.draining = false
 		}
 		return
 	}

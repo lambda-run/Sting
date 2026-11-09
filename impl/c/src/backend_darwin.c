@@ -37,7 +37,7 @@ extern char **environ;
 
 static st_vmrequest mkreq(const st_sandbox *, uint8_t op);
 static int spawn_exec(st_vmrequest *req, char *const argv[], char *const envp[],
-	const char *dir, const char *ws_root);
+	const char *dir, const char *root);
 static int wait_input_credit(st_vmexec *ex);
 static const st_vmwindows_channel exec_lanes[3];
 
@@ -1195,9 +1195,9 @@ static int env_entry_cmp(const void *a, const void *b)
 /* Build an exec request. dir is a host path inside the project; the wire
  * cwd is workspace-relative ("" selects the root). envp "NAME=VALUE"
  * entries are deduped later-wins and sent in strictly ascending order —
- * the wire grammar rejects unsorted names. -1 when dir escapes ws_root. */
+ * the wire grammar rejects unsorted names. -1 when dir escapes root. */
 static int spawn_exec(st_vmrequest *req, char *const argv[], char *const envp[],
-	const char *dir, const char *ws_root)
+	const char *dir, const char *root)
 {
 	memset(&req->body.exec, 0, sizeof req->body.exec);
 	req->operation = ST_VMREQUEST_EXEC;
@@ -1210,9 +1210,9 @@ static int spawn_exec(st_vmrequest *req, char *const argv[], char *const envp[],
 			(const uint8_t *)argv[i], strlen(argv[i])};
 	req->body.exec.argc = i;
 	const char *cwd = "";
-	if (dir && *dir && ws_root && *ws_root) {
-		size_t rn = strlen(ws_root);
-		if (strncmp(dir, ws_root, rn) || (dir[rn] && dir[rn] != '/'))
+	if (dir && *dir && root && *root) {
+		size_t rn = strlen(root);
+		if (strncmp(dir, root, rn) || (dir[rn] && dir[rn] != '/'))
 			return -1;
 		cwd = dir[rn] ? dir + rn + 1 : "";
 	}

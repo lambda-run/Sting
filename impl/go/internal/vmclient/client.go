@@ -174,17 +174,11 @@ func (c *Conn) execCapture(ctx context.Context, target [16]byte, argv []string) 
 	if err := ed.SendEnd(ctx, 1); err != nil {
 		return nil, err
 	}
-	drained := map[uint32]bool{}
-	ended := map[uint32]bool{}
 	for !ed.ChannelsSettled() {
 		pollCtx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
 		rerr := ed.Poll(pollCtx, func(ev vmwire.ChannelEvent2) error {
 			if ev.Kind == vmwire.Data && ev.Channel == 2 {
 				stdout.Write(ev.Data)
-			}
-			if ev.Kind == vmwire.End {
-				ended[ev.Channel] = true
-				drained[ev.Channel] = true
 			}
 			return nil
 		})
@@ -195,23 +189,29 @@ func (c *Conn) execCapture(ctx context.Context, target [16]byte, argv []string) 
 		// The peer's send window must stay open on every free byte of
 		// receive capacity, not only on bytes data just released — queued
 		// peer output can outlive a drained window and never publish End.
+		// An ended lane is skipped by ledger flag, not by observed frames:
+		// any earlier Poll may already have consumed its End.
 		for _, ch := range ed.ReceiveChannels() {
-			if ended[ch] {
-				continue
-			}
-			credit, buffered, limit, ok := ed.RecvWindow(ch)
+			ended, settled, drained, ok := ed.RecvFlags(ch)
 			if !ok {
 				continue
 			}
-			if free := limit - credit - buffered; free > 0 {
-				if err := ed.GrantCredit(ctx, ch, free); err != nil && !errors.Is(err, vmwire.ErrQueueFull) {
+			if !ended {
+				credit, buffered, limit, ok := ed.RecvWindow(ch)
+				if !ok {
+					continue
+				}
+				if free := limit - credit - buffered; free > 0 {
+					if err := ed.GrantCredit(ctx, ch, free); err != nil && !errors.Is(err, vmwire.ErrQueueFull) {
+						return nil, err
+					}
+				}
+			}
+			if settled && !drained {
+				if err := ed.SendDrained(ctx, ch); err != nil && !errors.Is(err, vmwire.ErrQueueFull) {
 					return nil, err
 				}
 			}
-		}
-		for ch := range drained {
-			delete(drained, ch)
-			_ = ed.SendDrained(ctx, ch)
 		}
 	}
 	if _, err := ed.WaitReply(ctx, time.Now().Add(time.Minute)); err != nil {
@@ -309,6 +309,13 @@ func (e *ExecData) RecvWindow(ch uint32) (credit, buffered, limit uint32, ok boo
 	return e.d.RecvWindow(ch)
 }
 func (e *ExecData) ReceiveChannels() []uint32 { return e.d.ReceiveChannels() }
+
+// RecvFlags returns one receive lane's committed end/settle/drain flags —
+// the ledger's authoritative state, regardless of which earlier Poll
+// callback consumed the lane's End frame.
+func (e *ExecData) RecvFlags(ch uint32) (ended, settled, drained, ok bool) {
+	return e.d.RecvFlags(ch)
+}
 func (e *ExecData) SendData(ctx context.Context, ch uint32, b []byte) error {
 	return e.d.SendData(ctx, ch, b)
 }
