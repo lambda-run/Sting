@@ -277,14 +277,16 @@ func Establish2(ctx context.Context, raw net.Conn, server bool, identity TLSIden
 		sequence = 2
 	}
 	o := &readyOwnership2{raw: raw, conn: conn, decoder: decoder, binding: binding, agreement: agreement, server: server}
+	/* The outbox is live before the stream goroutine starts: a reader death
+	 * calls terminate→stopWriter and must never observe outDone half-set. */
+	o.outbox = make(chan outFrame, 512)
+	o.outDone = make(chan struct{})
+	go o.writeLoop()
 	// All framed reads go through a single stream goroutine: socket-level
 	// deadlines on tls.Conn poison it permanently and plaintext drained into
 	// TLS's buffers is invisible to raw-fd polling.
 	o.reader = startSessionReader(conn, o.terminate)
 	decoder.decoder.r = o.reader
-	o.outbox = make(chan outFrame, 512)
-	o.outDone = make(chan struct{})
-	go o.writeLoop()
 	success = true
 	return &ReadyStream2{Conn: conn, Decoder: decoder, Agreement: agreement, NextSequence: sequence, owner: o}, nil
 }
