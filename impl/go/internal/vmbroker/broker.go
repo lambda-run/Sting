@@ -717,7 +717,6 @@ func (b *Broker) runExec(ctx context.Context, d *vmwire.ChannelData2, sb *sandbo
 				// End before data fences the send window.
 				for _, ch := range []uint32{req.Stdout, req.Stderr} {
 					if ended[ch] && !endSent[ch] && bf.Queued(ch) == 0 {
-						endSent[ch] = true
 						err := send(func(c context.Context) error { return bf.End(c, ch) })
 						if err != nil {
 							if errors.Is(err, vmwire.ErrQueueFull) {
@@ -727,6 +726,10 @@ func (b *Broker) runExec(ctx context.Context, d *vmwire.ChannelData2, sb *sandbo
 							fail(err)
 							return
 						}
+						/* Mark sent only after the frame is staged: an
+						 * ErrQueueFull send must retry the End or the lane
+						 * never settles. */
+						endSent[ch] = true
 						done = false
 					}
 				}
@@ -746,15 +749,19 @@ func (b *Broker) runExec(ctx context.Context, d *vmwire.ChannelData2, sb *sandbo
 				laneEnded, _, _, laneOK := bf.RecvFlags(req.Stdin)
 				if drained != 0 && !(laneOK && laneEnded) {
 					n := uint32(min(drained, math.MaxUint32))
-					drained -= uint64(n)
 					if err := send(func(c context.Context) error { return bf.Grant(c, req.Stdin, n) }); err != nil {
 						if errors.Is(err, vmwire.ErrQueueFull) {
+							/* Keep the drained bytes — they stay owed to the
+							 * peer and re-grant on the next cycle. Debiting
+							 * them before the send would silently destroy
+							 * credit and wedge the peer's sender for good. */
 							done = false
 							continue
 						}
 						fail(err)
 						return
 					}
+					drained -= uint64(n)
 					done = false
 				}
 				if stdinEOF {
