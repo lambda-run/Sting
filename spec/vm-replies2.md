@@ -19,13 +19,19 @@ frame fences owner and transport before any reply is delivered.
 Exec: the reply owner consumes the channel-data owner and requires
 whole-plan `ChannelsSettled`/`st_vmdata2_channels_settled` evidence — a
 completion reply cannot leave/arrive while any required lane is unended or
-undrained. Non-exec: the owner consumes the session after dispatch
+undrained. The one exception is `SendOutcome` (`spec/vm-data2.md`): when exec
+dispatch fails before settlement, a `ReplyCompleted`-phase outcome frame may
+be written on the unsettled data owner or session so the peer receives an
+outcome rather than an unexplained transport loss. Non-exec: the owner
+consumes the session after dispatch
 postconditions; the agreement must name a non-exec operation.
 
 ## Deadlines and fencing
 
-Every send/receive is bounded by the admission grant expiry, caller
-deadline/context and a five-second cap. The send commits the outgoing
+Every send/receive is bounded by the admission grant expiry and the caller
+deadline/context — no fixed per-call cap applies, since a peer draining the
+reply slowly under backpressure stays bounded by the grant. The send commits
+the outgoing
 sequence only after the whole header+payload write; the receive delivers
 only after the whole frame validates. Any partial, truncated, mismatched,
 malformed or timed-out I/O fences the owner and the raw transport — no

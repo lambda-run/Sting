@@ -11,7 +11,8 @@ Go `ChannelBuffered2` (`buffered2.go`) and C `st_vmbuffered2`
 (`vmbuffered2.c`, `sting/vmbuffered2.h`) layer owned bounded input/output
 buffers on top of the serialized owner: per-lane queues capped at the
 immutable admitted capacity (credit never justifies unbounded output),
-round-robin send pumps gated on committed peer credit, owned receive staging
+round-robin send pumps gated on committed peer credit (`Enqueue` fills a
+lane's owned backlog, `Pump` sends one bounded frame per call), owned receive staging
 that stays bounded because honest peers only ever hold granted credit, and
 control operations (credit/EOF/drained) that interleave between bounded
 pumps rather than queueing behind bulk writes.
@@ -58,9 +59,11 @@ the exact plan:
 Any other kind, unknown channel, wrong request ID, wrong direction, non-contiguous
 sequence, oversized payload, zero-length Data, bad credit encoding or credit over
 the per-channel limit terminally fences the owner. An exhausted outgoing sequence
-space is refused before any frame is written and fences the owner. There is no
-resynchronization, retry, read-ahead or queue: a caller must process one frame
-before starting the next operation.
+space is refused before any frame is written and fences the owner. Accepted
+frames are never retransmitted, reordered or resynchronized, and a caller must
+still process one frame before starting the next operation; the bounded
+outbox and session-reader read-ahead described below are transport plumbing,
+not an application queue.
 
 Outgoing frames mirror the plan's **local** directions:
 
@@ -79,8 +82,13 @@ before any staged grant settled; peer `Drained` is refused before local EOF was
 fully written.
 
 Each operation stages its window transition first, performs the complete frame
-write/read, and commits the transition only after success. A partial, ambiguous or
-failed write never retries and never refunds; the owner is fenced. Received Data
+write/read, and commits the transition only after success. Go commits a send
+when its frame is accepted into the bounded outbox; C commits after its
+synchronous full write. A Go send that cannot even be queued returns retryable
+`ErrQueueFull` and the lane is unstaged — charged credit refunded, staged
+EOF/drain flags cleared — as backpressure, not a fence. Once a frame is
+accepted for writing, a partial, ambiguous or failed write never retries and
+never refunds; the owner is fenced. Received Data
 is charged against credit **before** allocation/delivery. Go releases that charge
 only after the delivery callback returns successfully; C releases it before
 invoking the synchronous callback so the callback can safely free/restart the
@@ -94,8 +102,16 @@ the callback, and must not be accessed after freeing/restarting the C owner.
 Each operation is bounded by the earlier of the caller context/deadline and a
 fresh five-second `DataTimeout` cap. The C deadline is absolute monotonic time;
 zero selects the cap alone and negative values are invalid.
-The cap is tightened, never extended. Go installs and clears socket deadlines and
-joins its cancellation callback before completion; C detaches watches/timers
+The cap is tightened, never extended. Go installs no socket deadlines in the
+data phase — a deadline firing mid-record on `tls.Conn` latches a permanent
+conn error, and plaintext already drained into TLS buffers is invisible to
+fd polling. Instead a dedicated session-reader goroutine streams records into
+a bounded 128-chunk in-memory queue and reads carry an emulated deadline over
+that queue. Writes enqueue to a bounded 512-entry FIFO outbox drained by a
+dedicated `writeLoop` goroutine; each queued frame is fenced by `writeFence`
+(fifteen minutes), enforced by a raw-close timer, so a peer that never drains
+is fenced while ordinary congestion is not. Go joins its cancellation
+callback before completion; C detaches watches/timers
 before completion and checks final monotonic time before publishing a result.
 
 Cancellation or expiry after an operation starts terminally fences/closes the
@@ -112,6 +128,39 @@ protocol/I/O errors, unchanged for transient misuse).
 Each C receive starts with a zero-delay loop timer so frames already buffered by
 OpenSSL progress without another kernel-readability event. This never invokes a
 completion inline, reads ahead, resets the decoder, or extends the deadline.
+
+## Polling, backpressure and lane flags
+
+`Poll` / `st_vmdata2_poll` is `Receive`'s ctx-bounded variant: a caller
+deadline strictly inside the cap bounds the wait (Go polls the session-reader
+queue, never the socket, then applies the full cap once a frame begins) and
+returns `ErrIdle` / `ST_VMDATA2_IDLE` without fencing, letting a full-duplex
+driver interleave sends with short non-fatal read checks. `Receive` itself
+stays strict: any expiry or cancellation fences the owner.
+
+`ErrQueueFull` is congestion, not a protocol fault. A Go send whose frame
+cannot be queued to the outbox returns it with the staged transition rolled
+back, as above. `ChannelBuffered2.Enqueue` reports it when a send lane's
+owned backlog reaches its immutable capacity — the caller keeps the chunk
+and retries — and `ChannelBuffered2.Pump` surfaces it after restoring the
+popped bytes to the lane head. The C data owner keeps synchronous writes and
+has no queue-full outcome.
+
+`RecvFlags` reports one receive lane's committed ended/settled/drained flags
+from the ledger: the peer's byte EOF, the byte settlement a Drained
+acknowledgement requires, and the committed local Drained write. They are
+authoritative because any serialized receive may already have consumed the
+lane's End frame — events a driver's own callback observed cannot substitute.
+
+`SendOutcome` (`ChannelData2.SendOutcome` and `ChannelSession2.SendOutcome`)
+writes one `ReplyCompleted`-phase reply frame bound to the plan's request
+association **without** requiring whole-plan settlement: it is the terminal
+outcome owed to the peer when exec dispatch fails before channel settlement,
+instead of an abrupt transport loss. The write is bounded by the caller
+context, steps no window, commits no outgoing sequence, and the caller still
+fences the owner afterwards — a returned error means only that the outcome
+could not be written. The settled-only reply invariant
+(`vm-replies2.md`) therefore holds only on the success path.
 
 ## Settlement semantics
 

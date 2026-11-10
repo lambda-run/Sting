@@ -74,7 +74,11 @@ Wire transport: framed reads run through a dedicated stream goroutine
 `tls.Conn` poisons it permanently mid-record and plaintext drained into
 TLS's read-ahead buffers is invisible to fd-level polling — both left
 the broker reporting idle while real frames piled up, hanging exec
-settlement. Each op uses one serialized session: `Conn` admits non-channel
+settlement. Framed writes run through a dedicated `writeLoop` goroutine
+draining a bounded 512-entry FIFO outbox, so a wedged socket write cannot
+freeze the read side; a reader death tears the whole conn down via
+`onDead`→`terminate` (stop the writer, close the conn). Each op uses one
+serialized session: `Conn` admits non-channel
 ops (create/diff/destroy) but a channel exec relinquishes its session for
 the data phase, so `Exec`/fetch open a fresh session per call.
 
@@ -254,11 +258,18 @@ loop: registry grant → `Next` → `lease.Admitted` → accepted reply →
 dispatch → completed reply → `lease.Settled`. Exec goes through
 `execDispatch` → `NewChannelData2` → `runExec`: `sb.Spawn` with the real
 `proc.Spec{Argv, Dir, Env, Files:[stdin,stdout,stderr]}`, grant stdin
-credit once, pump credited outbound frames, drain inbound stdin every
+credit once, re-grant it as bytes drain into the child (the ledger's
+`ended` flag gates re-grant after peer EOF), pump credited outbound
+frames, drain inbound stdin every
 iteration (interactive input reaches a running child), publish END only
 after a lane's backlog is sent, then complete through `ReplyServer2` on
 the settled data owner — the reply's outcome/termination/exit_code come
-from the reaped guest process. Create/destroy/diff go through
+from the reaped guest process. A dispatch failure before the reply owner
+exists still owes the peer an outcome: a `ReplyCompleted`-phase
+`ReplyFailed` goes out via `SendOutcome` on the unsettled data owner or
+session before it is fenced, and a wire error during the run SIGKILLs
+the child rather than deadlocking `p.Wait` on a pipe this loop serves.
+Create/destroy/diff go through
 `controlDispatch`: `sandbox.New(lower, sandbox.Options{NoNet})` over the
 target's `ws-<target>` workspace (re-create on a live target is
 idempotent), `closeTarget`, or `sb.Diff()` + the JSON sidecar. Sandboxes
@@ -1231,7 +1242,9 @@ The transported byte phase is now implemented as Go `ChannelData2` and C
 `st_vmdata2` (`spec/vm-data2.md`). Each claims exactly one already admitted plan
 from a handed-off session and serializes Data/Credit/End/Drained with exact
 request/channel/direction association, one-frame delivery, pre-delivery credit
-charging, full-write-only commits, a five-second cap and terminal fencing. It
+charging, send commits on outbox enqueue fenced by a fifteen-minute write
+deadline, a five-second cap, non-fencing `ErrQueueFull` backpressure and
+terminal fencing. It
 exposes no dispatch, current resource lease, cleanup proof, capacity/ID release or
 exec. Go unit tests cover ownership/copy rejection, a full bidirectional
 three-lane exchange, credit/direction/oversize enforcement, malformed frames,

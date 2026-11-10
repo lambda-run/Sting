@@ -142,6 +142,8 @@ ownership, remote I/O and resource postconditions still require integration.
 The serialized byte phase now exists in Go `ChannelData2` and C `st_vmdata2`
 (`spec/vm-data2.md`). Each owner claims exactly one already admitted plan and
 serializes Data/Credit/End/Drained with bounded credit, one-frame delivery,
-full-write commits, a five-second cap and terminal fencing. It still performs no
+send commits on bounded-outbox enqueue fenced by a fifteen-minute write
+deadline, a five-second cap, non-fencing `ErrQueueFull` backpressure and
+terminal fencing. It still performs no
 dispatch, holds no current resource/content lease, exposes no release/reuse API
 and proves nothing about remote completion or cleanup. Exec remains disabled.

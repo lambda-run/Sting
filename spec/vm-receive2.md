@@ -79,7 +79,9 @@ bound their retained receipts; bounded per-request storage is not a total RSS or
 VM memory enforcement claim.
 
 The earliest of grant expiry, caller deadline and a fresh **five-second per-call
-cap** bounds reads and handoff. Go installs/clears its read deadline and joins its
+cap** bounds reads and handoff. Go applies its read deadline as an emulated
+deadline on the session-reader stream queue — a socket deadline on `tls.Conn`
+firing mid-record would latch a permanent conn error — and joins its
 cancellation callback before final time checks/publication. Old contexts cannot
 close a successfully handed-off owner. C starts with a zero-delay kick to drain
 already-buffered TLS plaintext, then owns real read/write-want watches and deadline
@@ -92,8 +94,10 @@ receiver ownership, closes/frees it and returns NULL without callback. Cancel is
 silent/idempotent while the pending handle remains live; pending must be freed
 before loop teardown. Go Close is serialized/idempotent on the real receiver,
 not a concurrent interrupt API; cancel its context instead. All terminal errors,
-cancellation/expiry and Close abort accounting and close raw transport without
-blocking TLS close_notify. They acknowledge no remote cancellation/VM cleanup.
+cancellation/expiry and Close abort accounting and tear down transport: Close
+stops the write loop and attempts TLS close_notify under a ~2-second grace
+timer before falling back to raw.Close, so a wedged peer cannot stall
+teardown. They acknowledge no remote cancellation/VM cleanup.
 
 This request-only phase cannot receive data, credit, EOF, drained, cancel or reply
 frames, nor send acceptance/refusal. Those are terminal out-of-phase headers here.

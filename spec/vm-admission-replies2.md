@@ -111,8 +111,12 @@ the peer processed, dispatched, completed or cleaned up anything.
 
 Both directions require a current caller `RequestGrant`/`st_vmreceive_grant` with
 the exact private binding/contract, nonzero target and a known operation mask.
-The earliest of grant expiry, caller deadline and a fresh five-second cap bounds
-the complete exchange. Go installs/clears deadlines and joins its cancellation
+Grant expiry and the caller deadline bound the complete exchange — the sends
+carry no fixed per-call cap, so a peer draining slowly under backpressure stays
+bounded by the grant rather than a fresh emission fence. Only the reads keep
+their caps: the request read its fresh five-second `RequestTimeout`, the
+client's completion-reply read `ExchangeTimeout`. Go installs/clears deadlines
+and joins its cancellation
 callback before publishing a decision. C uses its owning loop watches/timers,
 detaches them before completion and checks final time before publishing. Any
 partial/zero/mismatched/lost write, malformed or oversized reply, wrong reference,

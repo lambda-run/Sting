@@ -24,6 +24,11 @@ resource isolation or a lease. The constructor grants **zero** initial credit.
 - **Commit** requires a staged grant and is called only after its entire frame
   writes successfully. It moves staged bytes into committed peer credit. Never
   commit or retry an ambiguous/partial write: abort the owner instead.
+- **Unstage** rolls a staged grant or drained stage back when its frame is
+  never queued — the transport's bounded outbox is full (`ErrQueueFull`). The
+  staged charge is released and the staged drain flag cleared; the lane stays
+  live and may prepare again once the caller drains inbound work. Never-queued
+  is backpressure, not the ambiguous-write case, which still aborts the owner.
 - **Accept(n)** requires 1..65536 bytes, enough committed credit and no peer EOF.
   Move the whole frame's charge from credit into buffered bytes **before** its
   allocation/read/delivery. Keep that reservation through partial reads; abort
@@ -74,6 +79,11 @@ retains unused peer credit and at most one staged data frame, maintaining
   write. A data commit releases reserved capacity, not a new credit grant. An
   EOF commit records local end-written evidence. Never refund/retry a reservation
   after an ambiguous write; abort the owner instead.
+- **Unstage** rolls a staged data/EOF send back when its frame is never queued
+  (`ErrQueueFull`): the charged credit is restored and the staged ending flag
+  cleared, leaving the lane live for a later prepare. It is the third staged-op
+  outcome alongside commit and abort — backpressure for a frame the transport
+  never accepted, never a refund for an ambiguous write.
 - **EndWritten** reports only local full-write EOF evidence, not receiver drain,
   remote processing acknowledgement, process exit or operation/resource cleanup.
 - **Abort** and all operation errors terminally fence future use and end-written
