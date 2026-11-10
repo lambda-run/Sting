@@ -4,7 +4,7 @@
  * subscription Codex backend) over src/http.c + src/sse.c. Request and
  * response shapes, error codes and the retry policy mirror llm/ on the go
  * branch (llm.go, anthropic.go, openai.go); doc references are relative to
- * /home/secemp9/Sting/reference/todo:
+ * reference/todo:
  *   docs/platform.claude.com/{api-messages,streaming,implement-tool-use}.md
  *   docs/developers.openai.com/{responses-create,responses-streaming-events}.md
  *   repos/openai__codex/codex-rs (CDX), repos/can1357__oh-my-pi/packages

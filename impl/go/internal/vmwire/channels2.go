@@ -45,8 +45,9 @@ func (s *ChannelSession2) Reserve(key ChannelKey, channels []WindowChannel) erro
 	return s.admission.Reserve(key, channels)
 }
 
-// Step errors abort every plan and close the raw transport, without attempting
-// TLS close_notify. This fences local accounting, not remote operation cleanup.
+// Step errors abort every plan and close the transport; close_notify is
+// attempted under a bounded grace timer before the raw close. This fences
+// local accounting, not remote operation cleanup.
 func (s *ChannelSession2) Step(key ChannelKey, channel uint32, action WindowAction, n uint32) error {
 	if !s.live() {
 		return ErrWindow

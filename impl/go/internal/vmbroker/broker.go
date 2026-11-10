@@ -386,10 +386,17 @@ func (b *Broker) controlDispatch(ctx context.Context, request uint64,
 		// Persist the entry list for the client's read-back: the reply
 		// carries only the digest, so a sidecar the sandbox can reach
 		// transports the serialized changes.
-		if data, err := json.Marshal(changes); err == nil {
+		data, merr := json.Marshal(changes)
+		if merr == nil {
 			sidecar := filepath.Join("/var/sting",
 				"diff-"+hex.EncodeToString(target[:])+".json")
-			_ = os.WriteFile(sidecar, data, 0o600)
+			merr = os.WriteFile(sidecar, data, 0o600)
+		}
+		if merr != nil {
+			/* The client reads the sidecar back over exec — a silent
+			 * write failure would surface as a broken diff, not a
+			 * dispatch error, so fail here. */
+			derr = merr
 		}
 	}
 	return 0, 0, manifest, files, bytes, true, derr

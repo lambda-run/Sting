@@ -1179,7 +1179,9 @@ void st_sandbox_at_close(st_sandbox *sb, void (*fn)(void *ud), void *ud)
 }
 int st_sandbox_supported(void)
 {
-	return access(broker_sock, R_OK | W_OK) == 0 ? 0 : -1;
+	/* Probe the deployment-resolved socket, not the compile-time default:
+	 * a relocated broker path must not report the backend unsupported. */
+	return access(backend_cfg()->sock, R_OK | W_OK) == 0 ? 0 : -1;
 }
 
 /* Exec argv → wire exec body: a real argv vector and workspace cwd, matching

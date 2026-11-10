@@ -34,7 +34,7 @@ var (
 	peerName   = flag.String("peer-name", "", "client TLS expected name")
 	port       = flag.Uint("port", 1024, "AF_VSOCK listen port")
 	sockPath   = flag.String("sock", "", "AF_UNIX listen path (overrides --port; for non-VZ hosts)")
-	workspace  = flag.String("workspace", "/var/sting/workspaces", "workspace root")
+	workspace  = flag.String("workspace", "/var/sting/ws", "workspace root")
 	seedDir    = flag.String("seed", "", "toolchain dir copied into fresh workspaces")
 	sessionHex = flag.String("session", "", "16-byte session id hex")
 	targetHex  = flag.String("target", "", "16-byte policy target id hex")
@@ -43,6 +43,7 @@ var (
 	envHex     = flag.String("environment", "", "32-byte environment digest hex")
 	baseHex    = flag.String("baseline", "", "32-byte baseline digest hex")
 	allowed    = flag.Uint("allowed", 0x3f, "allowed operation mask")
+	loopback   = flag.Bool("loopback-forward", false, "REDIRECT sandbox loopback to the usernet gateway (Lima dev guests)")
 	memory     = flag.Uint64("memory", 1<<30, "memory bytes")
 	pids       = flag.Uint("pids", 64, "pid limit")
 	leaseTTL   = flag.Uint("lease-ttl", 3600, "lease TTL seconds")
@@ -154,7 +155,9 @@ func main() {
 	registry := vmwire.NewLeaseRegistry2()
 	store := vmbroker.NewStore(*workspace)
 	store.SeedDir = *seedDir
-	go startLoopbackForward()
+	if *loopback {
+		go startLoopbackForward()
+	}
 	for {
 		connFD, _, err := unix.Accept(fd)
 		if err != nil {

@@ -490,7 +490,8 @@ func (d *ChannelData2) send(ctx context.Context, channel uint32, kind dataSend2,
 }
 
 // SendData writes one bounded Data frame for a local Send lane using currently
-// granted credit. Only a complete error-free write commits the credit/sequence.
+// granted credit. Staging commits once the frame is queued to the outbox —
+// an unqueued send (ErrQueueFull) refunds the lane instead of fencing it.
 func (d *ChannelData2) SendData(ctx context.Context, channel uint32, data []byte) error {
 	return d.send(ctx, channel, sendData2, data, 0)
 }
@@ -515,7 +516,7 @@ func (d *ChannelData2) SendDrained(ctx context.Context, channel uint32) error {
 // association without requiring whole-plan settlement. It is the terminal
 // outcome for an exec whose dispatch failed before channel settlement: the
 // peer is owed an outcome instead of an abrupt transport loss. The write is
-// bounded by the caller ctx and the channel cap; the caller still fences the
+// bounded by the caller ctx; the caller still fences the
 // owner afterwards — a returned error only means the outcome could not be
 // written, not that the exec's failure is unresolved.
 func (d *ChannelData2) SendOutcome(ctx context.Context, reply BrokerReply) error {
