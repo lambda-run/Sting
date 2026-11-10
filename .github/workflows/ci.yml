@@ -26,6 +26,8 @@ jobs:
           fi
       - name: Fetch pinned external test suites
         run: python3 tools/fetch-test-references.py
+      - name: Browser emulator state machines and guest protocol
+        run: cd browser-linux && bun test test/ && bun states.mjs --check
       - name: Go checks
         run: make check-go
       - name: C tests
