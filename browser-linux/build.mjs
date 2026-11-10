@@ -289,7 +289,7 @@ if (prebuiltManifest) {
 if (process.argv.includes('--refresh-native')) {
   await run(['make','c2w-net','VERSION='+lock.container2wasm.commit,'REVISION='+lock.container2wasm.commit,'PREFIX='+path.join(deps,'bin')],source);
   await refreshNative();
-  for (const name of ['index.html','vm.html','vm.mjs','migration.mjs','packages.mjs','app.mjs','auth.mjs','style.css']) await cp(path.join(root,'web',name),path.join(out,name));
+  for (const name of ['index.html','vm.html','vm.mjs','migration.mjs','packages.mjs','machine.mjs','machines.mjs','guest-protocol.mjs','app.mjs','auth.mjs','style.css']) await cp(path.join(root,'web',name),path.join(out,name));
   await import('./compress.mjs');
   await import('./manifest.mjs');
   console.log('Final baseline native binaries/helper refreshed; kernel/QEMU unchanged.');

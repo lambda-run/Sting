@@ -1,28 +1,28 @@
 import init from './out.js';
 import {preparePrebootRuntime} from './migration.mjs';
 import {artifactURL, fetchArtifact, loadRuntimePackages, installRuntimePackages} from './packages.mjs';
+import {createMachine} from './machine.mjs';
+import {guestMachine} from './machines.mjs';
+import {createGuestProtocol} from './guest-protocol.mjs';
 
 const term = new Terminal({cols: 110, rows: 32, scrollback: 10000, fontSize: 14});
 term.open(document.getElementById('terminal'));
 const {master, slave} = openpty();
 const decoder = new TextDecoder();
 let runtime;
-let begun = false;
-let bootRequested = false;
 let rolling = '';
 let transcript = '';
-let frozen = false;
-let failureReported = false;
-let networkFailed = false;
-let stopping = false;
 let vmId = null;
 let shellNonce = '';
-let shellIdle = false;
-let promptSequence = 0;
-let controlText = '';
-let snapshot = null;
 let coldPrebootRelease = null;
 let bootController;
+// `guest` is the frame lifecycle; `protocol` owns shell idleness and the
+// snapshot handshake with sting-browser-save. Both are readable via stingVM.
+const guest = createMachine(guestMachine, {
+  onReject: record => console.debug('guest: ignored ' + record.event + ' in ' + record.from),
+});
+const begun = () => guest.in('ready');
+const stopping = () => guest.in('stopped');
 
 function stopRuntime() {
   runtime?.stingPollClose?.();
@@ -33,19 +33,9 @@ function notify(type, fields = {}) {
   parent.postMessage({type, vmId, ...fields}, location.origin);
 }
 function sendError(error) {
+  if (stopping()) return;
+  guest.send('fail');
   notify('error', {message: String(error?.stack || error)});
-}
-function setShellIdle(idle) {
-  if (shellIdle === idle) return;
-  shellIdle = idle;
-  notify('shell-state', {idle});
-}
-function input(data) {
-  if (snapshot || frozen) return false;
-  setShellIdle(false);
-  notify('activity');
-  term.input(data, true);
-  return true;
 }
 function controlInput(data) {
   const disabled = term.options.disableStdin;
@@ -56,156 +46,62 @@ function controlInput(data) {
     term.options.disableStdin = disabled;
   }
 }
-function snapshotResult(operation, ok, message, fatal = false) {
-  if (snapshot !== operation) return;
-  clearTimeout(operation.deadline);
-  snapshot = null;
-  frozen = false;
-  term.options.disableStdin = false;
-  setShellIdle(false);
-  notify('snapshot-result', {requestId: operation.id, ok, message, fatal});
+const protocol = createGuestProtocol({
+  nonce: () => shellNonce,
+  begun,
+  controlInput,
+  notify,
+  readDisk: () => runtime.stingFS.readFile('/disk.img'),
+  postSnapshot: (requestId, bytes) => parent.postMessage({type: 'snapshot', vmId, requestId, bytes}, location.origin, [bytes]),
+  setStdinDisabled: disabled => { term.options.disableStdin = disabled; },
+  onReject: record => console.debug('guest-snapshot: ignored ' + record.event + ' in ' + record.from),
+});
+function input(data) {
+  if (protocol.busy || protocol.frozen) return false;
+  protocol.userInput();
+  notify('activity');
+  term.input(data, true);
+  return true;
 }
-function thawDeadline(operation) {
-  clearTimeout(operation.deadline);
-  operation.deadline = setTimeout(() => snapshotResult(operation, false,
-    'Guest did not confirm thaw; stop and restore the last committed disk.', true), 20000);
-}
-function acknowledgeSnapshot(operation, ok) {
-  if (snapshot !== operation || operation.phase !== 'frozen') return;
-  operation.phase = 'thawing';
-  thawDeadline(operation);
-  controlInput((ok ? 'STING_SNAPSHOT_OK ' : 'STING_SNAPSHOT_FAILED ')
-    + shellNonce + ' ' + operation.id + '\r');
-}
-function abortSnapshot(operation, message) {
-  if (snapshot !== operation) return;
-  operation.failure = message;
-  notify('snapshot-cancelled', {requestId: operation.id, message});
-  if (operation.phase === 'frozen') acknowledgeSnapshot(operation, false);
-  else if (operation.phase === 'requested') {
-    operation.phase = 'aborting';
-    thawDeadline(operation);
-    controlInput('\x03');
-  }
-}
-function requestSnapshot(requestId) {
-  if (!/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(requestId || '')) return;
-  if (snapshot?.id === requestId) return; // Duplicate delivery cannot finish its still-owned request.
-  if (!begun || !shellIdle || snapshot) {
-    notify('snapshot-result', {requestId, ok: false, fatal: false,
-      message: 'Save requires an idle top-level Bash prompt. Finish or Ctrl-C the foreground command first.'});
-    return;
-  }
-  const operation = {id: requestId, phase: 'requested'};
-  snapshot = operation;
-  setShellIdle(false);
-  term.options.disableStdin = true;
-  operation.deadline = setTimeout(() => abortSnapshot(operation, 'Guest freeze deadline exceeded.'), 45000);
-  controlInput('STING_BROWSER_PROMPT_NONCE="$STING_BROWSER_PROMPT_NONCE" sting-browser-save ' + requestId + '\r');
-}
-function guestControl(control) {
-  const fields = control.split(';');
-  if (fields[1] !== shellNonce) return;
-  const operation = snapshot;
-  if (fields[0] === 'sting-shell-busy') setShellIdle(false);
-  else if (fields[0] === 'sting-shell-idle') {
-    const sequence = Number(fields[2]);
-    if (!Number.isSafeInteger(sequence) || sequence <= promptSequence) return;
-    promptSequence = sequence;
-    if (operation) {
-      if (operation.phase === 'requested' || operation.phase === 'aborting') {
-        snapshotResult(operation, false, operation.failure || 'Snapshot helper returned without freezing the disk.');
-        setShellIdle(true);
-      }
-    } else setShellIdle(true);
-  } else if (operation && fields[2] === operation.id) {
-    if (fields[0] === 'sting-disk-frozen') {
-      if (operation.phase === 'aborting') {
-        operation.phase = 'frozen';
-        frozen = true;
-        acknowledgeSnapshot(operation, false);
-        return;
-      }
-      if (operation.phase !== 'requested') return;
-      clearTimeout(operation.deadline);
-      operation.phase = 'frozen';
-      frozen = true;
-      operation.deadline = setTimeout(() => abortSnapshot(operation, 'Host snapshot acknowledgement deadline exceeded.'), 100000);
-      queueMicrotask(async () => {
-        if (snapshot !== operation || operation.phase !== 'frozen') return;
-        try {
-          // Native WasmFS makes one frozen-disk copy into a transferable buffer.
-          const disk = await runtime.stingFS.readFile('/disk.img');
-          if (snapshot !== operation || operation.phase !== 'frozen') return;
-          const bytes = disk.buffer;
-          parent.postMessage({type: 'snapshot', vmId, requestId: operation.id, bytes}, location.origin, [bytes]);
-        } catch (error) {
-          abortSnapshot(operation, 'Frozen disk copy failed: ' + error.message);
-        }
-      });
-    } else if (fields[0] === 'sting-disk-thawed') {
-      snapshotResult(operation, fields[3] === 'ok' && !operation.failure,
-        operation.failure || (fields[3] === 'ok' ? 'Guest resumed.' : 'Guest resumed without a committed acknowledgement.'));
-    } else if (fields[0] === 'sting-disk-thaw-failed') {
-      snapshotResult(operation, false, 'Guest filesystem or swap could not resume safely.', true);
-    }
-  }
-}
-function readGuestControls(text) {
-  controlText = (controlText + text).slice(-8192);
-  for (;;) {
-    const start = controlText.indexOf('\x1b]777;');
-    if (start < 0) {
-      controlText = controlText.slice(-6);
-      return;
-    }
-    const end = controlText.indexOf('\x07', start);
-    if (end < 0) {
-      controlText = controlText.slice(start);
-      return;
-    }
-    const control = controlText.slice(start + 6, end);
-    controlText = controlText.slice(end + 1);
-    guestControl(control);
-  }
-}
+let networkFailed = false;
 function networkFailure() {
-  if (stopping || networkFailed) return;
+  if (stopping() || networkFailed) return;
   networkFailed = true;
-  notify(begun ? 'network-error' : 'error', {message: begun
-    ? 'Network relay disconnected. The VM is still running; save its disk before restarting.'
-    : 'Network relay disconnected before Linux startup completed.'});
+  if (begun()) notify('network-error', {message: 'Network relay disconnected. The VM is still running; save its disk before restarting.'});
+  else sendError('Network relay disconnected before Linux startup completed.');
 }
 // The proof runner inspects the real serial transcript, never a simulated shell.
 // Bounded history avoids retaining unlimited output alongside the VM memory.
 globalThis.stingVM = Object.freeze({
   input,
   transcript: () => transcript,
-  ready: () => begun,
+  ready: begun,
+  state: () => guest.state,
+  history: () => guest.history(),
+  snapshot: () => ({state: protocol.snapshot.state, requestId: protocol.requestId, shellIdle: protocol.shellIdle, history: protocol.snapshot.history()}),
 });
 const originalWrite = term.write.bind(term);
 term.write = (data, callback) => {
   const text = typeof data === 'string' ? data : decoder.decode(data, {stream: true});
   transcript = (transcript + text).slice(-1024 * 1024);
   rolling = (rolling + text).slice(-8192);
-  const panic = !begun && !failureReported && rolling.match(/Kernel panic - not syncing: ([^\r\n]*)\r*\n/);
-  if (panic) {
-    failureReported = true;
-    notify('error', {message: 'Linux kernel panic: ' + panic[1]});
-  }
-  if (!begun && !failureReported && /reboot: System halted\r*\n/.test(rolling)) {
-    failureReported = true;
-    notify('error', {message: 'Linux halted before shell startup. Inspect the retained serial console.'});
+  // Serial output may begin before the runtime promise settles; accept
+  // readiness and failure markers from either pre-ready state.
+  if (guest.in('loading', 'starting')) {
+    const panic = rolling.match(/Kernel panic - not syncing: ([^\r\n]*)\r*\n/);
+    if (panic) sendError('Linux kernel panic: ' + panic[1]);
+    else if (/reboot: System halted\r*\n/.test(rolling)) sendError('Linux halted before shell startup. Inspect the retained serial console.');
   }
   if (coldPrebootRelease && /STING_PREBOOT_CHECKPOINT_V1\r*\n/.test(rolling)) {
     coldPrebootRelease();
   }
   // Guest TTY and QEMU stdio can each apply ONLCR; retain raw diagnostics.
-  if (!begun && /STING_LINUX_READY[^\r\n]*\r*\n/.test(rolling)) {
-    begun = true;
+  if (guest.in('loading', 'starting') && /STING_LINUX_READY[^\r\n]*\r*\n/.test(rolling)) {
+    if (guest.in('loading')) guest.send('loaded');
+    guest.send('ready');
     notify('ready', {detail: rolling.match(/STING_LINUX_READY[^\r\n]*/)[0]});
   }
-  readGuestControls(text);
+  protocol.feed(text);
   originalWrite(data, callback);
 };
 term.loadAddon(master);
@@ -219,12 +115,12 @@ term.registerLinkProvider({provideLinks(lineNumber, callback) {
   }
   callback(links);
 }});
-term.onData(() => { setShellIdle(false); if (!snapshot) notify('activity'); });
+term.onData(() => { protocol.userInput(); if (!protocol.busy) notify('activity'); });
 
 async function boot(message) {
-  if (bootRequested) throw Error('VM already started');
-  bootRequested = true;
+  if (!guest.can('boot')) throw Error('VM already started');
   if (!/^[a-f0-9-]{36}$/.test(message.vmId || '') || !/^[a-f0-9]{64}$/.test(message.shellNonce || '')) throw Error('Invalid VM shell ownership');
+  guest.send('boot');
   vmId = message.vmId;
   shellNonce = message.shellNonce;
   bootController = new AbortController();
@@ -248,7 +144,7 @@ async function boot(message) {
     compilation,
   ]);
   message.disk = null;
-  if (stopping) return;
+  if (stopping()) return;
   const instantiation = new Promise((resolve, reject) => {
     config.instantiateWasm = (imports, receiveInstance) => {
       WebAssembly.instantiate(wasm, imports).then(instance => {
@@ -320,7 +216,7 @@ async function boot(message) {
     throw Error('An explicit network transport must be selected');
   }
   config.onRuntimeInitialized = () => {
-    if (stopping) {
+    if (stopping()) {
       stopRuntime();
       throw new DOMException('VM startup cancelled', 'AbortError');
     }
@@ -363,7 +259,8 @@ async function boot(message) {
     stopRuntime();
     throw error;
   }
-  if (stopping) { stopRuntime(); return; }
+  if (stopping()) { stopRuntime(); return; }
+  if (guest.in('loading')) guest.send('loaded');
   notify('startup', {mode: preboot.mode});
   term.focus();
 }
@@ -374,21 +271,21 @@ window.addEventListener('message', async event => {
     if (message.type === 'boot') await boot(message);
     else if (message.vmId !== vmId) return;
     else if (message.type === 'cancel') {
-      if (!snapshot) input('\x03');
-    } else if (message.type === 'save') requestSnapshot(message.requestId);
-    else if (message.type === 'snapshot-abort' && snapshot?.id === message.requestId) {
-      abortSnapshot(snapshot, message.message || 'Snapshot aborted by host.');
-    } else if (message.type === 'snapshot-ack' && snapshot?.id === message.requestId) {
-      acknowledgeSnapshot(snapshot, message.ok === true);
+      if (!protocol.busy) input('\x03');
+    } else if (message.type === 'save') protocol.request(message.requestId);
+    else if (message.type === 'snapshot-abort' && protocol.requestId === message.requestId) {
+      protocol.abort(message.message || 'Snapshot aborted by host.');
+    } else if (message.type === 'snapshot-ack' && protocol.requestId === message.requestId) {
+      protocol.acknowledge(message.ok === true);
     }
   } catch (error) {
     sendError(error);
   }
 });
 window.addEventListener('pagehide', () => {
-  stopping = true;
+  guest.send('stop');
   bootController?.abort();
-  if (snapshot) clearTimeout(snapshot.deadline);
+  protocol.dispose();
   stopRuntime();
   term.dispose();
 });

@@ -31,6 +31,7 @@
   <button id="save" disabled>Freeze + save disk</button>
   <button id="stop" disabled>Stop VM</button>
   <button id="discard">Discard saved disk</button>
+  <p id="state-line">State <code id="state" data-testid="host-state">stopped</code></p>
   <p id="status" role="status">Not started. A valid committed disk restores on boot. Save only at an idle top-level Bash prompt; running/background changes after a snapshot remain unsaved.</p>
   <p id="save-status" role="status" data-state="stopped">Save requires an observed idle top-level Bash prompt; finish or Ctrl-C any foreground command/login first.</p>
   <button id="recovery-open">Inspect saved disk / recovery</button>

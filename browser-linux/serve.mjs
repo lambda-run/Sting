@@ -2,6 +2,8 @@
 import path from 'node:path';
 import net from 'node:net';
 import {assetBlobPath, readAssetBundle, readAssetResource} from './asset-store.mjs';
+import {createMachine} from './web/machine.mjs';
+import {grantMachine, relayMachine} from './web/machines.mjs';
 
 const root = import.meta.dir;
 const host = '127.0.0.1';
@@ -13,6 +15,7 @@ const relayPort = 18889;
 const children = new Set();
 const sockets = new Set();
 const managementGrant = {kind: 'management', revoked: false};
+const lifecycleHooks = name => ({onReject: record => console.error(`${name} lifecycle ignored ${record.event} in ${record.from}`)});
 const vmGrants = new Map();
 let relayOwner;
 let relayTeardown = Promise.resolve();
@@ -145,7 +148,7 @@ function releaseRelay(owner) {
   if (owner.release) return owner.release;
   const completion = Promise.withResolvers();
   owner.release = completion.promise;
-  owner.cancelled = true;
+  owner.lifecycle.send('release');
   if (owner.grant) revokeVmGrant(owner.grant);
   if (owner.child?.exitCode === null) owner.child.kill();
   for (const connection of owner.callbackConnections) connection.destroy();
@@ -171,7 +174,7 @@ async function startRelay(owner, signal) {
     // Pinned c2w-net splits -p on ":" and cannot express IPv6. Own ::1
     // explicitly and bridge TCP bytes only to its fixed IPv4 guest forward.
     const callback6 = net.createServer(connection => {
-      if (owner.cancelled || !owner.socket || owner.socket.data.closed) { connection.destroy(); return; }
+      if (!owner.lifecycle.in('connected') || owner.socket.data.closed) { connection.destroy(); return; }
       const forward = net.createConnection({host, port: owner.callbackPort});
       for (const stream of [connection, forward]) {
         owner.callbackConnections.add(stream);
@@ -209,12 +212,13 @@ async function startRelay(owner, signal) {
   });
   for (let attempt = 0; attempt < 100; attempt++) {
     signal.throwIfAborted();
-    if (owner.cancelled || owner.child.exitCode !== null) throw Error('Host network relay exited during startup; selected callback requires both loopback families and an unused port');
+    if (!owner.lifecycle.in('starting') || owner.child.exitCode !== null) throw Error('Host network relay exited during startup; selected callback requires both loopback families and an unused port');
     try {
       const socket = await Bun.connect({hostname: host, port: relayPort, socket: {
         data() {}, open(socket) { socket.end(); }, error() {},
       }});
       socket.end();
+      owner.lifecycle.send('listen');
       return;
     } catch { await Bun.sleep(50); }
   }
@@ -236,11 +240,11 @@ function requestGrant(request) {
   if (authorization === `Bearer ${capability}`) return managementGrant;
   if (!authorization?.startsWith('Bearer ')) return null;
   const grant = vmGrants.get(authorization.slice(7));
-  if (!grant || grant.revoked || !grant.owner || grant.owner.cancelled) return null;
+  if (!grant?.lifecycle.in('owned') || !grant.owner.lifecycle.in('listening', 'connected')) return null;
   return grant;
 }
-function revokeVmGrant(grant) {
-  if (grant.revoked) return;
+function revokeVmGrant(grant, event = 'revoke') {
+  if (!grant.lifecycle.send(event)) return;
   grant.revoked = true;
   clearTimeout(grant.expiry);
   vmGrants.delete(grant.capability);
@@ -341,13 +345,13 @@ const server = Bun.serve({hostname: host, port, idleTimeout: 255,
           if (!/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(vmId)) return new Response('Invalid VM identity', {status: 400, headers});
           for (const grant of vmGrants.values()) {
             if (grant.vmId !== vmId) continue;
-            if (grant.owner && !grant.revoked) return new Response('VM identity already owns a relay', {status: 409, headers});
+            if (grant.lifecycle.in('owned')) return new Response('VM identity already owns a relay', {status: 409, headers});
             revokeVmGrant(grant);
           }
           if (vmGrants.size >= 32) return new Response('Pending VM session limit reached', {status: 429, headers});
           token = crypto.randomUUID() + crypto.randomUUID();
-          const grant = {kind: 'vm', vmId, capability: token, owner: null, revoked: false, sockets: new Set(), controller: new AbortController(), expiry: null};
-          grant.expiry = setTimeout(() => revokeVmGrant(grant), 300000);
+          const grant = {kind: 'vm', vmId, capability: token, owner: null, revoked: false, sockets: new Set(), controller: new AbortController(), expiry: null, lifecycle: createMachine(grantMachine, lifecycleHooks('grant'))};
+          grant.expiry = setTimeout(() => revokeVmGrant(grant, 'expire'), 300000);
           vmGrants.set(token, grant);
         }
         return Response.json({capability: token, vmId, authAvailable: true, gatewayUrl: `http://192.168.127.254:${port}/auth`, bridgeUrl: `ws://192.168.127.254:${port}/auth/terminal`}, {headers});
@@ -355,20 +359,21 @@ const server = Bun.serve({hostname: host, port, idleTimeout: 255,
       if (url.pathname === '/network-proof') return new Response('STING_FETCH_ENDPOINT\n', {headers: {...headers, 'Content-Type': 'text/plain', 'Access-Control-Allow-Origin': '*'}});
       if (url.pathname === '/relay') {
         const grant = vmGrants.get(url.searchParams.get('cap'));
-        if (!grant || grant.revoked || grant.owner || grant.vmId !== url.searchParams.get('vmId') || request.headers.get('origin') !== origin) return new Response('Relay capability rejected', {status: 403, headers});
+        if (!grant?.lifecycle.in('pending') || grant.vmId !== url.searchParams.get('vmId') || request.headers.get('origin') !== origin) return new Response('Relay capability rejected', {status: 403, headers});
         const callback = url.searchParams.get('callback');
         const callbackPort = callback ? Number(callback) : null;
         if (callback && (!/^[1-9]\d{3,4}$/.test(callback) || !callbackPorts.has(callbackPort))) return new Response('Only a selected provider registry callback port may be forwarded', {status: 400, headers});
         if (!websocketIntent(request)) return new Response('WebSocket upgrade required', {status: 426, headers});
         if (relayOwner) return new Response('This host relay already has an active or starting VM; stop it before another boot', {status: 409, headers});
-        const owner = {grant, callbackPort, child: null, callback6: null, callbackConnections: new Set(), socket: null, cancelled: false, release: null};
+        const owner = {grant, callbackPort, child: null, callback6: null, callbackConnections: new Set(), socket: null, release: null, lifecycle: createMachine(relayMachine, lifecycleHooks('relay'))};
         grant.owner = owner;
+        grant.lifecycle.send('claim');
         clearTimeout(grant.expiry);
         relayOwner = owner;
         try {
           await startRelay(owner, request.signal);
           request.signal.throwIfAborted();
-          if (owner.cancelled) throw Error('Host relay startup was cancelled');
+          if (!owner.lifecycle.in('listening')) throw Error('Host relay startup was cancelled');
           if (server.upgrade(request, {headers, data: {kind: 'relay', owner, upstream: null, pending: [], closed: false}})) return;
           await releaseRelay(owner);
           return new Response('WebSocket upgrade required', {status: 426, headers});
@@ -441,7 +446,7 @@ const server = Bun.serve({hostname: host, port, idleTimeout: 255,
       }
       if (socket.data.kind !== 'relay') return;
       const owner = socket.data.owner;
-      if (owner !== relayOwner || owner.cancelled) { socket.close(1011, 'Relay ownership ended'); return; }
+      if (owner !== relayOwner || !owner.lifecycle.send('connect')) { socket.close(1011, 'Relay ownership ended'); return; }
       owner.socket = socket;
       owner.grant.sockets.add(socket);
       let upstream;
@@ -450,7 +455,7 @@ const server = Bun.serve({hostname: host, port, idleTimeout: 255,
       upstream.binaryType = 'arraybuffer';
       socket.data.upstream = upstream;
       upstream.onopen = () => {
-        if (socket.data.closed || owner.cancelled || relayOwner !== owner) { upstream.close(); return; }
+        if (socket.data.closed || !owner.lifecycle.in('connected') || relayOwner !== owner) { upstream.close(); return; }
         for (const chunk of socket.data.pending) upstream.send(chunk);
         socket.data.pending = [];
       };

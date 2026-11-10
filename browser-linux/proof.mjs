@@ -101,8 +101,9 @@ try {
     });
   }
   async function saveIdle() {
-    await page.waitForFunction(() => document.getElementById('save-status').dataset.state === 'idle'
-      && !document.getElementById('save').disabled, null, {timeout: 120000});
+    // The explicit host machine (STATES.md) is the source of truth; the save-status attribute must agree.
+    await page.waitForFunction(() => stingHost.state() === 'idle' && stingHost.save() === null
+      && document.getElementById('save-status').dataset.state === 'idle' && !document.getElementById('save').disabled, null, {timeout: 120000});
   }
   async function save() {
     const previous = await committedPointer();

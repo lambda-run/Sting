@@ -1,9 +1,18 @@
+import {createMachine} from './machine.mjs';
+import {authMachine} from './machines.mjs';
 const byId = id => document.getElementById(id);
 let terminal;
 let session;
 let operation;
-let registryLoading = false;
 let providers = [];
+// One owned host operation at a time; `operation` holds its resources.
+const auth = createMachine(authMachine, {
+  onTransition: record => {
+    byId('auth-terminal').dataset.state = record.to;
+    controls();
+  },
+  onReject: record => console.debug('auth: ignored ' + record.event + ' in ' + record.from),
+});
 
 const providerSelect = byId('auth-provider');
 const commandSelect = byId('auth-command');
@@ -31,16 +40,16 @@ byId('auth-run').before(headlessLabel, accountLabel, allLabel, intent);
 
 function loginable(provider) { return provider?.login && provider.available !== false; }
 function controls() {
-  const busy = Boolean(operation);
+  const busy = !auth.in('idle');
   const command = commandSelect.value;
   const selected = providers.find(provider => provider.id === providerSelect.value);
   for (const option of providerSelect.options) option.disabled = command === 'login' && !loginable(providers.find(provider => provider.id === option.value));
-  byId('auth-run').disabled = busy || registryLoading || (command === 'login' && !loginable(selected));
-  byId('auth-cancel').disabled = !busy || operation.cancelled;
-  byId('check-auth').disabled = busy || registryLoading;
-  byId('auth-registry').disabled = busy || registryLoading;
-  providerSelect.disabled = busy || registryLoading || command === 'usage';
-  commandSelect.disabled = busy || registryLoading;
+  byId('auth-run').disabled = busy || (command === 'login' && !loginable(selected));
+  byId('auth-cancel').disabled = !auth.can('cancel');
+  byId('check-auth').disabled = busy;
+  byId('auth-registry').disabled = busy;
+  providerSelect.disabled = busy || command === 'usage';
+  commandSelect.disabled = busy;
   headless.disabled = busy || command !== 'login';
   account.disabled = busy || command !== 'logout' || allAccounts.checked;
   allAccounts.disabled = busy || command !== 'logout';
@@ -52,19 +61,20 @@ commandSelect.onchange = controls;
 providerSelect.onchange = controls;
 allAccounts.onchange = controls;
 
-function claim(kind) {
-  if (operation || registryLoading) return;
-  const owned = {kind, abort: new AbortController(), socket: null, started: false, cancelled: false, closeTimer: null};
+function claim(event) {
+  if (operation || !auth.can(event)) return;
+  const owned = {abort: new AbortController(), socket: null, closeTimer: null};
   operation = owned;
-  controls();
+  auth.send(event);
   return owned;
 }
 function current(owned) { return operation === owned; }
+function cancelled(owned) { return !current(owned) || auth.in('cancelling'); }
 function finish(owned) {
   clearTimeout(owned.closeTimer);
   if (!current(owned)) return;
   operation = undefined;
-  controls();
+  auth.send('done');
 }
 async function getSession(owned) {
   if (session) return session;
@@ -87,7 +97,7 @@ function getTerminal() {
   terminal.open(byId('auth-terminal'));
   terminal.onData(data => {
     const owned = operation;
-    if (owned && !owned.cancelled && owned.started && owned.socket?.readyState === WebSocket.OPEN) owned.socket.send(JSON.stringify({type: 'stdin', data: encode(data)}));
+    if (owned && auth.in('running') && owned.socket?.readyState === WebSocket.OPEN) owned.socket.send(JSON.stringify({type: 'stdin', data: encode(data)}));
   });
   terminal.registerLinkProvider({provideLinks(lineNumber, callback) {
     const line = terminal.buffer.active.getLine(lineNumber - 1)?.translateToString() || '';
@@ -101,9 +111,8 @@ function getTerminal() {
   return terminal;
 }
 byId('auth-registry').onclick = async () => {
-  if (operation || registryLoading) return;
-  registryLoading = true;
-  controls();
+  const owned = claim('registry');
+  if (!owned) return;
   try {
     const response = await fetch('/api/auth/providers');
     if (!response.ok) throw Error('Host registry request failed');
@@ -137,24 +146,24 @@ byId('auth-registry').onclick = async () => {
     if (ports.has(Number(previousPort))) callback.value = previousPort;
     byId('auth-status').textContent = `${providers.length} pinned inventory entries; ${providers.filter(loginable).length} currently advertise login. Inventory is not evidence of completed provider authorization.`;
   } catch (error) { byId('auth-status').textContent = error.message; }
-  finally { registryLoading = false; controls(); }
+  finally { finish(owned); }
 };
 byId('check-auth').onclick = async () => {
   const owned = claim('check');
   if (!owned) return;
   try {
     const credentials = await getSession(owned);
-    if (!current(owned) || owned.cancelled) return;
+    if (cancelled(owned)) return;
     const response = await fetch('/api/auth/check', {method: 'GET', headers: {Authorization: `Bearer ${credentials.capability}`}, signal: owned.abort.signal});
     if (!response.ok) throw Error(await response.text());
     const result = await response.json();
-    if (current(owned) && !owned.cancelled) byId('auth-status').textContent = JSON.stringify(result, null, 2);
+    if (!cancelled(owned)) byId('auth-status').textContent = JSON.stringify(result, null, 2);
   } catch (error) {
-    if (current(owned) && !owned.cancelled) byId('auth-status').textContent = error.message;
+    if (!cancelled(owned)) byId('auth-status').textContent = error.message;
   } finally { finish(owned); }
 };
 byId('auth-run').onclick = async () => {
-  const owned = claim('terminal');
+  const owned = claim('run');
   if (!owned) return;
   try {
     const command = commandSelect.value;
@@ -171,7 +180,7 @@ byId('auth-run').onclick = async () => {
     }
     if (command !== 'login') argv.push('--json');
     const credentials = await getSession(owned);
-    if (!current(owned) || owned.cancelled) return;
+    if (cancelled(owned)) return;
     const term = getTerminal();
     term.writeln('\r\n$ sting-auth ' + argv.join(' '));
     const address = new URL('/auth-terminal?cap=' + encodeURIComponent(credentials.capability), location.href);
@@ -179,9 +188,8 @@ byId('auth-run').onclick = async () => {
     const connection = new WebSocket(address);
     owned.socket = connection;
     connection.onopen = () => {
-      if (!current(owned) || owned.cancelled) { connection.close(); return; }
+      if (!current(owned) || !auth.send('open')) { connection.close(); return; }
       connection.send(JSON.stringify({type: 'start', argv, cols: term.cols, rows: term.rows}));
-      owned.started = true;
       term.focus();
     };
     connection.onmessage = event => {
@@ -196,23 +204,23 @@ byId('auth-run').onclick = async () => {
       }
     };
     connection.onerror = () => {
-      if (current(owned) && !owned.cancelled) byId('auth-status').textContent = 'Authenticated host terminal connection failed.';
+      if (!cancelled(owned)) byId('auth-status').textContent = 'Authenticated host terminal connection failed.';
     };
     connection.onclose = () => { finish(owned); };
   } catch (error) {
-    if (current(owned) && !owned.cancelled) byId('auth-status').textContent = error.message;
+    if (!cancelled(owned)) byId('auth-status').textContent = error.message;
     owned.socket?.close();
     finish(owned);
   }
 };
 byId('auth-cancel').onclick = () => {
   const owned = operation;
-  if (!owned || owned.cancelled) return;
-  owned.cancelled = true;
+  if (!owned) return;
+  const wasRunning = auth.in('running');
+  if (!auth.send('cancel')) return;
   owned.abort.abort();
   byId('auth-status').textContent = 'Cancelling the owned host operation.';
-  controls();
-  if (owned.started && owned.socket?.readyState === WebSocket.OPEN) {
+  if (wasRunning && owned.socket?.readyState === WebSocket.OPEN) {
     owned.socket.send(JSON.stringify({type: 'stdin', data: encode('\x03')}));
     owned.closeTimer = setTimeout(() => {
       owned.socket.close(1000, 'Auth cancellation deadline');
@@ -226,11 +234,13 @@ byId('auth-cancel').onclick = () => {
 window.addEventListener('pagehide', () => {
   const owned = operation;
   if (owned) {
-    owned.cancelled = true;
+    auth.send('cancel');
     owned.abort.abort();
     clearTimeout(owned.closeTimer);
     owned.socket?.close();
   }
   terminal?.dispose();
 });
+globalThis.stingAuth = Object.freeze({state: () => auth.state, history: () => auth.history()});
+byId('auth-terminal').dataset.state = auth.state;
 controls();

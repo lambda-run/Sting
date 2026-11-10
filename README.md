@@ -129,6 +129,8 @@ bun browser-linux/check-artifacts.mjs
 bun browser-linux/serve.mjs
 ```
 
+Every lifecycle in the browser surfaces (page, save transaction, guest frame, snapshot handshake, auth panel, server grants and relay) is an explicit state machine in [browser-linux/web/machines.mjs](browser-linux/web/machines.mjs), documented with diagrams in [browser-linux/STATES.md](browser-linux/STATES.md) and inspectable at runtime via `stingHost`, `stingVM`, `stingAuth` and `body[data-state]`. `bun test` (in `browser-linux/`) checks the tables and the guest protocol without a build; `bun test/host.browser.mjs` drives the real page in Chromium against a protocol-faithful fake guest.
+
 Open `http://127.0.0.1:8788/`. The loopback server supplies the COOP/COEP isolation required by shared WebAssembly memory. Generated SDK checkouts, binaries and browser assets stay under `browser-linux/.deps/` and `browser-linux/public/`; the runtime/source/image pins and patch checksum are in `browser-linux/runtime.lock.json`. The complete packaged AuthEngine and its baseline native addon accompany both executables.
 
 Public artifacts use a frozen version prefix for coherent scripts/workers and separate content-addressed payload URLs for cross-build cache reuse. Keep `public/.asset-store` when refreshing producer outputs: it preserves bytes behind old immutable URLs. Current pointers, authentication/session APIs and WebSocket upgrades remain uncached. Browser cache heuristics still apply; immutable headers do not guarantee that a large data package is stored.

@@ -1,42 +1,60 @@
+import {createMachine} from './machine.mjs';
+import {hostMachine, saveMachine} from './machines.mjs';
 const element = id => document.getElementById(id);
 const diskPattern = /^sting-disk-[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}\.img$/;
 const lockName = 'sting-browser-disk';
+// `host` is the single source of truth for what the page may do next. `vm`,
+// `action` and `snapshot` are the resources owned while in a given state.
 let vm = null;
 let action = null;
 let snapshot = null;
-let stopPending = false;
 let recoveryView = null;
-const status = message => { element('status').textContent = message; };
-function controls() {
-  const running = !!vm;
-  const busy = !!action || stopPending;
-  element('cancel').disabled = !running || !vm.ready || busy;
-  element('stop').disabled = (!running && action?.kind !== 'starting') || stopPending;
-  element('save').disabled = !running || !vm.ready || !vm.idle || busy;
-  for (const id of ['start', 'transport', 'auth-mode', 'callback-port', 'discard', 'recovery-open', 'recovery-refresh', 'recovery-use']) {
-    element(id).disabled = running || busy;
-  }
-  const state = snapshot ? 'saving' : running ? (vm.idle ? 'idle' : 'foreground') : 'stopped';
-  element('save-status').dataset.state = state;
-  element('save-status').textContent = snapshot
-    ? 'Save owns the terminal and disk transaction until acknowledgement and guest thaw. Stop waits for it.'
-    : running
-      ? vm.idle
-        ? 'Top-level Bash is idle. Save is available. A running VM can still make unsaved background writes after any snapshot.'
-        : 'Save requires an idle top-level Bash prompt. Finish, exit, or Ctrl-C the foreground command/login first; no save command is sent to its stdin.'
-      : 'The last committed disk is retained until an explicit discard. Recovery never automatically selects an uncommitted image.';
+const rejected = [];
+const host = createMachine(hostMachine, {
+  onTransition: record => { announce(record); controls(); },
+  onReject: record => {
+    rejected.push(record);
+    if (rejected.length > 64) rejected.shift();
+    console.debug('host: ignored ' + record.event + ' in ' + record.from);
+  },
+});
+function announce(record) {
+  document.body.dataset.state = record.to;
+  window.dispatchEvent(new CustomEvent('sting:state', {detail: record}));
 }
-function claim(kind) {
-  if (action) return null;
+const status = message => { element('status').textContent = message; };
+const saveNotes = {
+  saving: 'Save owns the terminal and disk transaction until acknowledgement and guest thaw. Stop waits for it.',
+  idle: 'Top-level Bash is idle. Save is available. A running VM can still make unsaved background writes after any snapshot.',
+  foreground: 'Save requires an idle top-level Bash prompt. Finish, exit, or Ctrl-C the foreground command/login first; no save command is sent to its stdin.',
+  stopped: 'The last committed disk is retained until an explicit discard. Recovery never automatically selects an uncommitted image.',
+};
+function controls() {
+  const state = host.state;
+  const running = !!vm;
+  element('cancel').disabled = !host.in('foreground', 'idle');
+  element('stop').disabled = !running && !host.in('starting') || host.in('stopping');
+  element('save').disabled = !host.in('idle');
+  for (const id of ['start', 'transport', 'auth-mode', 'callback-port', 'discard', 'recovery-open', 'recovery-refresh', 'recovery-use']) {
+    element(id).disabled = !host.in('stopped');
+  }
+  const saveState = host.in('saving') ? 'saving' : host.in('idle') ? 'idle' : running ? 'foreground' : 'stopped';
+  element('save-status').dataset.state = saveState;
+  element('save-status').textContent = saveNotes[saveState];
+  element('state').textContent = state + (snapshot ? ' · save ' + snapshot.machine.state : '');
+}
+function claim(kind, event) {
+  if (action || !host.can(event)) return null;
   let finish;
   const operation = {kind, controller: new AbortController(), done: new Promise(resolve => { finish = resolve; }), finish: () => finish()};
   action = operation;
-  controls();
+  host.send(event);
   return operation;
 }
-function release(operation) {
+function release(operation, event) {
   if (action === operation) action = null;
   operation.finish();
+  if (event) host.send(event);
   controls();
 }
 function checkSignal(signal) {
@@ -144,7 +162,7 @@ async function persistSnapshot(directory, transaction, bytes, previous) {
     const pointer = {file: name, bytes: bytes.byteLength, savedAt: new Date().toISOString()};
     const token = JSON.stringify(pointer);
     await writeFile(directory, 'sting-current.json', token, signal);
-    transaction.committed = true;
+    transaction.machine.send('commit');
     transaction.owner.loadedToken = token;
     // Validate the committed pointer and image before deleting even the previous image.
     const committed = await committedDisk(directory);
@@ -173,6 +191,7 @@ function revokeSession(owner) {
     keepalive: true,
   }).catch(() => { /* Disconnect and pending-grant expiry also revoke server ownership. */ });
 }
+// Tears down the frame. Callers own the host transition that follows.
 function destroyVM(owner, message) {
   if (!owner || vm !== owner) return;
   revokeSession(owner);
@@ -187,7 +206,6 @@ function destroyVM(owner, message) {
     log.textContent = serial;
     element('vm').replaceChildren(log);
   }
-  controls();
   status(message || 'Stopped. The last complete snapshot is retained; changes made by the running VM after it were not saved.');
 }
 function bounded(promise, milliseconds, message) {
@@ -195,10 +213,10 @@ function bounded(promise, milliseconds, message) {
   return Promise.race([promise, new Promise((_, reject) => { timeout = setTimeout(() => reject(Error(message)), milliseconds); })])
     .finally(() => clearTimeout(timeout));
 }
+// The only path from a live VM back to `stopped`, whether the user clicked
+// Stop, the guest reported a fatal error, or a save transaction failed.
 async function stopVM(message) {
-  if (stopPending) return;
-  stopPending = true;
-  controls();
+  if (!host.send('stop')) return;
   const owner = vm;
   const operation = action;
   if (operation) {
@@ -207,12 +225,16 @@ async function stopVM(message) {
     await operation.done;
   }
   if (owner) destroyVM(owner, message);
-  stopPending = false;
-  controls();
+  else if (message) status(message);
+  host.send('done');
+}
+function shellState(owner, idle) {
+  owner.idle = idle;
+  host.send(idle ? 'idle' : 'busy');
 }
 element('start').onclick = async () => {
-  if (vm || action || stopPending) return;
-  const operation = claim('starting');
+  const operation = claim('starting', 'start');
+  if (!operation) return;
   const launch = {id: crypto.randomUUID(), session: null};
   operation.launch = launch;
   status('Booting Linux: preparing transport and inspecting saved ext4 state…');
@@ -245,6 +267,7 @@ element('start').onclick = async () => {
     owner = Object.assign(launch, {frame, loadedToken: restored.token, ready: false, idle: false, bootAt: performance.now()});
     const shellNonce = crypto.randomUUID().replaceAll('-', '') + crypto.randomUUID().replaceAll('-', '');
     vm = owner;
+    host.send('frame');
     frame.onload = () => {
       if (vm !== owner || owner.bootSent) return;
       owner.bootSent = true;
@@ -260,69 +283,86 @@ element('start').onclick = async () => {
     owner.bootDeadline = setTimeout(() => {
       if (vm === owner) void stopVM('Linux boot deadline exceeded. Inspect the serial console before restarting.');
     }, 300000);
+    release(operation);
   } catch (error) {
     revokeSession(launch);
     if (owner) destroyVM(owner, error.message);
     else status(error.message);
+    // A stop requested during startup lands in `stopping`; stopVM finishes it.
+    release(operation, host.in('starting') ? 'fail' : null);
+    if (host.in('booting') && !vm) { host.send('stop'); host.send('done'); }
     if (error.recovery) {
-      try { await inspectRecovery(operation); } catch (inspection) { status(error.message + ' Recovery inspection failed: ' + inspection.message); }
+      const inspection = claim('recovering', 'inspect');
+      if (inspection) {
+        try { await inspectRecovery(inspection); } catch (problem) { status(error.message + ' Recovery inspection failed: ' + problem.message); }
+        finally { release(inspection, 'done'); }
+      }
     }
-  } finally {
-    release(operation);
   }
 };
-element('cancel').onclick = () => { if (vm && !action && !stopPending) send(vm, 'cancel'); };
+element('cancel').onclick = () => { if (host.in('foreground', 'idle')) send(vm, 'cancel'); };
 element('save').onclick = async () => {
-  if (!vm || !vm.ready || action || stopPending) return;
-  if (!vm.idle) { status('Save requires an idle top-level Bash prompt. Finish or Ctrl-C the foreground command/login first.'); return; }
+  if (!host.in('idle')) { status(saveNotes.foreground); return; }
   const owner = vm;
-  const operation = claim('saving');
+  const operation = claim('saving', 'save');
+  if (!operation) return;
   let deliver, finish;
-  const transaction = {id: crypto.randomUUID(), owner, operation, sent: false, committed: false,
+  const transaction = {id: crypto.randomUUID(), owner, operation, machine: createMachine(saveMachine, {onTransition: controls}),
     data: new Promise(resolve => { deliver = resolve; }), result: new Promise(resolve => { finish = resolve; }), deliver, finish};
   snapshot = transaction;
+  const save = transaction.machine;
+  const committed = () => save.history().some(record => record.event === 'commit');
   controls();
   let failure;
   try {
     status('Waiting for origin-wide disk ownership before requesting a safe guest freeze…');
     await diskLock(operation, async directory => {
+      save.send('lock');
       const previous = await committedDisk(directory);
       if (previous.token !== owner.loadedToken) throw Error('Another tab changed the committed disk since this VM loaded. Stop and restore the newer disk, or explicitly recover/discard it; this VM will not overwrite it.');
       if (vm !== owner || !owner.idle) throw Error('Bash is no longer idle. Finish or Ctrl-C the foreground command/login, then retry Save.');
-      transaction.sent = true;
+      save.send('request');
       status('Freezing guest ext4 at the observed top-level Bash prompt…');
       send(owner, 'save', {requestId: transaction.id});
       try {
         const captured = await bounded(transaction.data, 70000, 'Guest snapshot request deadline exceeded');
         if (captured.error) throw Error(captured.error);
         checkSignal(operation.controller.signal);
+        save.send('capture');
         status('Writing frozen ext4 image, then atomically committing its OPFS pointer…');
         const writeDeadline = setTimeout(() => operation.controller.abort(Error('Snapshot write deadline exceeded; prior images retained')), 85000);
         try { await persistSnapshot(directory, transaction, captured.bytes, previous); }
         finally { clearTimeout(writeDeadline); }
+        save.send('ack');
         send(owner, 'snapshot-ack', {requestId: transaction.id, ok: true});
       } catch (error) {
         failure = error;
+        save.send('fail');
         send(owner, 'snapshot-abort', {requestId: transaction.id, message: error.message});
       }
       try {
         const result = await bounded(transaction.result, 25000, 'Guest thaw confirmation deadline exceeded');
-        if (result.fatal) destroyVM(owner, result.message);
+        save.send('thawed');
+        if (result.fatal) void stopVM(result.message);
         if (!result.ok) failure ||= Error(result.message);
       } catch (error) {
         failure ||= error;
-        destroyVM(owner, error.message + '. VM stopped; committed images retained.');
+        save.send('fail');
+        void stopVM(error.message + '. VM stopped; committed images retained.');
       }
       if (failure) throw failure;
     });
-    if (vm === owner) status('Frozen ext4 disk saved atomically to OPFS; guest resumed. The running VM can make further unsaved background writes.');
+    if (host.in('saving')) status('Frozen ext4 disk saved atomically to OPFS; guest resumed. The running VM can make further unsaved background writes.');
   } catch (error) {
-    if (vm === owner) status(transaction.committed
+    if (save.can('fail')) save.send('fail');
+    if (host.in('saving')) status(committed()
       ? 'Disk snapshot committed, but the save/resume operation reported a failure: ' + error.message
       : 'Save failed; existing committed disk and recovery candidates retained: ' + error.message);
   } finally {
     if (snapshot === transaction) snapshot = null;
-    release(operation);
+    release(operation, 'saved');
+    // Replay the shell state observed while the transaction owned the terminal.
+    if (vm === owner && owner.idle) host.send('idle');
   }
 };
 element('stop').onclick = () => { void stopVM(); };
@@ -363,19 +403,20 @@ async function inspectRecovery(operation) {
   element('recovery').hidden = false;
 }
 async function openRecovery() {
-  if (vm || action || stopPending) return;
-  const operation = claim('recovering');
+  const operation = claim('recovering', 'inspect');
+  if (!operation) return;
   try { await inspectRecovery(operation); }
   catch (error) { status('Recovery inspection failed; no images removed: ' + error.message); }
-  finally { release(operation); }
+  finally { release(operation, 'done'); }
 }
 element('recovery-open').onclick = openRecovery;
 element('recovery-refresh').onclick = openRecovery;
 element('recovery-use').onclick = async () => {
-  if (vm || action || stopPending || !recoveryView) return;
+  if (!recoveryView) return;
   const name = element('recovery-images').value;
   if (!recoveryView.candidates.some(candidate => candidate.name === name && candidate.valid)) { status('Choose a structurally valid recovery image first.'); return; }
-  const operation = claim('recovering');
+  const operation = claim('recovering', 'inspect');
+  if (!operation) return;
   try {
     if (!confirm('Use ' + name + ' as the committed disk? It may contain uncommitted guest state. This replaces only the metadata pointer; all images are retained.')) return;
     await diskLock(operation, async directory => {
@@ -387,11 +428,11 @@ element('recovery-use').onclick = async () => {
     await inspectRecovery(operation);
     status('Selected recovery image committed explicitly. Boot / restore will use it; other images were retained.');
   } catch (error) { status('Recovery failed; images retained: ' + error.message); }
-  finally { release(operation); }
+  finally { release(operation, 'done'); }
 };
 element('discard').onclick = async () => {
-  if (vm || action || stopPending) { status('Stop the VM and wait for its disk transaction before discarding saved disks.'); return; }
-  const operation = claim('discarding');
+  const operation = claim('discarding', 'discard');
+  if (!operation) { status('Stop the VM and wait for its disk transaction before discarding saved disks.'); return; }
   try {
     const discarded = await diskLock(operation, async directory => {
       if (!confirm('Permanently delete every saved VM disk and recovery candidate for this browser origin, including guest credentials and files? This cannot be undone. Other running tabs will not be allowed to overwrite a newer disk silently.')) return false;
@@ -411,7 +452,7 @@ element('discard').onclick = async () => {
       status('All saved disks and recovery candidates discarded explicitly. Next boot creates a clean writable overlay.');
     }
   } catch (error) { status('Discard failed or was partial: ' + error.message + '. Inspect recovery before booting.'); }
-  finally { release(operation); }
+  finally { release(operation, 'done'); }
 };
 window.addEventListener('message', event => {
   const owner = vm;
@@ -419,19 +460,18 @@ window.addEventListener('message', event => {
   const message = event.data;
   if (!message || message.vmId !== owner.id) return;
   if (message.type === 'shell-state') {
-    owner.idle = message.idle === true;
-    controls();
+    shellState(owner, message.idle === true);
   } else if (message.type === 'activity') {
-    owner.idle = false;
-    controls();
+    shellState(owner, false);
   } else if (message.type === 'startup') {
     owner.startupMode = message.mode;
-    if (!owner.ready) status((message.mode === 'resume' ? 'Resuming immutable native Linux preboot' : 'Cold-booting Linux')
+    if (host.send('startup') === 'booting') status((message.mode === 'resume' ? 'Resuming immutable native Linux preboot' : 'Cold-booting Linux')
       + '; writable ext4 and this runtime’s entropy, clock and transport are bound independently…');
   } else if (message.type === 'ready') {
     clearTimeout(owner.bootDeadline);
     owner.ready = true;
-    controls();
+    if (host.send('ready') !== 'foreground') return;
+    if (owner.idle) host.send('idle');
     const resumed = /(?:^| )startup=resume(?: |$)/.test(message.detail);
     status((resumed ? 'Native-preboot Linux resumed.' : 'Cold-booted Linux ready.')
       + ' Interactive terminal and Ctrl-C are live; Save becomes available only at an observed idle top-level Bash prompt.');
@@ -439,7 +479,7 @@ window.addEventListener('message', event => {
       + ((performance.now() - owner.bootAt) / 1000).toFixed(3) + ' s (this run; includes browser setup); ' + message.detail;
   } else if (['snapshot', 'snapshot-result', 'snapshot-cancelled'].includes(message.type)) {
     const transaction = snapshot;
-    if (!transaction || transaction.owner !== owner || message.requestId !== transaction.id || !transaction.sent) return;
+    if (!transaction || transaction.owner !== owner || message.requestId !== transaction.id || !transaction.machine.in('requested', 'writing', 'committed', 'thawing', 'aborting')) return;
     if (message.type === 'snapshot') {
       if (transaction.received) return;
       transaction.received = true;
@@ -462,7 +502,7 @@ window.addEventListener('message', event => {
   }
 });
 window.addEventListener('beforeunload', event => {
-  if (vm || action) {
+  if (!host.in('stopped')) {
     event.preventDefault();
     event.returnValue = 'The running VM may have unsaved background writes. An active save must finish before leaving.';
   }
@@ -477,4 +517,14 @@ window.addEventListener('pagehide', () => {
     vm = null;
   }
 });
+// Read-only view for proof runners and agents: which state the page is in,
+// how it got there, and which guest messages were ignored as out of order.
+globalThis.stingHost = Object.freeze({
+  state: () => host.state,
+  history: () => host.history(),
+  rejected: () => rejected.slice(),
+  save: () => snapshot ? {id: snapshot.id, state: snapshot.machine.state, history: snapshot.machine.history()} : null,
+  vm: () => vm ? {id: vm.id, ready: vm.ready, idle: vm.idle, startupMode: vm.startupMode ?? null} : null,
+});
+document.body.dataset.state = host.state;
 controls();

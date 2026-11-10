@@ -9,7 +9,7 @@ const bundle = manifest.assetBundle;
 if (!/^[a-f0-9]{64}$/.test(bundle?.sha256 || '') || bundle.prefix !== '/assets/' + bundle.sha256 + '/') throw Error('Missing immutable runtime bundle identity');
 const frozenManifest = await Bun.file(path.join(directory, '.asset-store/versions', bundle.sha256 + '.json')).json();
 if (JSON.stringify(frozenManifest) !== JSON.stringify(manifest)) throw Error('Current pointer and immutable version manifest disagree');
-const required = ['out.js', 'qemu-system-x86_64.wasm', 'qemu-base.data', 'qemu-base.json', 'packages.mjs', 'vm.html', 'vm.mjs', 'arg-module.js', 'kernel.bzImage', 'kernel.config', 'blank-disk.img', 'c2w-net-proxy.wasm.gzip', 'hot/sting-go', 'hot/sting-c', 'hot/sting-auth', 'hot/'+nativeAddonFilename, 'hot/sting-auth.provenance.json', 'hot/entry', 'dist/stack.js', 'dist/stack-worker.js'];
+const required = ['out.js', 'qemu-system-x86_64.wasm', 'qemu-base.data', 'qemu-base.json', 'packages.mjs', 'machine.mjs', 'machines.mjs', 'guest-protocol.mjs', 'vm.html', 'vm.mjs', 'arg-module.js', 'kernel.bzImage', 'kernel.config', 'blank-disk.img', 'c2w-net-proxy.wasm.gzip', 'hot/sting-go', 'hot/sting-c', 'hot/sting-auth', 'hot/'+nativeAddonFilename, 'hot/sting-auth.provenance.json', 'hot/entry', 'dist/stack.js', 'dist/stack-worker.js'];
 required.push('runtime-poll.js', 'runtime-poll-probe.c', 'poll-probe.js', 'poll-probe.wasm', 'poll-proof.html', 'boot-spec.json', 'boot-initconfig.json');
 required.push('hot/callback-forwarder', 'hot/sting-callback.service', 'hot/memory.c', 'hot/strings.c', 'hot/code-cache.c');
 required.push('guest-packages.tsv', 'licenses/guest-debian-docs.tar.gz');

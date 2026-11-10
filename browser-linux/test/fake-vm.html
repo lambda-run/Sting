@@ -1,0 +1,78 @@
+<!doctype html><html><meta charset="utf-8"><body style="margin:0;background:#000;color:#9f9;font:13px monospace"><pre id="log"></pre>
+<script>
+// Protocol-faithful stand-in for vm.html: speaks exactly the postMessage
+// protocol app.mjs expects (startup, ready, shell-state, snapshot handshake)
+// without QEMU, so the host controller can be exercised in a real browser in
+// seconds. Scenarios come from the parent page's ?scenario= query.
+const scenario = new URLSearchParams(parent.location.search).get('scenario') || 'ok';
+const log = document.getElementById('log');
+let transcript = '';
+let vmId = null;
+let begun = false;
+let bootDiskBytes = null;
+let pendingSave = null;
+const write = text => { transcript += text + '\n'; log.textContent = transcript; };
+const notify = (type, fields = {}, transfer = []) => parent.postMessage({type, vmId, ...fields}, location.origin, transfer);
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+function ext4Image(blocks = 64) {
+  const bytes = new ArrayBuffer(blocks * 1024);
+  const view = new DataView(bytes, 1024, 1024);
+  view.setUint32(0x04, blocks, true);
+  view.setUint32(0x18, 0, true);
+  view.setUint16(0x38, 0xef53, true);
+  return bytes;
+}
+globalThis.stingVM = Object.freeze({
+  input: data => { write('input: ' + JSON.stringify(data)); notify('activity'); return true; },
+  transcript: () => transcript,
+  ready: () => begun,
+  state: () => (begun ? 'ready' : vmId ? 'starting' : 'created'),
+  bootDiskBytes: () => bootDiskBytes,
+});
+window.addEventListener('message', async event => {
+  if (event.origin !== location.origin || event.source !== parent) return;
+  const message = event.data;
+  if (message.type === 'boot') {
+    vmId = message.vmId;
+    bootDiskBytes = message.disk ? message.disk.byteLength : null;
+    write('boot transport=' + message.transport + ' disk=' + bootDiskBytes + ' scenario=' + scenario);
+    await sleep(50);
+    notify('startup', {mode: 'cold'});
+    await sleep(50);
+    if (scenario === 'boot-fail') { notify('error', {message: 'Linux kernel panic: fake guest asked to fail'}); return; }
+    if (scenario === 'hang') return;
+    begun = true;
+    write('STING_LINUX_READY kernel=6.6.0 ram=536870912 swap=0 startup=cold runtime=' + crypto.randomUUID());
+    notify('ready', {detail: 'STING_LINUX_READY kernel=6.6.0 ram=536870912 swap=0 startup=cold runtime=fake'});
+    notify('shell-state', {idle: true});
+    return;
+  }
+  if (message.vmId !== vmId) return;
+  if (message.type === 'cancel') { write('cancel'); notify('shell-state', {idle: true}); }
+  else if (message.type === 'save') {
+    write('save ' + message.requestId);
+    notify('shell-state', {idle: false});
+    if (scenario === 'save-fail') {
+      await sleep(20);
+      notify('snapshot-cancelled', {requestId: message.requestId, message: 'fake guest refused to freeze'});
+      notify('snapshot-result', {requestId: message.requestId, ok: false, fatal: false, message: 'fake guest refused to freeze'});
+      notify('shell-state', {idle: true});
+      return;
+    }
+    pendingSave = message.requestId;
+    const bytes = ext4Image();
+    notify('snapshot', {requestId: message.requestId, bytes}, [bytes]);
+  } else if (message.type === 'snapshot-ack' && message.requestId === pendingSave) {
+    pendingSave = null;
+    write('ack ok=' + message.ok);
+    await sleep(20);
+    notify('snapshot-result', {requestId: message.requestId, ok: message.ok, fatal: false, message: message.ok ? 'Guest resumed.' : 'Guest resumed without a committed acknowledgement.'});
+    notify('shell-state', {idle: true});
+  } else if (message.type === 'snapshot-abort' && message.requestId === pendingSave) {
+    pendingSave = null;
+    write('abort ' + message.message);
+    notify('snapshot-result', {requestId: message.requestId, ok: false, fatal: false, message: message.message});
+    notify('shell-state', {idle: true});
+  }
+});
+</script></body></html>
