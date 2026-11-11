@@ -45,7 +45,7 @@ struct VZLaunch {
         var identifier: URL = URL(fileURLWithPath:
             NSHomeDirectory() + "/.local/share/sting/vmvz/vz-identifier")
         var cmdline: String =
-            "console=ttyS0 panic=1 oops=panic printk.devkmsg=on quiet"
+            "console=hvc0 panic=1 oops=panic printk.devkmsg=on"
 
         static func parse(_ argv: [String]) throws -> Config {
             var c = Config()

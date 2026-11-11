@@ -72,8 +72,10 @@ func main() {
 	brokerLog, lerr := os.OpenFile("/var/log/vmbroker.log",
 		os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
 	cmd.Stdout, cmd.Stdin = os.Stdout, os.Stdin
+	// Tee the broker's log to the file AND the console — a guest-side
+	// rejection is otherwise invisible on the host.
 	if lerr == nil {
-		cmd.Stderr = brokerLog
+		cmd.Stderr = io.MultiWriter(brokerLog, os.Stderr)
 	} else {
 		cmd.Stderr = os.Stderr
 	}
