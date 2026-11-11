@@ -47,14 +47,28 @@ type Conn struct {
 // plus channel session negotiation. The returned Conn is not yet admitted;
 // every op is charged against cfg.Policy through the admission exchange.
 func Connect(ctx context.Context, cfg Config) (*Conn, error) {
-	conn, err := net.Dial("unix", cfg.Sock)
-	if err != nil {
-		return nil, fmt.Errorf("vmclient: dial %s: %w", cfg.Sock, err)
-	}
-	stream, err := vmwire.Establish2(ctx, conn, false, cfg.Identity,
-		cfg.Binding, cfg.Required)
-	if err != nil {
+	// A vsock-bridge accept can reset a fresh conn while the guest is busy —
+	// a handshake aborted by conn death surfaces as ErrTLSAuth like a real
+	// auth failure, so retry a couple of times before reporting it.
+	var stream *vmwire.ReadyStream2
+	var conn net.Conn
+	var err error
+	for i := 0; i < 3; i++ {
+		conn, err = net.Dial("unix", cfg.Sock)
+		if err != nil {
+			return nil, fmt.Errorf("vmclient: dial %s: %w", cfg.Sock, err)
+		}
+		stream, err = vmwire.Establish2(ctx, conn, false, cfg.Identity,
+			cfg.Binding, cfg.Required)
+		if err == nil {
+			break
+		}
 		conn.Close()
+		if !errors.Is(err, vmwire.ErrTLSAuth) {
+			return nil, fmt.Errorf("vmclient: establish: %w", err)
+		}
+	}
+	if err != nil {
 		return nil, fmt.Errorf("vmclient: establish: %w", err)
 	}
 	session, err := vmwire.NewChannelSession2(stream, cfg.Binding, false)
