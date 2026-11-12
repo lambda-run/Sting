@@ -157,6 +157,13 @@ if test "$MODE" = launchd; then
     printf '\t<key>StandardErrorPath</key><string>%s</string>\n' "$LOG"
     printf '</dict></plist>\n'
   } > "$PLIST"
+  # launchd appends forever; keep three rotated generations on each reload.
+  i=2; while test "$i" -ge 0; do
+    test -f "$LOG.$i" && mv "$LOG.$i" "$LOG.$((i + 1))"
+    i=$((i - 1))
+  done
+  test -f "$LOG" && mv "$LOG" "$LOG.0"
+  rm -f "$LOG.3"
   launchctl unload "$PLIST" 2>/dev/null || true
   launchctl load -w "$PLIST"
   echo "launchd: $PLIST loaded (sock $SOCK, log $LOG)"
