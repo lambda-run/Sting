@@ -317,7 +317,10 @@ func New(lower string, opts Options) (*Sandbox, error) {
 	}
 	if opts.EnvID == "" {
 		// Upload the host project's captured manifest into the workspace.
+		// A failed upload still owes the guest a Destroy — without it the
+		// created sandbox survives until the broker's lease TTL reaps it.
 		if err := sb.upload(ctx); err != nil {
+			_ = sb.Close()
 			return nil, fmt.Errorf("sandbox: upload: %w", err)
 		}
 	}

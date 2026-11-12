@@ -3,6 +3,7 @@ package vmwire
 import (
 	"context"
 	"errors"
+	"fmt"
 	"time"
 )
 
@@ -406,8 +407,12 @@ func (d *ChannelData2) receive(ctx context.Context, deliver func(ChannelEvent2) 
 			d.idle = false
 			return ErrIdle
 		}
+		// Inbound faults still fence as ErrWindow, but keep the wrapped
+		// cause in the message: a bare "invalid channel receive window"
+		// hides whether the peer sent a bad frame or simply went away,
+		// and the distinction is the whole diagnosis on a wedge.
 		if !errors.Is(err, ErrWindow) {
-			err = ErrWindow
+			err = fmt.Errorf("%w: %v", ErrWindow, err)
 		}
 		return d.failNow(final, ctx, disarm, err)
 	}

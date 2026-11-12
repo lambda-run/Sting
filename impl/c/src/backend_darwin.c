@@ -1710,10 +1710,11 @@ st_sandbox *st_sandbox_new(const char *lower, const st_sandbox_opts *opts)
 	}
 	st_vmclient_close(c);
 	/* Upload the host project (each exec opens a fresh conn); env-mode
-	 * workspaces run on the env's tree instead. */
+	 * workspaces run on the env's tree instead. A failed upload still owes
+	 * the guest a Destroy — without it the created sandbox survives until
+	 * the broker's lease TTL reaps it. */
 	if (!sb->is_env && sandbox_upload(sb) < 0) {
-		free_identity(&sb->id);
-		free(sb);
+		st_sandbox_free(sb);
 		return NULL;
 	}
 	return sb;

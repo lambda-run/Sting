@@ -643,7 +643,7 @@ func TestChannelData2TruncatedPayloadNotDelivered(t *testing.T) {
 	p.serverRaw.Close()
 	calls := 0
 	err = p.client.Receive(context.Background(), func(ChannelEvent2) error { calls++; return nil })
-	if err != ErrWindow || p.client.live() || calls != 0 {
+	if !errors.Is(err, ErrWindow) || p.client.live() || calls != 0 {
 		t.Fatal("truncated payload delivered or owner not fenced", err, p.client.live(), calls)
 	}
 	w := p.client.windows.slots[1].receive
