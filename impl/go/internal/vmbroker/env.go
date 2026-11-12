@@ -321,7 +321,10 @@ func envSidecar(target [16]byte, doc any) (digest []byte, n int, err error) {
 	if err != nil {
 		return nil, 0, err
 	}
-	path := filepath.Join("/var/sting", "env-"+hex.EncodeToString(target[:])+".json")
+	if err := os.MkdirAll(sidecarRoot, 0o755); err != nil {
+		return nil, 0, err
+	}
+	path := filepath.Join(sidecarRoot, "env-"+hex.EncodeToString(target[:])+".json")
 	if err := os.WriteFile(path, data, 0o600); err != nil {
 		return nil, 0, err
 	}

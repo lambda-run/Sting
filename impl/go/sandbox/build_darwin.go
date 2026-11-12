@@ -477,12 +477,13 @@ func gbHostTar(root string) ([]byte, error) {
 		if hdr.Typeflag != tar.TypeReg {
 			return nil
 		}
-		f, err := os.Open(path)
+		f, restore, err := gbReadFile(path, fi.Mode())
 		if err != nil {
 			return err
 		}
 		_, err = io.Copy(tw, f)
 		f.Close()
+		restore()
 		return err
 	})
 	if err != nil {
@@ -492,6 +493,30 @@ func gbHostTar(root string) ([]byte, error) {
 		return nil, err
 	}
 	return buf.Bytes(), nil
+}
+
+// gbReadFile opens path for reading, borrowing owner-read when the file
+// denies it: farm entries are hardlinks to content-addressed objects the
+// store keeps under their manifest mode (an execute-only suid helper has
+// no owner-read bit), so the open gets a temporary chmod that the restore
+// func reverts — verify checks the object inode mode against its name.
+func gbReadFile(path string, mode os.FileMode) (*os.File, func(), error) {
+	f, err := os.Open(path)
+	if err == nil {
+		return f, func() {}, nil
+	}
+	if !errors.Is(err, fs.ErrPermission) || mode&0o400 != 0 {
+		return nil, nil, err
+	}
+	if cerr := os.Chmod(path, mode|0o400); cerr != nil {
+		return nil, nil, err
+	}
+	f, err = os.Open(path)
+	if err != nil {
+		_ = os.Chmod(path, mode)
+		return nil, nil, err
+	}
+	return f, func() { _ = os.Chmod(path, mode) }, nil
 }
 
 // gbHostUntar replaces dir's contents with a pulled tar: the guest's real

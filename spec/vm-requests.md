@@ -116,11 +116,22 @@ work. There is deliberately no guest-initiated Apply operation here.
 ## Commit and Load (body 3..257 bytes)
 
 Commit snapshots the target's effective workspace into the broker's named env
-`envs/<name>`; Load seeds a workspace back from it. The body is a uint16 byte
+`envs/<name>`; Load selects it back. The body is a uint16 byte
 length followed by an env ref name: 1..255 bytes of `[A-Za-z0-9._-]`, never
 leading `.` — a plain directory name the broker maps under its envs root, not a
 host path. Commit preserves a replaced env as that env's previous generation
 for rollback.
+
+Load is marker-aware: an env carrying `envs/<name>/.sting-rootfs` is a rootfs
+env. Loading one records it pending for the target instead of copying it, and
+the next Create runs the target env-mode — the env tree becomes the sandbox
+root (an overlay lower beneath the broker's identity layer, with the sandbox
+tmpfs as the writable upper) and the target's fresh workspace is bound at its
+real path inside it. An unmarked env keeps the snapshot semantics: its tree is
+copied into `ws-<target>` and Create runs the ordinary workspace sandbox.
+Create consumes the pending selection only on success, so a failed create can
+be retried env-mode; Destroy and a later Load clear it. `env build` writes the
+marker at install; `env commit` leaves workspace snapshots unmarked.
 
 ## List and Manage (list empty; manage 1..515 bytes)
 

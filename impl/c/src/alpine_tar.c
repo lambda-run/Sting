@@ -12,7 +12,12 @@ const char *alp_errstr(int e)
 {
 	static _Thread_local char buf[256];
 	char tmp[256];
-	const char *s = strerror_r(e, tmp, sizeof tmp);
+#ifdef __APPLE__
+	strerror_r(e, tmp, sizeof tmp); /* XSI: fills tmp */
+	const char *s = tmp;
+#else
+	const char *s = strerror_r(e, tmp, sizeof tmp); /* GNU: may return tmp */
+#endif
 	snprintf(buf, sizeof buf, "%s", s);
 	if (buf[0] >= 'A' && buf[0] <= 'Z')
 		buf[0] = (char)(buf[0] - 'A' + 'a');

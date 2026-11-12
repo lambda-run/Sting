@@ -58,6 +58,12 @@ type Options struct {
 	ExecUnconfined bool
 }
 
+// NewEnv reports the boundary: env-mode templates need Linux mount
+// namespaces, which only the guest broker has.
+func NewEnv(lower string, cfg TemplateConfig, opts Options) (*Sandbox, error) {
+	return nil, errors.New("sandbox: env-mode templates need Linux mount namespaces")
+}
+
 // BackendConfig locates the guest broker and pins the deployment's request
 // policy: the daemon's --target/--project/--environment/--baseline are the
 // lease's bound digests, which the admission's policy must match.
@@ -219,10 +225,14 @@ func (s *Sandbox) conn(ctx context.Context) (*vmclient.Conn, error) {
 	return vmclient.Connect(ctx, s.cfg)
 }
 
+// guestWSRoot is the broker's workspace root inside the guest; workspaces
+// materialize as ws-<target> beneath it and named envs live in envs/.
+const guestWSRoot = "/var/sting/ws"
+
 // wsPath is the sandbox's workspace mount inside the guest — the daemon
 // materializes it as /var/sting/ws/ws-<target>.
 func (s *Sandbox) wsPath() string {
-	return "/var/sting/ws/ws-" + hex.EncodeToString(s.target[:])
+	return guestWSRoot + "/ws-" + hex.EncodeToString(s.target[:])
 }
 
 var seq uint32
@@ -327,10 +337,17 @@ func (s *Sandbox) upload(ctx context.Context) error {
 }
 
 // uploadTree streams the project as one ustar archive into `busybox tar -x`
-// in the guest workspace. The lane's credit refill keeps the stream bounded:
+// in the guest workspace.
+func (s *Sandbox) uploadTree(ctx context.Context) error {
+	return s.streamTar(ctx, []string{"/bin/sh", "-c",
+		"cd " + shellQ(s.wsPath()) + " && exec busybox tar -xf -"}, s.lower)
+}
+
+// streamTar runs argv on the target feeding it the ustar archive of root
+// on the stdin lane. The lane's credit refill keeps the stream bounded:
 // sendStream only writes inside committed peer credit while the broker
 // re-grants drained bytes.
-func (s *Sandbox) uploadTree(ctx context.Context) error {
+func (s *Sandbox) streamTar(ctx context.Context, argv []string, root string) error {
 	conn, err := s.conn(ctx)
 	if err != nil {
 		return err
@@ -339,9 +356,8 @@ func (s *Sandbox) uploadTree(ctx context.Context) error {
 	ed, err := conn.Exec(ctx, vmwire.BrokerRequest{Binding: s.cfg.Binding,
 		Target: s.target, Operation: vmwire.ExecSandbox,
 		Exec: &vmwire.ExecRequest{Stdin: 1, Stdout: 2, Stderr: 3, Cwd: "",
-			Argv: []string{"/bin/sh", "-c",
-				"cd " + shellQ(s.wsPath()) + " && exec busybox tar -xf -"},
-			Env: []vmwire.EnvEntry{{Name: "PATH", Value: "/bin:/sbin"}}}},
+			Argv: argv,
+			Env:  []vmwire.EnvEntry{{Name: "PATH", Value: "/bin:/sbin"}}}},
 		[]vmwire.WindowChannel{
 			{ID: 1, Capacity: vmwire.MaxChannelWindow, Direction: vmwire.WindowSend},
 			{ID: 2, Capacity: 8192, Direction: vmwire.WindowReceive},
@@ -353,7 +369,7 @@ func (s *Sandbox) uploadTree(ctx context.Context) error {
 	_ = ed.GrantCredit(ctx, 2, 8192)
 	_ = ed.GrantCredit(ctx, 3, 16384)
 	tw := tar.NewWriter(&laneWriter{ctx: ctx, ed: ed, ch: 1})
-	err = s.tarTree(tw)
+	err = tarDir(tw, root)
 	cerr := tw.Close()
 	_ = ed.SendEnd(ctx, 1)
 	if err != nil {
@@ -375,10 +391,33 @@ func (s *Sandbox) uploadTree(ctx context.Context) error {
 	return nil
 }
 
-// tarTree writes the project root as ustar into w, matching the manifest
+// installEnv publishes the host-built tree into the guest env store as
+// <workspaceRoot>/envs/<name>: like Commit the swap is atomic — the tree
+// lands in <name>.tmp, the .sting-rootfs marker flags it a rootfs env for
+// the broker's Load, a replaced env moves to gens/<name> for rollback and
+// the tmp dir renames into place.
+func (s *Sandbox) installEnv(ctx context.Context, tree, name string) error {
+	envs := guestWSRoot + "/envs"
+	env := shellQ(envs + "/" + name)
+	tmp := shellQ(envs + "/" + name + ".tmp")
+	gen := shellQ(guestWSRoot + "/gens/" + name)
+	// chown -R flattens the host uids tar preserved: a rootfs wants root
+	// ownership anyway and env sandboxes run in a user namespace where
+	// inodes on the broker's store are only writable when owner-matched —
+	// foreign-owned lowers cannot copy up.
+	script := "umask 022; mkdir -p " + shellQ(envs) + " " + shellQ(guestWSRoot+"/gens") +
+		" && rm -rf " + tmp + " && mkdir " + tmp +
+		" && cd " + tmp + " && busybox tar -xf - && touch .sting-rootfs" +
+		" && chown -R 0:0 ." +
+		" && cd / && rm -rf " + gen +
+		" && if test -e " + env + "; then mv " + env + " " + gen + "; fi" +
+		" && mv " + tmp + " " + env
+	return s.streamTar(ctx, []string{"/bin/sh", "-c", script}, tree)
+}
+
+// tarDir writes the tree at root as ustar into w, matching the manifest
 // walk: lexical order, symlinks preserved as links, regular files only.
-func (s *Sandbox) tarTree(tw *tar.Writer) error {
-	root := s.lower
+func tarDir(tw *tar.Writer, root string) error {
 	return filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -412,12 +451,13 @@ func (s *Sandbox) tarTree(tw *tar.Writer) error {
 		if !info.Mode().IsRegular() {
 			return nil
 		}
-		f, err := os.Open(path)
+		f, restore, err := gbReadFile(path, info.Mode())
 		if err != nil {
 			return err
 		}
 		_, err = io.Copy(tw, f)
 		f.Close()
+		restore()
 		return err
 	})
 }

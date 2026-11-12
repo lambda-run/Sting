@@ -16,6 +16,7 @@ import (
 	"github.com/lambda-run/Sting/config"
 	"github.com/lambda-run/Sting/env/alpine"
 	"github.com/lambda-run/Sting/env/store"
+	"github.com/lambda-run/Sting/sandbox"
 	"github.com/lambda-run/Sting/sandbox/rt"
 )
 
@@ -173,11 +174,36 @@ func envBuild(conf *config.Config, args []string) int {
 		return envErr(err)
 	}
 	status := alpine.Build(st, opts, name, args, os.Stdout, os.Stderr)
+	if status == 0 && runtime.GOOS == "darwin" {
+		status = envInstall(st, name)
+	}
 	err = st.Close()
 	if err != nil && status == 0 {
 		return envErr(err)
 	}
 	return status
+}
+
+// envInstall publishes a freshly built env into the guest env store, so
+// `env run <name>` gets it as a real rootfs there: the host store
+// materializes the tree and the guest install streams it over the wire.
+func envInstall(st *store.Store, name string) int {
+	id, ok, err := st.Ref(name)
+	if err != nil {
+		return envErr(err)
+	}
+	if !ok {
+		return envErr(errors.New("build did not set ref " + strconv.Quote(name)))
+	}
+	u, err := st.Load(id)
+	if err != nil {
+		return envErr(err)
+	}
+	defer u.Release()
+	if err := sandbox.GuestEnvInstall(u.Path, name); err != nil {
+		return envErr(err)
+	}
+	return 0
 }
 
 // envLs prints one line per ref: name, env id, generation, residency.

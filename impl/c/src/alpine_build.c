@@ -36,6 +36,9 @@ static int options_from(const st_config *c, options *o)
 {
 	struct utsname u;
 	const char *machine = uname(&u) == 0 ? u.machine : "";
+#ifdef __APPLE__
+	machine = "aarch64"; /* envs run in the aarch64 Linux guest */
+#endif
 	const char *arch;
 	if (st_alpine_arch(machine, &arch) < 0)
 		return -1;

@@ -12,7 +12,9 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/stat.h>
+#ifndef __APPLE__
 #include <sys/sysmacros.h>
+#endif
 #include <sys/xattr.h>
 #include <unistd.h>
 
@@ -1321,7 +1323,10 @@ static int walk_upper(installer *in, alp_map *out, const char *rel, bool opq)
 			}
 		} else if (S_ISDIR(sb.st_mode)) {
 			char x[8];
-			ssize_t xn = getxattr(full, "user.overlay.opaque", x, sizeof x);
+			ssize_t xn = -1; /* overlay opaque markers exist only on Linux */
+#ifndef __APPLE__
+			xn = getxattr(full, "user.overlay.opaque", x, sizeof x);
+#endif
 			bool opaque = xn == 1 && x[0] == 'y';
 			bool child_opq = opq;
 			if (opaque && old && old->type == ST_ENT_DIR) {

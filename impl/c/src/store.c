@@ -14,21 +14,49 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
-#include <sys/random.h>
 #include <sys/resource.h>
-#include <sys/sendfile.h>
 #include <sys/stat.h>
-#include <sys/statfs.h>
-#include <sys/syscall.h>
 #include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <libproc.h>
+#include <sys/mount.h>
+#include <sys/sysctl.h>
+#else
+#include <sys/random.h>
+#include <sys/sendfile.h>
+#include <sys/statfs.h>
+#include <sys/syscall.h>
+#endif
 
 #include "sting/config.h"
 #include "sting/http.h"
 
 #define TMPFS_MAGIC_ 0x01021994
 #define SMALL_OBJECT (64 << 10)
+
+/* Darwin has no tmpfs RAM tier, /proc, sendfile, renameat2 or syncfs: the
+ * host store still builds and materializes env trees for the guest install;
+ * the durable-publish steps degrade to renameatx_np + fsync. */
+#ifdef __APPLE__
+#define st_mtim st_mtimespec
+#ifndef RENAME_EXCL
+#define RENAME_EXCL 0x00000004
+#endif
+extern int renameatx_np(int, const char *, int, const char *, unsigned int);
+static int noreplace_rename(int ofd, const char *o, int nfd, const char *n)
+{
+	return renameatx_np(ofd, o, nfd, n, RENAME_EXCL);
+}
+static int sync_fs(int fd) { return fsync(fd); }
+#else
+static int noreplace_rename(int ofd, const char *o, int nfd, const char *n)
+{
+	return renameat2(ofd, o, nfd, n, RENAME_NOREPLACE);
+}
+static int sync_fs(int fd) { return syscall(SYS_syncfs, fd); }
+#endif
 
 /* ------------------------------------------------------------------ */
 /* errors                                                              */
@@ -1477,9 +1505,18 @@ static int mkdir_all(const char *path, mode_t mode)
 	return 0;
 }
 
-/* Field 22 of /proc/<pid>/stat into out; false when unreadable. */
+/* The process start time (boot-relative, unique per boot) into out; false
+ * when unreadable. Field 22 of /proc/<pid>/stat on Linux, proc_pidinfo's
+ * pbi_start_tvsec on Darwin. */
 static bool proc_start(long pid, char *out, size_t cap)
 {
+#ifdef __APPLE__
+	struct proc_bsdinfo bi;
+	if (proc_pidinfo((int)pid, PROC_PIDTBSDINFO, 0, &bi, sizeof bi) != (int)sizeof bi)
+		return false;
+	snprintf(out, cap, "%llu", (unsigned long long)bi.pbi_start_tvsec);
+	return true;
+#else
 	char path[64], buf[1024];
 	snprintf(path, sizeof path, "/proc/%ld/stat", pid);
 	int fd = open(path, O_RDONLY | O_CLOEXEC);
@@ -1513,6 +1550,7 @@ static bool proc_start(long pid, char *out, size_t cap)
 		}
 	}
 	return false;
+#endif
 }
 
 /* "<pid>-<starttime>" of this process (recomputed after a fork). */
@@ -1560,6 +1598,9 @@ static void tmp_name(st_buf *b, const char *purpose)
 	char self[64], hex[17];
 	uint8_t r[8] = {0};
 	self_name(self);
+#ifdef __APPLE__
+	arc4random_buf(r, sizeof r);
+#else
 	for (size_t got = 0; got < sizeof r;) {
 		ssize_t n = getrandom(r + got, sizeof r - got, 0);
 		if (n < 0 && errno != EINTR)
@@ -1567,6 +1608,7 @@ static void tmp_name(st_buf *b, const char *purpose)
 		if (n > 0)
 			got += (size_t)n;
 	}
+#endif
 	st_hex(r, 8, hex);
 	st_buf_printf(b, "%s-%s", self, hex);
 	if (purpose && *purpose)
@@ -1575,8 +1617,13 @@ static void tmp_name(st_buf *b, const char *purpose)
 
 static bool is_tmpfs(const char *path)
 {
+#ifdef __APPLE__
+	(void)path;
+	return false; /* no tmpfs RAM tier off Linux */
+#else
 	struct statfs st;
 	return statfs(path, &st) == 0 && (uint32_t)st.f_type == TMPFS_MAGIC_;
+#endif
 }
 
 static int write_all(int fd, const void *p, size_t n)
@@ -1599,6 +1646,7 @@ static int write_all(int fd, const void *p, size_t n)
 static int copy_fd(int src, int dst, int64_t *copied)
 {
 	int64_t total = 0;
+#ifndef __APPLE__
 	for (;;) {
 		ssize_t n = sendfile(dst, src, NULL, 1 << 30);
 		if (n < 0 && errno == EINTR)
@@ -1613,6 +1661,7 @@ static int copy_fd(int src, int dst, int64_t *copied)
 		}
 		total += n;
 	}
+#endif
 	char *buf = st_xmalloc(128 << 10);
 	for (;;) {
 		ssize_t n = read(src, buf, 128 << 10);
@@ -1894,6 +1943,15 @@ int st_store_ram_dir(const char *disk_dir, st_buf *out, const char **why_run, co
 
 int st_mem_total(int64_t *out)
 {
+#ifdef __APPLE__
+	int64_t v = 0;
+	size_t n = sizeof v;
+	if (sysctlbyname("hw.memsize", &v, &n, NULL, 0) == 0) {
+		*out = v;
+		return 0;
+	}
+	return path_err("sysctlbyname", "hw.memsize", errno);
+#else
 	FILE *f = fopen("/proc/meminfo", "re");
 	if (!f)
 		return path_err("open", "/proc/meminfo", errno);
@@ -1916,6 +1974,7 @@ int st_mem_total(int64_t *out)
 	fclose(f);
 	st_seterr("/proc/meminfo has no MemTotal");
 	return -1;
+#endif
 }
 
 static atomic_bool notice_done;
@@ -2002,7 +2061,7 @@ static int write_disk_file(st_store *s)
 		unlink(tmp);
 		goto out;
 	}
-	if (renameat2(AT_FDCWD, tmp, AT_FDCWD, dst, RENAME_NOREPLACE) < 0) {
+	if (noreplace_rename(AT_FDCWD, tmp, AT_FDCWD, dst) < 0) {
 		int re = errno;
 		unlink(tmp);
 		if (re != EEXIST) { /* EEXIST: a concurrent opener wrote it */
@@ -2327,7 +2386,7 @@ int st_store_publish_log(st_store *s, const char *env_id, const char *tmp)
 		goto out;
 	}
 	close(fd);
-	if (renameat2(AT_FDCWD, tmp, AT_FDCWD, dst, RENAME_NOREPLACE) < 0) {
+	if (noreplace_rename(AT_FDCWD, tmp, AT_FDCWD, dst) < 0) {
 		if (errno == EEXIST) {
 			if (unlink(tmp) < 0) {
 				path_err("remove", tmp, errno);
@@ -2401,7 +2460,7 @@ static int finish_object(int fd, const char *tmp, uint32_t mode)
 static int place_object(st_store *s, st_tier t, const char *tmp, const char *rel)
 {
 	int fd = s->objfd[t];
-	int r = renameat2(AT_FDCWD, tmp, fd, rel, RENAME_NOREPLACE);
+	int r = noreplace_rename(AT_FDCWD, tmp, fd, rel);
 	if (r < 0 && errno == ENOENT) {
 		char sub[3] = {rel[0], rel[1], 0};
 		if (mkdirat(fd, sub, 0700) < 0 && errno != EEXIST) {
@@ -2412,7 +2471,7 @@ static int place_object(st_store *s, st_tier t, const char *tmp, const char *rel
 			free(p);
 			return -1;
 		}
-		r = renameat2(AT_FDCWD, tmp, fd, rel, RENAME_NOREPLACE);
+		r = noreplace_rename(AT_FDCWD, tmp, fd, rel);
 	}
 	if (r < 0 && errno == EEXIST) {
 		unlink(tmp);
@@ -2504,7 +2563,7 @@ static int publish(st_store *s, st_tier t, struct pending **items, size_t n)
 				s->gc_head = s->gc_tail = NULL;
 				pthread_mutex_unlock(&s->gc_mu);
 				char *sync_err = NULL;
-				if (syscall(SYS_syncfs, s->objfd[ST_TIER_DISK]) < 0) {
+				if (sync_fs(s->objfd[ST_TIER_DISK]) < 0) {
 					char b[128];
 					sync_err = xasprintf("syncfs %s: %s", s->root[ST_TIER_DISK],
 							     errtext(errno, b, sizeof b));
@@ -3019,7 +3078,7 @@ static int write_text(st_store *s, const char *rel, const void *text, size_t n, 
 			goto fail;
 		}
 		rc = 1;
-	} else if (renameat2(AT_FDCWD, tmp, AT_FDCWD, dst, RENAME_NOREPLACE) < 0) {
+	} else if (noreplace_rename(AT_FDCWD, tmp, AT_FDCWD, dst) < 0) {
 		if (errno != EEXIST) {
 			link_err("rename", tmp, dst, errno);
 			goto fail;
@@ -3737,7 +3796,7 @@ static int persist_batch(st_store *s, const struct wb_item *batch, size_t n, int
 			*err = st_xstrndup(out[i].err, strlen(out[i].err));
 		dirty |= out[i].tmp != NULL;
 	}
-	if (dirty && syscall(SYS_syncfs, s->objfd[ST_TIER_DISK]) < 0) {
+	if (dirty && sync_fs(s->objfd[ST_TIER_DISK]) < 0) {
 		char b[128];
 		free(*err);
 		*err = xasprintf("syncfs %s: %s", s->root[ST_TIER_DISK], errtext(errno, b, sizeof b));
@@ -4243,10 +4302,10 @@ static int materialize_at(st_store *s, const st_manifest *m, st_tier t, const ch
 		return -1;
 	}
 	int rc = farm_run(m, s->objfd[t], tmp, missing);
-	if (rc == 0 && t == ST_TIER_DISK && syscall(SYS_syncfs, s->objfd[t]) < 0)
+	if (rc == 0 && t == ST_TIER_DISK && sync_fs(s->objfd[t]) < 0)
 		rc = path_err("syncfs", s->root[t], errno);
 	if (rc == 0) {
-		if (renameat2(AT_FDCWD, tmp, AT_FDCWD, dst, RENAME_NOREPLACE) < 0) {
+		if (noreplace_rename(AT_FDCWD, tmp, AT_FDCWD, dst) < 0) {
 			if (errno == EEXIST) {
 				rc = force_remove(tmp, NULL);
 				free(tmp);

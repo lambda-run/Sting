@@ -15,15 +15,14 @@ PREFIX ?= /usr/local
 BINDIR ?= $(PREFIX)/bin
 DESTDIR ?=
 
-# Linux-only backend sources: namespaces/overlayfs/cgroup sandboxes, the
-# env store and Alpine/apk package machinery. On Darwin they are guest-side
-# code (docs/macos-backend-design.md); the binary gets src/backend_darwin.c,
+# Linux-only backend sources: namespaces/overlayfs/cgroup sandboxes and the
+# env/sandbox commands that drive them. On Darwin they are guest-side code
+# (docs/macos-backend-design.md); the binary gets src/backend_darwin.c,
 # which reports the backend's unavailability explicitly instead of compiling
-# dead Linux calls. nix*.c stay: config parses nix specs on every platform.
+# dead Linux calls. The env store and Alpine/apk machinery stay: `env build`
+# stages into the host store on every platform and installs into the guest.
 LINUX_ONLY_SRC := src/cgroup.c src/rt.c src/sandbox.c src/sandbox_build.c \
-	src/sandbox_tmpl.c src/sandbox_util.c src/store.c src/alpine_build.c \
-	src/alpine_index.c src/alpine_install.c src/alpine_pkg.c src/alpine_tar.c \
-	src/apk_test.c src/nix_nar.c src/nix_source.c src/cmd_env.c
+	src/sandbox_tmpl.c src/sandbox_util.c src/apk_test.c src/cmd_env.c
 SRC := $(shell find src -name '*.c' | sort)
 ifeq ($(AUTH_HOST_OS),Darwin)
 SRC := $(filter-out $(LINUX_ONLY_SRC),$(SRC))

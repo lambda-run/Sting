@@ -355,13 +355,27 @@ func (ts *tmplState) setupEnv() (string, error) {
 	}
 	// 5.
 	err = syscall.Chdir(R)
+	moved := false
 	if err == nil {
 		err = syscall.PivotRoot(R, R+"/.sting/old")
+	}
+	if errors.Is(err, syscall.EINVAL) {
+		// An initramfs-rooted kernel keeps the process root on rootfs,
+		// which pivot_root refuses. Switch the root the way switch_root
+		// does instead: move the new root over the old one and chroot via
+		// the cwd, which still pins the moved mount — a chdir("/") would
+		// resolve the covered rootfs dentry verbatim and never reach it.
+		// The rootfs stays mounted underneath, unreachable.
+		err = syscall.Mount(R, "/", "", syscall.MS_MOVE, "")
+		if err == nil {
+			err = syscall.Chroot(".")
+			moved = err == nil
+		}
 	}
 	if err == nil {
 		err = syscall.Chdir("/")
 	}
-	if err == nil {
+	if err == nil && !moved {
 		err = syscall.Unmount("/.sting/old", syscall.MNT_DETACH)
 	}
 	if err != nil {

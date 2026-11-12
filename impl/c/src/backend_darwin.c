@@ -16,6 +16,7 @@
 #include <pthread.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <sys/xattr.h>
 #include <pwd.h>
 #include "sting/base.h"
 #include "sting/rt.h"
@@ -29,6 +30,8 @@
 #include "sting/vmhello.h"
 #include "sting/session.h"
 #include "sting/store.h"
+#include "sting/build.h"
+#include "sting/alpine.h"
 #include "host.h"
 #include <signal.h>
 #include <sys/wait.h>
@@ -38,6 +41,7 @@ extern char **environ;
 static st_vmrequest mkreq(const st_sandbox *, uint8_t op);
 static int spawn_exec(st_vmrequest *req, const st_sandbox *sb, char *const argv[],
 	char *const envp[], const char *dir);
+static st_sandbox *env_sandbox_mode(const st_config *, const char *env, bool unconf);
 static const st_vmwindows_channel exec_lanes[3];
 
 /* Upload-time snapshot of one host path — Apply's baseline: the host file's
@@ -63,6 +67,7 @@ struct st_sandbox {
 	bool no_net;
 	bool is_env; /* seeded from a named guest env (LOAD) — clean exec env */
 	char env_id[65]; /* the LOADed env name, "" when none */
+	bool unconfined; /* provisioning: execs run in the broker's context */
 	bool closed;
 	st_vmclient *uploaded; /* retained only during create+upload */
 	st_manifest_entry *manifest; /* upload-time host snapshot */
@@ -591,10 +596,20 @@ int st_rt_budget(const st_config *conf, int64_t *out)
 }
 void (*st_rt_walk_hook)(const char *path, int upper);
 
-/* A sandbox seeded from a named guest env: LoadSandbox copies envs/<env>
- * into ws-<target> before CreateSandbox attaches the sandbox to it. A NULL
- * env means a fresh seeded workspace — `sting env run` without an env. */
+/* A sandbox seeded from a named guest env: LoadSandbox registers the env
+ * for the target — rootfs-marked envs (.sting-rootfs) make CreateSandbox
+ * build an env-mode sandbox layered on the immutable tree, unmarked envs
+ * get the snapshot copy into ws-<target>. A NULL env means a fresh seeded
+ * workspace — `sting env run` without an env. */
 static st_sandbox *env_sandbox(const st_config *conf, const char *env)
+{
+	return env_sandbox_mode(conf, env, false);
+}
+
+/* A throwaway sandbox for env management ops; unconf sets the create's
+ * UNCONFINED flag so its execs run in the broker's context — provisioning
+ * work (env installs, the build helper) needs the broker root writable. */
+static st_sandbox *env_sandbox_mode(const st_config *conf, const char *env, bool unconf)
 {
 	st_sandbox *sb = calloc(1, sizeof *sb);
 	if (!sb)
@@ -610,6 +625,7 @@ static st_sandbox *env_sandbox(const st_config *conf, const char *env)
 	sb->size = conf->sandbox.size_bytes > (int64_t)1 << 30
 		? conf->sandbox.size_bytes : (int64_t)1 << 30;
 	sb->no_net = !conf->sandbox.network;
+	sb->unconfined = unconf;
 	sb->cfg.identity = &sb->id;
 	/* Per-op conns: one admit consumes the session, so LOAD and CREATE each
 	 * open a fresh serialized session. */
@@ -851,6 +867,8 @@ static st_vmrequest mkreq(const st_sandbox *sb, uint8_t op)
 		memcpy(r.body.create.environment, sb->cfg.environment, 32);
 		r.body.create.contract.capabilities = ST_VM_REQUIRED;
 		r.body.create.flags = sb->no_net ? 0 : ST_VMCREATE_SHARE_NETNS;
+		if (sb->unconfined)
+			r.body.create.flags |= ST_VMCREATE_UNCONFINED;
 		r.body.create.contract.memory = sb->size;
 		r.body.create.contract.pids = 64;
 	} else if (op == ST_VMREQUEST_DIFF) {
@@ -948,9 +966,18 @@ static int r_walk(const char *root, const char *rel, int depth, struct upload_wa
 					w->err = -1;
 			}
 		} else if (S_ISREG(st.st_mode)) {
-			if (manifest_add(w, nrel, 'f', &st, NULL) < 0 ||
-			    file_digest(nfull, &w->m[w->mlen - 1]) < 0)
+			if (manifest_add(w, nrel, 'f', &st, NULL) < 0) {
 				w->err = -1;
+			} else if (file_digest(nfull, &w->m[w->mlen - 1]) < 0) {
+				/* An unreadable payload (setuid-only files like
+				 * busybox's bbsuid, mode 6111) can be neither
+				 * hashed nor tarred: drop the entry the way
+				 * tar_emit's unreadable-file skip does, without
+				 * w->err killing every later r_walk call. */
+				fprintf(stderr, "sting: skipping unreadable file %s\n", nfull);
+				free(w->m[w->mlen - 1].path);
+				w->mlen--;
+			}
 		}
 	}
 	closedir(d);
@@ -1093,18 +1120,56 @@ static int send_credit(st_vmexec *ex, int src, const uint8_t *mem, size_t n)
 /* POSIX ustar producer for the upload stream: one 512-byte header per
  * manifest entry (dirs carry a trailing '/', links a linkname), file
  * content 512-padded, and a two-block zero trailer. tar_fill emits bytes
- * lazily as the credit pump drains them — the tree never buffers in RAM. */
+ * lazily as the credit pump drains them — the tree never buffers in RAM.
+ * gb additionally decodes the build protocol's placeholder xattrs: a
+ * whiteout/devnode placeholder file becomes a device entry and an opaque
+ * directory gets a SCHILY xattr pax record (Go's gbHostTar). */
 struct tar_src {
-	const st_sandbox *sb;
+	const char *root;
+	const st_manifest_entry *manifest;
+	size_t n_manifest;
+	bool gb;
 	size_t idx;         /* next manifest entry to emit */
 	int fd;             /* regular file being streamed, or -1 */
 	uint64_t left;      /* its content bytes still owed to the stream */
 	size_t pad;         /* alignment zeros still owed */
-	uint8_t pend[1024]; /* pending header block or zero trailer */
+	uint8_t pend[2048]; /* pending header blocks or zero trailer */
 	size_t poff, plen;
 	bool tail;          /* trailer already queued */
 	bool err;
+	uint32_t fixmode;   /* mode borrowed for read, nonzero when set */
+	char fixpath[2200]; /* the borrowed file, restored on close */
 };
+
+/* Open a manifest file for the stream, borrowing owner-read when the mode
+ * denies it: farm entries are hardlinks to objects the store keeps under
+ * their manifest mode (an execute-only suid helper has no read bit), so
+ * read needs a chmod the close restores — verify checks the inode mode. */
+static int tar_open(struct tar_src *t, const char *full, uint32_t mode)
+{
+	int fd = open(full, O_RDONLY);
+	if (fd < 0 && errno == EACCES && !(mode & 0400) &&
+	    chmod(full, mode | 0400) == 0) {
+		fd = open(full, O_RDONLY);
+		if (fd >= 0) {
+			t->fixmode = mode;
+			snprintf(t->fixpath, sizeof t->fixpath, "%s", full);
+		}
+	}
+	return fd;
+}
+
+static void tar_close(struct tar_src *t)
+{
+	if (t->fd < 0)
+		return;
+	close(t->fd);
+	t->fd = -1;
+	if (t->fixmode) {
+		chmod(t->fixpath, t->fixmode);
+		t->fixmode = 0;
+	}
+}
 
 /* Encode v as n-1 zero-padded octal digits + NUL into an n-byte field. */
 static void tar_oct(uint8_t *f, size_t n, uint64_t v)
@@ -1134,6 +1199,65 @@ static int tar_name(uint8_t h[512], const char *rel)
 	return 0;
 }
 
+/* Xattr names bridging an overlay upper between the guest's Linux fs and
+ * the host, which cannot recreate device nodes (Go sandbox/guestbuild.go).
+ */
+#define GB_WHITEOUT_XATTR "user.overlay.whiteout"
+#define GB_DEVNODE_XATTR "user.sting.devnode"
+#define GB_OPAQUE_XATTR "user.overlay.opaque"
+
+#ifdef __APPLE__
+#define gb_getxattr(path, name, buf, n) getxattr(path, name, buf, n, 0, XATTR_NOFOLLOW)
+#else
+#define gb_getxattr(path, name, buf, n) getxattr(path, name, buf, n)
+#endif
+
+/* Finish a ustar header block: magic, checksum and plen accounting. */
+static void tar_seal(uint8_t *h)
+{
+	memcpy(h + 257, "ustar\0" "00", 8); /* POSIX magic + version */
+	memset(h + 148, ' ', 8);            /* checksum fields count as spaces */
+	unsigned sum = 0;
+	for (int i = 0; i < 512; i++)
+		sum += h[i];
+	char chk[8];
+	snprintf(chk, sizeof chk, "%06o", sum);
+	memcpy(h + 148, chk, 6);
+	h[154] = '\0'; /* six digits, NUL, space */
+}
+
+/* Queue a 'x' pax header + one "SCHILY.xattr.<name>=<value>" record ahead
+ * of the entry header (Go archive/tar's xattr encoding). The record's
+ * length field covers its own digits; returns the bytes pend advanced, 0
+ * on overflow. */
+static size_t tar_pax_xattr(uint8_t *pend, const char *name, const char *value)
+{
+	size_t kv = strlen("SCHILY.xattr.") + strlen(name) + 1 + strlen(value);
+	size_t rn = kv + 3;
+	for (;; rn++) {
+		size_t d = 1;
+		for (size_t x = rn; x >= 10; x /= 10)
+			d++;
+		if (rn == d + kv + 2)
+			break; /* len = digits(len) + ' ' + kv + '\n' */
+	}
+	uint8_t rec[256];
+	int w = snprintf((char *)rec, sizeof rec, "%zu SCHILY.xattr.%s=%s\n", rn, name, value);
+	if (w < 0 || (size_t)w >= sizeof rec)
+		return 0;
+	uint8_t *h = pend;
+	memset(h, 0, 512);
+	memcpy(h, "pax", 3);
+	tar_oct(h + 100, 8, 0644);
+	tar_oct(h + 124, 12, (uint64_t)rn);
+	tar_oct(h + 136, 12, 0);
+	h[156] = 'x';
+	tar_seal(h);
+	memset(pend + 512, 0, 512);
+	memcpy(pend + 512, rec, (size_t)w);
+	return 1024;
+}
+
 /* Build e's header in t->pend; for 'f' also open the file and arm the
  * content stream. 0 emitted, 1 skipped (unreadable/unstattable), -1
  * unencodable. */
@@ -1142,35 +1266,66 @@ static int tar_emit(struct tar_src *t, const st_manifest_entry *e)
 	char type = '0';
 	const char *link = NULL;
 	uint64_t size = 0, mtime = 0;
+	uint64_t devmaj = 0, devmin = 0;
 	char full[2200], name[1100];
-	snprintf(full, sizeof full, "%s/%s", t->sb->lower, e->path);
+	snprintf(full, sizeof full, "%s/%s", t->root, e->path);
 	snprintf(name, sizeof name, "%s%s", e->path, e->kind == 'd' ? "/" : "");
 	struct stat st;
 	if (lstat(full, &st) < 0)
 		return 1;
 	mtime = (uint64_t)st.st_mtime;
+	t->plen = 0;
 	if (e->kind == 'd') {
 		type = '5';
+		if (t->gb && gb_getxattr(full, GB_OPAQUE_XATTR, NULL, 0) >= 0) {
+			t->plen = tar_pax_xattr(t->pend, GB_OPAQUE_XATTR, "y");
+			if (!t->plen)
+				return -1;
+		}
 	} else if (e->kind == 'l') {
 		type = '2';
 		link = e->target ? e->target : "";
 		if (strlen(link) > 100)
 			return -1; /* ustar linkname is unsplittable */
 	} else {
-		t->fd = open(full, O_RDONLY);
-		if (t->fd < 0)
-			return 1; /* unreadable: skip, as the old per-file loop did */
-		if (fstat(t->fd, &st) < 0) {
-			close(t->fd);
-			t->fd = -1;
-			return 1;
+		bool node = false;
+		if (t->gb) {
+			/* Placeholder files round-trip as device entries. */
+			if (gb_getxattr(full, GB_WHITEOUT_XATTR, NULL, 0) >= 0) {
+				type = '3'; /* char 0/0 is the overlay whiteout */
+				node = true;
+			} else {
+				char dv[32];
+				ssize_t dn = gb_getxattr(full, GB_DEVNODE_XATTR, dv, sizeof dv - 1);
+				if (dn > 0) {
+					unsigned maj, min;
+					char k;
+					dv[dn] = 0;
+					if (sscanf(dv, "%c:%u:%u", &k, &maj, &min) == 3 &&
+					    (k == 'c' || k == 'b')) {
+						type = k == 'c' ? '3' : '4';
+						devmaj = maj;
+						devmin = min;
+						node = true;
+					}
+				}
+			}
 		}
-		size = (uint64_t)st.st_size;
-		mtime = (uint64_t)st.st_mtime;
-		t->left = size;
-		t->pad = (512 - size % 512) % 512;
+		if (!node) {
+			t->fd = tar_open(t, full, (uint32_t)st.st_mode & 07777);
+			if (t->fd < 0)
+				return 1; /* unreadable: skip, as the old per-file loop did */
+			if (fstat(t->fd, &st) < 0) {
+				tar_close(t);
+				return 1;
+			}
+			size = (uint64_t)st.st_size;
+			mtime = (uint64_t)st.st_mtime;
+			t->left = size;
+			t->pad = (512 - size % 512) % 512;
+		}
 	}
-	uint8_t *h = t->pend;
+	uint8_t *h = t->pend + t->plen;
 	memset(h, 0, 512);
 	/* A dir's trailing '/' is conventional, not load-bearing (typeflag '5'
 	 * carries the kind): drop it when it is the one char over the limit. */
@@ -1185,16 +1340,12 @@ static int tar_emit(struct tar_src *t, const st_manifest_entry *e)
 	h[156] = (uint8_t)type;
 	if (link)
 		memcpy(h + 157, link, strlen(link));
-	memcpy(h + 257, "ustar\0" "00", 8); /* POSIX magic + version */
-	memset(h + 148, ' ', 8);            /* checksum fields count as spaces */
-	unsigned sum = 0;
-	for (int i = 0; i < 512; i++)
-		sum += h[i];
-	char chk[8];
-	snprintf(chk, sizeof chk, "%06o", sum);
-	memcpy(h + 148, chk, 6);
-	h[154] = '\0'; /* six digits, NUL, space */
-	t->plen = 512;
+	if (devmaj || devmin) {
+		tar_oct(h + 329, 8, devmaj);
+		tar_oct(h + 337, 8, devmin);
+	}
+	tar_seal(h);
+	t->plen += 512;
 	return 0;
 }
 
@@ -1236,12 +1387,11 @@ static ssize_t tar_fill(void *ud, uint8_t *buf, size_t cap)
 				off += k;
 				continue;
 			}
-			close(t->fd);
-			t->fd = -1;
+			tar_close(t);
 			continue;
 		}
-		if (t->idx < t->sb->n_manifest) {
-			int r = tar_emit(t, &t->sb->manifest[t->idx++]);
+		if (t->idx < t->n_manifest) {
+			int r = tar_emit(t, &t->manifest[t->idx++]);
 			if (r < 0) {
 				t->err = true;
 				return -1;
@@ -1284,10 +1434,10 @@ static int sandbox_upload(st_sandbox *sb)
 	st_buf_puts(&cmd, " && cd ");
 	shq_into(&cmd, ws);
 	st_buf_puts(&cmd, " && exec busybox tar -xf -");
-	struct tar_src t = { .sb = sb, .fd = -1 };
+	struct tar_src t = { .root = sb->lower, .manifest = sb->manifest,
+		.n_manifest = sb->n_manifest, .fd = -1 };
 	int rc = upload_exec(sb, cmd.p, stream_tar, &t);
-	if (t.fd >= 0)
-		close(t.fd);
+	tar_close(&t);
 	st_buf_free(&cmd);
 	return rc;
 }
@@ -1455,6 +1605,17 @@ static int spawn_exec(st_vmrequest *req, const st_sandbox *sb, char *const argv[
 			if (eq && eq != e)
 				env_put(req->body.exec.env, &en, e, (size_t)(eq - e), eq + 1);
 		}
+	/* PATH-less execs (env run/shell pass no envp) get the workspace
+	 * toolchain PATH so argv[0] resolves inside the sandbox — the default
+	 * Go's provisioning execs send. */
+	bool has_path = false;
+	for (size_t k = 0; k < en; k++) {
+		const st_vmrequest_env *e = &req->body.exec.env[k];
+		if (e->name.size == 4 && !memcmp(e->name.data, "PATH", 4))
+			has_path = true;
+	}
+	if (!has_path)
+		env_put(req->body.exec.env, &en, "PATH", 4, "/bin:/sbin:/usr/bin:/usr/sbin");
 	/* Networking on the no-NIC guest is the broker's loopback HTTP
 	 * CONNECT proxy (Go spawnExec): the sandbox shares the broker's
 	 * netns, so the proxy env vars are the reachability contract —
@@ -1781,9 +1942,9 @@ pid_t st_sandbox_spawn(void *ud, char *const argv[], char *const envp[], const c
 	return pid;
 }
 
-/* The broker's diff op writes /var/sting/diff-<target>.json in the guest;
- * the entries come back over a second session cat-ing the sidecar, then
- * parse into st_change[]. */
+/* The broker's diff op writes /var/sting/pub/diff-<target>.json in the
+ * guest; the entries come back over a second session cat-ing the sidecar,
+ * then parse into st_change[]. */
 static int fetch_entry(st_sandbox *sb, const char *rel, st_buf *out,
 	uint32_t *mode, char **link, bool *is_dir);
 
@@ -1805,7 +1966,7 @@ int st_sandbox_diff(st_sandbox *sb, st_change **out, size_t *n_out)
 	st_vmclient_close(c);
 	/* Read the sidecar over a fresh session — real argv, no shell quoting. */
 	char sidecar[700];
-	snprintf(sidecar, sizeof sidecar, "/var/sting/diff-%s.json", sb->target_hex);
+	snprintf(sidecar, sizeof sidecar, "/var/sting/pub/diff-%s.json", sb->target_hex);
 	c = sandbox_conn(sb);
 	if (!c)
 		return -1;
@@ -2430,10 +2591,10 @@ int cmd_env(int argc, char **argv)
 	st_config_free(conf);
 	return status;
 }
-/* List/manage result documents ride /var/sting/env-<target>.json — the same
- * sidecar channel as the diff entries — read back over a second session's
- * cat exec on a throwaway provisioning sandbox: the ops are broker-side,
- * but the sidecar read needs a live target. */
+/* List/manage result documents ride /var/sting/pub/env-<target>.json — the
+ * same sidecar channel as the diff entries — read back over a second
+ * session's cat exec on a throwaway provisioning sandbox: the ops are
+ * broker-side, but the sidecar read needs a live target. */
 static st_json *env_doc(const st_config *conf, uint8_t op, uint8_t action,
 			const char *name, const char *name2,
 			st_arena **ap, st_sandbox **sbp)
@@ -2461,7 +2622,7 @@ static st_json *env_doc(const st_config *conf, uint8_t op, uint8_t action,
 	}
 	st_vmclient_close(c);
 	char sidecar[700];
-	snprintf(sidecar, sizeof sidecar, "/var/sting/env-%s.json", sb->target_hex);
+	snprintf(sidecar, sizeof sidecar, "/var/sting/pub/env-%s.json", sb->target_hex);
 	c = sandbox_conn(sb);
 	if (!c)
 		goto fail;
@@ -2729,6 +2890,825 @@ static int env_guest_rollback(const st_config *conf, int n, char **args)
 	st_sandbox_free(sb);
 	return 0;
 }
+/* ---- guest build sandbox (st_build_* over the guestbuild protocol) ----
+ * alpine_install's package scripts are Linux binaries run against a Linux
+ * rootfs, so the build executes inside the VZ guest exactly like Go's
+ * build_darwin.go: a dedicated unconfined sandbox serves one long-lived
+ * exec of /sbin/sting-vmbroker __sandbox-guestbuild, driven by framed ops
+ * on the exec lanes — u32-LE length, an op byte, then uvarint numbers and
+ * length-prefixed strings (Go's encdec.go). The helper mounts the root
+ * overlay on its own tmpfs (userns overlays accept only owned
+ * superblocks), so layers cross the lane as tars: SetLowers pushes
+ * not-yet-seen farms plus the current host upper, Unmount pulls the guest
+ * upper back, and the host upper tracks the overlay's upper across the
+ * cycle exactly as on Linux. */
+enum {
+	GB_LOWERS = 'L', GB_RUN = 'R', GB_UNMOUNT = 'U', GB_QUIT = 'Q',
+	GB_READY = 'Y', GB_OK = 'K', GB_ERR = 'E', GB_LOG = 'O',
+	GB_RESULT = 'X', GB_PULL = 'P',
+};
+
+struct st_build {
+	st_sandbox *sb;
+	st_vmclient *conn;
+	st_vmexec *ex;
+	char *upper;
+	char **seen;
+	size_t n_seen, cap_seen;
+	st_buf reasm, diag;
+	bool mounted;
+};
+
+/* uvarint + length-prefixed-string codec (Go enc{num,str,strs}). */
+static void gb_num(st_buf *b, uint64_t v)
+{
+	uint8_t tmp[10];
+	size_t n = 0;
+	do {
+		tmp[n++] = (uint8_t)v | 0x80;
+		v >>= 7;
+	} while (v);
+	tmp[n - 1] &= 0x7f;
+	st_buf_put(b, tmp, n);
+}
+static void gb_str(st_buf *b, const void *p, size_t n)
+{
+	gb_num(b, n);
+	st_buf_put(b, p, n);
+}
+static void gb_strs(st_buf *b, const char *const *ss, size_t n)
+{
+	gb_num(b, n);
+	for (size_t i = 0; i < n; i++)
+		gb_str(b, ss[i], strlen(ss[i]));
+}
+static const uint8_t *gb_getnum(const uint8_t *p, const uint8_t *e, uint64_t *v)
+{
+	uint64_t x = 0;
+	unsigned s = 0;
+	while (p < e) {
+		uint8_t c = *p++;
+		x |= (uint64_t)(c & 0x7f) << s;
+		if (!(c & 0x80)) {
+			*v = x;
+			return p;
+		}
+		if ((s += 7) > 63)
+			return NULL;
+	}
+	return NULL;
+}
+static const uint8_t *gb_getstr(const uint8_t *p, const uint8_t *e,
+				const uint8_t **s, size_t *n)
+{
+	uint64_t v;
+	p = gb_getnum(p, e, &v);
+	if (!p || v > (uint64_t)(e - p))
+		return NULL;
+	*s = p;
+	*n = (size_t)v;
+	return p + v;
+}
+
+/* One framed payload on the request lane: u32-LE length + bytes. */
+static int gb_send(st_build *b, const st_buf *payload)
+{
+	uint32_t n = (uint32_t)payload->n;
+	uint8_t le[4] = {(uint8_t)n, (uint8_t)(n >> 8), (uint8_t)(n >> 16),
+			 (uint8_t)(n >> 24)};
+	st_buf f = {0};
+	st_buf_put(&f, le, 4);
+	st_buf_put(&f, payload->p, payload->n);
+	int rc = send_credit(b->ex, -1, (const uint8_t *)f.p, f.n);
+	st_buf_free(&f);
+	return rc;
+}
+
+/* The next reply frame's op and payload in out, polling the output lanes
+ * until one reassembles; channel 3 accumulates the helper's diagnostics.
+ * A settled exec means the helper exited: its reply ends the build. */
+static int gb_next(st_build *b, int64_t deadline, uint8_t *op, st_buf *out)
+{
+	for (;;) {
+		if (b->reasm.n >= 4) {
+			const uint8_t *p = (const uint8_t *)b->reasm.p;
+			uint32_t len = (uint32_t)p[0] | (uint32_t)p[1] << 8 |
+				(uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
+			if (!len || len > (1u << 30)) {
+				st_seterr("sandbox: guest build: bad frame");
+				return -1;
+			}
+			if (b->reasm.n - 4 >= len) {
+				*op = p[4];
+				st_buf_put(out, p + 5, len - 1);
+				memmove(b->reasm.p, p + 4 + len, b->reasm.n - 4 - len);
+				b->reasm.n -= 4 + len;
+				return 0;
+			}
+		}
+		if (st_vmexec_settled(b->ex)) {
+			st_vmreply reply;
+			if (st_vmexec_reply(b->ex, &reply) == 0)
+				st_seterr("sandbox: guest build: helper exited %d/%d: %s",
+					reply.outcome, reply.exit_code, b->diag.p ? b->diag.p : "");
+			else
+				st_seterr("sandbox: guest build: helper exited");
+			return -1;
+		}
+		st_vmdata2_event ev;
+		if (st_vmexec_recv_deadline(b->ex, &ev, deadline) < 0) {
+			st_seterr("sandbox: guest build: reply timed out");
+			return -1;
+		}
+		if (ev.kind == ST_VMWIRE_DATA && ev.size && ev.channel < 4) {
+			if (ev.channel == 2)
+				st_buf_put(&b->reasm, ev.data, ev.size);
+			else if (ev.channel == 3)
+				st_buf_put(&b->diag, ev.data, ev.size);
+			uint32_t room;
+			if (st_vmexec_recv_room(b->ex, ev.channel, &room) && room)
+				st_vmexec_grant(b->ex, ev.channel, room);
+		}
+		if (ev.kind == ST_VMWIRE_END && ev.channel < 4)
+			st_vmexec_send_drained(b->ex, ev.channel);
+	}
+}
+
+/* Send one op and wait for its reply; gbErr surfaces its message. */
+static int gb_request(st_build *b, const st_buf *payload, uint8_t want,
+		      int64_t deadline, st_buf *out)
+{
+	if (gb_send(b, payload) < 0)
+		return -1;
+	uint8_t op;
+	for (;;) {
+		if (gb_next(b, deadline, &op, out) < 0)
+			return -1;
+		if (op == GB_ERR) {
+			st_seterr("sandbox: guest build: %.*s", (int)out->n,
+				out->p ? out->p : "");
+			return -1;
+		}
+		if (op == want)
+			return 0;
+		out->n = 0;
+	}
+}
+
+/* Walk root and emit its ustar into out — the gb variant decodes the
+ * placeholder xattrs back into device entries and opaque pax records. */
+static int gb_tar_dir(const char *root, st_buf *out)
+{
+	struct upload_walk w = {0};
+	r_walk(root, "", 0, &w);
+	struct tar_src t = { .root = root, .manifest = w.m,
+		.n_manifest = w.mlen, .gb = true, .fd = -1 };
+	uint8_t buf[8192];
+	ssize_t k;
+	while ((k = tar_fill(&t, buf, sizeof buf)) > 0)
+		st_buf_put(out, buf, (size_t)k);
+	tar_close(&t);
+	for (size_t i = 0; i < w.mlen; i++) {
+		free(w.m[i].path);
+		free(w.m[i].target);
+	}
+	free(w.m);
+	if (k < 0) {
+		st_seterr("sandbox: guest build: tar of %s failed", root);
+		return -1;
+	}
+	return 0;
+}
+
+/* octal field of a ustar header. */
+static uint64_t tar_octal(const uint8_t *h, size_t n)
+{
+	uint64_t v = 0;
+	for (size_t i = 0; i < n && h[i]; i++) {
+		if (h[i] == ' ')
+			continue;
+		if (h[i] < '0' || h[i] > '7')
+			break;
+		v = v * 8 + (uint64_t)(h[i] - '0');
+	}
+	return v;
+}
+
+/* Pull-time xattr collector: SCHILY.xattr.<name>=<value> records a 'x'
+ * header carried for the following entry. */
+struct gb_xattr {
+	char *name;
+	char *val;
+};
+
+/* mkdir -p including path's last component. */
+static int gb_mkdir_p(const char *path, uint32_t mode)
+{
+	char tmp[1200];
+	snprintf(tmp, sizeof tmp, "%s", path);
+	for (char *p = tmp + 1; *p; p++) {
+		if (*p != '/')
+			continue;
+		*p = 0;
+		if (mkdir(tmp, 0755) < 0 && errno != EEXIST)
+			return -1;
+		*p = '/';
+	}
+	if (mkdir(tmp, mode) < 0 && errno != EEXIST)
+		return -1;
+	return 0;
+}
+
+/* mkdir -p of path's parent directories. */
+static int gb_mkdir_parents(const char *path)
+{
+	char tmp[1200];
+	snprintf(tmp, sizeof tmp, "%s", path);
+	char *sl = strrchr(tmp, '/');
+	if (!sl)
+		return 0;
+	*sl = 0;
+	return gb_mkdir_p(tmp, 0755);
+}
+
+/* rm -rf one path; ENOENT is success. */
+static int gb_rm_tree(const char *path)
+{
+	struct stat st;
+	if (lstat(path, &st) < 0)
+		return errno == ENOENT ? 0 : -1;
+	if (!S_ISDIR(st.st_mode))
+		return unlink(path);
+	DIR *d = opendir(path);
+	if (!d)
+		return -1;
+	struct dirent *de;
+	int rc = 0;
+	while ((de = readdir(d))) {
+		if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, ".."))
+			continue;
+		char p[1200];
+		snprintf(p, sizeof p, "%s/%s", path, de->d_name);
+		if (gb_rm_tree(p) < 0)
+			rc = -1;
+	}
+	closedir(d);
+	if (rc || rmdir(path) < 0)
+		return -1;
+	return 0;
+}
+
+/* Replace dir's contents with the entries of the pulled tar (Go's
+ * gbHostUntar): device nodes cannot be recreated on the host, so they
+ * land as zero-size placeholder files carrying the marker xattrs the next
+ * push encodes back. */
+static int gb_untar(const uint8_t *data, size_t n, const char *dir)
+{
+	DIR *dd = opendir(dir);
+	if (!dd)
+		return -1;
+	struct dirent *de;
+	while ((de = readdir(dd))) {
+		if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, ".."))
+			continue;
+		char p[1200];
+		snprintf(p, sizeof p, "%s/%s", dir, de->d_name);
+		if (gb_rm_tree(p) < 0) {
+			closedir(dd);
+			return -1;
+		}
+	}
+	closedir(dd);
+	char *pax_path = NULL, *pax_link = NULL;
+	struct gb_xattr *xattrs = NULL;
+	size_t n_xattr = 0, cap_xattr = 0;
+	struct gb_dirmode {
+		char *path;
+		uint32_t mode;
+	} *dirs = NULL;
+	size_t n_dirs = 0, cap_dirs = 0;
+	int rc = -1;
+	size_t off = 0;
+	while (off + 512 <= n) {
+		const uint8_t *h = data + off;
+		if (!h[0])
+			break; /* zero block: trailer */
+		if (memcmp(h + 257, "ustar", 5))
+			break;
+		uint64_t size = tar_octal(h + 124, 12);
+		uint32_t mode = (uint32_t)tar_octal(h + 100, 8) & 07777;
+		char type = (char)h[156];
+		const uint8_t *body = h + 512;
+		off += 512 + ((size + 511) / 512) * 512;
+		if (off > n)
+			break;
+		if (type == 'x') {
+			/* "<len> key=value\n" records; keep path/linkpath and
+			 * SCHILY.xattr.* for the next entry. */
+			const uint8_t *q = body, *qe = body + size;
+			while (q < qe) {
+				uint64_t rl = 0;
+				size_t i = 0;
+				while (q + i < qe && q[i] >= '0' && q[i] <= '9')
+					rl = rl * 10 + (q[i++] - '0');
+				if (q + i >= qe || q[i] != ' ' || !rl || q + rl > qe)
+					break;
+				const uint8_t *kvp = q + i + 1;
+				size_t kvn = (size_t)rl - i - 2;
+				const uint8_t *eq = memchr(kvp, '=', kvn);
+				q += rl;
+				if (!eq || !kvn)
+					continue;
+				size_t kn = (size_t)(eq - kvp);
+				const uint8_t *vv = eq + 1;
+				size_t vn = kvn - kn - 1;
+				if (kn == 4 && !memcmp(kvp, "path", 4)) {
+					free(pax_path);
+					pax_path = strndup((const char *)vv, vn);
+				} else if (kn == 8 && !memcmp(kvp, "linkpath", 8)) {
+					free(pax_link);
+					pax_link = strndup((const char *)vv, vn);
+				} else if (kn > 13 && !memcmp(kvp, "SCHILY.xattr.", 13)) {
+					if (n_xattr == cap_xattr) {
+						cap_xattr = cap_xattr ? cap_xattr * 2 : 4;
+						xattrs = realloc(xattrs, cap_xattr * sizeof *xattrs);
+					}
+					xattrs[n_xattr].name = strndup((const char *)kvp + 13, kn - 13);
+					xattrs[n_xattr].val = strndup((const char *)vv, vn);
+					n_xattr++;
+				}
+			}
+			continue;
+		}
+		char raw[1100];
+		if (h[345])
+			snprintf(raw, sizeof raw, "%.155s/%.100s", (const char *)h + 345,
+				 (const char *)h);
+		else
+			snprintf(raw, sizeof raw, "%.100s", (const char *)h);
+		const char *rel = pax_path ? pax_path : raw;
+		free(pax_path);
+		pax_path = NULL;
+		const char *lnk = pax_link;
+		pax_link = NULL;
+		/* The guest is trusted, but a path escape is a bug, not data. */
+		if (!rel[0] || rel[0] == '/' || strstr(rel, "..")) {
+			st_seterr("sandbox: guest build: tar entry %s escapes", rel);
+			goto out;
+		}
+		char target[1200];
+		snprintf(target, sizeof target, "%s/%s", dir, rel);
+		if (type == '5') {
+			if (gb_mkdir_p(target, 0755) < 0)
+				goto out;
+			if (n_dirs == cap_dirs) {
+				cap_dirs = cap_dirs ? cap_dirs * 2 : 64;
+				dirs = realloc(dirs, cap_dirs * sizeof *dirs);
+				if (!dirs)
+					goto out;
+			}
+			dirs[n_dirs].path = strdup(target);
+			dirs[n_dirs].mode = mode;
+			n_dirs++;
+		} else if (type == '0' || type == '\0') {
+			if (gb_mkdir_parents(target) < 0)
+				goto out;
+			int fd = open(target, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+			if (fd < 0)
+				goto out;
+			const uint8_t *d = body;
+			uint64_t left = size;
+			int werr = 0;
+			while (left) {
+				size_t chunk = left > (64 << 10) ? (64 << 10) : (size_t)left;
+				ssize_t w = write(fd, d, chunk);
+				if (w <= 0) {
+					werr = errno;
+					break;
+				}
+				left -= (uint64_t)w;
+				d += w;
+			}
+			if (!werr && fchmod(fd, mode) < 0)
+				werr = errno;
+			close(fd);
+			if (werr) {
+				errno = werr;
+				goto out;
+			}
+		} else if (type == '2') {
+			char lnkbuf[1100];
+			if (!lnk) {
+				snprintf(lnkbuf, sizeof lnkbuf, "%.100s", (const char *)h + 157);
+				lnk = lnkbuf;
+			}
+			if (gb_mkdir_parents(target) < 0)
+				goto out;
+			unlink(target);
+			if (symlink(lnk, target) < 0)
+				goto out;
+		} else if (type == '6') {
+			if (gb_mkdir_parents(target) < 0)
+				goto out;
+			unlink(target);
+			if (mkfifo(target, mode) < 0)
+				goto out;
+		} else if (type == '3' || type == '4') {
+			/* A device node becomes a placeholder file with the
+			 * marker xattr the push side re-encodes. */
+			if (gb_mkdir_parents(target) < 0)
+				goto out;
+			unlink(target);
+			int fd = open(target, O_WRONLY | O_CREAT | O_EXCL, 0600);
+			if (fd < 0)
+				goto out;
+			close(fd);
+			chmod(target, mode);
+			uint64_t maj = tar_octal(h + 329, 8), min = tar_octal(h + 337, 8);
+			char xv[40];
+			const char *xn;
+			if (type == '3' && !maj && !min) {
+				xn = GB_WHITEOUT_XATTR;
+				snprintf(xv, sizeof xv, "y");
+			} else {
+				xn = GB_DEVNODE_XATTR;
+				snprintf(xv, sizeof xv, "%c:%llu:%llu", type == '3' ? 'c' : 'b',
+					(unsigned long long)maj, (unsigned long long)min);
+			}
+			if (setxattr(target, xn, xv, strlen(xv), 0, XATTR_NOFOLLOW) < 0)
+				goto out;
+		}
+		for (size_t k = 0; k < n_xattr; k++)
+			if (setxattr(target, xattrs[k].name, xattrs[k].val,
+				     strlen(xattrs[k].val), 0, XATTR_NOFOLLOW) < 0)
+				goto out;
+		for (size_t k = 0; k < n_xattr; k++) {
+			free(xattrs[k].name);
+			free(xattrs[k].val);
+		}
+		n_xattr = 0;
+	}
+	rc = 0;
+	for (size_t k = n_dirs; k > 0; k--)
+		chmod(dirs[k - 1].path, dirs[k - 1].mode);
+out:
+	free(pax_path);
+	free(pax_link);
+	for (size_t k = 0; k < n_xattr; k++) {
+		free(xattrs[k].name);
+		free(xattrs[k].val);
+	}
+	free(xattrs);
+	for (size_t k = 0; k < n_dirs; k++)
+		free(dirs[k].path);
+	free(dirs);
+	return rc;
+}
+
+/* Open the dedicated unconfined sandbox the build helper exec runs on. */
+static st_sandbox *gb_sandbox(void)
+{
+	st_config zc = {0};
+	return env_sandbox_mode(&zc, NULL, true);
+}
+
+st_build *st_build_new(const char *upper, const char *work)
+{
+	(void)work; /* the workspace seed only; the overlay lives in the guest */
+	char path[1024];
+	if (!realpath(upper, path)) {
+		st_seterr("sandbox: %s", upper);
+		return NULL;
+	}
+	struct stat st;
+	if (stat(path, &st) < 0 || !S_ISDIR(st.st_mode)) {
+		st_seterr("sandbox: %s is not a directory", path);
+		return NULL;
+	}
+	st_build *b = calloc(1, sizeof *b);
+	if (!b)
+		return NULL;
+	b->upper = strdup(path);
+	b->sb = gb_sandbox();
+	if (!b->upper || !b->sb)
+		goto fail;
+	b->conn = sandbox_conn(b->sb);
+	if (!b->conn)
+		goto fail;
+	st_vmrequest req = mkreq(b->sb, ST_VMREQUEST_EXEC);
+	if (spawn_exec(&req, b->sb,
+		       (char *const[]){"/sbin/sting-vmbroker", "__sandbox-guestbuild", NULL},
+		       NULL, "") < 0)
+		goto fail;
+	b->ex = st_vmclient_exec(b->conn, &req, exec_lanes, 3);
+	if (!b->ex)
+		goto fail;
+	st_vmexec_grant(b->ex, 2, ST_VMWINDOW_MAX);
+	st_vmexec_grant(b->ex, 3, 65536);
+	uint8_t op;
+	st_buf out = {0};
+	if (gb_next(b, st_mono_ns() + 60LL * 1000000000, &op, &out) == 0 &&
+	    op == GB_READY) {
+		st_buf_free(&out);
+		return b;
+	}
+	st_seterr("sandbox: guest build: helper did not come up%s%s",
+		out.n ? ": " : "", out.n ? out.p : "");
+	st_buf_free(&out);
+fail:
+	st_build_close(b);
+	return NULL;
+}
+
+static bool gb_seen(st_build *b, const char *f)
+{
+	for (size_t i = 0; i < b->n_seen; i++)
+		if (!strcmp(b->seen[i], f))
+			return true;
+	return false;
+}
+
+int st_build_set_lowers(st_build *b, const char *const *farms, size_t n)
+{
+	if (!n) {
+		st_seterr("sandbox: no lower layers");
+		return -1;
+	}
+	st_buf payload = {0};
+	st_buf_putc(&payload, GB_LOWERS);
+	gb_num(&payload, n);
+	for (size_t i = 0; i < n; i++)
+		gb_str(&payload, farms[i], strlen(farms[i]));
+	size_t fresh = 0;
+	for (size_t i = 0; i < n; i++)
+		if (!gb_seen(b, farms[i]))
+			fresh++;
+	gb_num(&payload, fresh);
+	for (size_t i = 0; i < n; i++) {
+		if (gb_seen(b, farms[i]))
+			continue;
+		st_buf tar = {0};
+		if (gb_tar_dir(farms[i], &tar) < 0) {
+			st_buf_free(&payload);
+			return -1;
+		}
+		gb_str(&payload, farms[i], strlen(farms[i]));
+		gb_str(&payload, tar.p, tar.n);
+		st_buf_free(&tar);
+	}
+	st_buf upper = {0};
+	if (gb_tar_dir(b->upper, &upper) < 0) {
+		st_buf_free(&payload);
+		return -1;
+	}
+	gb_str(&payload, upper.p, upper.n);
+	st_buf_free(&upper);
+	st_buf out = {0};
+	int rc = gb_request(b, &payload, GB_OK, st_mono_ns() + 600LL * 1000000000, &out);
+	st_buf_free(&payload);
+	st_buf_free(&out);
+	if (rc < 0)
+		return -1;
+	for (size_t i = 0; i < n; i++) {
+		if (gb_seen(b, farms[i]))
+			continue;
+		if (b->n_seen == b->cap_seen) {
+			b->cap_seen = b->cap_seen ? b->cap_seen * 2 : 8;
+			b->seen = realloc(b->seen, b->cap_seen * sizeof *b->seen);
+		}
+		b->seen[b->n_seen++] = strdup(farms[i]);
+	}
+	b->mounted = true;
+	return 0;
+}
+
+int st_build_unmount(st_build *b)
+{
+	if (!b->mounted)
+		return 0;
+	st_buf payload = {0}, out = {0};
+	st_buf_putc(&payload, GB_UNMOUNT);
+	int rc = gb_request(b, &payload, GB_PULL, st_mono_ns() + 600LL * 1000000000, &out);
+	b->mounted = false;
+	if (rc < 0) {
+		st_buf_free(&out);
+		return -1;
+	}
+	const uint8_t *tar;
+	size_t tn;
+	const uint8_t *e = gb_getstr((const uint8_t *)out.p,
+				     (const uint8_t *)out.p + out.n, &tar, &tn);
+	if (!e || e != (const uint8_t *)out.p + out.n) {
+		st_buf_free(&out);
+		st_seterr("sandbox: guest build: bad pull");
+		return -1;
+	}
+	rc = gb_untar(tar, tn, b->upper);
+	st_buf_free(&out);
+	if (rc < 0) {
+		st_seterr("sandbox: guest build: pull: %s", strerror(errno));
+		return -1;
+	}
+	return 0;
+}
+
+int st_build_run(st_build *b, const void *script, size_t n, const char *const *argv,
+		 size_t argc, const char *const *env, size_t envc, int log_fd,
+		 int64_t timeout_ns, st_build_result *res)
+{
+	if (!argc) {
+		st_seterr("sandbox: empty argv");
+		return -1;
+	}
+	st_buf payload = {0};
+	st_buf_putc(&payload, GB_RUN);
+	gb_str(&payload, script, n);
+	gb_strs(&payload, argv, argc);
+	gb_strs(&payload, env, envc);
+	gb_num(&payload, timeout_ns > 0 ? (uint64_t)timeout_ns : 0);
+	if (gb_send(b, &payload) < 0) {
+		st_buf_free(&payload);
+		return -1;
+	}
+	st_buf_free(&payload);
+	/* The helper enforces the real timeout; the host bound only fences a
+	 * wedged exec — the script timeout plus a generous grace. */
+	int64_t deadline = st_mono_ns() +
+		(timeout_ns > 0 ? timeout_ns + 120LL * 1000000000 : 3600LL * 1000000000);
+	for (;;) {
+		uint8_t op;
+		st_buf out = {0};
+		if (gb_next(b, deadline, &op, &out) < 0)
+			return -1;
+		if (op == GB_LOG) {
+			if (log_fd >= 0)
+				write(log_fd, out.p, out.n);
+		} else if (op == GB_RESULT) {
+			const uint8_t *p = (const uint8_t *)out.p,
+				      *e = (const uint8_t *)out.p + out.n;
+			uint64_t ex = 0, sig = 0, to = 0;
+			p = gb_getnum(p, e, &ex);
+			if (p)
+				p = gb_getnum(p, e, &sig);
+			if (p)
+				p = gb_getnum(p, e, &to);
+			st_buf_free(&out);
+			if (!p) {
+				st_seterr("sandbox: guest build: bad result");
+				return -1;
+			}
+			res->exit = (int)ex;
+			res->signal = (int)sig;
+			res->timed_out = to == 1;
+			return 0;
+		} else if (op == GB_ERR) {
+			st_seterr("sandbox: guest build: %.*s", (int)out.n, out.p ? out.p : "");
+			st_buf_free(&out);
+			return -1;
+		}
+		st_buf_free(&out);
+	}
+}
+
+int st_build_close(st_build *b)
+{
+	int first = 0;
+	if (b->mounted) {
+		b->mounted = false;
+		if (st_build_unmount(b) < 0)
+			first = -1;
+	}
+	if (b->ex) {
+		st_buf quit = {0};
+		st_buf_putc(&quit, GB_QUIT);
+		gb_send(b, &quit); /* best effort: a dead helper lost its lane */
+		st_buf_free(&quit);
+		st_vmexec_send_end(b->ex, 1);
+		st_vmexec_close(b->ex);
+	}
+	if (b->conn)
+		st_vmclient_close(b->conn);
+	if (b->sb)
+		st_sandbox_free(b->sb);
+	for (size_t i = 0; i < b->n_seen; i++)
+		free(b->seen[i]);
+	free(b->seen);
+	free(b->upper);
+	st_buf_free(&b->reasm);
+	st_buf_free(&b->diag);
+	free(b);
+	return first;
+}
+
+/* ---- env build: host-store pipeline + guest env install ----
+ * `env build` stages into the host content-addressed store like Linux —
+ * the same store options and st_alpine_build — then publishes the
+ * materialized tree into the guest env store: envs/<name>.tmp streams in
+ * as one tar over an unconfined exec, .sting-rootfs marks it a rootfs env
+ * for the broker's Load, a replaced env keeps gens/<name> for rollback
+ * and the tmp dir renames into place (the same swap Go's installEnv
+ * runs). */
+static int env_guest_install(const st_config *conf, st_store *st, const char *name)
+{
+	char id[65];
+	int r = st_store_ref(st, name, id);
+	if (r < 0)
+		return env_err(st_errmsg());
+	if (r == 0)
+		return env_err("build did not set the ref");
+	st_use *u = st_store_load(st, id);
+	if (!u)
+		return env_err(st_errmsg());
+	st_sandbox *sb = env_sandbox_mode(conf, NULL, true);
+	if (!sb) {
+		st_use_release(u);
+		return env_err("could not create the provisioning sandbox");
+	}
+	struct upload_walk w = {0};
+	r_walk(u->path, "", 0, &w);
+	st_buf cmd = {0};
+	char env[700], tmp[720], gen[700], gens[700];
+	snprintf(env, sizeof env, "%s/envs/%s", ws_root, name);
+	snprintf(tmp, sizeof tmp, "%s.tmp", env); /* Commit's envs/<name>.tmp */
+	snprintf(gen, sizeof gen, "%s/gens/%s", ws_root, name);
+	snprintf(gens, sizeof gens, "%s/gens", ws_root);
+	st_buf_puts(&cmd, "umask 022; mkdir -p ");
+	shq_into(&cmd, gens);
+	st_buf_puts(&cmd, " && rm -rf ");
+	shq_into(&cmd, tmp);
+	st_buf_puts(&cmd, " && mkdir -p ");
+	shq_into(&cmd, tmp);
+	st_buf_puts(&cmd, " && cd ");
+	shq_into(&cmd, tmp);
+	/* chown -R flattens the host uids tar preserved: a rootfs wants root
+	 * ownership anyway and env sandboxes run in a user namespace where
+	 * store inodes are only writable when owner-matched — foreign-owned
+	 * lowers cannot copy up (Go's installEnv does the same). */
+	st_buf_puts(&cmd, " && busybox tar -xf - && touch .sting-rootfs && chown -R 0:0 . && cd / && rm -rf ");
+	shq_into(&cmd, gen);
+	st_buf_puts(&cmd, " && if test -e ");
+	shq_into(&cmd, env);
+	st_buf_puts(&cmd, "; then mv ");
+	shq_into(&cmd, env);
+	st_buf_puts(&cmd, " ");
+	shq_into(&cmd, gen);
+	st_buf_puts(&cmd, "; fi && mv ");
+	shq_into(&cmd, tmp);
+	st_buf_puts(&cmd, " ");
+	shq_into(&cmd, env);
+	struct tar_src t = { .root = u->path, .manifest = w.m,
+		.n_manifest = w.mlen, .fd = -1 };
+	int rc = upload_exec(sb, cmd.p, stream_tar, &t);
+	tar_close(&t);
+	for (size_t i = 0; i < w.mlen; i++) {
+		free(w.m[i].path);
+		free(w.m[i].target);
+	}
+	free(w.m);
+	st_buf_free(&cmd);
+	st_sandbox_free(sb);
+	st_use_release(u);
+	if (rc != 0)
+		return env_err("the guest env install failed");
+	fprintf(stderr, "installed %s into the guest env store\n", name);
+	return 0;
+}
+
+static int env_guest_build(const st_config *conf, int n, char **args)
+{
+	const char *name = ST_DEFAULT_REF;
+	int i = 0;
+	if (n > 0 && (!strcmp(args[0], "--name") || !strncmp(args[0], "--name=", 7))) {
+		if (args[0][6] == '=') {
+			name = args[0] + 7;
+			i = 1;
+		} else {
+			if (n < 2)
+				return env_err("usage: sting env build [--name N] [PKG...]");
+			name = args[1];
+			i = 2;
+		}
+	}
+	for (int j = i; j < n; j++)
+		if (args[j][0] == '-')
+			return env_err("usage: sting env build [--name N] [PKG...]");
+	if (st_valid_ref_name(name) < 0)
+		return env_err(st_errmsg());
+	st_store_opts o;
+	st_store_opts_from_config(conf, &o);
+	st_store *st = st_store_open(&o, stderr);
+	if (!st)
+		return env_err(st_errmsg());
+	int status = st_alpine_build(st, conf, name, (const char *const *)(args + i),
+				     (size_t)(n - i), stdout, stderr);
+	fflush(stdout);
+	if (status == 0)
+		status = env_guest_install(conf, st, name);
+	if (st_store_close(st) < 0 && status == 0)
+		return env_err(st_errmsg());
+	return status;
+}
+
 static int env_dispatch(const st_config *conf, int argc, char **argv)
 {
 	const char *sub = argv[0];
@@ -2767,8 +3747,8 @@ static int env_dispatch(const st_config *conf, int argc, char **argv)
 		return env_guest_gc(conf);
 	if (!strcmp(sub, "verify"))
 		return env_guest_verify(conf);
-	/* `env build` stages into the host content-addressed store, which the
-	 * guest backend does not carry: envs are broker-side named snapshots. */
+	if (!strcmp(sub, "build"))
+		return env_guest_build(conf, n, rest);
 	fprintf(stderr, "sting: env: %s is not supported on the guest sandbox backend\n", sub);
 	return 2;
 }

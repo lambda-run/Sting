@@ -44,6 +44,24 @@ func GuestEnvs() ([]types.EnvInfo, error) {
 	return list.Envs, nil
 }
 
+// GuestEnvInstall publishes a host-built env tree into the guest env
+// store as envs/<name>, marked .sting-rootfs so the broker's Load runs it
+// env-mode. The exec is unconfined — writing the broker's envs root is
+// outside any confined sandbox root, like the guest build helper.
+func GuestEnvInstall(tree, name string) error {
+	dir, err := os.MkdirTemp("", "sting-env")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(dir)
+	sb, err := New(dir, Options{NoNet: true, ExecUnconfined: true})
+	if err != nil {
+		return err
+	}
+	defer sb.Close()
+	return sb.installEnv(context.Background(), tree, name)
+}
+
 // GuestEnvManage applies one env maintenance action — stat, diff, gc or
 // rollback — against the guest env store and returns its result document.
 func GuestEnvManage(action vmwire.EnvAction, name, name2 string) (*types.EnvManageResult, error) {

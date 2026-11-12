@@ -54,10 +54,12 @@ diff, `--apply`), and `sting-c env` store subcommands manage the guest
 broker's real env snapshots over the wire, identical to the Go binary
 (below): `ls`, `show`, `diff`, `verify`, `gc` and `rollback` each open a
 throwaway provisioning sandbox, run `ListEnvs`/`ManageEnv` and read the
-`/var/sting/env-<target>.json` sidecar back over a `cat` exec. Only
-`env build` still reports the explicit guest-backend boundary in C, as
-it stages into the host content-addressed store the C frontend does not
-carry.
+`/var/sting/pub/env-<target>.json` sidecar back over a `cat` exec.
+`env build` stages into the host content-addressed store on both
+binaries, runs the package scripts inside a dedicated guest build
+sandbox, then installs the materialized tree into the guest env store
+marked `.sting-rootfs` — `env run NAME` then pivots the sandbox root
+into that tree (rootfs envs, below).
 Manual interactive use of both binaries works natively (terminal, PTY,
 sessions, serve/attach verified end to end).
 
@@ -235,7 +237,7 @@ CREDIT, END acknowledges with DRAINED, and receive credit is re-granted
 as buffered bytes are released.
 
 `st_sandbox_diff` sends DIFF; the broker writes the change list to
-`/var/sting/diff-<target>.json` (the completed reply carries only the
+`/var/sting/pub/diff-<target>.json` (the completed reply carries only the
 manifest digest and counts), so the entries are read back with `cat`
 over a second session and folded against the upload manifest —
 identical uploads drop to baseline, diverged ones relabel add → modify.
@@ -268,8 +270,35 @@ empty list, not an error), and `ManageEnv`(8) carries one action —
 env-to-env tree diff for `env diff`), `gc` (drops non-directories,
 non-refname entries and interrupted `.tmp` commits) or `rollback`
 (swaps the env with its previous commit generation). Each reply's
-manifest digest binds a `/var/sting/env-<target>.json` sidecar the
+manifest digest binds a `/var/sting/pub/env-<target>.json` sidecar the
 client reads back through a provisioning exec, like the diff entries.
+The sidecars live under a dedicated `/var/sting/pub` directory — not
+`/var/sting` itself — so the directory can be host-mounted read-only
+into rootfs env sandboxes without covering their workspace mount,
+which lives under `/var/sting/ws`.
+
+**Rootfs envs.** `sting env build [--name N] [PKG...]` builds a real
+Linux root filesystem the same way on both frontends: the package set
+stages into the host content-addressed store (disk tier on Darwin —
+there is no tmpfs), the apk/nix scripts run inside a dedicated
+unconfined guest build sandbox (Go `NewBuild`; C's `st_build_*` speaks
+the same framed protocol over the exec lanes, streaming lowers and the
+upper as tars in both directions), and the materialized tree streams
+into the guest env store as one `busybox tar` over an unconfined exec:
+`envs/<name>.tmp` unpacks, `.sting-rootfs` marks it, a replaced env
+moves to `gens/<name>` for rollback and the tmp dir renames into place.
+The broker's LoadSandbox is marker-aware: an env carrying
+`.sting-rootfs` is not copied into `ws-<target>` — it is recorded
+pending and the next CreateSandbox starts env-mode instead, so
+`env run NAME` pivots the sandbox root into the env tree (the broker's
+identity layer and the env tree as overlay lowers, the sandbox tmpfs
+as the writable upper) with the target's fresh workspace bound at
+`/var/sting/ws/ws-<target>` and the sidecar dir at `/var/sting/pub`.
+Unmarked envs (everything `env commit` writes) keep the snapshot-copy
+semantics. Required runtime paths stay reachable: the alpine rootfs
+carries busybox and the loader, `/sbin/sting-vmbroker` and
+`/sbin/sting-sh` ride in as host paths, and system writes land in the
+ephemeral tmpfs upper so the env tree stays immutable and shareable.
 `st_rt_lookup` tracks the session's named agent
 sandboxes; `st_rt_budget` reports the configured guest budget.
 

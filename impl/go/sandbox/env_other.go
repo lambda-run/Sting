@@ -15,6 +15,10 @@ var errGuestEnvs = errors.New("sandbox: guest env management needs the Darwin gu
 // guest backend has one.
 func GuestEnvs() ([]types.EnvInfo, error) { return nil, errGuestEnvs }
 
+// GuestEnvInstall publishes an env tree into the guest env store; only the
+// Darwin guest backend has one.
+func GuestEnvInstall(tree, name string) error { return errGuestEnvs }
+
 // GuestEnvManage applies one env maintenance action; only the Darwin
 // guest backend has a guest env store.
 func GuestEnvManage(action vmwire.EnvAction, name, name2 string) (*types.EnvManageResult, error) {

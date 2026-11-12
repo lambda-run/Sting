@@ -137,6 +137,26 @@ func New(lower string, opts Options) (*Sandbox, error) {
 	return s, nil
 }
 
+// NewEnv starts an env-mode sandbox over the directory lower from a
+// template of its own configured by cfg, which Close ends too — like New
+// but with caller policy: cfg.Env is forced on and opts.Tree must resolve
+// through a cfg tier (insideTree). Guest brokers use it where no shared
+// store template exists.
+func NewEnv(lower string, cfg TemplateConfig, opts Options) (*Sandbox, error) {
+	cfg.Env = true
+	t, err := StartTemplate(cfg)
+	if err != nil {
+		return nil, err
+	}
+	s, err := t.New(lower, opts)
+	if err != nil {
+		t.Close()
+		return nil, err
+	}
+	s.own = true
+	return s, nil
+}
+
 // Size resolves the sandbox size S: opts.SizeBytes, or SizePercent (0 =
 // 50) percent of MemAvailable now, capped at the template's budget
 // (spec/env.md 8.5).

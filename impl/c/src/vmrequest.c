@@ -202,7 +202,7 @@ int st_vmrequest_decode_body(st_vmrequest *out, const st_vmhello_binding *bindin
 	st_vmrequest r = {.binding = *binding, .operation = operation};
 	memcpy(r.target, target, 16);
 	if (r.operation == ST_VMREQUEST_CREATE) {
-		if (n != 96 || nz(b+88, 8) || get(b+84, 4) & ~ST_VMCREATE_SHARE_NETNS) return bad();
+		if (n != 96 || nz(b+88, 8) || get(b+84, 4) & ~(ST_VMCREATE_SHARE_NETNS | ST_VMCREATE_UNCONFINED)) return bad();
 		st_vmrequest_create *c = &r.body.create;
 		memcpy(c->project, b, 32); memcpy(c->environment, b+32, 32);
 		c->contract = (st_vmhello_contract){get(b+64, 8), get(b+72, 8), (uint32_t)get(b+80, 4)};

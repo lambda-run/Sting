@@ -179,9 +179,10 @@ func (c *Conn) Diff(ctx context.Context, target [16]byte, baseline [32]byte) (vm
 
 // envDoc reads an env-management result back through a provisioning exec:
 // ListEnvs and ManageEnv persist their JSON to a per-target sidecar in the
-// guest's /var/sting, like the diff entries.
+// guest's /var/sting/pub, like the diff entries — a dedicated dir so it can
+// be host-mounted into env-mode sandboxes without covering their workspace.
 func (c *Conn) envDoc(ctx context.Context, target [16]byte, out any) error {
-	path := "/var/sting/env-" + hex.EncodeToString(target[:]) + ".json"
+	path := "/var/sting/pub/env-" + hex.EncodeToString(target[:]) + ".json"
 	data, err := c.execCapture(ctx, target, []string{"/bin/cat", path})
 	if err != nil {
 		return err
@@ -225,13 +226,13 @@ func (c *Conn) EnvManage(ctx context.Context, target [16]byte, action vmwire.Env
 }
 
 // DiffEntries returns the sandbox's guest-side change list: the daemon
-// persists each computed diff to a sidecar in the guest's /var/sting, which
-// this reads back through a provisioning exec.
+// persists each computed diff to a sidecar in the guest's /var/sting/pub,
+// which this reads back through a provisioning exec.
 func (c *Conn) DiffEntries(ctx context.Context, target [16]byte, baseline [32]byte) ([]types.Change, error) {
 	if _, err := c.Diff(ctx, target, baseline); err != nil {
 		return nil, err
 	}
-	path := "/var/sting/diff-" + hex.EncodeToString(target[:]) + ".json"
+	path := "/var/sting/pub/diff-" + hex.EncodeToString(target[:]) + ".json"
 	out, err := c.execCapture(ctx, target,
 		[]string{"/bin/cat", path})
 	if err != nil {

@@ -43,17 +43,40 @@ type Store struct {
 	sandboxes     map[[16]byte]*sandbox.Sandbox
 	privileged    map[[16]byte]bool
 	workspaceRoot string
+	// pending records a rootfs env a Load marked for the target's next
+	// CreateSandbox: the env becomes the sandbox root instead of a
+	// workspace snapshot.
+	pending map[[16]byte]string
 	// SeedDir, when set, is copied into each fresh workspace at create —
 	// the guest image carries the toolchain (busybox, loader, libc) the
 	// host upload would otherwise supply.
 	SeedDir string
 }
 
+// rootfsMarker marks an env dir as a rootfs env: Load records it pending
+// and CreateSandbox pivots the sandbox root into the env tree rather than
+// snapshotting it into the workspace. env build writes it at install;
+// env commit leaves plain workspace snapshots unmarked.
+const rootfsMarker = ".sting-rootfs"
+
+// sidecarRoot publishes per-target result documents (diff and env op
+// JSON) the client reads back over a provisioning exec. It is a dedicated
+// directory — not /var/sting itself — so it can be host-mounted into
+// env-mode sandboxes without covering their workspace mount, which lives
+// under /var/sting/ws.
+const sidecarRoot = "/var/sting/pub"
+
 // envsRoot holds the named env snapshots CommitSandbox publishes and
 // LoadSandbox seeds: <workspaceRoot>/envs/<ref-name>/. Names are the wire's
 // envName grammar ([A-Za-z_][A-Za-z0-9_]{0,254}), so they map to plain dirs.
 func (st *Store) envDir(name string) string {
 	return filepath.Join(st.workspaceRoot, "envs", name)
+}
+
+// isRootfsEnv reports whether envs/<name> carries rootfsMarker.
+func (st *Store) isRootfsEnv(name string) bool {
+	fi, err := os.Stat(filepath.Join(st.envDir(name), rootfsMarker))
+	return err == nil && !fi.IsDir()
 }
 
 // Commit snapshots a target's effective workspace into envs/<name>
@@ -104,8 +127,11 @@ func (st *Store) Commit(target [16]byte, name string) error {
 	return os.Rename(tmp, dst)
 }
 
-// Load copies envs/<name> into a target workspace created by CreateSandbox.
-// The target's sandbox must not be live: its lower is rewritten beneath it.
+// Load seeds the target from envs/<name>. A rootfs env (marked
+// .sting-rootfs) is not copied: it is recorded pending so CreateSandbox
+// runs it env-mode — the env tree as the sandbox root with the target's
+// fresh workspace bound at its real path. Any other env keeps the
+// snapshot-copy semantics. The target's sandbox must not be live.
 func (st *Store) Load(target [16]byte, name string) error {
 	st.mu.Lock()
 	defer st.mu.Unlock()
@@ -116,6 +142,12 @@ func (st *Store) Load(target [16]byte, name string) error {
 	if fi, err := os.Stat(src); err != nil || !fi.IsDir() {
 		return ErrDispatch
 	}
+	if st.isRootfsEnv(name) {
+		delete(st.workspaces, target)
+		st.pending[target] = name
+		return nil
+	}
+	delete(st.pending, target)
 	dst := st.workspaceDir(target)
 	os.RemoveAll(dst)
 	if err := copyTree(src, dst); err != nil {
@@ -123,6 +155,91 @@ func (st *Store) Load(target [16]byte, name string) error {
 	}
 	st.workspaces[target] = dst
 	return nil
+}
+
+// createLocked starts the target's sandbox; st.mu is held. A pending
+// rootfs env becomes an env-mode sandbox over a fresh workspace; anything
+// else is a host-mode sandbox over the target's workspace. Create is
+// idempotent on a live target: the sandbox persists across sessions and a
+// re-create after a failed run must not wedge the target.
+func (st *Store) createLocked(target [16]byte, noNet, unconfined bool) error {
+	if _, live := st.sandboxes[target]; live {
+		return nil
+	}
+	env, rootfs := st.pending[target]
+	if rootfs {
+		delete(st.workspaces, target)
+	}
+	lower, ok := st.workspaces[target]
+	if !ok {
+		dir := st.workspaceDir(target)
+		if rootfs {
+			// A rootfs env never seeded this workspace; it starts empty.
+			os.RemoveAll(dir)
+		}
+		if _, err := os.Stat(dir); os.IsNotExist(err) {
+			// Fresh workspace: create and seed the toolchain.
+			if err := st.seedLocked(dir); err != nil {
+				return err
+			}
+		}
+		// An existing ws-<target> is reused: workspaces persist across
+		// sessions, and a re-create must not re-seed or wipe state.
+		lower = dir
+		st.workspaces[target] = dir
+	}
+	var sb *sandbox.Sandbox
+	var err error
+	if rootfs {
+		sb, err = st.newEnv(target, lower, env, noNet)
+	} else {
+		sb, err = sandbox.New(lower, sandbox.Options{NoNet: noNet})
+	}
+	if err != nil {
+		return err
+	}
+	// The pending env survives a failed create so a retried CreateSandbox
+	// still runs env-mode; Load/Destroy are its only clears.
+	delete(st.pending, target)
+	st.sandboxes[target] = sb
+	st.privileged[target] = unconfined
+	return nil
+}
+
+// seedLocked makes dir a fresh seeded workspace; st.mu is held.
+func (st *Store) seedLocked(dir string) error {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	if st.SeedDir != "" {
+		if err := copyTree(st.SeedDir, dir); err != nil {
+			os.RemoveAll(dir)
+			return err
+		}
+	}
+	return nil
+}
+
+// newEnv starts the pending rootfs env env-mode (spec/env.md 8.6): the env
+// tree under envs/ is the sandbox root and the fresh workspace lower is
+// bound at its real path inside, so exec cwd stays the ws path. The envs
+// root is the template's disk tier, which resolves the tree through
+// insideTree; the sidecar dir and the shell bridge are host-mounted so
+// diff/env docs and sting-sh stay reachable after the pivot. The broker
+// budgets nothing, so the template gets no cgroup leaf.
+func (st *Store) newEnv(target [16]byte, lower, env string, noNet bool) (*sandbox.Sandbox, error) {
+	// The sidecar dir is a host path: it must exist before the template
+	// mounts it, which no sidecar write guarantees on a fresh boot.
+	if err := os.MkdirAll(sidecarRoot, 0o755); err != nil {
+		return nil, err
+	}
+	cfg := sandbox.TemplateConfig{
+		HostPaths: []string{sidecarRoot, "/sbin/sting-sh", "/sbin/sting-vmbroker"},
+		DiskTier:  filepath.Join(st.workspaceRoot, "envs"),
+		RootDir:   filepath.Join(filepath.Dir(sidecarRoot), "envroot-"+hex.EncodeToString(target[:])),
+	}
+	return sandbox.NewEnv(lower, cfg, sandbox.Options{
+		Tree: st.envDir(env), EnvID: env, NoNet: noNet})
 }
 
 // NewStore creates the shared table under workspaceRoot.
@@ -133,7 +250,8 @@ func NewStore(workspaceRoot string) *Store {
 	return &Store{workspaceRoot: workspaceRoot,
 		workspaces: map[[16]byte]string{},
 		privileged: map[[16]byte]bool{},
-		sandboxes:  map[[16]byte]*sandbox.Sandbox{}}
+		sandboxes:  map[[16]byte]*sandbox.Sandbox{},
+		pending:    map[[16]byte]string{}}
 }
 
 // workspaceDir names a target's workspace deterministically so the frontend
@@ -330,45 +448,7 @@ func (b *Broker) controlDispatch(ctx context.Context, request uint64,
 	switch op {
 	case vmwire.CreateSandbox:
 		b.store.mu.Lock()
-		if _, live := b.store.sandboxes[target]; live {
-			// Idempotent: a second create on a live target returns
-			// success — the sandbox persists across sessions and a
-			// re-create after a failed run must not wedge the target.
-			b.store.mu.Unlock()
-			break
-		}
-		lower, ok := b.store.workspaces[target]
-		if !ok {
-			dir := b.store.workspaceDir(target)
-			if _, err := os.Stat(dir); os.IsNotExist(err) {
-				// Fresh workspace: create and seed the toolchain.
-				if err := os.MkdirAll(dir, 0o700); err != nil {
-					b.store.mu.Unlock()
-					derr = err
-					break
-				}
-				if b.store.SeedDir != "" {
-					if err := copyTree(b.store.SeedDir, dir); err != nil {
-						os.RemoveAll(dir)
-						b.store.mu.Unlock()
-						derr = err
-						break
-					}
-				}
-			}
-			// An existing ws-<target> is reused: workspaces persist across
-			// sessions, and a re-create must not re-seed or wipe state.
-			lower = dir
-			b.store.workspaces[target] = dir
-		}
-		sb, err := sandbox.New(lower, sandbox.Options{NoNet: noNet})
-		if err != nil {
-			b.store.mu.Unlock()
-			derr = err
-			break
-		}
-		b.store.sandboxes[target] = sb
-		b.store.privileged[target] = unconfined
+		derr = b.store.createLocked(target, noNet, unconfined)
 		b.store.mu.Unlock()
 	case vmwire.DestroySandbox:
 		if !b.closeTarget(target) {
@@ -445,9 +525,13 @@ func (b *Broker) controlDispatch(ctx context.Context, request uint64,
 		// transports the serialized changes.
 		data, merr := json.Marshal(changes)
 		if merr == nil {
-			sidecar := filepath.Join("/var/sting",
-				"diff-"+hex.EncodeToString(target[:])+".json")
-			merr = os.WriteFile(sidecar, data, 0o600)
+			if err := os.MkdirAll(sidecarRoot, 0o755); err == nil {
+				sidecar := filepath.Join(sidecarRoot,
+					"diff-"+hex.EncodeToString(target[:])+".json")
+				merr = os.WriteFile(sidecar, data, 0o600)
+			} else {
+				merr = err
+			}
 		}
 		if merr != nil {
 			/* The client reads the sidecar back over exec — a silent
@@ -977,6 +1061,7 @@ func (b *Broker) closeTarget(target [16]byte) bool {
 	sb, ok := b.store.sandboxes[target]
 	delete(b.store.sandboxes, target)
 	delete(b.store.privileged, target)
+	delete(b.store.pending, target)
 	dir, has := b.store.workspaces[target]
 	delete(b.store.workspaces, target)
 	if has {

@@ -49,6 +49,11 @@ func Supported() error { return errUnavailable }
 // New cannot start a sandbox on this platform.
 func New(lower string, opts Options) (*Sandbox, error) { return nil, errUnavailable }
 
+// NewEnv cannot start a sandbox on this platform.
+func NewEnv(lower string, cfg TemplateConfig, opts Options) (*Sandbox, error) {
+	return nil, errUnavailable
+}
+
 // AtClose registers nothing: a Sandbox cannot exist.
 func (s *Sandbox) AtClose(fn func()) {}
 

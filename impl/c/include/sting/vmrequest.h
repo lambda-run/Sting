@@ -45,6 +45,10 @@ typedef struct {
  * reachable (the sandbox still has no NIC). Clear keeps the default private
  * netns with loopback down — full network isolation. */
 #define ST_VMCREATE_SHARE_NETNS 1
+/* Run this sandbox's exec'd children in the broker's context instead of
+ * the confined namespace sandbox — provisioning only (Go's ExecUnconfined).
+ */
+#define ST_VMCREATE_UNCONFINED 2
 /* ManageEnv body: the ST_VMMANAGE_* action plus its env ref operands
  * (name2 only for ST_VMMANAGE_DIFF). */
 typedef struct {

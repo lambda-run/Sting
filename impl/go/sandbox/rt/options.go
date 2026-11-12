@@ -52,8 +52,9 @@ func AlpineOptions(c config.Env) (alpine.Options, error) {
 		NixCache: c.NixCache, NixKeys: c.NixKeys, Scripts: c.Scripts, IndexTTL: int64(c.IndexTTL)}, nil
 }
 
-// envArch is the env's execution arch, not the host's: on Darwin the env
-// runs in the managed aarch64 Linux guest.
+// envArch is the arch envs build for: the Linux guest is aarch64 on
+// Darwin (uname says "arm64", which the apk repositories do not spell);
+// elsewhere it is the machine's own.
 func envArch() (string, error) {
 	if runtime.GOOS == "darwin" {
 		return "aarch64", nil

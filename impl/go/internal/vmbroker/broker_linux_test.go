@@ -155,7 +155,7 @@ func TestBrokerEndToEndTLS(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	brk := vmbroker.New(as, registry, lease, binding, t.TempDir())
+	brk := vmbroker.New(as, registry, lease, binding, vmbroker.NewStore(t.TempDir()))
 	go func() { _ = brk.Serve(context.Background()) }()
 	grant := vmwire.RequestGrant{Policy: grantPolicy, Expires: time.Now().Add(30 * time.Second)}
 
@@ -269,7 +269,7 @@ func TestBrokerExecEndToEndTLS(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	brk := vmbroker.New(as, registry, lease, binding, t.TempDir())
+	brk := vmbroker.New(as, registry, lease, binding, vmbroker.NewStore(t.TempDir()))
 	go func() { _ = brk.Serve(context.Background()) }()
 	grant := vmwire.RequestGrant{Policy: grantPolicy, Expires: time.Now().Add(60 * time.Second)}
 	// Upload busybox into the workspace: the sandbox pivots into its lower,
