@@ -271,8 +271,10 @@ env-to-env tree diff for `env diff`), `gc` (drops non-directories,
 non-refname entries and interrupted `.tmp` commits) or `rollback`
 (swaps the env with its previous commit generation). Each reply's
 manifest digest binds a `/var/sting/pub/env-<target>.json` sidecar the
-client reads back through a provisioning exec, like the diff entries.
-The sidecars live under a dedicated `/var/sting/pub` directory — not
+client reads back through a provisioning exec, like the diff entries —
+a failed op's document carries `{"error": ...}` and both clients
+surface that message instead of the bare reply outcome. The sidecars
+live under a dedicated `/var/sting/pub` directory — not
 `/var/sting` itself — so the directory can be host-mounted read-only
 into rootfs env sandboxes without covering their workspace mount,
 which lives under `/var/sting/ws`.
@@ -301,6 +303,15 @@ carries busybox and the loader, `/sbin/sting-vmbroker` and
 ephemeral tmpfs upper so the env tree stays immutable and shareable.
 `st_rt_lookup` tracks the session's named agent
 sandboxes; `st_rt_budget` reports the configured guest budget.
+`/commit` follows env mode: `st_rt_is_env` (Go `Runtime.IsEnv`) reads
+`sandbox.root != "host"` from the config, and a session env selected
+via `st_rt_opts.env` (Go `rt.Options.Env`) makes `st_rt_agent`/
+`st_rt_sandbox`/`st_rt_judge` LOAD it before CREATE so the workspace
+runs env-mode with no project upload — a caller-set `env_id` always
+wins, matching `envOpts`. Committing an env-mode sandbox snapshots its
+merged view, which carries `.sting-rootfs`, so the new env keeps
+rootfs kind; agent execs in env-mode sandboxes get the clean
+`Environ` env (`TERM` + the guest `PATH`), never the host's.
 
 **Broker dispatch.** `cmd/vmbroker` accepts each connection, performs
 the authenticated v2 hello (`Establish2` + `NewChannelSession2` +
@@ -344,7 +355,13 @@ budget negotiation, `vmchannels2` sessions, `vmadmission2` exchanges
 (≤ 64 channels, ≤ 1 MiB per channel, ≤ 16 MiB aggregate), `vmrequest`/
 `vmreply` typed payloads (ops create=1, exec=2, destroy=3, diff=4; the
 create body carries `Flags` at bytes [84:88]) and `vmreply2`
-completion-reply send (Go `ReplyServer2`). The specs live in
+completion-reply send (Go `ReplyServer2`). A terminal `Reply` frame
+that reaches channel 0 while a data owner still drains its lanes is
+not a lane violation: both clients stash it (Go `pendv`, C the
+`st_vmchannels2` stash) so the pump stops waiting on lanes that will
+never settle and the reply exchange consumes the owed outcome — a
+failed exec surfaces as `ReplyFailed` with its real message instead of
+an `invalid channel receive window` fence. The specs live in
 `spec/vm-*.md` with shared Go↔C test vectors.
 
 **Sandbox networking.** `no_net` maps to `sandbox.Options.NoNet` — a

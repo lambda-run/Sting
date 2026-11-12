@@ -12,6 +12,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -106,7 +107,7 @@ func (st *Store) StatEnv(name string) (*types.EnvManageResult, error) {
 	root := st.envDir(name)
 	fi, err := os.Stat(root)
 	if err != nil || !fi.IsDir() {
-		return nil, ErrDispatch
+		return nil, fmt.Errorf("no env named %s", name)
 	}
 	res := &types.EnvManageResult{Action: "stat", Name: name, Mtime: fi.ModTime().Unix()}
 	err = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
@@ -211,7 +212,7 @@ func (st *Store) DiffEnvs(a, b string) (*types.EnvManageResult, error) {
 	defer st.mu.Unlock()
 	for _, name := range []string{a, b} {
 		if fi, err := os.Stat(st.envDir(name)); err != nil || !fi.IsDir() {
-			return nil, ErrDispatch
+			return nil, fmt.Errorf("no env named %s", name)
 		}
 	}
 	at, err := envTree(st.envDir(a))
@@ -281,7 +282,7 @@ func (st *Store) RollbackEnv(name string) (*types.EnvManageResult, error) {
 	env, gen := st.envDir(name), st.genDir(name)
 	gi, err := os.Stat(gen)
 	if err != nil || !gi.IsDir() {
-		return nil, ErrDispatch
+		return nil, fmt.Errorf("env %s has no previous generation", name)
 	}
 	swap := filepath.Join(st.workspaceRoot, ".rollback-swap")
 	os.RemoveAll(swap)

@@ -492,6 +492,14 @@ func (b *Broker) controlDispatch(ctx context.Context, request uint64,
 			derr = ErrDispatch
 		}
 		if derr != nil {
+			// The failed reply carries no message; park the reason in the
+			// sidecar so the client's fetch explains the outcome.
+			name := ""
+			if m != nil {
+				name = m.Name
+			}
+			envSidecar(target, &types.EnvManageResult{
+				Action: "error", Name: name, Error: derr.Error()})
 			break
 		}
 		files = n

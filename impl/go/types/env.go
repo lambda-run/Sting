@@ -41,4 +41,5 @@ type EnvManageResult struct {
 	Changes   []Change           `json:"changes,omitempty"`   // diff
 	Removed   []string           `json:"removed,omitempty"`   // gc
 	Truncated bool               `json:"truncated,omitempty"` // stat manifest bound hit
+	Error     string             `json:"error,omitempty"`     // the op's failure reason
 }

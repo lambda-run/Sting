@@ -279,18 +279,25 @@ struct reg { char *name; st_sandbox *sb; };
 struct st_rt {
 	st_loop *loop;
 	st_vmclient_config cfg;
+	bool env;           /* sandbox.root != "host" (spec/env.md 8.6) */
+	char env_name[65];  /* the session's named env (rt opts .env), "" = none */
 	struct reg *agents; /* session's named agent sandboxes */
 	size_t n_agents;
 };
 
 st_rt *st_rt_new(st_loop *loop, const st_config *conf, const st_rt_opts *o)
 {
-	(void)conf; (void)o;
 	st_rt *r = calloc(1, sizeof *r);
 	if (!r)
 		return NULL;
 	r->loop = loop;
 	r->cfg = *backend_cfg();
+	/* Go rt.New: env mode unless the config pins the host. The session's
+	 * env (o->env) selects the guest env agent sandboxes LOAD before
+	 * CREATE — an empty name means fresh workspaces. */
+	r->env = !conf->sandbox.root || strcmp(conf->sandbox.root, "host") != 0;
+	if (r->env && o && o->env)
+		snprintf(r->env_name, sizeof r->env_name, "%s", o->env);
 	return r;
 }
 
@@ -301,7 +308,7 @@ void st_rt_when_ready(st_rt *r, st_rt_ready_fn fn, void *ud)
 	(void)r;
 	fn(ud, ST_RT_OK, NULL);
 }
-bool st_rt_is_env(const st_rt *r) { (void)r; return false; }
+bool st_rt_is_env(const st_rt *r) { return r && r->env; }
 void st_rt_free(st_rt *r)
 {
 	if (!r)
@@ -390,7 +397,11 @@ st_rt_req *st_rt_agent(st_rt *r, const char *dir, const st_sandbox_opts *o, st_r
 	q->ud = ud;
 	q->dir = strdup(dir);
 	q->o = o ? *o : (st_sandbox_opts){0};
-	q->o.tree = q->o.env_id = NULL;
+	/* Go rt.envOpts: env mode seeds the sandbox from the session's named
+	 * env unless the caller picked one; empty means a fresh workspace. */
+	if (r->env && r->env_name[0] && (!q->o.env_id || !*q->o.env_id))
+		q->o.env_id = r->env_name;
+	q->o.tree = NULL; /* a host-materialized tree is a Linux store concept */
 	pthread_t th;
 	if (pthread_create(&th, NULL, agent_thread, q) != 0) {
 		free(q->dir);
@@ -412,8 +423,10 @@ void st_rt_cancel(st_rt_req *q)
 
 st_sandbox *st_rt_sandbox(st_rt *r, const char *dir, const st_sandbox_opts *o, int *kind)
 {
-	(void)r;
-	st_sandbox *sb = st_sandbox_new(dir, o);
+	st_sandbox_opts eo = o ? *o : (st_sandbox_opts){0};
+	if (r->env && r->env_name[0] && (!eo.env_id || !*eo.env_id))
+		eo.env_id = r->env_name;
+	st_sandbox *sb = st_sandbox_new(dir, &eo);
 	if (!sb) {
 		*kind = ST_RT_SANDBOX;
 		return NULL;
@@ -559,8 +572,13 @@ void st_rt_commit(st_rt *r, st_sandbox *sb, const char *agent, const char *name,
 }
 st_sandbox *st_rt_judge(st_rt *r, const char *dir, st_sandbox *agent, bool post, int *kind)
 {
-	(void)r; (void)agent; (void)post;
-	st_sandbox *sb = st_sandbox_new(dir, NULL);
+	(void)agent; (void)post;
+	/* Go rt.Judge: a network-isolated sandbox over dir; envOpts applies the
+	 * session's named env the same way Agent does. */
+	st_sandbox_opts eo = {.no_net = true};
+	if (r->env && r->env_name[0])
+		eo.env_id = r->env_name;
+	st_sandbox *sb = st_sandbox_new(dir, &eo);
 	if (!sb) {
 		*kind = ST_RT_SANDBOX;
 		return NULL;
@@ -570,9 +588,16 @@ st_sandbox *st_rt_judge(st_rt *r, const char *dir, st_sandbox *agent, bool post,
 }
 void st_rt_status(st_rt *r, st_buf *out)
 {
-	(void)r;
-	st_buf_puts(out, "guest-broker sandbox backend");
-	st_buf_putc(out, '\n');
+	/* Go rt.Status: the env line reports the guest env store, not a Linux
+	 * template — sandboxes are workspaces unless sandbox.root = "host". */
+	if (r->env)
+		st_buf_puts(out, "env: guest env store (named snapshots)\n");
+	else
+		st_buf_puts(out, "env: none (sandbox.root = \"host\")\n");
+	if (st_sandbox_supported() == 0)
+		st_buf_puts(out, "sandbox: guest backend ready\n");
+	else
+		st_buf_printf(out, "sandbox: %s\n", st_errmsg());
 }
 void st_rt_oom_message(st_sandbox *sb, st_buf *out)
 {
@@ -892,6 +917,15 @@ struct upload_walk {
 static int file_digest(const char *full, st_manifest_entry *e)
 {
 	int fd = open(full, O_RDONLY);
+	uint32_t fix = 0;
+	/* Borrow owner-read like tar_open/Go's gbReadFile: a suid-only helper
+	 * (busybox's bbsuid, mode 6111) has no read bit but must hash like any
+	 * other file — skip only what stays unreadable after the borrow. */
+	if (fd < 0 && errno == EACCES && !(e->mode & 0400) &&
+	    chmod(full, e->mode | 0400) == 0) {
+		fix = e->mode;
+		fd = open(full, O_RDONLY);
+	}
 	if (fd < 0)
 		return -1;
 	st_sha256_ctx *h = st_sha256_new();
@@ -900,6 +934,8 @@ static int file_digest(const char *full, st_manifest_entry *e)
 	while ((n = read(fd, buf, sizeof buf)) > 0)
 		st_sha256_update(h, buf, n);
 	close(fd);
+	if (fix)
+		chmod(full, fix);
 	int r = (n < 0 || !h || st_sha256_final(h, e->digest) < 0) ? -1 : 0;
 	st_sha256_free(h);
 	return r;
@@ -1474,6 +1510,19 @@ st_sandbox *st_sandbox_new(const char *lower, const st_sandbox_opts *opts)
 	sb->size = opts && opts->size_bytes > (int64_t)1 << 30 ? opts->size_bytes : (int64_t)1 << 30;
 	sb->no_net = opts && opts->no_net;
 	sb->cfg.identity = &sb->id;
+	/* Env mode (Go sandbox.New's opts.EnvID): LOAD binds the named guest
+	 * env to this target — a rootfs-marked env makes CreateSandbox build an
+	 * env-mode sandbox on the immutable tree, an unmarked env seeds the
+	 * snapshot into ws-<target>. The env replaces the project upload. */
+	sb->is_env = opts && opts->env_id && *opts->env_id;
+	if (sb->is_env) {
+		snprintf(sb->env_id, sizeof sb->env_id, "%s", opts->env_id);
+		if (env_op(sb, ST_VMREQUEST_LOAD, sb->env_id) < 0) {
+			free_identity(&sb->id);
+			free(sb);
+			return NULL;
+		}
+	}
 	st_vmclient *c = st_vmclient_connect(&sb->cfg);
 	if (!c) {
 		free_identity(&sb->id);
@@ -1491,8 +1540,9 @@ st_sandbox *st_sandbox_new(const char *lower, const st_sandbox_opts *opts)
 		return NULL;
 	}
 	st_vmclient_close(c);
-	/* Upload the host project (each exec opens a fresh conn). */
-	if (sandbox_upload(sb) < 0) {
+	/* Upload the host project (each exec opens a fresh conn); env-mode
+	 * workspaces run on the env's tree instead. */
+	if (!sb->is_env && sandbox_upload(sb) < 0) {
 		free_identity(&sb->id);
 		free(sb);
 		return NULL;
@@ -2430,8 +2480,14 @@ int st_sandbox_guest_exec(st_sandbox *sb, char *const argv[], const uint8_t *std
 	if (!c)
 		return -1;
 	st_vmrequest req = mkreq(sb, ST_VMREQUEST_EXEC);
-	spawn_exec(&req, sb, argv, NULL, "");
+	char **envp = sb->is_env ? st_sandbox_environ(sb, getenv("TERM")) : NULL;
+	spawn_exec(&req, sb, argv, envp, "");
 	st_vmexec *ex = st_vmclient_exec(c, &req, exec_lanes, 3);
+	if (envp) {
+		for (size_t i = 0; envp[i]; i++)
+			free(envp[i]);
+		free(envp);
+	}
 	if (!ex) { st_vmclient_close(c); return -1; }
 	st_vmexec_grant(ex, 2, ST_VMWINDOW_MAX); st_vmexec_grant(ex, 3, ST_VMWINDOW_MAX);
 	if (stdin_data && stdin_n && send_credit(ex, -1, stdin_data, stdin_n) < 0) {
@@ -2628,11 +2684,15 @@ static st_json *env_doc(const st_config *conf, uint8_t op, uint8_t action,
 			(const uint8_t *)name2, name2 ? strlen(name2) : 0};
 	}
 	st_vmreply reply;
-	if (admit_control(c, &req, &reply) < 0) {
-		st_vmclient_close(c);
-		goto fail;
-	}
+	int arc = admit_control(c, &req, &reply);
 	st_vmclient_close(c);
+	char admit_err[256] = {0};
+	if (arc < 0)
+		snprintf(admit_err, sizeof admit_err, "%s", st_errmsg());
+	/* A failed MANAGE leaves its reason in the sidecar (the reply carries
+	 * no message): still fetch it so callers can print doc.error. */
+	if (arc < 0 && op != ST_VMREQUEST_MANAGE)
+		goto fail;
 	char sidecar[700];
 	snprintf(sidecar, sizeof sidecar, "/var/sting/pub/env-%s.json", sb->target_hex);
 	c = sandbox_conn(sb);
@@ -2652,6 +2712,14 @@ static st_json *env_doc(const st_config *conf, uint8_t op, uint8_t action,
 	st_json *root = a ? st_json_parse(a, json.p, json.n) : NULL;
 	st_buf_free(&json);
 	if (root) {
+		const char *e = st_json_get_str(root, "error");
+		if (arc < 0 && !(e && *e)) {
+			/* Transport-level admit failure or a stale sidecar: the
+			 * doc is not this op's failure reason — report the admit. */
+			st_seterr("%s", admit_err[0] ? admit_err : "env: request failed");
+			st_arena_free(a);
+			goto fail;
+		}
 		*ap = a;
 		*sbp = sb;
 		return root;
@@ -2660,6 +2728,14 @@ static st_json *env_doc(const st_config *conf, uint8_t op, uint8_t action,
 fail:
 	st_sandbox_free(sb);
 	return NULL;
+}
+
+/* A failed MANAGE op's doc.error is the reason the broker parked in the
+ * sidecar; callers print it over the bare outcome code the reply carried. */
+static int env_doc_err(const st_json *doc)
+{
+	const char *e = st_json_get_str(doc, "error");
+	return e && *e ? env_err(e) : 0;
 }
 
 struct env_row { /* one envs[] member of a ListEnvs document */
@@ -2738,6 +2814,11 @@ static int env_guest_show(const st_config *conf, int n, char **args)
 		fprintf(stderr, "sting: env: %s\n", st_errmsg());
 		return 1;
 	}
+	if (env_doc_err(doc)) {
+		st_arena_free(a);
+		st_sandbox_free(sb);
+		return 1;
+	}
 	int64_t files = 0, bytes = 0, mtime = 0;
 	st_json_get_int(doc, "files", &files);
 	st_json_get_int(doc, "bytes", &bytes);
@@ -2791,6 +2872,11 @@ static int env_guest_diff(const st_config *conf, int n, char **args)
 		fprintf(stderr, "sting: env: %s\n", st_errmsg());
 		return 1;
 	}
+	if (env_doc_err(doc)) {
+		st_arena_free(a);
+		st_sandbox_free(sb);
+		return 1;
+	}
 	st_json *changes = st_json_get(doc, "changes");
 	size_t cap = changes && changes->type == ST_JSON_ARRAY ? changes->n : 0;
 	struct env_chg *ch = st_xcalloc(cap ? cap : 1, sizeof *ch);
@@ -2827,6 +2913,11 @@ static int env_guest_gc(const st_config *conf)
 			       NULL, NULL, &a, &sb);
 	if (!doc) {
 		fprintf(stderr, "sting: env: %s\n", st_errmsg());
+		return 1;
+	}
+	if (env_doc_err(doc)) {
+		st_arena_free(a);
+		st_sandbox_free(sb);
 		return 1;
 	}
 	size_t n = 0;
@@ -2891,6 +2982,11 @@ static int env_guest_rollback(const st_config *conf, int n, char **args)
 			       args[0], NULL, &a, &sb);
 	if (!doc) {
 		fprintf(stderr, "sting: env: env %s: %s\n", args[0], st_errmsg());
+		return 1;
+	}
+	if (env_doc_err(doc)) {
+		st_arena_free(a);
+		st_sandbox_free(sb);
 		return 1;
 	}
 	int64_t files = 0, bytes = 0;

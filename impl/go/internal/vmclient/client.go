@@ -216,6 +216,12 @@ func (c *Conn) Envs(ctx context.Context, target [16]byte) (*types.EnvList, error
 func (c *Conn) EnvManage(ctx context.Context, target [16]byte, action vmwire.EnvAction, name, name2 string) (*types.EnvManageResult, error) {
 	if _, err := c.Admit(ctx, vmwire.BrokerRequest{Binding: c.binding, Target: target,
 		Operation: vmwire.ManageEnv, Manage: &vmwire.ManageEnvRequest{Action: action, Name: name, Name2: name2}}); err != nil {
+		// A failed outcome leaves its reason in the sidecar; surface it
+		// over the bare outcome the reply carries.
+		res := &types.EnvManageResult{}
+		if c.envDoc(ctx, target, res) == nil && res.Error != "" {
+			return nil, fmt.Errorf("vmclient: %s", res.Error)
+		}
 		return nil, err
 	}
 	res := &types.EnvManageResult{}
