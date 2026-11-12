@@ -1683,6 +1683,16 @@ aarch64 packages; the only host↔guest transport is the vsock that vzlaunch
 bridges to a private unix socket. A full 131 MB `.git` workspace upload,
 guest exec and diff complete over that wire in ~11 s.
 
+Two acceptance suites pin this posture against a live guest (they skip
+cleanly when the socket is absent): `STING_E2E=1 go test ./sandbox -run
+Guest -v` under `impl/go` drives the backend API — upload/exec/diff/apply
+round-trips, busybox pipeline workloads, the `http_proxy` loopback path
+and its `--no-net` counterpart, a ~1.5 MB tree verified by guest
+`sha256sum -c`, serialized and concurrent sandboxes, the named-env
+commit/load snapshot and a judge-style post-tree verifier — and
+`python3 tools/test-darwin-vz.py` drives the same matrix through the
+`sting sandbox` CLI including exit-code propagation and `--apply`.
+
 Guest loopback networking has no NIC or netfilter to build on, so
 net-enabled sandboxes share the broker's network namespace and reach the
 host through a broker-side HTTP CONNECT proxy on the guest loopback
