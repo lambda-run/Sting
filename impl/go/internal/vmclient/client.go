@@ -54,6 +54,12 @@ func Connect(ctx context.Context, cfg Config) (*Conn, error) {
 	var conn net.Conn
 	var err error
 	for i := 0; i < 3; i++ {
+		if i > 0 {
+			// A previous conn's guest-side close can still be draining —
+			// the vsock listener resets new conns during teardown, so a
+			// retry needs real spacing, not an immediate redial.
+			time.Sleep(time.Duration(i*250) * time.Millisecond)
+		}
 		conn, err = net.Dial("unix", cfg.Sock)
 		if err != nil {
 			return nil, fmt.Errorf("vmclient: dial %s: %w", cfg.Sock, err)
