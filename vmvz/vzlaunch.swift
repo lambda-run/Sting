@@ -237,6 +237,29 @@ struct VZLaunch {
 }
 
 // VsockBridge accepts a Unix socket and pipes it to the guest vsock port.
+// vsock and socket writes can both return short — a partial write must
+// resume, never drop the pipe. On a nonblocking fd a full send buffer
+// reports EAGAIN: wait for POLLOUT and retry rather than dropping bytes
+// and tearing down the connection.
+func writeAll(_ fd: Int32, _ bytes: [UInt8], _ n: Int) -> Bool {
+    var off = 0
+    while off < n {
+        let w = bytes.withUnsafeBufferPointer { bp in
+            write(fd, bp.baseAddress! + off, n - off)
+        }
+        if w > 0 { off += w; continue }
+        if w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) {
+            var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+            // 30s POLLOUT budget: a busy or briefly descheduled peer must
+            // not cost the connection — large transfers legitimately pause
+            // the peer's reads for seconds while it drains its buffers.
+            if poll(&pfd, 1, 30000) > 0 && pfd.revents & Int16(POLLOUT) != 0 { continue }
+        }
+        return false
+    }
+    return true
+}
+
 final class VsockBridge {
     let unixPath: String
     let port: UInt32
@@ -307,31 +330,6 @@ final class VsockBridge {
                     // connection cannot exhaust the global pool and starve accept.
                     Thread.detachNewThread {
                         defer { _ = conn }
-                        // vsock and unix writes can both return short — a
-                        // partial write must resume, never drop the pipe. On a
-                        // nonblocking conn.fileDescriptor a full send buffer
-                        // reports EAGAIN: wait for POLLOUT and retry rather
-                        // than dropping the frame and tearing down the pipe.
-                        func writeAll(_ fd: Int32, _ bytes: [UInt8], _ n: Int) -> Bool {
-                            var off = 0
-                            while off < n {
-                                let w = bytes.withUnsafeBufferPointer { bp in
-                                    write(fd, bp.baseAddress! + off, n - off)
-                                }
-                                if w > 0 { off += w; continue }
-                                if w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) {
-                                    var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
-                                    // 30s POLLOUT budget: a busy or briefly
-                                    // descheduled guest must not cost the
-                                    // connection — large uploads legitimately
-                                    // pause the peer's reads for seconds at a
-                                    // time while it drains its pipe buffers.
-                                    if poll(&pfd, 1, 30000) > 0 && pfd.revents & Int16(POLLOUT) != 0 { continue }
-                                }
-                                return false
-                            }
-                            return true
-                        }
                         // The client end is made nonblocking so a stalled
                         // reader cannot wedge its pump inside write;
                         // reads then report EAGAIN and writes take writeAll's
@@ -514,25 +512,69 @@ final class NetForwardListener: NSObject, VZVirtioSocketListenerDelegate {
         return nil
     }
 
+    // Same two-thread shape as the vsock bridge: one thread per direction
+    // on nonblocking fds, so a stalled write can never starve the opposite
+    // direction's reads (a big download answered by a full guest buffer
+    // used to wedge the single pump inside write() and serialize both).
     func bridge(_ vfd: Int32) {
         guard let (host, port) = readTarget(vfd),
               let h = dial(host, port) else { close(vfd); return }
-        var buf = [UInt8](repeating: 0, count: 1 << 15)
-        var fds = [pollfd(), pollfd()]
-        while true {
-            fds[0] = pollfd(fd: vfd, events: Int16(POLLIN), revents: 0)
-            fds[1] = pollfd(fd: h, events: Int16(POLLIN), revents: 0)
-            if poll(&fds, 2, -1) < 0 { break }
-            var eof = 0
-            if fds[0].revents & Int16(POLLIN | POLLHUP) != 0 {
+        _ = fcntl(vfd, F_SETFL, fcntl(vfd, F_GETFL) | O_NONBLOCK)
+        _ = fcntl(h, F_SETFL, fcntl(h, F_GETFL) | O_NONBLOCK)
+        let downDone = DispatchSemaphore(value: 0)
+        let dieLock = NSLock()
+        var dyingBox = false
+        let isDying = { () -> Bool in
+            dieLock.lock(); defer { dieLock.unlock() }
+            return dyingBox
+        }
+        let setDying = { dieLock.lock(); dyingBox = true; dieLock.unlock() }
+        // guest → host
+        Thread.detachNewThread {
+            var buf = [UInt8](repeating: 0, count: 1 << 15)
+            while true {
+                if isDying() { break }
+                var pfd = pollfd(fd: vfd, events: Int16(POLLIN), revents: 0)
+                if poll(&pfd, 1, 1000) < 0 { break }
+                if pfd.revents & Int16(POLLERR | POLLNVAL) != 0 {
+                    _ = shutdown(h, SHUT_RD)
+                    break
+                }
+                if pfd.revents & Int16(POLLIN | POLLHUP) == 0 { continue }
                 let n = read(vfd, &buf, buf.count)
-                if n > 0 { _ = write(h, buf, n) } else { eof += 1 }
+                if n > 0 {
+                    if isDying() || !writeAll(h, buf, n) {
+                        _ = shutdown(h, SHUT_RD)
+                        break
+                    }
+                } else if n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK) {
+                    _ = shutdown(h, SHUT_WR)
+                    break
+                }
             }
-            if fds[1].revents & Int16(POLLIN | POLLHUP) != 0 {
-                let n = read(h, &buf, buf.count)
-                if n > 0 { _ = write(vfd, buf, n) } else { eof += 1 }
+            downDone.signal()
+        }
+        // host → guest
+        var buf = [UInt8](repeating: 0, count: 1 << 15)
+        while true {
+            var pfd = pollfd(fd: h, events: Int16(POLLIN), revents: 0)
+            if poll(&pfd, 1, -1) < 0 { break }
+            if pfd.revents & Int16(POLLERR | POLLNVAL) != 0 { break }
+            if pfd.revents & Int16(POLLIN | POLLHUP) == 0 { continue }
+            let n = read(h, &buf, buf.count)
+            if n > 0 {
+                if !writeAll(vfd, buf, n) { break }
+            } else if n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK) {
+                _ = shutdown(vfd, SHUT_WR)
+                break
             }
-            if eof > 0 { break }
+        }
+        // Same join discipline as the vsock pump: the surviving direction
+        // must not outlive the close or it could write into a reused fd.
+        if downDone.wait(timeout: .now() + 2) == .timedOut {
+            setDying()
+            _ = shutdown(vfd, SHUT_RDWR)
+            _ = downDone.wait(timeout: .now() + 2)
         }
         close(h); close(vfd)
     }
