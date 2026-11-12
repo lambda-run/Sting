@@ -36,8 +36,8 @@
 extern char **environ;
 
 static st_vmrequest mkreq(const st_sandbox *, uint8_t op);
-static int spawn_exec(st_vmrequest *req, char *const argv[], char *const envp[],
-	const char *dir, const char *root);
+static int spawn_exec(st_vmrequest *req, const st_sandbox *sb, char *const argv[],
+	char *const envp[], const char *dir);
 static int wait_input_credit(st_vmexec *ex);
 static const st_vmwindows_channel exec_lanes[3];
 
@@ -68,7 +68,7 @@ struct st_sandbox {
 	size_t n_manifest;
 };
 
-static const char broker_sock[] = "/tmp/sting-vz.sock";
+static const char broker_sock[] = "/.local/share/sting/vmvz/vz.sock";
 static const char ws_root[] = "/var/sting/ws";
 static const char deployment_file[] = "/.local/share/sting/vmvz/deployment.json";
 
@@ -143,7 +143,13 @@ static const st_vmclient_config *backend_cfg(void)
 {
 	pthread_mutex_lock(&backend.mu);
 	if (!backend.loaded) {
-		snprintf(backend.sock, sizeof backend.sock, "%s", broker_sock);
+		const char *home = getenv("HOME");
+		if (!home || !*home)
+			home = getpwuid(getuid())->pw_dir;
+		if (home)
+			snprintf(backend.sock, sizeof backend.sock, "%s%s", home, broker_sock);
+		else
+			snprintf(backend.sock, sizeof backend.sock, "/tmp/sting-vz.sock");
 		memset(&backend.cfg, 0, sizeof backend.cfg);
 		backend.cfg.sock = backend.sock;
 		backend.cfg.allowed = ST_VMREQUEST_ALL;
@@ -637,7 +643,7 @@ static int env_interactive(st_sandbox *sb, char *const argv[])
 	if (!c)
 		return -1;
 	st_vmrequest req = mkreq(sb, ST_VMREQUEST_EXEC);
-	spawn_exec(&req, argv, NULL, "", NULL);
+	spawn_exec(&req, sb, argv, NULL, "");
 	st_vmexec *ex = st_vmclient_exec(c, &req, exec_lanes, 3);
 	if (!ex) {
 		st_vmclient_close(c);
@@ -1194,13 +1200,33 @@ static int env_entry_cmp(const void *a, const void *b)
 	return c ? c : (x->name.size < y->name.size ? -1 : x->name.size > y->name.size);
 }
 
+/* Insert NAME=VALUE into an exec env; a later duplicate name wins. Name
+ * and value pointers are borrowed — they must outlive the request. */
+static void env_put(st_vmrequest_env *env, size_t *en,
+		    const char *name, size_t nl, const char *val)
+{
+	size_t dup = *en;
+	for (size_t m = 0; m < *en; m++)
+		if (env[m].name.size == nl && !memcmp(env[m].name.data, name, nl)) {
+			dup = m;
+			break;
+		}
+	if (dup == *en && *en >= ST_VMREQUEST_ITEMS)
+		return;
+	env[dup] = (st_vmrequest_env){
+		{(const uint8_t *)name, nl}, {(const uint8_t *)val, strlen(val)}};
+	*en += dup == *en;
+}
+
 /* Build an exec request. dir is a host path inside the project; the wire
  * cwd is workspace-relative ("" selects the root). envp "NAME=VALUE"
  * entries are deduped later-wins and sent in strictly ascending order —
- * the wire grammar rejects unsorted names. -1 when dir escapes root. */
-static int spawn_exec(st_vmrequest *req, char *const argv[], char *const envp[],
-	const char *dir, const char *root)
+ * the wire grammar rejects unsorted names. Net-enabled sandboxes also
+ * get the proxy env vars. -1 when dir escapes root. */
+static int spawn_exec(st_vmrequest *req, const st_sandbox *sb, char *const argv[],
+	char *const envp[], const char *dir)
 {
+	const char *root = sb ? sb->lower : NULL;
 	memset(&req->body.exec, 0, sizeof req->body.exec);
 	req->operation = ST_VMREQUEST_EXEC;
 	req->body.exec.input = 1;
@@ -1219,23 +1245,28 @@ static int spawn_exec(st_vmrequest *req, char *const argv[], char *const envp[],
 		cwd = dir[rn] ? dir + rn + 1 : "";
 	}
 	req->body.exec.cwd = (st_vmrequest_bytes){(const uint8_t *)cwd, strlen(cwd)};
-	if (envp) {
-		size_t en = 0;
-		for (size_t k = 0; envp[k] && en < ST_VMREQUEST_ITEMS; k++) {
+	size_t en = 0;
+	if (envp)
+		for (size_t k = 0; envp[k]; k++) {
 			const char *e = envp[k], *eq = strchr(e, '=');
-			if (!eq || eq == e)
-				continue;
-			size_t nl = (size_t)(eq - e), dup = en;
-			for (size_t m = 0; m < en; m++)
-				if (req->body.exec.env[m].name.size == nl &&
-				    !memcmp(req->body.exec.env[m].name.data, e, nl)) { dup = m; break; }
-			req->body.exec.env[dup] = (st_vmrequest_env){
-				{(const uint8_t *)e, nl}, {(const uint8_t *)eq + 1, strlen(eq + 1)}};
-			en += dup == en;
+			if (eq && eq != e)
+				env_put(req->body.exec.env, &en, e, (size_t)(eq - e), eq + 1);
 		}
-		qsort(req->body.exec.env, en, sizeof req->body.exec.env[0], env_entry_cmp);
-		req->body.exec.envc = en;
+	/* Networking on the no-NIC guest is the broker's loopback HTTP
+	 * CONNECT proxy (Go spawnExec): the sandbox shares the broker's
+	 * netns, so the proxy env vars are the reachability contract —
+	 * vzlaunch bridges each CONNECT to the host over vsock :1026. */
+	if (sb && !sb->no_net) {
+		env_put(req->body.exec.env, &en, "STING_NET", 9, "1");
+		env_put(req->body.exec.env, &en, "http_proxy", 10, "http://127.0.0.1:40002");
+		env_put(req->body.exec.env, &en, "https_proxy", 11, "http://127.0.0.1:40002");
+		env_put(req->body.exec.env, &en, "all_proxy", 9, "http://127.0.0.1:40002");
+		const char *nh = getenv("STING_NET_HOST");
+		if (nh && *nh)
+			env_put(req->body.exec.env, &en, "STING_NET_HOST", 14, nh);
 	}
+	qsort(req->body.exec.env, en, sizeof req->body.exec.env[0], env_entry_cmp);
+	req->body.exec.envc = en;
 	return 0;
 }
 
@@ -1285,7 +1316,7 @@ static pid_t spawn_shell(st_sandbox *sb, char *const argv[], char *const envp[],
 		char cmd[1600];
 		snprintf(cmd, sizeof cmd, "mkdir -p '%s/.sting-files' && cat > '%s'", wsdir, gpath);
 		st_vmrequest req = mkreq(sb, ST_VMREQUEST_EXEC);
-		spawn_exec(&req, (char *const []){"/bin/sh", "-c", cmd, NULL}, NULL, "", sb->lower);
+		spawn_exec(&req, sb, (char *const []){"/bin/sh", "-c", cmd, NULL}, NULL, "");
 		st_vmclient *c = sandbox_conn(sb);
 		if (!c) continue;
 		st_vmexec *ux = st_vmclient_exec(c, &req, exec_lanes, 3);
@@ -1344,12 +1375,12 @@ static pid_t spawn_shell(st_sandbox *sb, char *const argv[], char *const envp[],
 		st_vmclient *c = sandbox_conn(sb);
 		if (!c) _exit(1);
 		char **nav = calloc(64, sizeof *nav);
-		nav[0] = "/var/sting/bin/sting-sh";
+		nav[0] = "/sbin/sting-sh";
 		int j = 1;
 		for (char **a = av; *a && j < 63; a++) nav[j++] = *a;
 		nav[j] = NULL;
 		st_vmrequest req = mkreq(sb, ST_VMREQUEST_EXEC);
-		if (spawn_exec(&req, nav, envp, dir, sb->lower) < 0)
+		if (spawn_exec(&req, sb, nav, envp, dir) < 0)
 			_exit(1);
 		st_vmexec *ex = st_vmclient_exec(c, &req, exec_lanes, 3);
 		if (!ex) _exit(1);
@@ -1503,7 +1534,7 @@ pid_t st_sandbox_spawn(void *ud, char *const argv[], char *const envp[], const c
 	char ws[600];
 	ws_path(sb, ws, sizeof ws);
 	st_vmrequest req = mkreq(sb, ST_VMREQUEST_EXEC);
-	if (spawn_exec(&req, argv, envp, dir, sb->lower) < 0) {
+	if (spawn_exec(&req, sb, argv, envp, dir) < 0) {
 		st_vmclient_close(c);
 		st_seterr("sandbox: spawn dir outside the project");
 		return -1;
@@ -1578,7 +1609,7 @@ int st_sandbox_diff(st_sandbox *sb, st_change **out, size_t *n_out)
 		return -1;
 	st_vmrequest req2 = mkreq(sb, ST_VMREQUEST_EXEC);
 	char *catargs[] = {"/bin/cat", sidecar, NULL};
-	spawn_exec(&req2, catargs, NULL, "", NULL);
+	spawn_exec(&req2, sb, catargs, NULL, "");
 	st_buf json = {0};
 	int rc = st_vmclient_exec_capture(c, &req2, exec_lanes, 3, &json);
 	st_vmclient_close(c);
@@ -2026,7 +2057,7 @@ int st_sandbox_guest_exec(st_sandbox *sb, char *const argv[], const uint8_t *std
 	if (!c)
 		return -1;
 	st_vmrequest req = mkreq(sb, ST_VMREQUEST_EXEC);
-	spawn_exec(&req, argv, NULL, "", NULL);
+	spawn_exec(&req, sb, argv, NULL, "");
 	st_vmexec *ex = st_vmclient_exec(c, &req, exec_lanes, 3);
 	if (!ex) { st_vmclient_close(c); return -1; }
 	st_vmexec_grant(ex, 2, ST_VMWINDOW_MAX); st_vmexec_grant(ex, 3, ST_VMWINDOW_MAX);

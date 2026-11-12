@@ -16,7 +16,9 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <pthread.h>
+#include <stdint.h>
 #include <pwd.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1048,13 +1050,59 @@ static void test_private_auth_capabilities(void)
 /* ---- no_net: the agent's bash cannot reach a TCP listener on the host's
  * loopback (the fake model server itself), the default agent can; the
  * model is told; no_net without the sandbox is refused ---- */
+#ifdef __APPLE__
+/* One request → 200 → close; a no-net probe simply never connects and the
+ * poll bounds the wait. */
+static void *probe_serve(void *arg)
+{
+	int fd = (int)(intptr_t)arg;
+	struct pollfd p = {fd, POLLIN, 0};
+	if (poll(&p, 1, 30000) > 0) {
+		int c = accept(fd, NULL, NULL);
+		if (c >= 0) {
+			char b[512];
+			read(c, b, sizeof b);
+			static const char r[] =
+				"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+			ssize_t w = write(c, r, sizeof r - 1);
+			(void)w;
+			close(c);
+		}
+	}
+	close(fd);
+	return NULL;
+}
+#endif
+
 static bool net_probe(bool no_net)
 {
 	make_project();
 	script_reset();
 	char args[256];
+#ifdef __APPLE__
+	/* The guest sandbox backend has no raw egress — net-enabled sandboxes
+	 * reach out through the injected http_proxy, so probe with busybox
+	 * wget, which honours it. The fetch must not hit the scripted model
+	 * server (every request there consumes a response), so serve a
+	 * one-shot 200 on a private listener. */
+	int pf = socket(AF_INET, SOCK_STREAM, 0);
+	struct sockaddr_in pa;
+	memset(&pa, 0, sizeof pa);
+	pa.sin_family = AF_INET;
+	pa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	CHECK(pf >= 0 && bind(pf, (struct sockaddr *)&pa, sizeof pa) == 0 &&
+	      listen(pf, 4) == 0);
+	socklen_t pl = sizeof pa;
+	getsockname(pf, (struct sockaddr *)&pa, &pl);
+	pthread_t probe;
+	pthread_create(&probe, NULL, probe_serve, (void *)(intptr_t)pf);
+	snprintf(args, sizeof args,
+		 "{\"cmd\":\"busybox wget -q -T 15 -O /dev/null http://127.0.0.1:%d/ && echo NET_OK\"}",
+		 ntohs(pa.sin_port));
+#else
 	snprintf(args, sizeof args,
 		 "{\"cmd\":\"(exec 3<>/dev/tcp/127.0.0.1/%d) 2>/dev/null && echo NET_OK\"}", srv.port);
+#endif
 	script_tool("bash", args);
 	script_tool("done", "{\"summary\":\"s\",\"evidence\":\"e\"}");
 	st_agent_config cfg = base_cfg;
@@ -1071,6 +1119,18 @@ static bool net_probe(bool no_net)
 	CHECK(told == no_net);
 	bool ok = strstr(h.log.p ? h.log.p : "", "NET_OK\\n") != NULL;
 	harness_free(&h);
+#ifdef __APPLE__
+	/* Wake the probe's accept so the thread never parks on a no-net
+	 * run, then collect it. */
+	{
+		int w = socket(AF_INET, SOCK_STREAM, 0);
+		if (w >= 0) {
+			connect(w, (struct sockaddr *)&pa, sizeof pa);
+			close(w);
+		}
+		pthread_join(probe, NULL);
+	}
+#endif
 	return ok;
 }
 

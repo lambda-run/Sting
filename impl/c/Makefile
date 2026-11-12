@@ -33,8 +33,9 @@ endif
 OBJ := $(SRC:src/%.c=build/obj/%.o)
 LIBOBJ := $(filter-out build/obj/main.o,$(OBJ))
 # Linux-only test programs: exercise the guest-side backend (namespaces,
-# cgroup, store, sandboxes) that Darwin does not build.
-LINUX_ONLY_TESTS := tests/test_agent.c tests/test_alpine.c tests/test_apk.c tests/test_build.c \
+# cgroup, store, sandboxes) that Darwin does not build. test_agent is
+# guest-backend aware and runs against the VZ guest on Darwin.
+LINUX_ONLY_TESTS := tests/test_alpine.c tests/test_apk.c tests/test_build.c \
 	tests/test_cgroup.c tests/test_nix.c tests/test_rt.c \
 	tests/test_sandbox.c tests/test_store.c
 TESTS := $(patsubst tests/%.c,build/tests/%,$(wildcard tests/test_*.c))
