@@ -27,6 +27,7 @@ type Change struct {
 	Mode    uint32
 	Content []byte // regular file bytes; nil for dirs/deletes
 	Target  string // symlink link text; never dereferenced
+	IsDir   bool   // Add/Modify entry is a directory: ensure it, apply Mode
 }
 
 // ChangeOp is the Apply operation for one path.
@@ -100,6 +101,20 @@ func applyWrite(dirfd int, ch Change, baseline Baseline) error {
 	exists := fsat.StatNoFollow(dirfd, ch.Path, &st) == nil
 	if exists && baseline != nil && baseline.Conflict(ch.Path, st) {
 		return ErrApply
+	}
+	// A directory change publishes the directory itself (parents ensured on
+	// the way); the guest's mode applies when it reported one.
+	if ch.IsDir {
+		if exists && st.Mode&unix.S_IFMT != unix.S_IFDIR {
+			return ErrApply // cannot replace a non-directory with a directory
+		}
+		if err := ensureDir(dirfd, ch.Path); err != nil {
+			return err
+		}
+		if ch.Mode != 0 {
+			return fsat.Chmod(dirfd, ch.Path, ch.Mode&0777)
+		}
+		return nil
 	}
 	if exists {
 		switch st.Mode & unix.S_IFMT {

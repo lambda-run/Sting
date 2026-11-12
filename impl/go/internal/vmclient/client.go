@@ -275,10 +275,13 @@ func (c *Conn) execCapture(ctx context.Context, target [16]byte, argv []string) 
 // target — for a symlink the content is nil and the target is set instead.
 func (c *Conn) Fetch(ctx context.Context, target [16]byte, path string) (content []byte, mode uint32, link string, isDir bool, err error) {
 	q := "'" + strings.ReplaceAll(path, "'", "'\\''") + "'"
+	// stat/readlink are coreutils on full guests but only busybox applets
+	// (no /bin links) on the seeded no-NIC image: try the bare name first,
+	// then dispatch through busybox.
 	out, err := c.execCapture(ctx, target, []string{"/bin/sh", "-c",
-		"p=" + q + "; if [ -L \"$p\" ]; then printf 'L %s\\n' \"$(readlink -- \"$p\")\"; " +
-			"elif [ -d \"$p\" ]; then printf 'D %s\\n' \"$(stat -c %a -- \"$p\")\"; " +
-			"else printf 'F %s\\n' \"$(stat -c %a -- \"$p\")\"; cat -- \"$p\"; fi"})
+		"p=" + q + "; if [ -L \"$p\" ]; then printf 'L %s\\n' \"$(readlink -- \"$p\" 2>/dev/null || busybox readlink -- \"$p\")\"; " +
+			"elif [ -d \"$p\" ]; then printf 'D %s\\n' \"$(stat -c %a -- \"$p\" 2>/dev/null || busybox stat -c %a -- \"$p\")\"; " +
+			"else printf 'F %s\\n' \"$(stat -c %a -- \"$p\" 2>/dev/null || busybox stat -c %a -- \"$p\")\"; cat -- \"$p\"; fi"})
 	if err != nil {
 		return nil, 0, "", false, err
 	}

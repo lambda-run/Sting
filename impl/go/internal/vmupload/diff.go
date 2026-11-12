@@ -12,9 +12,9 @@ import (
 )
 
 // Fetch supplies one guest entry's content: regular-file bytes for
-// Add/Modify, or link text for a symlink change. Mode is the destination's
-// permission bits.
-type Fetch func(path string) (content []byte, mode uint32, target string, err error)
+// Add/Modify, link text for a symlink change, or the directory marker for a
+// directory entry. Mode is the destination's permission bits.
+type Fetch func(path string) (content []byte, mode uint32, target string, isDir bool, err error)
 
 // FetchChanges converts a guest diff into host-Apply changes. Ignored
 // entries and deletes/opaques carry no content; Add/Modify fetch their
@@ -39,7 +39,7 @@ func FetchChanges(entries []types.Change, fetch Fetch) ([]Change, error) {
 			if e.Op == types.ChangeModify {
 				op = OpModify
 			}
-			content, mode, target, err := fetch(e.Path)
+			content, mode, target, isDir, err := fetch(e.Path)
 			if err != nil {
 				return nil, err
 			}
@@ -47,7 +47,7 @@ func FetchChanges(entries []types.Change, fetch Fetch) ([]Change, error) {
 				return nil, ErrApply
 			}
 			out = append(out, Change{Path: e.Path, Op: op, Mode: mode,
-				Content: content, Target: target})
+				Content: content, Target: target, IsDir: isDir})
 		default:
 			return nil, fmt.Errorf("%w: op %q", ErrApply, e.Op)
 		}

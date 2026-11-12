@@ -1031,9 +1031,9 @@ func (s *Sandbox) Apply(paths []string, dest string) (int, error) {
 	// Apply stages real bytes, not just delete/opaque markers. Each fetch
 	// is one serialized session: an exec consumes its session's data
 	// phase, so a single Conn admits at most one channel exec.
-	full, err := vmupload.FetchChanges(changes, func(p string) ([]byte, uint32, string, error) {
-		b, mode, link, _, ferr := s.fetchEntry(ctx, p)
-		return b, mode, link, ferr
+	full, err := vmupload.FetchChanges(changes, func(p string) ([]byte, uint32, string, bool, error) {
+		b, mode, link, isDir, ferr := s.fetchEntry(ctx, p)
+		return b, mode, link, isDir, ferr
 	})
 	if err != nil {
 		return 0, err
