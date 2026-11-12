@@ -298,12 +298,20 @@ func (c *ReplyClient2) Receive(ctx context.Context) (reply BrokerReply, result e
 	if !c.expires.IsZero() {
 		o.reader.setDeadline(c.expires)
 	}
-	frame, err := o.decoder.decoder.readFrameVersion(DecodeHeader2, func(h Header) error {
-		if h.Kind != Reply || h.Request != c.expect.Request {
-			return ErrExchange
-		}
-		return nil
-	})
+	var frame Frame
+	var err error
+	if f, ok := o.unstash(func(h Header) bool {
+		return h.Kind == Reply && h.Request == c.expect.Request
+	}); ok {
+		frame = f
+	} else {
+		frame, err = o.decoder.decoder.readFrameVersion(DecodeHeader2, func(h Header) error {
+			if h.Kind != Reply || h.Request != c.expect.Request {
+				return ErrExchange
+			}
+			return nil
+		})
+	}
 	disarm()
 	if ctx.Err() != nil {
 		return BrokerReply{}, c.failWith(ctx.Err())

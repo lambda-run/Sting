@@ -3,6 +3,7 @@ package vmwire
 import (
 	"context"
 	"errors"
+	"fmt"
 	"time"
 )
 
@@ -275,15 +276,24 @@ func (d *ChannelData2) receive(ctx context.Context, deliver func(ChannelEvent2) 
 		final = time.Now().Add(DataTimeout)
 	}
 	o.reader.setDeadline(final)
-	frame, err := o.decoder.decoder.readFrameVersion(DecodeHeader2, func(h Header) error {
-		if h.Request != d.key.Request {
-			return ErrWindow
-		}
-		dir, limit, ok := d.windows.lane(h.Channel)
-		if !ok {
-			return ErrWindow
-		}
-		switch h.Kind {
+	var frame Frame
+	for {
+		frame, err = o.decoder.decoder.readFrameVersion(DecodeHeader2, func(h Header) error {
+			if h.Request != d.key.Request {
+				return fmt.Errorf("ew-req got=%d want=%d ch=%d kind=%d len=%d: %w",
+					h.Request, d.key.Request, h.Channel, h.Kind, h.Length, ErrWindow)
+			}
+			if h.Channel == 0 {
+				// Channel-0 control frames (Reply/admission) belong to the
+				// reply exchange, not a data lane — pass lane validation.
+				return nil
+			}
+			dir, limit, ok := d.windows.lane(h.Channel)
+			if !ok {
+				return fmt.Errorf("ew-lane ch=%d kind=%d len=%d: %w",
+					h.Channel, h.Kind, h.Length, ErrWindow)
+			}
+			switch h.Kind {
 		case Data:
 			if dir != WindowReceive || h.Length == 0 || h.Length > MaxData {
 				return ErrWindow
@@ -308,6 +318,14 @@ func (d *ChannelData2) receive(ctx context.Context, deliver func(ChannelEvent2) 
 			return ErrWindow
 		}
 	})
+		if err == nil && frame.Channel == 0 {
+			// A control-lane frame the reply exchange owns — queue it and
+			// keep reading rather than delivering it to a lane deliver.
+			o.stash(frame)
+			continue
+		}
+		break
+	}
 	if err != nil {
 		if errors.Is(err, ErrIdle) && d.idle {
 			disarm()
@@ -316,7 +334,7 @@ func (d *ChannelData2) receive(ctx context.Context, deliver func(ChannelEvent2) 
 			return ErrIdle
 		}
 		if !errors.Is(err, ErrWindow) {
-			err = ErrWindow
+			err = fmt.Errorf("recv-norm: %w", err)
 		}
 		return d.failNow(final, ctx, disarm, err)
 	}

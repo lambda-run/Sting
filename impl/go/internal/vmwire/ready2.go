@@ -42,6 +42,29 @@ type readyOwnership2 struct {
 	outOnce sync.Once
 	werr    sync.Mutex // guards werrv
 	werrv   error
+	// pend queues channel-0 control frames the data-phase reader consumed
+	// but does not own — a Reply can land while a lane drain holds the
+	// stream; the reply/admission exchange drains pend before reading.
+	pend  sync.Mutex
+	pendv []Frame
+}
+
+func (o *readyOwnership2) stash(f Frame) {
+	o.pend.Lock()
+	o.pendv = append(o.pendv, f)
+	o.pend.Unlock()
+}
+
+func (o *readyOwnership2) unstash(match func(Header) bool) (Frame, bool) {
+	o.pend.Lock()
+	defer o.pend.Unlock()
+	for i, f := range o.pendv {
+		if match(f.Header) {
+			o.pendv = append(o.pendv[:i], o.pendv[i+1:]...)
+			return f, true
+		}
+	}
+	return Frame{}, false
 }
 
 type outFrame struct {
