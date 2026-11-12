@@ -23,7 +23,7 @@ VZ="$REPO/vmvz/vzlaunch"
 IMAGE_DIR="$REPO/vmvz/image"
 ROOT="${HOME:?}/.local/share/sting/vmvz"
 TLS="$ROOT/tls"
-SOCK="/tmp/sting-vz.sock"
+SOCK="$ROOT/vz.sock"
 CPUS=4 MEMMIB=4096 PORT=1024 ALLOWED=63
 MODE=run REGEN=0
 while test $# -gt 0; do
@@ -88,6 +88,14 @@ else
   PROJECT=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["project"])' "$ROOT/deployment.json")
   ENVIRONMENT=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["environment"])' "$ROOT/deployment.json")
   BASELINE=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["baseline"])' "$ROOT/deployment.json")
+  # The socket path lives in the deployment document — keep it in sync
+  # with this invocation's --sock so the client and the bridge agree.
+  python3 - "$ROOT/deployment.json" "$SOCK" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+d["sock"] = sys.argv[2]
+json.dump(d, open(sys.argv[1], "w"), indent=2)
+PY
 fi
 
 # ---- daemon args + guest certs ------------------------------------------

@@ -28,7 +28,7 @@ func main() {
 		binding.Incarnation[i] = 0x22
 	}
 	cfg := sandbox.BackendConfig{
-		Sock: "/tmp/sting-vz.sock",
+		Sock: filepath.Join(os.Getenv("HOME"), ".local", "share", "sting", "vmvz", "vz.sock"),
 		Identity: vmwire.TLSIdentity{CertificatePEM: rd("client.crt"),
 			PrivateKeyPEM: rd("client.key"), PeerCertificatePEM: rd("broker.crt"),
 			PeerName: "broker.sting.invalid"},

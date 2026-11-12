@@ -10,6 +10,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -18,7 +19,7 @@ import (
 )
 
 var (
-	sock       = flag.String("sock", "/tmp/sting-vz.sock", "host unix socket bridged to the guest vsock")
+	sock       = flag.String("sock", defaultSockPath(), "host unix socket bridged to the guest vsock")
 	certPath   = flag.String("cert", "", "client TLS certificate PEM")
 	keyPath    = flag.String("key", "", "client TLS private key PEM")
 	peerPath   = flag.String("peer-cert", "", "broker TLS certificate PEM")
@@ -179,4 +180,8 @@ func main() {
 		os.Exit(1)
 	}
 	fmt.Fprintln(os.Stderr, "destroy: outcome=1")
+}
+
+func defaultSockPath() string {
+	return filepath.Join(os.Getenv("HOME"), ".local", "share", "sting", "vmvz", "vz.sock")
 }

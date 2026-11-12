@@ -86,7 +86,7 @@ func backendConfig() BackendConfig {
 		if cfg, err := loadDeployment(); err == nil {
 			backend.cfg = cfg
 		} else {
-			return BackendConfig{Sock: "/tmp/sting-vz.sock"}
+			return BackendConfig{Sock: defaultSock()}
 		}
 	}
 	return *backend.cfg
@@ -96,6 +96,13 @@ func backendConfig() BackendConfig {
 // provisioning the guest: the broker socket plus the binding and the
 // create/diff digests the admission policy must match.
 const deploymentFile = "deployment.json"
+
+// defaultSock is where the bridge listens when no deployment.json says
+// otherwise — under the 0700 deployment root so other local users cannot
+// squat on or flood the guest's only transport.
+func defaultSock() string {
+	return filepath.Join(os.Getenv("HOME"), ".local", "share", "sting", "vmvz", "vz.sock")
+}
 
 // loadDeployment reads the deployment written beside the TLS directory
 // (~/.local/share/sting/vmvz/deployment.json). Hex fields decode to their
@@ -122,7 +129,7 @@ func loadDeployment() (*BackendConfig, error) {
 	if err := json.Unmarshal(data, &d); err != nil {
 		return nil, fmt.Errorf("sandbox: deployment: %w", err)
 	}
-	cfg := &BackendConfig{Sock: "/tmp/sting-vz.sock"}
+	cfg := &BackendConfig{Sock: defaultSock()}
 	if d.Sock != "" {
 		cfg.Sock = d.Sock
 	}
