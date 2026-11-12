@@ -174,20 +174,25 @@ func TestGuestUploadExecDiffApply(t *testing.T) {
 		t.Fatalf("unexpected stdout %q", out)
 	}
 
-	// The upload itself lands in the sandbox's overlay upper, so every
-	// project entry diffs as an add; the seeded toolchain in the lower
+	// The upload manifest is the semantic baseline: unchanged project
+	// entries fold out of the diff, the guest-edited upload diffs as a
+	// modify, and the guest-created entries diff as adds — the same list
+	// the Linux overlay produces. The seeded toolchain in the lower
 	// (bin/, lib/) must never appear in the change list.
 	changes := changesByPath(t, sb)
-	for _, p := range []string{"README.md", "alias.txt", "src", "src/main.txt",
-		"data", "data/names.txt", "tool.sh", "out", "out/sorted.txt"} {
+	if c, ok := changes["src/main.txt"]; !ok || c.Op != types.ChangeModify {
+		t.Errorf("change src/main.txt: got %v, want modify", c)
+	}
+	for _, p := range []string{"out", "out/sorted.txt"} {
 		c, ok := changes[p]
 		if !ok || c.Op != types.ChangeAdd {
 			t.Errorf("change %s: got %v, want add", p, c)
 		}
 	}
-	for _, seeded := range []string{"bin", "bin/busybox", "bin/sh", "lib"} {
-		if _, ok := changes[seeded]; ok {
-			t.Errorf("seed lower entry %s leaked into the diff", seeded)
+	for _, unchanged := range []string{"README.md", "alias.txt", "src", "data",
+		"data/names.txt", "tool.sh", "bin", "bin/busybox", "bin/sh", "lib"} {
+		if _, ok := changes[unchanged]; ok {
+			t.Errorf("baseline entry %s leaked into the diff", unchanged)
 		}
 	}
 

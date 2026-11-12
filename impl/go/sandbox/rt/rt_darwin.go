@@ -131,7 +131,12 @@ func (r *Runtime) Sandbox(dir string, o sandbox.Options) (*sandbox.Sandbox, erro
 }
 
 // Commit snapshots the agent's sandbox into the guest's named env store.
+// An empty name takes the default ref (the wire's envRefName rejects an
+// empty env name; there is no session ref to resolve on Darwin).
 func (r *Runtime) Commit(sb *sandbox.Sandbox, agent, name string) (string, error) {
+	if name == "" {
+		name = store.DefaultRef
+	}
 	if err := sb.Commit(context.Background(), name); err != nil {
 		return "", err
 	}

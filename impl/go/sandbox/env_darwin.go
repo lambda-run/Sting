@@ -4,6 +4,8 @@ package sandbox
 
 import (
 	"context"
+	"encoding/hex"
+	"encoding/json"
 	"os"
 
 	"github.com/lambda-run/Sting/internal/vmwire"
@@ -22,6 +24,33 @@ func envSandbox() (*Sandbox, error) {
 	}
 	defer os.RemoveAll(dir)
 	return New(dir, Options{NoNet: true})
+}
+
+// sidecarError reads the reason a failed env op on target parked in its
+// /var/sting/pub sidecar, cat'ed through this live sandbox's exec.
+func (s *Sandbox) sidecarError(target [16]byte) string {
+	path := "/var/sting/pub/env-" + hex.EncodeToString(target[:]) + ".json"
+	data, err := s.guestExec([]string{"/bin/cat", path}, nil)
+	if err != nil {
+		return ""
+	}
+	res := &types.EnvManageResult{}
+	if json.Unmarshal(data, res) != nil {
+		return ""
+	}
+	return res.Error
+}
+
+// envOpError reads the reason a failed env op on target parked in its
+// /var/sting/pub sidecar — the reply carries only the outcome. The cat
+// execs on a throwaway sandbox's live target: the failed one never lived.
+func envOpError(target [16]byte) string {
+	sb, err := envSandbox()
+	if err != nil {
+		return ""
+	}
+	defer sb.Close()
+	return sb.sidecarError(target)
 }
 
 // GuestEnvs lists the guest env store's named snapshots with their real

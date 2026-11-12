@@ -35,6 +35,8 @@
 #include "host.h"
 #include <signal.h>
 #include <sys/wait.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 
 extern char **environ;
 
@@ -42,6 +44,7 @@ static st_vmrequest mkreq(const st_sandbox *, uint8_t op);
 static int spawn_exec(st_vmrequest *req, const st_sandbox *sb, char *const argv[],
 	char *const envp[], const char *dir);
 static st_sandbox *env_sandbox_mode(const st_config *, const char *env, bool unconf);
+static void env_op_error(st_sandbox *sb);
 static const st_vmwindows_channel exec_lanes[3];
 
 /* Upload-time snapshot of one host path — Apply's baseline: the host file's
@@ -278,6 +281,7 @@ static int admit_control(st_vmclient *c, const st_vmrequest *req, st_vmreply *ou
 struct reg { char *name; st_sandbox *sb; };
 struct st_rt {
 	st_loop *loop;
+	const st_config *conf; /* judge sandboxes read sandbox.size (Go r.conf) */
 	st_vmclient_config cfg;
 	bool env;           /* sandbox.root != "host" (spec/env.md 8.6) */
 	char env_name[65];  /* the session's named env (rt opts .env), "" = none */
@@ -291,6 +295,7 @@ st_rt *st_rt_new(st_loop *loop, const st_config *conf, const st_rt_opts *o)
 	if (!r)
 		return NULL;
 	r->loop = loop;
+	r->conf = conf;
 	r->cfg = *backend_cfg();
 	/* Go rt.New: env mode unless the config pins the host. The session's
 	 * env (o->env) selects the guest env agent sandboxes LOAD before
@@ -480,6 +485,10 @@ static int env_op(st_sandbox *sb, uint8_t op, const char *name)
 	st_vmreply reply;
 	int rc = admit_control(c, &req, &reply);
 	st_vmclient_close(c);
+	/* A failed LOAD/COMMIT parks its reason in the target's env sidecar
+	 * like ManageEnv — the reply carries only the outcome. */
+	if (rc < 0)
+		env_op_error(sb);
 	return rc;
 }
 int st_rt_commit_sync(st_rt *r, st_sandbox *sb, const char *agent, const char *name,
@@ -573,9 +582,12 @@ void st_rt_commit(st_rt *r, st_sandbox *sb, const char *agent, const char *name,
 st_sandbox *st_rt_judge(st_rt *r, const char *dir, st_sandbox *agent, bool post, int *kind)
 {
 	(void)agent; (void)post;
-	/* Go rt.Judge: a network-isolated sandbox over dir; envOpts applies the
-	 * session's named env the same way Agent does. */
-	st_sandbox_opts eo = {.no_net = true};
+	/* Go rt.Judge: a network-isolated sandbox over dir at the configured
+	 * size; envOpts applies the session's named env the same way Agent
+	 * does. */
+	st_sandbox_opts eo = {.no_net = true,
+			      .size_bytes = r->conf->sandbox.size_bytes,
+			      .size_percent = r->conf->sandbox.size_percent};
 	if (r->env && r->env_name[0])
 		eo.env_id = r->env_name;
 	st_sandbox *sb = st_sandbox_new(dir, &eo);
@@ -680,6 +692,23 @@ static st_sandbox *env_sandbox_mode(const st_config *conf, const char *env, bool
 	return sb;
 }
 
+/* Go oneShot: after the command the project changes list on stderr —
+ * identical uploads drop to baseline so a clean run prints nothing. */
+static int env_list_changes(st_sandbox *sb)
+{
+	st_change *ch;
+	size_t n;
+	if (st_sandbox_diff(sb, &ch, &n) < 0) {
+		fprintf(stderr, "sting: %s\n", st_errmsg());
+		return -1;
+	}
+	for (size_t k = 0; k < n; k++)
+		fprintf(stderr, "%s %s%s\n", ch[k].op.p, ch[k].path.p,
+			ch[k].ignored ? " (ignored)" : "");
+	st_changes_free(ch, n);
+	return 0;
+}
+
 /* Interactive exec: stdin is pumped to channel 1 between exec polls so a
  * real shell reads the terminal instead of a one-shot stdin buffer. */
 static int env_interactive(st_sandbox *sb, char *const argv[])
@@ -746,10 +775,27 @@ static int env_interactive(st_sandbox *sb, char *const argv[])
 		? reply.exit_code : -1;
 }
 
+/* `sting env run|shell` build the sandbox like Go's r.Sandbox(dir,
+ * o.EnvID): a named env LOADs and replaces the project upload, an empty
+ * env means a fresh workspace with the current directory uploaded. */
+static st_sandbox *env_run_sandbox(const st_config *conf, const char *env)
+{
+	char cwd[PATH_MAX];
+	if (!getcwd(cwd, sizeof cwd)) {
+		st_seterr("getwd: %s", strerror(errno));
+		return NULL;
+	}
+	st_sandbox_opts o = {.size_bytes = conf->sandbox.size_bytes,
+			     .size_percent = conf->sandbox.size_percent,
+			     .no_net = !conf->sandbox.network,
+			     .env_id = env && *env ? env : NULL};
+	return st_sandbox_new(cwd, &o);
+}
+
 int st_env_run(const st_config *conf, const char *env, int argc, char **argv)
 {
 	(void)argc;
-	st_sandbox *sb = env_sandbox(conf, env);
+	st_sandbox *sb = env_run_sandbox(conf, env);
 	if (!sb) {
 		fprintf(stderr, "sting: env: %s\n", st_errmsg());
 		return 1;
@@ -773,18 +819,24 @@ int st_env_run(const st_config *conf, const char *env, int argc, char **argv)
 	while (st_wait_child(pid, &ws, 0) < 0 && errno == EINTR) {
 	}
 	int status = WIFSIGNALED(ws) ? 128 + WTERMSIG(ws) : WEXITSTATUS(ws);
+	if (env_list_changes(sb) < 0) {
+		st_sandbox_free(sb);
+		return 1;
+	}
 	st_sandbox_free(sb);
 	return status;
 }
 int st_env_shell(const st_config *conf, const char *env)
 {
-	st_sandbox *sb = env_sandbox(conf, env);
+	st_sandbox *sb = env_run_sandbox(conf, env);
 	if (!sb) {
 		fprintf(stderr, "sting: env: %s\n", st_errmsg());
 		return 1;
 	}
 	char *argv[] = {"/bin/bash", "-l", NULL};
 	int rc = env_interactive(sb, argv);
+	if (rc >= 0 && env_list_changes(sb) < 0)
+		rc = -1;
 	st_sandbox_free(sb);
 	return rc < 0 ? 1 : rc;
 }
@@ -1594,9 +1646,16 @@ void st_sandbox_at_close(st_sandbox *sb, void (*fn)(void *ud), void *ud)
 }
 int st_sandbox_supported(void)
 {
-	/* Probe the deployment-resolved socket, not the compile-time default:
-	 * a relocated broker path must not report the backend unsupported. */
-	return access(backend_cfg()->sock, R_OK | W_OK) == 0 ? 0 : -1;
+	/* Go Supported(): dial the deployment-resolved socket — a stale socket
+	 * file from a dead broker must report unsupported, not just exist. */
+	struct sockaddr_un sa = {.sun_family = AF_UNIX};
+	snprintf(sa.sun_path, sizeof sa.sun_path, "%s", backend_cfg()->sock);
+	int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+	if (fd < 0)
+		return -1;
+	int rc = connect(fd, (struct sockaddr *)&sa, sizeof sa);
+	close(fd);
+	return rc;
 }
 
 /* Exec argv → wire exec body: a real argv vector and workspace cwd, matching
@@ -2389,6 +2448,8 @@ long st_sandbox_apply_to(st_sandbox *sb, st_sandbox *dest_sb)
 		return -1;
 	st_change *changes = NULL;
 	size_t n_changes = 0;
+	/* tree_apply's destination is a sibling judge sandbox seeded from the
+	 * same project — the folded diff is what its upload baseline lacks. */
 	if (st_sandbox_diff(sb, &changes, &n_changes) < 0)
 		return -1;
 	long applied = 0;
@@ -2663,6 +2724,37 @@ int cmd_env(int argc, char **argv)
  * same sidecar channel as the diff entries — read back over a second
  * session's cat exec on a throwaway provisioning sandbox: the ops are
  * broker-side, but the sidecar read needs a live target. */
+
+/* Read the reason a failed LOAD/COMMIT parked in sb's env sidecar, like
+ * Go Conn.EnvError — the failed target never lived, so a throwaway
+ * sandbox runs the cat. Overwrites errmsg only when the broker recorded
+ * a real error; a stale or absent sidecar keeps the admit error. */
+static void env_op_error(st_sandbox *sb)
+{
+	st_sandbox *th = env_sandbox(st_config_current(), NULL);
+	if (!th)
+		return;
+	char sidecar[700];
+	snprintf(sidecar, sizeof sidecar, "/var/sting/pub/env-%s.json", sb->target_hex);
+	st_vmclient *c = sandbox_conn(th);
+	if (c) {
+		st_vmrequest req = mkreq(th, ST_VMREQUEST_EXEC);
+		char *catargs[] = {"/bin/cat", sidecar, NULL};
+		spawn_exec(&req, th, catargs, NULL, "");
+		st_buf json = {0};
+		if (st_vmclient_exec_capture(c, &req, exec_lanes, 3, &json) == 0 && json.n) {
+			st_arena *a = st_arena_new(4096);
+			st_json *root = a ? st_json_parse(a, json.p, json.n) : NULL;
+			const char *e = root ? st_json_get_str(root, "error") : NULL;
+			if (e && *e)
+				st_seterr("%s", e);
+			st_arena_free(a);
+		}
+		st_buf_free(&json);
+		st_vmclient_close(c);
+	}
+	st_sandbox_free(th);
+}
 static st_json *env_doc(const st_config *conf, uint8_t op, uint8_t action,
 			const char *name, const char *name2,
 			st_arena **ap, st_sandbox **sbp)

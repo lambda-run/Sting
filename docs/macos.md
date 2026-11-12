@@ -74,10 +74,14 @@ persistent guest workspace (`create` + per-file `cat` execs over channel
 lanes), `Spawn` runs real execs whose stdout/stderr and exit codes return
 over the wire (three separate execs against one persistent sandbox,
 including `echo x > out.txt` then `cat out.txt`), `Diff` returns the
-guest-side change list, `Apply` publishes the fetched changes onto the
-host with upload-snapshot baseline conflict checking, `RootChanges`
-enumerates typed entries (file/dir/symlink/whiteout/opaque) with lazy
-content via `open`, and `Close` destroys the lease.
+guest-side change list folded against the upload manifest — identical
+uploads drop to baseline, diverged ones relabel add → modify, so the
+report matches the Linux overlay's host-dir lower — `Apply` publishes the
+same folded list onto the host with upload-snapshot baseline conflict
+checking, `RootChanges` walks the raw upper diff (its destination starts
+empty, so unchanged uploads must materialize) and enumerates typed entries
+(file/dir/symlink/whiteout/opaque) with lazy content via `open`, and
+`Close` destroys the lease.
 
 Wire transport: framed reads run through a dedicated stream goroutine
 (`internal/vmwire/session_reader.go`) because a read deadline on
@@ -273,7 +277,11 @@ non-refname entries and interrupted `.tmp` commits) or `rollback`
 manifest digest binds a `/var/sting/pub/env-<target>.json` sidecar the
 client reads back through a provisioning exec, like the diff entries —
 a failed op's document carries `{"error": ...}` and both clients
-surface that message instead of the bare reply outcome. The sidecars
+surface that message instead of the bare reply outcome. `LoadSandbox`
+and `CommitSandbox` failures park the same document (`env run` naming a
+missing env reports `no env named X`, not `outcome=3`); since the failed
+target never lived, both clients read that sidecar through a throwaway
+sandbox's live exec. The sidecars
 live under a dedicated `/var/sting/pub` directory — not
 `/var/sting` itself — so the directory can be host-mounted read-only
 into rootfs env sandboxes without covering their workspace mount,
@@ -308,10 +316,16 @@ sandboxes; `st_rt_budget` reports the configured guest budget.
 via `st_rt_opts.env` (Go `rt.Options.Env`) makes `st_rt_agent`/
 `st_rt_sandbox`/`st_rt_judge` LOAD it before CREATE so the workspace
 runs env-mode with no project upload — a caller-set `env_id` always
-wins, matching `envOpts`. Committing an env-mode sandbox snapshots its
+wins, matching `envOpts`. A `/commit AGENT` with no explicit name
+defaults to `store.DefaultRef` (`"default"`) — the wire's envRefName
+rejects an empty env name and there is no session ref to resolve on
+Darwin. Committing an env-mode sandbox snapshots its
 merged view, which carries `.sting-rootfs`, so the new env keeps
 rootfs kind; agent execs in env-mode sandboxes get the clean
 `Environ` env (`TERM` + the guest `PATH`), never the host's.
+`sting env run|shell` list the sandbox's project changes on stderr
+after the command, like `oneShot` — a named env's baseline is the
+env itself so the listing stays empty unless the run writes.
 
 **Broker dispatch.** `cmd/vmbroker` accepts each connection, performs
 the authenticated v2 hello (`Establish2` + `NewChannelSession2` +

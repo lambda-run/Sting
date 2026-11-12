@@ -290,6 +290,12 @@ func New(lower string, opts Options) (*Sandbox, error) {
 	if opts.EnvID != "" {
 		if _, lerr := conn.Load(ctx, target, opts.EnvID); lerr != nil {
 			conn.Close()
+			// The failed reply carries no message; the broker parks the
+			// reason in the target's env sidecar — read it through a
+			// throwaway sandbox like EnvManage's failure path.
+			if msg := envOpError(target); msg != "" {
+				return nil, fmt.Errorf("sandbox: env %q: %s", opts.EnvID, msg)
+			}
 			return nil, fmt.Errorf("sandbox: env %q: %w", opts.EnvID, lerr)
 		}
 	}
@@ -1011,10 +1017,19 @@ func (s *Sandbox) guestExec(argv []string, stdin []byte) ([]byte, error) {
 func (s *Sandbox) Diff() ([]types.Change, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.diff()
+	changes, err := s.diff()
+	if err != nil {
+		return nil, err
+	}
+	return s.foldUploadBaseline(changes), nil
 }
 
-// diff runs the guest-side change diff; s.mu must be held across it.
+// diff runs the guest-side change diff; s.mu must be held across it. The
+// list is the broker's raw upper walk — uploaded files report add since
+// the overlay has no upload baseline. Callers fold it for destinations
+// that carry the upload baseline themselves (the host report and Apply
+// onto the lower) and use it raw for destinations that do not
+// (RootChanges materializing a fresh tree, apply-to another sandbox).
 func (s *Sandbox) diff() ([]types.Change, error) {
 	if s.closed {
 		return nil, ErrClosed
@@ -1025,6 +1040,43 @@ func (s *Sandbox) diff() ([]types.Change, error) {
 	}
 	defer conn.Close()
 	return conn.DiffEntries(context.Background(), s.target, s.cfg.Policy.Baseline)
+}
+
+// foldUploadBaseline folds the upload baseline out of the raw diff, as the
+// C fold does: the guest overlay's lower is the empty ws dir, so every
+// uploaded entry reports add next to real guest writes. A manifest path
+// with identical content is the baseline, not a change; diverged content
+// is a modify, not an add. The manifest itself is the semantic baseline —
+// matching the Linux overlay's host-dir lower.
+func (s *Sandbox) foldUploadBaseline(changes []types.Change) []types.Change {
+	if s.manifest == nil {
+		return changes
+	}
+	byPath := make(map[string]vmupload.Entry, len(s.manifest.Entries))
+	for _, e := range s.manifest.Entries {
+		byPath[e.Path] = e
+	}
+	out := changes[:0]
+	for _, c := range changes {
+		m, ok := byPath[c.Path]
+		if !ok || c.Op != types.ChangeAdd {
+			out = append(out, c)
+			continue
+		}
+		if m.Kind != vmupload.EntryFile {
+			continue // dir/link baseline entry: unchanged
+		}
+		if c.Size == m.Size {
+			b, _, link, isDir, err := s.fetchEntry(context.Background(), c.Path)
+			if err == nil && !isDir && link == "" && int64(len(b)) == m.Size &&
+				sha256.Sum256(b) == m.Digest {
+				continue // identical to the upload: baseline
+			}
+		}
+		c.Op = types.ChangeModify
+		out = append(out, c)
+	}
+	return out
 }
 
 // Commit snapshots the sandbox's guest workspace into the guest's named
@@ -1045,6 +1097,10 @@ func (s *Sandbox) Commit(ctx context.Context, name string) error {
 		return err
 	}
 	if reply.Outcome != vmwire.ReplySuccess {
+		// Like a failed load: the reason parks in this target's sidecar.
+		if msg := s.sidecarError(s.target); msg != "" {
+			return fmt.Errorf("sandbox: commit %q: %s", name, msg)
+		}
 		return fmt.Errorf("sandbox: commit %q: outcome %d", name, reply.Outcome)
 	}
 	return nil
@@ -1070,6 +1126,11 @@ func (s *Sandbox) Apply(paths []string, dest string) (int, error) {
 	if err != nil {
 		return 0, err
 	}
+	// The destination carries the upload baseline (the lower by default):
+	// unchanged uploads are not changes, like the C apply over the folded
+	// diff — and an upload the host edited meanwhile stays untouched
+	// instead of tripping the manifest conflict check.
+	all = s.foldUploadBaseline(all)
 	var changes []types.Change
 	for _, c := range all {
 		if selected(c.Path, sel) && (len(sel) > 0 || !c.Ignored) {

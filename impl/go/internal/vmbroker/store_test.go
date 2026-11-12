@@ -42,8 +42,9 @@ func testTarget() (t [16]byte) {
 
 func TestLoadRejectsMissingEnv(t *testing.T) {
 	st := testStore(t)
-	if err := st.Load(testTarget(), "ghost"); err != ErrDispatch {
-		t.Fatalf("Load(missing) = %v, want ErrDispatch", err)
+	err := st.Load(testTarget(), "ghost")
+	if err == nil || err.Error() != "no env named ghost" {
+		t.Fatalf("Load(missing) = %v, want a named-env error", err)
 	}
 }
 

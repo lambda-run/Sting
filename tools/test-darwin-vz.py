@@ -110,10 +110,10 @@ class VZAcceptance(unittest.TestCase):
         ops = {"add", "modify", "delete", "opaque"}
         changes = {line.split()[1] for line in r.stderr.splitlines()
                    if line.split() and line.split()[0] in ops}
-        # The upload lands in the sandbox upper: every project entry lists
-        # as add alongside the guest's own writes; the seeded toolchain in
-        # the lower (bin/, lib/) must not appear.
-        self.assertTrue({"a.txt", "sub", "sub/b.txt", "note.txt", "sub/deep"} <= changes, r.stderr)
+        # The change list folds the upload baseline: only the guest's own
+        # writes list (like the Linux overlay over the host dir); neither
+        # unchanged uploads nor the seeded toolchain (bin/, lib/) appear.
+        self.assertEqual({"note.txt", "sub/deep"}, changes, r.stderr)
         self.assertFalse({"bin", "bin/busybox", "bin/sh", "lib"} & changes, r.stderr)
         self.assertFalse((proj / "note.txt").exists(), "guest writes must not reach the host without --apply")
 

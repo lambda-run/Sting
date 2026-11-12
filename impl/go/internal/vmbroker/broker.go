@@ -96,7 +96,7 @@ func (st *Store) Commit(target [16]byte, name string) error {
 	} else if ws, ok := st.workspaces[target]; ok {
 		src = ws
 	} else {
-		return ErrDispatch
+		return fmt.Errorf("commit: no live sandbox or workspace for target")
 	}
 	dst := st.envDir(name)
 	tmp := dst + ".tmp"
@@ -140,7 +140,7 @@ func (st *Store) Load(target [16]byte, name string) error {
 	}
 	src := st.envDir(name)
 	if fi, err := os.Stat(src); err != nil || !fi.IsDir() {
-		return ErrDispatch
+		return fmt.Errorf("no env named %s", name)
 	}
 	if st.isRootfsEnv(name) {
 		delete(st.workspaces, target)
@@ -456,8 +456,18 @@ func (b *Broker) controlDispatch(ctx context.Context, request uint64,
 		}
 	case vmwire.CommitSandbox:
 		derr = b.store.Commit(target, req.Env.Name)
+		if derr != nil {
+			envSidecar(target, &types.EnvManageResult{
+				Action: "error", Name: req.Env.Name, Error: derr.Error()})
+		}
 	case vmwire.LoadSandbox:
 		derr = b.store.Load(target, req.Env.Name)
+		if derr != nil {
+			// Like a failed ManageEnv: the reply carries no message,
+			// so the reason parks in the sidecar for the client.
+			envSidecar(target, &types.EnvManageResult{
+				Action: "error", Name: req.Env.Name, Error: derr.Error()})
+		}
 	case vmwire.ListEnvs:
 		var doc *types.EnvList
 		doc, derr = b.store.ListEnvs()
