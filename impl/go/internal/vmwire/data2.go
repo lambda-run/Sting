@@ -3,7 +3,6 @@ package vmwire
 import (
 	"context"
 	"errors"
-	"fmt"
 	"time"
 )
 
@@ -280,8 +279,7 @@ func (d *ChannelData2) receive(ctx context.Context, deliver func(ChannelEvent2) 
 	for {
 		frame, err = o.decoder.decoder.readFrameVersion(DecodeHeader2, func(h Header) error {
 			if h.Request != d.key.Request {
-				return fmt.Errorf("ew-req got=%d want=%d ch=%d kind=%d len=%d: %w",
-					h.Request, d.key.Request, h.Channel, h.Kind, h.Length, ErrWindow)
+				return ErrWindow
 			}
 			if h.Channel == 0 {
 				// Channel-0 control frames (Reply/admission) belong to the
@@ -290,34 +288,33 @@ func (d *ChannelData2) receive(ctx context.Context, deliver func(ChannelEvent2) 
 			}
 			dir, limit, ok := d.windows.lane(h.Channel)
 			if !ok {
-				return fmt.Errorf("ew-lane ch=%d kind=%d len=%d: %w",
-					h.Channel, h.Kind, h.Length, ErrWindow)
+				return ErrWindow
 			}
 			switch h.Kind {
-		case Data:
-			if dir != WindowReceive || h.Length == 0 || h.Length > MaxData {
+			case Data:
+				if dir != WindowReceive || h.Length == 0 || h.Length > MaxData {
+					return ErrWindow
+				}
+				return d.windows.Step(d.key.Binding, d.key.Target, d.key.Request, h.Channel, WindowAcceptData, h.Length)
+			case End:
+				if dir != WindowReceive || h.Length != 0 {
+					return ErrWindow
+				}
+				return d.windows.Step(d.key.Binding, d.key.Target, d.key.Request, h.Channel, WindowReceiveEnd, 0)
+			case Credit2:
+				if dir != WindowSend || h.Length != 8 || limit == 0 {
+					return ErrWindow
+				}
+				return nil
+			case Drained2:
+				if dir != WindowSend || h.Length != 0 {
+					return ErrWindow
+				}
+				return d.windows.Step(d.key.Binding, d.key.Target, d.key.Request, h.Channel, WindowAcceptDrained, 0)
+			default:
 				return ErrWindow
 			}
-			return d.windows.Step(d.key.Binding, d.key.Target, d.key.Request, h.Channel, WindowAcceptData, h.Length)
-		case End:
-			if dir != WindowReceive || h.Length != 0 {
-				return ErrWindow
-			}
-			return d.windows.Step(d.key.Binding, d.key.Target, d.key.Request, h.Channel, WindowReceiveEnd, 0)
-		case Credit2:
-			if dir != WindowSend || h.Length != 8 || limit == 0 {
-				return ErrWindow
-			}
-			return nil
-		case Drained2:
-			if dir != WindowSend || h.Length != 0 {
-				return ErrWindow
-			}
-			return d.windows.Step(d.key.Binding, d.key.Target, d.key.Request, h.Channel, WindowAcceptDrained, 0)
-		default:
-			return ErrWindow
-		}
-	})
+		})
 		if err == nil && frame.Channel == 0 {
 			// A control-lane frame the reply exchange owns — queue it and
 			// keep reading rather than delivering it to a lane deliver.
@@ -334,7 +331,7 @@ func (d *ChannelData2) receive(ctx context.Context, deliver func(ChannelEvent2) 
 			return ErrIdle
 		}
 		if !errors.Is(err, ErrWindow) {
-			err = fmt.Errorf("recv-norm: %w", err)
+			err = ErrWindow
 		}
 		return d.failNow(final, ctx, disarm, err)
 	}
