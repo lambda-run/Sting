@@ -4,6 +4,7 @@ package rt
 
 import (
 	"io"
+	"runtime"
 
 	"golang.org/x/sys/unix"
 
@@ -43,12 +44,21 @@ func StoreOptions(c config.Env) store.Options {
 
 // AlpineOptions converts the [env] table into a build's options.
 func AlpineOptions(c config.Env) (alpine.Options, error) {
-	arch, err := alpine.Arch(unameMachine())
+	arch, err := envArch()
 	if err != nil {
 		return alpine.Options{}, err
 	}
 	return alpine.Options{Arch: arch, Alpine: c.Alpine, Mirror: c.Mirror, Repositories: c.Repositories, Packages: c.Packages,
 		NixCache: c.NixCache, NixKeys: c.NixKeys, Scripts: c.Scripts, IndexTTL: int64(c.IndexTTL)}, nil
+}
+
+// envArch is the env's execution arch, not the host's: on Darwin the env
+// runs in the managed aarch64 Linux guest.
+func envArch() (string, error) {
+	if runtime.GOOS == "darwin" {
+		return "aarch64", nil
+	}
+	return alpine.Arch(unameMachine())
 }
 
 func unameMachine() string {

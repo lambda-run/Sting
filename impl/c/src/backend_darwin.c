@@ -61,6 +61,7 @@ struct st_sandbox {
 	char target_hex[33]; /* wsPath suffix */
 	int64_t size;
 	bool no_net;
+	bool is_env; /* seeded from a named guest env (LOAD) — clean exec env */
 	bool closed;
 	st_vmclient *uploaded; /* retained only during create+upload */
 	st_manifest_entry *manifest; /* upload-time host snapshot */
@@ -616,6 +617,7 @@ static st_sandbox *env_sandbox(const st_config *conf, const char *env)
 		free(sb);
 		return NULL;
 	}
+	sb->is_env = env && *env;
 	st_vmclient *c = sandbox_conn(sb);
 	if (!c) {
 		free_identity(&sb->id);
@@ -642,8 +644,14 @@ static int env_interactive(st_sandbox *sb, char *const argv[])
 	if (!c)
 		return -1;
 	st_vmrequest req = mkreq(sb, ST_VMREQUEST_EXEC);
-	spawn_exec(&req, sb, argv, NULL, "");
+	char **envp = sb->is_env ? st_sandbox_environ(sb, getenv("TERM")) : environ;
+	spawn_exec(&req, sb, argv, envp, st_sandbox_lower(sb));
 	st_vmexec *ex = st_vmclient_exec(c, &req, exec_lanes, 3);
+	if (sb->is_env) {
+		for (size_t i = 0; envp[i]; i++)
+			free(envp[i]);
+		free(envp);
+	}
 	if (!ex) {
 		st_vmclient_close(c);
 		return -1;
@@ -701,7 +709,15 @@ int st_env_run(const st_config *conf, const char *env, int argc, char **argv)
 		return 1;
 	}
 	static const int fds[3] = {0, 1, 2};
-	pid_t pid = st_sandbox_spawn(sb, argv, NULL, "", fds, 3, false, false);
+	/* Env sandboxes get a clean env (Go sb.Environ: no host variable
+	 * passes through); a fresh workspace inherits the host environ. */
+	char **envp = sb->is_env ? st_sandbox_environ(sb, getenv("TERM")) : environ;
+	pid_t pid = st_sandbox_spawn(sb, argv, envp, st_sandbox_lower(sb), fds, 3, false, false);
+	if (sb->is_env) {
+		for (size_t i = 0; envp[i]; i++)
+			free(envp[i]);
+		free(envp);
+	}
 	int ws = 0;
 	if (pid < 0) {
 		fprintf(stderr, "sting: %s\n", st_errmsg());
@@ -1334,14 +1350,22 @@ const char *st_sandbox_view(const st_sandbox *sb)
 }
 pid_t st_sandbox_init_pid(const st_sandbox *sb) { (void)sb; return 1; }
 int64_t st_sandbox_size(const st_sandbox *sb) { return sb->size; }
-bool st_sandbox_is_env(const st_sandbox *sb) { (void)sb; return false; }
+bool st_sandbox_is_env(const st_sandbox *sb) { return sb && sb->is_env; }
 const char *st_sandbox_env_id(const st_sandbox *sb) { (void)sb; return ""; }
 const char *st_sandbox_tree(const st_sandbox *sb) { (void)sb; return ""; }
 st_template *st_sandbox_template(const st_sandbox *sb) { (void)sb; return NULL; }
+/* The env sandbox's exec env — Go's Darwin Environ: TERM plus the guest
+ * PATH, no host variable passes through. */
 char **st_sandbox_environ(const st_sandbox *sb, const char *term)
 {
-	(void)sb; (void)term;
-	return NULL;
+	(void)sb;
+	char **v = st_xcalloc(3, sizeof *v);
+	st_buf b = {0};
+	st_buf_printf(&b, "TERM=%s", term && *term ? term : "dumb");
+	v[0] = strdup(b.p);
+	v[1] = strdup("PATH=/bin:/usr/bin:/sbin");
+	st_buf_free(&b);
+	return v;
 }
 int st_sandbox_root_upper(const st_sandbox *sb) { (void)sb; return -1; }
 int st_sandbox_oom_killed(st_sandbox *sb, bool *killed)
