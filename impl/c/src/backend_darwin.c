@@ -2403,6 +2403,305 @@ int cmd_env(int argc, char **argv)
 	st_config_free(conf);
 	return status;
 }
+/* List/manage result documents ride /var/sting/env-<target>.json — the same
+ * sidecar channel as the diff entries — read back over a second session's
+ * cat exec on a throwaway provisioning sandbox: the ops are broker-side,
+ * but the sidecar read needs a live target. */
+static st_json *env_doc(const st_config *conf, uint8_t op, uint8_t action,
+			const char *name, const char *name2,
+			st_arena **ap, st_sandbox **sbp)
+{
+	*ap = NULL;
+	*sbp = NULL;
+	st_sandbox *sb = env_sandbox(conf, NULL);
+	if (!sb)
+		return NULL;
+	st_vmclient *c = sandbox_conn(sb);
+	if (!c)
+		goto fail;
+	st_vmrequest req = mkreq(sb, op);
+	if (op == ST_VMREQUEST_MANAGE) {
+		req.body.manage.action = action;
+		req.body.manage.name = (st_vmrequest_bytes){
+			(const uint8_t *)name, name ? strlen(name) : 0};
+		req.body.manage.name2 = (st_vmrequest_bytes){
+			(const uint8_t *)name2, name2 ? strlen(name2) : 0};
+	}
+	st_vmreply reply;
+	if (admit_control(c, &req, &reply) < 0) {
+		st_vmclient_close(c);
+		goto fail;
+	}
+	st_vmclient_close(c);
+	char sidecar[700];
+	snprintf(sidecar, sizeof sidecar, "/var/sting/env-%s.json", sb->target_hex);
+	c = sandbox_conn(sb);
+	if (!c)
+		goto fail;
+	st_vmrequest req2 = mkreq(sb, ST_VMREQUEST_EXEC);
+	char *catargs[] = {"/bin/cat", sidecar, NULL};
+	spawn_exec(&req2, sb, catargs, NULL, "");
+	st_buf json = {0};
+	int rc = st_vmclient_exec_capture(c, &req2, exec_lanes, 3, &json);
+	st_vmclient_close(c);
+	if (rc != 0 || !json.n) {
+		st_buf_free(&json);
+		goto fail;
+	}
+	st_arena *a = st_arena_new(4096);
+	st_json *root = a ? st_json_parse(a, json.p, json.n) : NULL;
+	st_buf_free(&json);
+	if (root) {
+		*ap = a;
+		*sbp = sb;
+		return root;
+	}
+	st_arena_free(a);
+fail:
+	st_sandbox_free(sb);
+	return NULL;
+}
+
+struct env_row { /* one envs[] member of a ListEnvs document */
+	const char *name;
+	int64_t bytes, files, mtime;
+	st_json *problems;
+};
+static int env_row_cmp(const void *x, const void *y)
+{
+	return strcmp(((const struct env_row *)x)->name,
+		      ((const struct env_row *)y)->name);
+}
+static size_t env_rows(const st_json *doc, struct env_row **out)
+{
+	*out = NULL;
+	st_json *envs = st_json_get(doc, "envs");
+	if (!envs || envs->type != ST_JSON_ARRAY)
+		return 0;
+	struct env_row *rows = st_xcalloc(envs->n ? envs->n : 1, sizeof *rows);
+	size_t n = 0;
+	for (st_json *e = envs->child; e; e = e->next) {
+		const char *name = st_json_get_str(e, "name");
+		if (!name)
+			continue;
+		rows[n].name = name;
+		st_json_get_int(e, "bytes", &rows[n].bytes);
+		st_json_get_int(e, "files", &rows[n].files);
+		st_json_get_int(e, "mtime", &rows[n].mtime);
+		rows[n].problems = st_json_get(e, "problems");
+		n++;
+	}
+	qsort(rows, n, sizeof *rows, env_row_cmp);
+	*out = rows;
+	return n;
+}
+static void env_mtime(int64_t mtime, char *out, size_t cap)
+{
+	time_t t = (time_t)mtime;
+	struct tm tm;
+	localtime_r(&t, &tm);
+	strftime(out, cap, "%Y-%m-%d %H:%M", &tm);
+}
+
+static int env_guest_ls(const st_config *conf)
+{
+	st_arena *a;
+	st_sandbox *sb;
+	st_json *doc = env_doc(conf, ST_VMREQUEST_LIST, 0, NULL, NULL, &a, &sb);
+	if (!doc) {
+		fprintf(stderr, "sting: env: %s\n", st_errmsg());
+		return 1;
+	}
+	struct env_row *rows;
+	size_t n = env_rows(doc, &rows);
+	for (size_t i = 0; i < n; i++) {
+		char when[32];
+		env_mtime(rows[i].mtime, when, sizeof when);
+		printf("%s\t%lld bytes\t%lld files\t%s\n", rows[i].name,
+		       (long long)rows[i].bytes, (long long)rows[i].files, when);
+	}
+	free(rows);
+	st_arena_free(a);
+	st_sandbox_free(sb);
+	return 0;
+}
+
+static int env_guest_show(const st_config *conf, int n, char **args)
+{
+	if (n != 1)
+		return env_err("usage: sting env show NAME");
+	st_arena *a;
+	st_sandbox *sb;
+	st_json *doc = env_doc(conf, ST_VMREQUEST_MANAGE, ST_VMMANAGE_STAT,
+			       args[0], NULL, &a, &sb);
+	if (!doc) {
+		fprintf(stderr, "sting: env: %s\n", st_errmsg());
+		return 1;
+	}
+	int64_t files = 0, bytes = 0, mtime = 0;
+	st_json_get_int(doc, "files", &files);
+	st_json_get_int(doc, "bytes", &bytes);
+	st_json_get_int(doc, "mtime", &mtime);
+	char when[32];
+	env_mtime(mtime, when, sizeof when);
+	printf("Name: %s\nSize: %lld bytes\nFiles: %lld\nModified: %s\n",
+	       st_json_get_str(doc, "name"), (long long)bytes,
+	       (long long)files, when);
+	st_json *entries = st_json_get(doc, "entries");
+	if (st_json_true(st_json_get(doc, "truncated")))
+		printf("(manifest truncated at %zu entries)\n",
+		       entries && entries->type == ST_JSON_ARRAY ? entries->n : 0);
+	if (entries && entries->type == ST_JSON_ARRAY)
+		for (st_json *e = entries->child; e; e = e->next) {
+			const char *path = st_json_get_str(e, "path");
+			const char *kind = st_json_get_str(e, "kind");
+			if (!path)
+				continue;
+			if (kind && !strcmp(kind, "dir"))
+				printf("%s/\n", path);
+			else {
+				int64_t size = 0;
+				st_json_get_int(e, "size", &size);
+				printf("%s\t%lld\n", path, (long long)size);
+			}
+		}
+	st_arena_free(a);
+	st_sandbox_free(sb);
+	return 0;
+}
+
+struct env_chg { /* one changes[] member of a ManageEnv diff document */
+	const char *op, *path;
+	int64_t size;
+};
+static int env_chg_cmp(const void *x, const void *y)
+{
+	return strcmp(((const struct env_chg *)x)->path,
+		      ((const struct env_chg *)y)->path);
+}
+static int env_guest_diff(const st_config *conf, int n, char **args)
+{
+	if (n != 2)
+		return env_err("usage: sting env diff A B");
+	st_arena *a;
+	st_sandbox *sb;
+	st_json *doc = env_doc(conf, ST_VMREQUEST_MANAGE, ST_VMMANAGE_DIFF,
+			       args[0], args[1], &a, &sb);
+	if (!doc) {
+		fprintf(stderr, "sting: env: %s\n", st_errmsg());
+		return 1;
+	}
+	st_json *changes = st_json_get(doc, "changes");
+	size_t cap = changes && changes->type == ST_JSON_ARRAY ? changes->n : 0;
+	struct env_chg *ch = st_xcalloc(cap ? cap : 1, sizeof *ch);
+	size_t m = 0;
+	if (cap)
+		for (st_json *e = changes->child; e; e = e->next) {
+			const char *op = st_json_get_str(e, "op");
+			const char *path = st_json_get_str(e, "path");
+			if (!op || !path)
+				continue;
+			ch[m].op = op;
+			ch[m].path = path;
+			st_json_get_int(e, "size", &ch[m].size);
+			m++;
+		}
+	qsort(ch, m, sizeof *ch, env_chg_cmp);
+	for (size_t i = 0; i < m; i++)
+		if (ch[i].size > 0)
+			printf("%s\t%s\t%lld\n", ch[i].op, ch[i].path,
+			       (long long)ch[i].size);
+		else
+			printf("%s\t%s\n", ch[i].op, ch[i].path);
+	free(ch);
+	st_arena_free(a);
+	st_sandbox_free(sb);
+	return 0;
+}
+
+static int env_guest_gc(const st_config *conf)
+{
+	st_arena *a;
+	st_sandbox *sb;
+	st_json *doc = env_doc(conf, ST_VMREQUEST_MANAGE, ST_VMMANAGE_GC,
+			       NULL, NULL, &a, &sb);
+	if (!doc) {
+		fprintf(stderr, "sting: env: %s\n", st_errmsg());
+		return 1;
+	}
+	size_t n = 0;
+	st_json *removed = st_json_get(doc, "removed");
+	if (removed && removed->type == ST_JSON_ARRAY)
+		for (st_json *e = removed->child; e; e = e->next) {
+			const char *name = st_json_str(e);
+			if (!name)
+				continue;
+			printf("removed %s\n", name);
+			n++;
+		}
+	printf("%zu entries removed\n", n);
+	st_arena_free(a);
+	st_sandbox_free(sb);
+	return 0;
+}
+
+static int env_guest_verify(const st_config *conf)
+{
+	st_arena *a;
+	st_sandbox *sb;
+	st_json *doc = env_doc(conf, ST_VMREQUEST_LIST, 0, NULL, NULL, &a, &sb);
+	if (!doc) {
+		fprintf(stderr, "sting: env: %s\n", st_errmsg());
+		return 1;
+	}
+	struct env_row *rows;
+	size_t n = env_rows(doc, &rows), problems = 0;
+	for (size_t i = 0; i < n; i++) {
+		st_json *pr = rows[i].problems;
+		if (!pr || pr->type != ST_JSON_ARRAY || !pr->child) {
+			printf("ok: %s\n", rows[i].name);
+			continue;
+		}
+		problems++;
+		printf("corrupt: %s (", rows[i].name);
+		for (st_json *p = pr->child; p; p = p->next) {
+			const char *s = st_json_str(p);
+			printf("%s%s", p == pr->child ? "" : ", ", s ? s : "?");
+		}
+		printf(")\n");
+	}
+	printf("%zu envs checked, %zu with problems\n", n, problems);
+	free(rows);
+	st_arena_free(a);
+	st_sandbox_free(sb);
+	if (problems) {
+		fprintf(stderr, "sting: env: env store integrity problems found\n");
+		return 1;
+	}
+	return 0;
+}
+
+static int env_guest_rollback(const st_config *conf, int n, char **args)
+{
+	if (n != 1)
+		return env_err("usage: sting env rollback NAME");
+	st_arena *a;
+	st_sandbox *sb;
+	st_json *doc = env_doc(conf, ST_VMREQUEST_MANAGE, ST_VMMANAGE_ROLLBACK,
+			       args[0], NULL, &a, &sb);
+	if (!doc) {
+		fprintf(stderr, "sting: env: env %s: %s\n", args[0], st_errmsg());
+		return 1;
+	}
+	int64_t files = 0, bytes = 0;
+	st_json_get_int(doc, "files", &files);
+	st_json_get_int(doc, "bytes", &bytes);
+	printf("rolled back %s to the previous generation (%lld bytes, %lld files)\n",
+	       st_json_get_str(doc, "name"), (long long)bytes, (long long)files);
+	st_arena_free(a);
+	st_sandbox_free(sb);
+	return 0;
+}
 static int env_dispatch(const st_config *conf, int argc, char **argv)
 {
 	const char *sub = argv[0];
@@ -2429,9 +2728,20 @@ static int env_dispatch(const st_config *conf, int argc, char **argv)
 			return env_err("usage: sting env commit AGENT [NAME]");
 		return st_env_commit(conf, rest[0], n == 2 ? rest[1] : NULL);
 	}
-	/* The store subcommands (build/ls/show/diff/rollback/gc/verify) manage
-	 * the host content-addressed store, which the guest backend does not
-	 * carry: envs are broker-side named snapshots without manifest views. */
+	if (!strcmp(sub, "ls"))
+		return env_guest_ls(conf);
+	if (!strcmp(sub, "show"))
+		return env_guest_show(conf, n, rest);
+	if (!strcmp(sub, "diff"))
+		return env_guest_diff(conf, n, rest);
+	if (!strcmp(sub, "rollback"))
+		return env_guest_rollback(conf, n, rest);
+	if (!strcmp(sub, "gc"))
+		return env_guest_gc(conf);
+	if (!strcmp(sub, "verify"))
+		return env_guest_verify(conf);
+	/* `env build` stages into the host content-addressed store, which the
+	 * guest backend does not carry: envs are broker-side named snapshots. */
 	fprintf(stderr, "sting: env: %s is not supported on the guest sandbox backend\n", sub);
 	return 2;
 }

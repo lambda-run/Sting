@@ -93,7 +93,10 @@ func runEnv(args []string) int {
 	if runtime.GOOS == "darwin" {
 		// The host env store exists but nothing populates it on Darwin:
 		// envs are the guest broker's named snapshots under envs/.
-		return envErr(envGuestCommand(sub, rest, os.Stdout))
+		if err := envGuestCommand(sub, rest, os.Stdout); err != nil {
+			return envErr(err)
+		}
+		return 0
 	}
 	st, err := store.Open(rt.StoreOptions(conf.Env), os.Stderr)
 	if err != nil {

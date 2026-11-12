@@ -50,9 +50,14 @@ admission, plan2, receive2, data2 — all real-TLS differential peers pass).
 
 `sting-go --version` and `sting-c --version` both report the build;
 `sting-c sandbox` runs commands in the guest end to end (upload, exec,
-diff, `--apply`); `sting-c env` store subcommands still report the
-explicit guest-backend boundary. In the Go binary the same subcommands
-manage the guest broker's real env snapshots over the wire (below).
+diff, `--apply`), and `sting-c env` store subcommands manage the guest
+broker's real env snapshots over the wire, identical to the Go binary
+(below): `ls`, `show`, `diff`, `verify`, `gc` and `rollback` each open a
+throwaway provisioning sandbox, run `ListEnvs`/`ManageEnv` and read the
+`/var/sting/env-<target>.json` sidecar back over a `cat` exec. Only
+`env build` still reports the explicit guest-backend boundary in C, as
+it stages into the host content-addressed store the C frontend does not
+carry.
 Manual interactive use of both binaries works natively (terminal, PTY,
 sessions, serve/attach verified end to end).
 
@@ -89,8 +94,8 @@ The C Darwin backend (`src/backend_darwin.c`) is wired end to end over
 the same authenticated v2 wire (`st_vmclient` → `internal/vmwire`) against
 the same Linux guest broker. The full lifecycle is verified against a real
 `aarch64` broker over the private transport: `st_sandbox_new` opens an
-authenticated session and uploads the host project (`create` + provisioning
-and per-file `cat` execs over channel lanes), `st_sandbox_spawn` runs real
+authenticated session and uploads the host project (`create` + one
+provisioning `tar -x` exec streamed over the stdin lane), `st_sandbox_spawn` runs real
 execs whose stdout/stderr and exit codes return over the wire,
 `st_sandbox_diff` returns the guest-side change list (a bare
 `[]types.Change` sidecar), `st_sandbox_apply` publishes fetched changes onto
@@ -203,10 +208,12 @@ one deployment. It sends a CREATE admit carrying the deployment's
 project/environment digests and the resource contract (capabilities =
 `RequiredIsolation`, memory = max(size, 1 GiB), pids = 64; flags =
 `ShareNetns` unless `no_net`), then uploads the host project: one
-provisioning exec for directories/symlinks plus a `cat > path && chmod`
-exec per regular file, streaming bytes over the stdin lane only after
-the broker's CREDIT grant. The upload-time manifest (path, SHA-256,
-size, mode, kind) is retained as Apply's baseline.
+provisioning `umask 022; mkdir -p ws && cd ws && exec busybox tar -xf -`
+exec whose stdin lane carries a lazily emitted POSIX ustar archive
+(header + padded content per entry, ustar prefix/name split for long
+paths), sent only after the broker's CREDIT grants. The upload-time
+manifest (path, SHA-256, size, mode, kind) is retained as Apply's
+baseline.
 
 Every operation opens a fresh serialized session: the wire model admits
 non-channel ops (create/diff/destroy) freely on a connection, but an
