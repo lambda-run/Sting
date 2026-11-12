@@ -308,8 +308,10 @@ loopback. A networked guest sandbox's `connect(127.0.0.1:<ephemeral>)`
 therefore reaches a TCP listener on the host's loopback — this is loopback
 forwarding only, not general network access. On the no-NIC VZ production
 guest the equivalent reach runs over vsock instead: vzlaunch's
-`NetForwardListener` on port 1026 accepts the guest's port-tagged
-connections and dials the host's `127.0.0.1:<port>`. The Go Spawn path
+`NetForwardListener` on port 1026 accepts the guest's `host:port`-tagged
+connections, resolves DNS host-side and dials the real target — so a
+net-enabled sandbox gets genuine internet egress through the broker's
+CONNECT proxy, not just host loopback. The Go Spawn path
 exports `STING_NET=1` (and `STING_NET_HOST` when set) into the guest
 child's environment so `sting-sh` runs the loopback proxy: an unset
 `STING_NET_HOST` dials the host over vsock :1026, while a gateway address
@@ -1694,12 +1696,25 @@ commit/load snapshot and a judge-style post-tree verifier — and
 `sting sandbox` CLI including exit-code propagation and `--apply`.
 
 Guest loopback networking has no NIC or netfilter to build on, so
-net-enabled sandboxes share the broker's network namespace and reach the
-host through a broker-side HTTP CONNECT proxy on the guest loopback
-(`--vsock-forward`, bridged to host `127.0.0.1:<port>` over vsock by
-vzlaunch); proxy env vars are injected into the sandbox so `curl`, `wget`,
-`git` and `apk` work — transparent `connect()` interception is
-deliberately absent, and `NoNet` sandboxes still get an isolated netns.
+net-enabled sandboxes share the broker's network namespace and reach out
+through a broker-side HTTP CONNECT proxy on the guest loopback
+(`--vsock-forward`). Each proxy connection dials vzlaunch's vsock
+forwarder carrying a `host:port` target line; vzlaunch resolves DNS and
+connects on the host's network with a bounded budget, so egress is real
+internet, not just host loopback. Proxy env vars are injected into
+net-enabled sandboxes so `curl`, `wget`, `git` and `apk` work —
+transparent `connect()` interception is deliberately absent, and `NoNet`
+sandboxes still get an isolated netns with no proxy env and no egress.
+
+The guest userland is staged reproducibly by `tools/macos-vz-seed.sh`
+from pinned, sha256-verified Alpine v3.23 aarch64 packages: busybox
+(with every applet the pinned build provides linked into `/bin`, the
+applet table extracted from the binary's own `applet_names[]`), real
+`bash` 5.3 + readline/ncursesw/terminfo (the agent's sandboxed shell is
+a real bash running the rcfile contract), `python3` 3.12 with its
+library closure and the generated CA bundle/hash links — so judge and
+verifier spec checks that run `python3` work inside the sandbox, and
+HTTPS egress validates certificates against the Mozilla CA set.
 
 **Security posture of the VZ deployment.** The guest has no virtual
 NIC — the only host↔guest transport is the virtio-socket that
@@ -1712,17 +1727,30 @@ umask 077), then admission-charged against the deployment binding
 digests in `deployment.json`. `vzlaunch` runs as an unprivileged
 LaunchAgent (`ai.sting.vzlaunch`, user launchd, `KeepAlive`), holding
 only the `com.apple.security.virtualization` entitlement — no
-sandbox-relaxing or network entitlements. Guest loopback→host
-forwarding exists only for sandboxes that opt out of `NoNet` and is
-bounded to `CONNECT 127.0.0.1:*` on the host itself. Outbound exposure
-is therefore: guest code can reach host-loopback listeners only, and
-only when the sandbox was created network-enabled.
+sandbox-relaxing or network entitlements. Guest→network forwarding
+exists only for sandboxes that opt out of `NoNet`: the broker proxy
+hands vzlaunch a `host:port` target, and vzlaunch resolves and dials it
+from the host's real network stack. Outbound exposure is therefore:
+guest code can reach the internet and host-loopback listeners, and only
+when the sandbox was created network-enabled. The sandbox init also
+installs a seccomp filter denying `socket(AF_VSOCK, …)` — `CLONE_NEWNET`
+does not namespace vsock, so without it a `NoNet` workload could open a
+raw vsock connection to the host forwarder and bypass `NoNet` entirely;
+net-enabled workloads have no legitimate vsock use either (egress goes
+through the TCP proxy), so the deny applies to every sandboxed child
+and cannot be removed (`no_new_privs` is already set).
 
-Remaining gaps: guest-side env builds (`NewBuild` — overlay mounts and
-script execution in the guest) are not yet implemented. The verified
-path is real and isolated as described above; a formal sign-off of the
-posture against a production threat model is still open.
-Linux namespace,
-overlayfs and cgroup guarantees cannot simply be attributed to Darwin.
-See the detailed unchecked tasks in `todo.md` rather than treating focused
-package successes as full macOS support.
+Guest-side env builds (`NewBuild`) are implemented: the host uploads
+each lower layer and the upper dir to the guest as tar streams, the
+guest helper (re-exec'd broker code, spawned unconfined via the
+`ExecUnconfined` create flag so it can `mount(2)` — workload execs stay
+confined) mounts overlayfs, runs the script inside the merged root via
+chroot with a `CLONE_NEWNS` mount namespace, and the host pulls the
+resulting upper layer back as a tar stream applied into the store.
+Verified end-to-end by `go test ./sandbox -run GuestBuild`.
+
+The verified path is real and isolated as described above; a formal
+sign-off of the posture against a production threat model is still open.
+Linux namespace, overlayfs and cgroup guarantees cannot simply be
+attributed to Darwin. See the detailed unchecked tasks in `todo.md`
+rather than treating focused package successes as full macOS support.

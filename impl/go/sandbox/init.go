@@ -106,6 +106,15 @@ func runInit(args []string) int {
 			err = fmt.Errorf("prctl(PR_SET_NO_NEW_PRIVS): %w", errno)
 		}
 	}
+	if err == nil {
+		// Workloads never legitimately need raw AF_VSOCK: the host
+		// control transport is broker-only, and net-enabled sandboxes
+		// reach egress through the broker's TCP loopback proxy. Without
+		// this a no_net child could open vsock itself — CLONE_NEWNET
+		// does not namespace AF_VSOCK — and reach the host forwarder
+		// directly, defeating NoNet.
+		err = denyVsock()
+	}
 	if err != nil {
 		st.send(enc{opFail}.str(err.Error()))
 		return 1
