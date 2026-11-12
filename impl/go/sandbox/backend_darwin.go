@@ -1430,20 +1430,6 @@ func (t *Template) Pid() int             { return 0 }
 func (t *Template) Live() int            { return 0 }
 func (t *Template) Close() error         { return nil }
 
-// Build is not part of the guest-backend surface: image builds run on the
-// host side, so the sandbox backend has no build driver to offer.
-var errBuildUnsupported = errors.New("sandbox: build is not supported on the guest sandbox backend")
-
-type Build struct{}
-type BuildResult struct {
-	Exit, Signal int
-	TimedOut     bool
-}
-
-func NewBuild(upperDir, workDir string) (*Build, error) { return nil, errBuildUnsupported }
-func (b *Build) SetLowers(farms []string) error         { return errBuildUnsupported }
-func (b *Build) Unmount() error                         { return errBuildUnsupported }
-func (b *Build) Run(script []byte, argv, env []string, log io.Writer, timeout time.Duration) (BuildResult, error) {
-	return BuildResult{}, errBuildUnsupported
-}
-func (b *Build) Close() error { return nil }
+// Build, BuildResult and NewBuild live in build_darwin.go: env builds run
+// their scripts inside the VZ guest through the __sandbox-guestbuild
+// helper exec, with uppers and lowers crossing the wire as tars.

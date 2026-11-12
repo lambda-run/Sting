@@ -554,10 +554,26 @@ func (in *installer) runScript(p *instPkg, typ string, args []string) error {
 // upperPath is path inside the upper directory.
 func (in *installer) upperPath(p string) string { return filepath.Join(in.upper, p) }
 
-// isWhiteout reports whether fi is an overlayfs whiteout.
-func isWhiteout(fi os.FileInfo) bool {
+// Marker xattrs a pulled guest-build upper carries on a host that cannot
+// recreate overlayfs's special entries: a whiteout is a zero-size file
+// with user.overlay.whiteout, another device node one with
+// user.sting.devnode="c|b:major:minor". They mirror the constants of
+// package sandbox's guestbuild.go.
+const (
+	whiteoutXattrName = "user.overlay.whiteout"
+	devnodeXattrName  = "user.sting.devnode"
+)
+
+// isWhiteout reports whether fi at path is an overlayfs whiteout: a 0/0
+// character device on Linux, or on a host that cannot mknod (the guest
+// build's pulled upper on Darwin) a plain file carrying the
+// user.overlay.whiteout marker.
+func isWhiteout(path string, fi os.FileInfo) bool {
 	st, ok := fi.Sys().(*syscall.Stat_t)
-	return ok && fi.Mode()&os.ModeCharDevice != 0 && st.Rdev == 0
+	if ok && fi.Mode()&os.ModeCharDevice != 0 && st.Rdev == 0 {
+		return true
+	}
+	return fi.Mode().IsRegular() && whiteoutXattr(path)
 }
 
 // protectUpper applies the protected-path rule for p's files to the
@@ -576,7 +592,7 @@ func (in *installer) protectUpper(p *instPkg) error {
 		if fi.IsDir() {
 			continue
 		}
-		if isWhiteout(fi) || !protected(parentDir(w)) {
+		if isWhiteout(up, fi) || !protected(parentDir(w)) {
 			err = os.Remove(up)
 			if err != nil {
 				return err
@@ -854,10 +870,13 @@ func (in *installer) layerEntries() (map[string]store.Entry, error) {
 				inUnion = false
 			}
 			switch {
-			case isWhiteout(fi):
+			case isWhiteout(full, fi):
 				if inUnion {
 					out[p] = store.Entry{Type: store.TypeWhiteout, Path: p}
 				}
+			case fi.Mode().IsRegular() && devnodeXattr(full):
+				// A device node pulled back as a marker file: the store
+				// has no entry type for devices.
 			case fi.IsDir():
 				opaque := overlayOpaque(full)
 				isO := opaque && inUnion && old.Type == store.TypeDir
