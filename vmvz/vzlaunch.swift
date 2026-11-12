@@ -22,6 +22,11 @@ struct VZLaunch {
     static let netFwdPort: UInt32 = 1026
 
     static func main() {
+        // A write/send to a socket fd whose peer already closed raises SIGPIPE,
+        // which by default kills the whole launcher (launchd last-exit 13) —
+        // taking down the unix listener and every bridged connection. Ignore it
+        // so pump writes surface as EPIPE errors the loops already handle.
+        signal(SIGPIPE, SIG_IGN)
         do {
             let cfg = try Config.parse(CommandLine.arguments)
             try VZLaunch.run(cfg)
@@ -45,7 +50,10 @@ struct VZLaunch {
         var identifier: URL = URL(fileURLWithPath:
             NSHomeDirectory() + "/.local/share/sting/vmvz/vz-identifier")
         var cmdline: String =
-            "console=hvc0 panic=1 oops=panic printk.devkmsg=on"
+            // cpuidle.off=1: idle vCPUs under VZ can miss timer wakeups and
+            // trip rcu_preempt stalls that freeze the guest — keep vCPUs out
+            // of idle states so guest work is never descheduled mid-request.
+            "console=hvc0 panic=1 oops=panic printk.devkmsg=on cpuidle.off=1 idle=poll"
 
         static func parse(_ argv: [String]) throws -> Config {
             var c = Config()
@@ -256,9 +264,13 @@ final class VsockBridge {
             bind(fd, aptr.baseAddress!.assumingMemoryBound(to: sockaddr.self), len)
         }
         guard bound == 0 else { throw VZLaunch.Err.vm("bind: \(errno)") }
-        guard listen(fd, 8) == 0 else { throw VZLaunch.Err.vm("listen: \(errno)") }
+        guard listen(fd, 128) == 0 else { throw VZLaunch.Err.vm("listen: \(errno)") }
 
-        DispatchQueue.global().async { [self] in
+        // The accept loop must not share DispatchQueue.global: blocking
+        // per-connection pumps pin the pool's worker threads and can starve
+        // accept until listen's backlog refuses new connections. A dedicated
+        // thread keeps accept immune to pump blocking.
+        Thread.detachNewThread { [self] in
             while true {
                 let c = accept(fd, nil, nil)
                 guard c >= 0 else { continue }
@@ -285,7 +297,9 @@ final class VsockBridge {
                     FileHandle.standardError.write("vsock connected port=\(self.port)\n".data(using: .utf8)!)
                     let vfd = conn.fileDescriptor
                     // conn owns vfd; keep the object alive for the bridge lifetime.
-                    DispatchQueue.global().async {
+                    // The blocking pump runs on a dedicated thread so a wedged
+                    // connection cannot exhaust the global pool and starve accept.
+                    Thread.detachNewThread {
                         defer { _ = conn }
                         // vsock and unix writes can both return short — a
                         // partial write must resume, never drop the pipe. On a
@@ -301,7 +315,12 @@ final class VsockBridge {
                                 if w > 0 { off += w; continue }
                                 if w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) {
                                     var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
-                                    if poll(&pfd, 1, 5000) > 0 && pfd.revents & Int16(POLLOUT) != 0 { continue }
+                                    // 30s POLLOUT budget: a busy or briefly
+                                    // descheduled guest must not cost the
+                                    // connection — large uploads legitimately
+                                    // pause the peer's reads for seconds at a
+                                    // time while it drains its pipe buffers.
+                                    if poll(&pfd, 1, 30000) > 0 && pfd.revents & Int16(POLLOUT) != 0 { continue }
                                 }
                                 return false
                             }
@@ -381,7 +400,7 @@ final class NetForwardListener: NSObject, VZVirtioSocketListenerDelegate {
                   shouldAcceptNewConnection connection: VZVirtioSocketConnection,
                   from socketDevice: VZVirtioSocketDevice) -> Bool {
         let fd = connection.fileDescriptor
-        DispatchQueue.global().async {
+        Thread.detachNewThread {
             defer { _ = connection } // keep conn alive for the bridge
             self.bridge(fd)
         }

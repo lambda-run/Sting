@@ -13,8 +13,10 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"os"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/lambda-run/Sting/internal/vmwire"
@@ -43,6 +45,22 @@ type Conn struct {
 	binding vmwire.Binding
 }
 
+// transientDial reports whether a unix-socket dial error is a transient
+// connect failure worth one bounded retry — a refused/reset/aborted connect
+// from a listener whose accept queue is momentarily full or a bridge whose
+// backend conn is still draining. A refused dial carries no deterministic
+// payload the way a bad cert does, so retrying it is honest.
+func transientDial(err error) bool {
+	var opErr *net.OpError
+	if !errors.As(err, &opErr) {
+		return false
+	}
+	return errors.Is(err, syscall.ECONNREFUSED) ||
+		errors.Is(err, syscall.ECONNRESET) ||
+		errors.Is(err, syscall.ECONNABORTED) ||
+		errors.Is(err, os.ErrDeadlineExceeded) || opErr.Timeout()
+}
+
 // Connect dials the host socket and runs the pinned mutual-TLS v2 hello
 // plus channel session negotiation. The returned Conn is not yet admitted;
 // every op is charged against cfg.Policy through the admission exchange.
@@ -53,7 +71,7 @@ func Connect(ctx context.Context, cfg Config) (*Conn, error) {
 	var stream *vmwire.ReadyStream2
 	var conn net.Conn
 	var err error
-	for i := 0; i < 3; i++ {
+	for i := 0; i < 4; i++ {
 		if i > 0 {
 			// A previous conn's guest-side close can still be draining —
 			// the vsock listener resets new conns during teardown, so a
@@ -62,7 +80,13 @@ func Connect(ctx context.Context, cfg Config) (*Conn, error) {
 		}
 		conn, err = net.Dial("unix", cfg.Sock)
 		if err != nil {
-			return nil, fmt.Errorf("vmclient: dial %s: %w", cfg.Sock, err)
+			// A backlog-burst refused dial is as transient as a reset
+			// handshake: retry it under the same bound rather than
+			// hard-fail the op.
+			if !transientDial(err) {
+				return nil, fmt.Errorf("vmclient: dial %s: %w", cfg.Sock, err)
+			}
+			continue
 		}
 		stream, err = vmwire.Establish2(ctx, conn, false, cfg.Identity,
 			cfg.Binding, cfg.Required)
@@ -70,12 +94,16 @@ func Connect(ctx context.Context, cfg Config) (*Conn, error) {
 			break
 		}
 		conn.Close()
+		conn = nil
 		if !errors.Is(err, vmwire.ErrTLSAuth) {
 			return nil, fmt.Errorf("vmclient: establish: %w", err)
 		}
 	}
 	if err != nil {
-		return nil, fmt.Errorf("vmclient: establish: %w", err)
+		if errors.Is(err, vmwire.ErrTLSAuth) {
+			return nil, fmt.Errorf("vmclient: establish: %w", err)
+		}
+		return nil, fmt.Errorf("vmclient: dial %s: %w", cfg.Sock, err)
 	}
 	session, err := vmwire.NewChannelSession2(stream, cfg.Binding, false)
 	if err != nil {

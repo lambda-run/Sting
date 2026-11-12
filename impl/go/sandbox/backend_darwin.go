@@ -560,7 +560,7 @@ func sendStream(ctx context.Context, ed *vmclient.ExecData, ch uint32, data []by
 				if m > vmwire.MaxData {
 					m = vmwire.MaxData
 				}
-				if err := sendRetry(ctx, func(c context.Context) error { return ed.SendData(c, ch, data[off:off+m]) }); err != nil {
+				if err := sendRetry(ctx, ed, func(c context.Context) error { return ed.SendData(c, ch, data[off:off+m]) }); err != nil {
 					return err
 				}
 				off += m
@@ -570,19 +570,64 @@ func sendStream(ctx context.Context, ed *vmclient.ExecData, ch uint32, data []by
 				return err
 			}
 		}
+		/* The session is half-duplex at the kernel level: while this loop
+		 * writes nonstop, the peer's Credit/Data/control frames pile up in the
+		 * socket receive buffer until the bridge's down-write stalls and it
+		 * tears the conn down on POLLOUT timeout. Drain pending inbound frames
+		 * after every send so the buffer never fills and the ledger stays
+		 * current. */
+		if err := drainInbound(ctx, ed); err != nil {
+			return err
+		}
 	}
 	return nil
+}
+
+// drainInbound consumes every inbound frame already buffered on the session
+// without blocking — Poll on a tiny deadline reports ErrIdle once the queue is
+// empty. It also re-grants receive credit and acks drained lanes so the peer
+// is never starved while the caller is busy writing.
+func drainInbound(ctx context.Context, ed *vmclient.ExecData) error {
+	for {
+		/* The poll deadline must exceed the reader's pollEpsilon (1ms) or the
+		 * effective read window collapses to ~0 and Poll reports ErrIdle with
+		 * frames still buffered — the drain must actually read to relieve the
+		 * socket buffer. */
+		pollCtx, cancel := context.WithTimeout(ctx, 2*time.Millisecond)
+		rerr := ed.Poll(pollCtx, func(vmwire.ChannelEvent2) error {
+			return nil
+		})
+		cancel()
+		if rerr != nil {
+			if errors.Is(rerr, vmwire.ErrIdle) {
+				break
+			}
+			return rerr
+		}
+	}
+	if err := refillReceive(ctx, ed); err != nil {
+		return err
+	}
+	return drainAck(ctx, ed)
 }
 
 // sendRetry retries a bounded send while the peer's outbox is full:
 // ErrQueueFull is congestion, not a fence — the caller waits a beat and
 // resends. Inbound frames meanwhile accumulate in the session reader for
 // the caller's next Poll, so nothing is lost across phases.
-func sendRetry(ctx context.Context, op func(context.Context) error) error {
+func sendRetry(ctx context.Context, ed *vmclient.ExecData, op func(context.Context) error) error {
 	for {
 		err := op(ctx)
 		if !errors.Is(err, vmwire.ErrQueueFull) {
 			return err
+		}
+		/* While the outbox backs up, inbound frames keep arriving — leaving
+		 * them unread fills the kernel socket buffer and the bridge's
+		 * down-write stalls until it tears the conn down (unix write EAGAIN
+		 * after its POLLOUT budget). Drain them while waiting so backpressure
+		 * alone never kills the connection. */
+		if derr := drainInbound(ctx, ed); derr != nil {
+			return derr
 		}
 		select {
 		case <-time.After(2 * time.Millisecond):
@@ -1224,7 +1269,9 @@ func (p *remoteProcess) pump(stdinF, outF, errF *os.File) {
 				n, err := stdinF.Read(buf)
 				if n > 0 {
 					b := append([]byte(nil), buf[:n]...)
-					if p.edCall(func() error { return sendRetry(ctx, func(c context.Context) error { return p.ed.SendData(c, 1, b) }) }) != nil {
+					if p.edCall(func() error {
+						return sendRetry(ctx, p.ed, func(c context.Context) error { return p.ed.SendData(c, 1, b) })
+					}) != nil {
 						break
 					}
 				}
@@ -1233,7 +1280,7 @@ func (p *remoteProcess) pump(stdinF, outF, errF *os.File) {
 				}
 			}
 		}
-		_ = p.edCall(func() error { return sendRetry(ctx, func(c context.Context) error { return p.ed.SendEnd(c, 1) }) })
+		_ = p.edCall(func() error { return sendRetry(ctx, p.ed, func(c context.Context) error { return p.ed.SendEnd(c, 1) }) })
 	}()
 	for !p.ed.ChannelsSettled() {
 		pollCtx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
