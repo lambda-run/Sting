@@ -87,7 +87,7 @@ func NewBuild(upperDir, workDir string) (*Build, error) {
 	if err != nil {
 		return nil, err
 	}
-	sb, err := New(work, Options{NoNet: true})
+	sb, err := New(work, Options{NoNet: true, ExecUnconfined: true})
 	if err != nil {
 		return nil, err
 	}
@@ -305,7 +305,18 @@ func (b *Build) Unmount() error {
 		return err
 	}
 	b.mounted = false
-	return gbHostUntar(data, b.upper)
+	return b.applyPull(data)
+}
+
+// applyPull decodes a gbPull reply's str-encoded upper tar and extracts
+// it over the host upper.
+func (b *Build) applyPull(data []byte) error {
+	d := dec{b: data}
+	tar := []byte(d.str())
+	if d.err != nil {
+		return fmt.Errorf("sandbox: guest build: pull: %w", d.err)
+	}
+	return gbHostUntar(tar, b.upper)
 }
 
 // Run executes script as /proc/self/fd/3 (a sealed memfd, needing a #!
@@ -384,7 +395,7 @@ func (b *Build) Close() error {
 	if b.mounted {
 		if _, data, err := b.request(ctx, enc{gbOpUnmount}, gbPull); err == nil {
 			b.mounted = false
-			if uerr := gbHostUntar(data, b.upper); uerr != nil {
+			if uerr := b.applyPull(data); uerr != nil {
 				first = uerr
 			}
 		} else {
@@ -513,7 +524,11 @@ func gbHostUntar(data []byte, dir string) error {
 			break
 		}
 		if err != nil {
-			return err
+			head := data
+			if len(head) > 96 {
+				head = head[:96]
+			}
+			return fmt.Errorf("sandbox: guest build: untar %w (head %q)", err, head)
 		}
 		name := filepath.FromSlash(hdr.Name)
 		if !filepath.IsLocal(name) {

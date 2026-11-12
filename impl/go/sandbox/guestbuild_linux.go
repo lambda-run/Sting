@@ -107,22 +107,33 @@ func runGuestBuild() int {
 	}
 }
 
-// setup enters a user namespace, mounts the build tmpfs and creates the
-// layer directories.
+// setup enters a mount namespace, mounts the build tmpfs and creates the
+// layer directories. The guest broker runs as root (init userns,
+// CAP_SYS_ADMIN), so overlay layers on any superblock are legal and no
+// user namespace is needed — the kernel may not even have USER_NS. A
+// non-root caller still falls back to a userns where uid 0 maps to the
+// caller; in that case layers must live on a superblock the ns owns,
+// which the tmpfs mounted afterwards satisfies.
 func (h *gbHelper) setup() error {
-	if err := syscall.Unshare(syscall.CLONE_NEWUSER | syscall.CLONE_NEWNS); err != nil {
-		return fmt.Errorf("cannot create a user namespace: %w", err)
-	}
-	if err := os.WriteFile("/proc/self/setgroups", []byte("deny"), 0); err != nil {
-		return fmt.Errorf("setgroups: %w", err)
-	}
-	if err := os.WriteFile("/proc/self/uid_map",
-		[]byte(strconv.Itoa(0)+" "+strconv.Itoa(os.Getuid())+" 1"), 0); err != nil {
-		return fmt.Errorf("uid_map: %w", err)
-	}
-	if err := os.WriteFile("/proc/self/gid_map",
-		[]byte(strconv.Itoa(0)+" "+strconv.Itoa(os.Getgid())+" 1"), 0); err != nil {
-		return fmt.Errorf("gid_map: %w", err)
+	if os.Geteuid() == 0 {
+		if err := syscall.Unshare(syscall.CLONE_NEWNS); err != nil {
+			return fmt.Errorf("cannot create a mount namespace: %w", err)
+		}
+	} else {
+		if err := syscall.Unshare(syscall.CLONE_NEWUSER | syscall.CLONE_NEWNS); err != nil {
+			return fmt.Errorf("cannot create a user namespace: %w", err)
+		}
+		if err := os.WriteFile("/proc/self/setgroups", []byte("deny"), 0); err != nil {
+			return fmt.Errorf("setgroups: %w", err)
+		}
+		if err := os.WriteFile("/proc/self/uid_map",
+			[]byte(strconv.Itoa(0)+" "+strconv.Itoa(os.Getuid())+" 1"), 0); err != nil {
+			return fmt.Errorf("uid_map: %w", err)
+		}
+		if err := os.WriteFile("/proc/self/gid_map",
+			[]byte(strconv.Itoa(0)+" "+strconv.Itoa(os.Getgid())+" 1"), 0); err != nil {
+			return fmt.Errorf("gid_map: %w", err)
+		}
 	}
 	if err := syscall.Mount("", "/", "", syscall.MS_REC|syscall.MS_PRIVATE, ""); err != nil {
 		return mountErr("make mounts private", err)
@@ -297,6 +308,9 @@ func (h *gbHelper) enterMounts() error {
 	root := h.root()
 	mkdir := func(rel string, mode uint32) error {
 		p := filepath.Join(root, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			return fmt.Errorf("mkdir %s: %w", rel, err)
+		}
 		if err := syscall.Mkdir(p, mode); err != nil && err != syscall.EEXIST {
 			return fmt.Errorf("mkdir %s: %w", rel, err)
 		}

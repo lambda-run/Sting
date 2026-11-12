@@ -40,6 +40,7 @@ type Store struct {
 	mu            sync.Mutex
 	workspaces    map[[16]byte]string
 	sandboxes     map[[16]byte]*sandbox.Sandbox
+	privileged    map[[16]byte]bool
 	workspaceRoot string
 	// SeedDir, when set, is copied into each fresh workspace at create —
 	// the guest image carries the toolchain (busybox, loader, libc) the
@@ -115,6 +116,7 @@ func NewStore(workspaceRoot string) *Store {
 	}
 	return &Store{workspaceRoot: workspaceRoot,
 		workspaces: map[[16]byte]string{},
+		privileged: map[[16]byte]bool{},
 		sandboxes:  map[[16]byte]*sandbox.Sandbox{}}
 }
 
@@ -275,11 +277,12 @@ func (b *Broker) serveOne(ctx context.Context, receipt *vmwire.ReceivedRequest2,
 	// per-sandbox network toggle the NoGuestNIC contract bit cannot express
 	// (RequiredIsolation mandates it).
 	noNet := req.Create == nil || req.Create.Flags&vmwire.ShareNetns == 0
+	unconfined := req.Create != nil && req.Create.Flags&vmwire.ExecUnconfined != 0
 	var envName string
 	if req.Env != nil {
 		envName = req.Env.Name
 	}
-	_, _, manifest, files, bytes, _, derr = b.controlDispatch(ctx, req2.Request, op, target, agreement, expires, noNet, envName)
+	_, _, manifest, files, bytes, _, derr = b.controlDispatch(ctx, req2.Request, op, target, agreement, expires, noNet, unconfined, envName)
 	reply = vmwire.BrokerReply{Binding: req.Binding, Target: req.Target,
 		Operation: op, Phase: vmwire.ReplyCompleted}
 	if derr != nil {
@@ -306,7 +309,7 @@ func (b *Broker) serveOne(ctx context.Context, receipt *vmwire.ReceivedRequest2,
 // and builds its reply owner on the bound session.
 func (b *Broker) controlDispatch(ctx context.Context, request uint64,
 	op vmwire.Operation, target [16]byte, agreement *vmwire.AdmissionAgreement2,
-	expires time.Time, noNet bool, envName string) (
+	expires time.Time, noNet, unconfined bool, envName string) (
 	uint8, vmwire.Termination, []byte, uint64, uint64, bool, error) {
 	var manifest []byte
 	var files, bytes uint64
@@ -352,6 +355,7 @@ func (b *Broker) controlDispatch(ctx context.Context, request uint64,
 			break
 		}
 		b.store.sandboxes[target] = sb
+		b.store.privileged[target] = unconfined
 		b.store.mu.Unlock()
 	case vmwire.DestroySandbox:
 		if !b.closeTarget(target) {
@@ -436,7 +440,10 @@ func (b *Broker) execDispatch(ctx context.Context, req2 vmwire.BrokerRequest2,
 	}
 	b.execSession = nil
 	b.execData = d
-	status, derr := b.runExec(ctx, d, sb, req.Exec, agreement)
+	b.store.mu.Lock()
+	unconfined := b.store.privileged[req.Target]
+	b.store.mu.Unlock()
+	status, derr := b.runExec(ctx, d, sb, req.Exec, agreement, unconfined)
 	if derr != nil {
 		return 0, 0, 0, false, derr
 	}
@@ -498,7 +505,7 @@ func (b *Broker) execReply(ctx context.Context, req2 vmwire.BrokerRequest2,
 // runExec spawns the child, bridges its stdio to the channel lanes and
 // returns its reaped exit status after whole-plan settlement.
 func (b *Broker) runExec(ctx context.Context, d *vmwire.ChannelData2, sb *sandbox.Sandbox,
-	req *vmwire.ExecRequest, agreement *vmwire.AdmissionAgreement2) (int, error) {
+	req *vmwire.ExecRequest, agreement *vmwire.AdmissionAgreement2, unconfined bool) (int, error) {
 	bf, err := vmwire.NewChannelBuffered2(d, agreement)
 	if err != nil {
 		return -1, err
@@ -530,8 +537,15 @@ func (b *Broker) runExec(ctx context.Context, d *vmwire.ChannelData2, sb *sandbo
 		return -1, err
 	}
 	// req.Cwd is root-relative; inside the sandbox the writable overlay is
-	// lower at its real path, so the child cwd is lower/cwd.
-	p, err := sb.Spawn(proc.Spec{Argv: req.Argv, Dir: filepath.Join(sb.Lower(), req.Cwd), Env: procEnv(req),
+	// lower at its real path, so the child cwd is lower/cwd. A sandbox
+	// created ExecUnconfined spawns in the broker's context instead — the
+	// guest build helper needs mounts and chroots the confined path
+	// forbids. Only the deployment frontend can set that create flag.
+	var spawner proc.Spawner = sb
+	if unconfined {
+		spawner = proc.Host{}
+	}
+	p, err := spawner.Spawn(proc.Spec{Argv: req.Argv, Dir: filepath.Join(sb.Lower(), req.Cwd), Env: procEnv(req),
 		Files: []*os.File{stdinR, stdoutW, stderrW}})
 	stdinR.Close()
 	stdoutW.Close()
@@ -909,6 +923,7 @@ func (b *Broker) closeTarget(target [16]byte) bool {
 	defer b.store.mu.Unlock()
 	sb, ok := b.store.sandboxes[target]
 	delete(b.store.sandboxes, target)
+	delete(b.store.privileged, target)
 	dir, has := b.store.workspaces[target]
 	delete(b.store.workspaces, target)
 	if has {

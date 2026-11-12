@@ -51,6 +51,11 @@ type Options struct {
 	NoNet       bool
 	Tree        string
 	EnvID       string
+	// ExecUnconfined runs this sandbox's exec'd children in the broker's
+	// context rather than the confined namespace sandbox — reserved for
+	// the guest build helper, which needs mounts and chroots. Regular
+	// sandbox workloads never set it.
+	ExecUnconfined bool
 }
 
 // BackendConfig locates the guest broker and pins the deployment's request
@@ -285,6 +290,9 @@ func New(lower string, opts Options) (*Sandbox, error) {
 	var createFlags vmwire.CreateFlag
 	if !opts.NoNet {
 		createFlags = vmwire.ShareNetns
+	}
+	if opts.ExecUnconfined {
+		createFlags |= vmwire.ExecUnconfined
 	}
 	_, cerr := conn.CreateFlags(ctx, target, project, env, createFlags)
 	conn.Close()
@@ -824,7 +832,7 @@ func (s *Sandbox) Spawn(spec proc.Spec) (proc.Process, error) {
 		if err := s.materializeFiles(ctx, spec, argv, env); err != nil {
 			return nil, err
 		}
-		argv = append([]string{"/var/sting/bin/sting-sh"}, argv...)
+		argv = append([]string{"/sbin/sting-sh"}, argv...)
 	}
 	var stdinF, outF, errF *os.File
 	if len(spec.Files) > 0 {

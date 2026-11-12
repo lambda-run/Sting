@@ -39,12 +39,12 @@ if test "$SKIP_BUILD" = 0; then
   (cd "$REPO/impl/go" &&
     go build -trimpath -o "$TREE/init" ./cmd/vminit &&
     go build -trimpath -o "$TREE/sbin/sting-vmbroker" ./cmd/vmbroker &&
-    go build -trimpath -o "$TREE/var/sting/bin/sting-sh" ./cmd/stingsh)
+    go build -trimpath -o "$TREE/sbin/sting-sh" ./cmd/stingsh)
 fi
 
 # Required tree contents — a missing daemon/component is a build failure,
 # never a partial image.
-for f in init sbin/sting-vmbroker var/sting/bin/sting-sh \
+for f in init sbin/sting-vmbroker sbin/sting-sh \
          etc/sting/daemon.args etc/sting/broker.crt etc/sting/broker.key \
          etc/sting/client.crt; do
   test -e "$TREE/$f" || { echo "image tree missing $f" >&2; exit 1; }
@@ -91,7 +91,7 @@ PY
      broker-initramfs.cpio.gz vmlinuz-virt vmlinux.raw \
      initramfs-build/etc/sting/daemon.args \
      initramfs-build/sbin/sting-vmbroker \
-     initramfs-build/var/sting/bin/sting-sh \
+     initramfs-build/sbin/sting-sh \
      initramfs-build/init)
 } > "$IMAGE_DIR/manifest.sha256"
 echo "image: $OUT"

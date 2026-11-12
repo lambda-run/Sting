@@ -42,6 +42,13 @@ type CreateFlag uint32
 
 const ShareNetns CreateFlag = 1
 
+// ExecUnconfined runs this sandbox's exec'd children directly in the
+// broker's context instead of the confined namespace sandbox: mounts,
+// overlay layers and chroots become possible. It exists for the guest
+// build helper — the deployment frontend is trusted to decide how much
+// isolation its own workloads get, and every other spawn stays confined.
+const ExecUnconfined CreateFlag = 2
+
 type EnvEntry struct{ Name, Value string }
 
 // ExecRequest names guest-only channels and a canonical guest-relative cwd.
@@ -279,7 +286,7 @@ func decodeRequestBody(r BrokerRequest, b []byte) (BrokerRequest, error) {
 			return bad()
 		}
 		flags := CreateFlag(binary.BigEndian.Uint32(b[84:88]))
-		if flags&^ShareNetns != 0 {
+		if flags&^(ShareNetns|ExecUnconfined) != 0 {
 			return bad()
 		}
 		r.Create = &CreateRequest{Contract: Contract{Capabilities(binary.BigEndian.Uint64(b[64:72])), binary.BigEndian.Uint64(b[72:80]), binary.BigEndian.Uint32(b[80:84])},

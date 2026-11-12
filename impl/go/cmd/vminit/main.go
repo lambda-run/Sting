@@ -34,6 +34,20 @@ func main() {
 	mount("tmpfs", "/run", "tmpfs", 0)
 	mount("tmpfs", "/var", "tmpfs", 0)
 
+	// devtmpfs has no fd convenience links; bash process substitution and
+	// shells that reopen stdio through /dev/fd need them (the shell
+	// contract's report path uses <(compgen ...) substitutions).
+	for _, l := range [][2]string{
+		{"/proc/self/fd", "/dev/fd"},
+		{"/proc/self/fd/0", "/dev/stdin"},
+		{"/proc/self/fd/1", "/dev/stdout"},
+		{"/proc/self/fd/2", "/dev/stderr"},
+	} {
+		if err := os.Symlink(l[0], l[1]); err != nil {
+			fmt.Fprintf(os.Stderr, "vminit: symlink %s: %v\n", l[1], err)
+		}
+	}
+
 	// Load the virtio-vsock modules — AF_VSOCK is the only host↔guest
 	// transport; the modules are gzip'd .ko images in the initramfs.
 	// virtio_mmio first: arm64 VZ exposes the socket device on the
