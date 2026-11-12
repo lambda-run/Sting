@@ -110,7 +110,11 @@ func (w *workspace) runChecks(ctx context.Context, checks []judge.Check, pre boo
 		}
 		return runs
 	}
-	defer func() { tb.Close() }()
+	defer func() {
+		if tb != nil {
+			tb.Close()
+		}
+	}()
 	for i, c := range checks {
 		if ctx.Err() != nil {
 			runs[i].Note = fmt.Sprintf("the %s budget for all checks was used up", checksBudget)

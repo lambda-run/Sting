@@ -17,8 +17,8 @@ import Virtualization
 
 @main
 struct VZLaunch {
-    // vsock port for the guest→host 127.0.0.1 forwarder; the guest's loopback
-    // proxy dials VMADDR_CID_HOST:netFwdPort carrying the target port.
+    // vsock port for the guest→host egress forwarder; the guest's loopback
+    // proxy dials VMADDR_CID_HOST:netFwdPort carrying the target host:port.
     static let netFwdPort: UInt32 = 1026
 
     static func main() {
@@ -205,9 +205,9 @@ struct VZLaunch {
             try VsockBridge(unixPath: vsockUnix, port: c.vsockPort,
                             device: socketDevice).serve()
         }
-        // guest→host 127.0.0.1 forwarder: the guest's loopback proxy dials
-        // VMADDR_CID_HOST:netFwdPort carrying the target port; each accepted
-        // connection is forwarded to the host's own 127.0.0.1 listener.
+        // guest→host egress forwarder: the guest's loopback proxy dials
+        // VMADDR_CID_HOST:netFwdPort carrying the target host:port; each
+        // accepted connection is dialed on the host's network.
         let fwd = NetForwardListener()
         socketDevice.setSocketListener(fwd.listener, forPort: Self.netFwdPort)
         fwd.listener.delegate = fwd
@@ -388,11 +388,14 @@ final class VsockBridge {
 
 }
 
-// MARK: - guest→host 127.0.0.1 forwarder
+// MARK: - guest→host egress forwarder
 // The guest runs a loopback proxy bound to 127.0.0.1 on its ephemeral range;
 // each accepted connection is bridged over vsock to VZLaunch.netFwdPort. The
-// first two bytes the guest sends are the target port (big-endian) — this
-// listener connect()s the host's 127.0.0.1:<port> and pumps both directions.
+// guest sends one ASCII line, "host:port\n" (IPv6 literals bracketed), and
+// this listener resolves and connect()s that target on the host's network —
+// DNS happens host-side because the no-NIC guest has none — then pumps both
+// directions. Net-enabled sandboxes opt into this egress; no-net sandboxes
+// get no proxy env and cannot reach the listener.
 final class NetForwardListener: NSObject, VZVirtioSocketListenerDelegate {
     let listener = VZVirtioSocketListener()
 
@@ -407,27 +410,68 @@ final class NetForwardListener: NSObject, VZVirtioSocketListenerDelegate {
         return true
     }
 
+    // readTarget consumes the "host:port\n" preamble, bounded at 512 bytes.
+    func readTarget(_ vfd: Int32) -> (host: String, port: String)? {
+        var line = [UInt8]()
+        var one = [UInt8](repeating: 0, count: 1)
+        while line.count < 512 {
+            let n = read(vfd, &one, 1)
+            if n <= 0 { return nil }
+            if one[0] == 0x0a { break }
+            line.append(one[0])
+        }
+        guard line.count < 512,
+              let text = String(bytes: line, encoding: .utf8) else { return nil }
+        var host = text, port = ""
+        if text.hasPrefix("["), let end = text.firstIndex(of: "]") {
+            host = String(text[text.index(after: text.startIndex)..<end])
+            let rest = text[text.index(after: end)...]
+            guard rest.hasPrefix(":") else { return nil }
+            port = String(rest.dropFirst())
+        } else if let colon = text.lastIndex(of: ":") {
+            host = String(text[..<colon])
+            port = String(text[text.index(after: colon)...])
+        } else {
+            return nil
+        }
+        guard !host.isEmpty, Int(port) != nil, (1...65535).contains(Int(port)!) else { return nil }
+        return (host, port)
+    }
+
+    // dial resolves and connects with a 15s budget; a guest must never pin a
+    // forward thread on a dead address.
+    func dial(_ host: String, _ port: String) -> Int32? {
+        var hints = addrinfo()
+        hints.ai_socktype = SOCK_STREAM
+        var res: UnsafeMutablePointer<addrinfo>?
+        guard getaddrinfo(host, port, &hints, &res) == 0, let head = res else { return nil }
+        defer { freeaddrinfo(head) }
+        for ai in sequence(first: head, next: { $0.pointee.ai_next }) {
+            let s = socket(ai.pointee.ai_family, ai.pointee.ai_socktype, ai.pointee.ai_protocol)
+            if s < 0 { continue }
+            let flags = fcntl(s, F_GETFL)
+            _ = fcntl(s, F_SETFL, flags | O_NONBLOCK)
+            let c = connect(s, ai.pointee.ai_addr, ai.pointee.ai_addrlen)
+            if c == 0 || errno == EINPROGRESS {
+                var pfd = pollfd(fd: s, events: Int16(POLLOUT), revents: 0)
+                if poll(&pfd, 1, 15000) > 0 {
+                    var soerr: Int32 = 0
+                    var slen = socklen_t(MemoryLayout<Int32>.size)
+                    getsockopt(s, SOL_SOCKET, SO_ERROR, &soerr, &slen)
+                    if soerr == 0 {
+                        _ = fcntl(s, F_SETFL, flags)
+                        return s
+                    }
+                }
+            }
+            close(s)
+        }
+        return nil
+    }
+
     func bridge(_ vfd: Int32) {
-        var hdr = [UInt8](repeating: 0, count: 2)
-        var got = 0
-        while got < 2 {
-            let n = hdr.withUnsafeMutableBufferPointer { bp in
-                read(vfd, bp.baseAddress! + got, 2 - got)
-            }
-            if n <= 0 { close(vfd); return }
-            got += n
-        }
-        let port = (UInt16(hdr[0]) << 8) | UInt16(hdr[1])
-        let h = socket(AF_INET, SOCK_STREAM, 0)
-        var sa = sockaddr_in()
-        sa.sin_family = sa_family_t(AF_INET); sa.sin_port = port.bigEndian
-        sa.sin_addr.s_addr = in_addr_t(0x0100007f) // 127.0.0.1 network order
-        let c = withUnsafeMutablePointer(to: &sa) { p in
-            p.withMemoryRebound(to: sockaddr.self, capacity: 1) { sp in
-                connect(h, sp, socklen_t(MemoryLayout<sockaddr_in>.size))
-            }
-        }
-        guard c == 0 else { close(h); close(vfd); return }
+        guard let (host, port) = readTarget(vfd),
+              let h = dial(host, port) else { close(vfd); return }
         var buf = [UInt8](repeating: 0, count: 1 << 15)
         var fds = [pollfd(), pollfd()]
         while true {

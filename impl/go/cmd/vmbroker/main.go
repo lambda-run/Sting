@@ -47,7 +47,7 @@ var (
 	baseHex    = flag.String("baseline", "", "32-byte baseline digest hex")
 	allowed    = flag.Uint("allowed", 0x3f, "allowed operation mask")
 	loopback   = flag.Bool("loopback-forward", false, "REDIRECT sandbox loopback to the usernet gateway (Lima dev guests)")
-	vsockFwd   = flag.Uint("vsock-forward", 0, "guest CONNECT proxy port bridging sandbox loopback to host 127.0.0.1 via vsock (no-NIC VZ guests)")
+	vsockFwd   = flag.Uint("vsock-forward", 0, "guest CONNECT proxy port bridging sandbox loopback to host-side egress via vsock (no-NIC VZ guests)")
 	memory     = flag.Uint64("memory", 1<<30, "memory bytes")
 	pids       = flag.Uint("pids", 64, "pid limit")
 	leaseTTL   = flag.Uint("lease-ttl", 3600, "lease TTL seconds")
@@ -240,9 +240,10 @@ func relayLoopback(c net.Conn) {
 const vsockNetForwardPort = 1026
 
 // startVsockForward runs an HTTP CONNECT proxy on the broker netns's
-// loopback — the no-NIC VZ guest's loopback→host story. Sandboxes that
-// share this netns reach it at 127.0.0.1:<listen>; each CONNECT dials the
-// host over vsock and bridges. Transparent capture needs netfilter this
+// loopback — the no-NIC VZ guest's egress story. Sandboxes that share this
+// netns reach it at 127.0.0.1:<listen>; each CONNECT or absolute-URI
+// request dials the host over vsock, which resolves and connects the
+// target on the host's network. Transparent capture needs netfilter this
 // kernel lacks, so discovery is by proxy env (http_proxy etc.) injected
 // by the host backend for net-enabled sandboxes.
 func startVsockForward(listen uint32) {
@@ -260,9 +261,10 @@ func startVsockForward(listen uint32) {
 	}
 }
 
-// relayConnect handles one CONNECT request: read the target host:port,
-// dial the host's NetForward listener over AF_VSOCK, hand it the port,
-// answer 200, then shuttle bytes both ways.
+// relayConnect handles one CONNECT or absolute-URI request: read the
+// target host:port, dial the host's NetForward listener over AF_VSOCK,
+// hand it the "host:port\n" target line (host-side DNS + connect), then
+// shuttle bytes both ways.
 func relayConnect(c net.Conn) {
 	defer c.Close()
 	br := bufio.NewReader(c)
@@ -273,30 +275,38 @@ func relayConnect(c net.Conn) {
 	method, rest, _ := strings.Cut(line, " ")
 	target, _, _ := strings.Cut(rest, " ")
 	target = strings.TrimSpace(target)
-	var host, portStr string
+	var authority string
 	connect := method == "CONNECT"
 	if connect {
-		host, portStr, _ = strings.Cut(target, ":")
+		authority = target
 	} else if strings.HasPrefix(target, "http://") {
 		// Plain-HTTP requests arrive in absolute-URI form; forward the
-		// request line rewritten to origin form after the port preamble.
+		// request line rewritten to origin form after the target preamble.
 		u := strings.TrimPrefix(target, "http://")
-		authority, path, _ := strings.Cut(u, "/")
-		host, portStr, _ = strings.Cut(authority, ":")
-		if portStr == "" {
-			portStr = "80"
-		}
+		var path string
+		authority, path, _ = strings.Cut(u, "/")
 		rest = method + " /" + path + " HTTP/1.1\r\n"
 	} else {
 		io.WriteString(c, "HTTP/1.1 405 Method Not Allowed\r\n\r\n")
 		return
 	}
-	port, err := strconv.Atoi(strings.TrimSpace(portStr))
-	if err != nil || port <= 0 || port > 65535 ||
-		(host != "127.0.0.1" && host != "localhost") {
+	host, portStr, err := net.SplitHostPort(authority)
+	if err != nil {
+		// Bare host with no port: CONNECT demands one, plain HTTP defaults 80.
+		if connect {
+			io.WriteString(c, "HTTP/1.1 403 Forbidden\r\n\r\n")
+			return
+		}
+		host, portStr = authority, "80"
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port <= 0 || port > 65535 || len(host) == 0 || len(host) > 253 {
 		io.WriteString(c, "HTTP/1.1 403 Forbidden\r\n\r\n")
 		return
 	}
+	// The target line the host forwarder reads: host:port\n (IPv6 kept
+	// bracketed so the parse is unambiguous).
+	targetLine := net.JoinHostPort(host, strconv.Itoa(port)) + "\n"
 	// Buffer request headers; CONNECT discards them, plain HTTP forwards
 	// them after the rewritten request line.
 	var hdrs strings.Builder
@@ -325,7 +335,7 @@ func relayConnect(c net.Conn) {
 	}
 	up := &fileConn{os.NewFile(uintptr(fd), "vsock")}
 	defer up.Close()
-	if _, err := up.Write([]byte{byte(port >> 8), byte(port)}); err != nil {
+	if _, err := up.Write([]byte(targetLine)); err != nil {
 		io.WriteString(c, "HTTP/1.1 502 Bad Gateway\r\n\r\n")
 		return
 	}

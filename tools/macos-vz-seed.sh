@@ -56,7 +56,8 @@ xz-libs-5.8.4-r0.apk:55cec0880e1d06049147cd295a7c8a2909a668fc58a00c187741f3a16c2
 mpdecimal-4.0.1-r0.apk:65f85194314576a50e0d3755ed42726c0ce37c846d2f22f558ea81a5ceb8278f
 libpanelw-6.5_p20251123-r0.apk:d2d6c6eaf1ef0894ae777adb36e063c9fe1f08eba8d318163073557d901cdcd3
 sqlite-libs-3.53.4-r0.apk:badbc86e4586a716f98a1da9087a694a276a002e3c9f73d4a8efd14f3a9881e2
-zlib-1.4-r0.apk:c9bc3c75104ffba5785277b38eb83bf90ea83539e3bb26c617864fb78dcb4462"
+zlib-1.4-r0.apk:c9bc3c75104ffba5785277b38eb83bf90ea83539e3bb26c617864fb78dcb4462
+ca-certificates-20261020-r0.apk:dff46a0de98dff0f3c865752da06ab4524ce40b67c260b4807dc7ed1b1611374"
 
 fetch_verify() {
   # $1=url  $2=sha256  $3=outfile
@@ -135,6 +136,21 @@ for spec in $PYTHON_APKS; do
     --exclude='.post-*' --exclude='.trigger' 2>/dev/null
 done
 test -x "$TREE/usr/bin/python3" || { echo "seed: python3 payload missing" >&2; exit 1; }
+
+# The ca-certificates apk ships certs under usr/share/ca-certificates but
+# the merged bundle + OpenSSL hash links are post-install work — do it
+# here deterministically: bundle at the conventional paths, hash symlinks
+# for dir-based lookup (python/openssl find CAs with no env needed).
+install -d "$TREE/etc/ssl/certs"
+cat "$TREE"/usr/share/ca-certificates/mozilla/*.crt > "$TREE/etc/ssl/certs/ca-certificates.crt"
+ln -sf certs/ca-certificates.crt "$TREE/etc/ssl/cert.pem"
+for crt in "$TREE"/usr/share/ca-certificates/mozilla/*.crt; do
+  h=$(openssl x509 -hash -noout -in "$crt" 2>/dev/null) || continue
+  i=0
+  while test -e "$TREE/etc/ssl/certs/$h.$i"; do i=$((i+1)); done
+  ln -sf "../../usr/share/ca-certificates/mozilla/$(basename "$crt")" "$TREE/etc/ssl/certs/$h.$i"
+done
+test -s "$TREE/etc/ssl/certs/ca-certificates.crt" || { echo "seed: CA bundle empty" >&2; exit 1; }
 
 # Applet links: every applet the pinned busybox build provides gets a /bin
 # symlink in both roots — the agent's sandboxed shell runs real guest-side
