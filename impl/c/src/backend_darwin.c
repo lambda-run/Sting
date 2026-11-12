@@ -2279,8 +2279,10 @@ int st_sandbox_diff(st_sandbox *sb, st_change **out, size_t *n_out)
 	st_buf json = {0};
 	int rc = st_vmclient_exec_capture(c, &req2, exec_lanes, 3, &json);
 	st_vmclient_close(c);
-	if (rc != 0 || !json.n)
+	if (rc != 0 || !json.n) {
+		st_buf_free(&json);
 		return -1;
+	}
 	st_arena *a = st_arena_new(4096);
 	if (!a) {
 		st_buf_free(&json);
