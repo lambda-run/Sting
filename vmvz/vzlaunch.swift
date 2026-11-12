@@ -453,11 +453,15 @@ final class NetForwardListener: NSObject, VZVirtioSocketListenerDelegate {
         return true
     }
 
-    // readTarget consumes the "host:port\n" preamble, bounded at 512 bytes.
+    // readTarget consumes the "host:port\n" preamble, bounded at 512 bytes
+    // and 30s idle: a conn that opens but never sends its target must not
+    // pin a bridge thread on a blocking read forever.
     func readTarget(_ vfd: Int32) -> (host: String, port: String)? {
         var line = [UInt8]()
         var one = [UInt8](repeating: 0, count: 1)
         while line.count < 512 {
+            var pfd = pollfd(fd: vfd, events: Int16(POLLIN), revents: 0)
+            if poll(&pfd, 1, 30000) <= 0 { return nil }
             let n = read(vfd, &one, 1)
             if n <= 0 { return nil }
             if one[0] == 0x0a { break }
