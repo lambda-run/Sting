@@ -96,6 +96,8 @@ func init() {
 		if len(os.Args) >= 4 {
 			os.Exit(runBuildEnter(os.Args[2], os.Args[3:]))
 		}
+	case guestBuildArg:
+		os.Exit(runGuestBuild())
 	}
 }
 

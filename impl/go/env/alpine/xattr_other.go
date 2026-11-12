@@ -12,3 +12,21 @@ func overlayOpaque(path string) bool {
 	n, err := unix.Getxattr(path, "user.overlay.opaque", buf)
 	return err == nil && n == 1 && buf[0] == 'y'
 }
+
+// hasXattr reports whether path carries the xattr.
+func hasXattr(path, name string) bool {
+	_, err := unix.Getxattr(path, name, nil)
+	return err == nil
+}
+
+// whiteoutXattr reports the pulled-upper whiteout placeholder the guest
+// build leaves in place of a 0/0 device it cannot recreate on Darwin.
+func whiteoutXattr(path string) bool {
+	return hasXattr(path, whiteoutXattrName)
+}
+
+// devnodeXattr reports the pulled-upper device-node placeholder the
+// guest build leaves in place of a node it cannot recreate on Darwin.
+func devnodeXattr(path string) bool {
+	return hasXattr(path, devnodeXattrName)
+}
