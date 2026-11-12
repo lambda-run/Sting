@@ -43,7 +43,7 @@ int main(void)
 			if (field==1) wrong.binding.incarnation[0]^=1;
 			if (field==2) wrong.target[0]^=1;
 			if (field==3) wrong.allowed=0;
-			if (field==4) wrong.allowed=0x80;
+			if (field==4) wrong.allowed=(uint8_t)(1u << (r.operation.operation % 8));
 			assert(st_vmrequest2_check(&r,&wrong,r.request,&budget) < 0);
 		}
 		st_vmwire_header h = {.kind=ST_VMWIRE_REQUEST,.length=(uint32_t)n,.request=r.request,.sequence=4};

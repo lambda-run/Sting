@@ -15,7 +15,16 @@
 /* Commit snapshots the workspace into a named guest env; Load seeds it back. */
 #define ST_VMREQUEST_COMMIT 5u
 #define ST_VMREQUEST_LOAD 6u
-#define ST_VMREQUEST_ALL 63u
+/* List returns the broker's named env snapshots; the result JSON rides a
+ * /var/sting sidecar like the diff entries do. Manage applies one env
+ * maintenance action (ST_VMMANAGE_*) to those snapshots. */
+#define ST_VMREQUEST_LIST 7u
+#define ST_VMREQUEST_MANAGE 8u
+#define ST_VMREQUEST_ALL 255u
+#define ST_VMMANAGE_STAT 1u
+#define ST_VMMANAGE_DIFF 2u
+#define ST_VMMANAGE_GC 3u
+#define ST_VMMANAGE_ROLLBACK 4u
 
 typedef struct { const uint8_t *data; size_t size; } st_vmrequest_bytes;
 typedef struct { st_vmrequest_bytes name, value; } st_vmrequest_env;
@@ -36,6 +45,12 @@ typedef struct {
  * reachable (the sandbox still has no NIC). Clear keeps the default private
  * netns with loopback down — full network isolation. */
 #define ST_VMCREATE_SHARE_NETNS 1
+/* ManageEnv body: the ST_VMMANAGE_* action plus its env ref operands
+ * (name2 only for ST_VMMANAGE_DIFF). */
+typedef struct {
+	uint8_t action;
+	st_vmrequest_bytes name, name2;
+} st_vmrequest_manage;
 typedef struct {
 	st_vmhello_binding binding;
 	uint8_t target[16], operation;
@@ -44,6 +59,7 @@ typedef struct {
 		st_vmrequest_exec exec;
 		uint8_t baseline[32];
 		st_vmrequest_bytes name; /* commit/load env ref name */
+		st_vmrequest_manage manage;
 	} body;
 } st_vmrequest;
 typedef struct {

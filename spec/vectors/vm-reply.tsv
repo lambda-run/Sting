@@ -56,3 +56,7 @@ missing-manifest	bad	@diff	72=00000000000000000000000000000000000000000000000000
 too-many-files	bad	@diff	104=00000000000f4241
 overflow-bytes	bad	@diff	112=8000000000000000
 empty-diff-with-bytes	bad	@diff	104=0000000000000000
+list	ok	@diff	1=07
+manage	ok	@diff	1=08
+list-with-exit	bad	@list	64=01
+manage-missing-manifest	bad	@manage	72=0000000000000000000000000000000000000000000000000000000000000000

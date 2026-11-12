@@ -50,10 +50,11 @@ admission, plan2, receive2, data2 — all real-TLS differential peers pass).
 
 `sting-go --version` and `sting-c --version` both report the build;
 `sting-c sandbox` runs commands in the guest end to end (upload, exec,
-diff, `--apply`); the `env` store subcommands still report the explicit
-guest-backend boundary (envs are broker-side named snapshots without
-manifest views). Manual interactive use of both binaries works natively
-(terminal, PTY, sessions, serve/attach verified end to end).
+diff, `--apply`); `sting-c env` store subcommands still report the
+explicit guest-backend boundary. In the Go binary the same subcommands
+manage the guest broker's real env snapshots over the wire (below).
+Manual interactive use of both binaries works natively (terminal, PTY,
+sessions, serve/attach verified end to end).
 
 ### Go guest sandbox backend (verified end to end)
 
@@ -247,9 +248,22 @@ delivers the callback on the loop via `st_loop_post` (cancel-safe);
 `st_rt_commit` snapshots a target workspace into a named guest env —
 wire ops `CommitSandbox`(5)/`LoadSandbox`(6) snapshot
 `ws-<target>` (or a live sandbox's merged view, so exec writes in the
-tmpfs upper are captured) to `<workspaceRoot>/envs/<name>` — and
-`sting env run|shell|commit` plus `sting sandbox` drive those ops over
-fresh per-op sessions. `st_rt_lookup` tracks the session's named agent
+tmpfs upper are captured) to `<workspaceRoot>/envs/<name>`, moving a
+replaced env to `<workspaceRoot>/gens/<name>` as its previous
+generation — and `sting env run|shell|commit` plus `sting sandbox`
+drive those ops over fresh per-op sessions. On Darwin the host env
+store is never populated, so `sting env ls|show|diff|verify|gc|
+rollback` go over the wire instead: `ListEnvs`(7) returns the broker's
+envs with real size, file count, mtime and per-env integrity problems
+(verify reads the same document; a missing or empty envs dir is an
+empty list, not an error), and `ManageEnv`(8) carries one action —
+`stat` (a bounded per-path manifest for `env show`), `diff` (a real
+env-to-env tree diff for `env diff`), `gc` (drops non-directories,
+non-refname entries and interrupted `.tmp` commits) or `rollback`
+(swaps the env with its previous commit generation). Each reply's
+manifest digest binds a `/var/sting/env-<target>.json` sidecar the
+client reads back through a provisioning exec, like the diff entries.
+`st_rt_lookup` tracks the session's named agent
 sandboxes; `st_rt_budget` reports the configured guest budget.
 
 **Broker dispatch.** `cmd/vmbroker` accepts each connection, performs

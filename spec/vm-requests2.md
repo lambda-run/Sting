@@ -13,7 +13,7 @@ The plan, when present, follows the complete operation body.
 | Offset | Bytes | Field |
 | --- | --- | --- |
 | 0 | 1 | schema exactly 2 |
-| 1 | 1 | operation: create 1, exec 2, destroy 3, diff 4 |
+| 1 | 1 | operation: create 1, exec 2, destroy 3, diff 4, commit 5, load 6, list 7, manage 8 |
 | 2 | 2 | reserved zero |
 | 4 | 4 | operation body length |
 | 8 | 16 | nonzero session |

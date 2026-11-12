@@ -24,7 +24,7 @@ IMAGE_DIR="$REPO/vmvz/image"
 ROOT="${HOME:?}/.local/share/sting/vmvz"
 TLS="$ROOT/tls"
 SOCK="$ROOT/vz.sock"
-CPUS=4 MEMMIB=4096 PORT=1024 ALLOWED=63
+CPUS=4 MEMMIB=4096 PORT=1024 ALLOWED=255
 MODE=run REGEN=0
 while test $# -gt 0; do
   case "$1" in

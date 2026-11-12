@@ -18,7 +18,7 @@ are accepted. Errors are generic and never interpolate peer payload data.
 | Offset | Bytes | Field |
 | --- | --- | --- |
 | 0 | 1 | schema, exactly 1 |
-| 1 | 1 | operation: create 1, exec 2, destroy 3, diff 4 |
+| 1 | 1 | operation: create 1, exec 2, destroy 3, diff 4, commit 5, load 6, list 7, manage 8 |
 | 2 | 1 | phase: accepted 1, completed 2 |
 | 3 | 1 | outcome, below |
 | 4 | 4 | reserved zero |
@@ -30,9 +30,9 @@ are accepted. Errors are generic and never interpolate peer payload data.
 | 65 | 1 | exec exit code |
 | 66 | 2 | exec Linux signal number |
 | 68 | 4 | reserved zero |
-| 72 | 32 | diff manifest selector |
-| 104 | 8 | diff entry count (`Files` / `files`) |
-| 112 | 8 | diff content bytes |
+| 72 | 32 | result manifest selector |
+| 104 | 8 | result entry count (`Files` / `files`) |
+| 112 | 8 | result content bytes |
 | 120 | 8 | reserved zero |
 
 Unknown operations/phases/outcomes, missing identifiers, nonzero reserved data,
@@ -83,10 +83,16 @@ The eventual stream owner must drain/close owned channels and resolve their
 credits before treating an exec operation as fully settled. This payload is not
 an EOF or channel-credit acknowledgement.
 
-Diff requires zero exec fields, a nonzero opaque 32-byte manifest selector, entry
-count 0..1000000 and content bytes 0..INT64_MAX. Zero entries require zero content
-bytes; entries with empty content are allowed. Entries include all change records
-(not only regular files). A zero-entry manifest still has a nonzero selector.
+Diff, list and manage share the same result shape: zero exec fields, a nonzero
+opaque 32-byte manifest selector, entry count 0..1000000 and content bytes
+0..INT64_MAX. Zero entries require zero content bytes; entries with empty
+content are allowed. Entries include all change records (not only regular
+files). A zero-entry manifest still has a nonzero selector. For diff the
+selector binds the `/var/sting/diff-<target>.json` entry list; for list and
+manage it binds the `/var/sting/env-<target>.json` result document — env
+entries for list, the action's stat/diff/gc/rollback fields for manage. In
+each case the client reads the document back through a provisioning exec on
+the same target.
 The locally granted file/byte budgets may be smaller, including zero. These
 fields describe a bounded proposed result, not a grant to read arbitrary cache
 objects or allocate the advertised bytes.

@@ -109,6 +109,10 @@ func seedRequest(op Operation) BrokerRequest {
 		for i := range r.Baseline {
 			r.Baseline[i] = 0x66
 		}
+	case CommitSandbox, LoadSandbox:
+		r.Env = &EnvRequest{Name: "dev"}
+	case ManageEnv:
+		r.Manage = &ManageEnvRequest{Action: EnvDiff, Name: "dev", Name2: "prod"}
 	}
 	return r
 }
@@ -155,7 +159,8 @@ func TestRequestVectors(t *testing.T) {
 			}
 		})
 	}
-	canonical := map[string]Operation{"create": CreateSandbox, "exec": ExecSandbox, "destroy": DestroySandbox, "diff": DiffSandbox}
+	canonical := map[string]Operation{"create": CreateSandbox, "exec": ExecSandbox, "destroy": DestroySandbox, "diff": DiffSandbox,
+		"commit": CommitSandbox, "load": LoadSandbox, "list": ListEnvs, "manage-diff": ManageEnv}
 	for _, v := range requestVectors(t) {
 		op, ok := canonical[v.name]
 		if ok {
@@ -168,7 +173,7 @@ func TestRequestVectors(t *testing.T) {
 }
 
 func TestRequestPolicy(t *testing.T) {
-	for op := CreateSandbox; op <= DiffSandbox; op++ {
+	for op := CreateSandbox; op <= ManageEnv; op++ {
 		r := seedRequest(op)
 		p := RequestPolicy{Binding: r.Binding, Target: r.Target, Contract: Contract{RequiredIsolation, 1 << 28, 64}, Allowed: 1 << uint(op-1)}
 		if r.Create != nil {
@@ -183,7 +188,7 @@ func TestRequestPolicy(t *testing.T) {
 		bad[1].Incarnation[0] ^= 1
 		bad[2].Target[0] ^= 1
 		bad[3].Allowed = 0
-		bad[4].Allowed = 0x80
+		bad[4].Allowed = 1 << uint(op%8) // a different op's grant bit
 		bad[5].Contract.Pids = 0
 		bad[6].Allowed = (1 << uint(op-1)) ^ AllOperations
 		for _, policy := range bad {

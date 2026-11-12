@@ -20,7 +20,7 @@ static void put(uint8_t *p,uint64_t v,size_t n)
 static bool reference_valid(const st_vmrequest2_reference *r)
 {
 	return r && st_vmhello_binding_valid(&r->key.binding) && nz(r->key.target,16) && r->key.request &&
-		r->operation>=ST_VMREQUEST_CREATE && r->operation<=ST_VMREQUEST_LOAD;
+		r->operation>=ST_VMREQUEST_CREATE && r->operation<=ST_VMREQUEST_MANAGE;
 }
 static bool valid(const st_vmadmitreply2 *r)
 {

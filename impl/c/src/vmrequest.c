@@ -71,13 +71,28 @@ static int size(const st_vmrequest *r, size_t *out)
 	case ST_VMREQUEST_CREATE:
 		if (!nz(r->body.create.project, 32) || !nz(r->body.create.environment, 32) || !st_vmhello_contract_valid(&r->body.create.contract)) return bad();
 		*out = 96; return 0;
-	case ST_VMREQUEST_DESTROY: *out = 0; return 0;
+	case ST_VMREQUEST_DESTROY: case ST_VMREQUEST_LIST: *out = 0; return 0;
 	case ST_VMREQUEST_DIFF:
 		if (!nz(r->body.baseline, 32)) return bad();
 		*out = 32; return 0;
 	case ST_VMREQUEST_COMMIT: case ST_VMREQUEST_LOAD:
 		if (!refname(r->body.name)) return bad();
 		*out = 2 + r->body.name.size; return 0;
+	case ST_VMREQUEST_MANAGE: {
+		const st_vmrequest_manage *m = &r->body.manage;
+		switch (m->action) {
+		case ST_VMMANAGE_STAT: case ST_VMMANAGE_ROLLBACK:
+			if (!refname(m->name) || m->name2.size) return bad();
+			*out = 3 + m->name.size; return 0;
+		case ST_VMMANAGE_DIFF:
+			if (!refname(m->name) || !refname(m->name2)) return bad();
+			*out = 5 + m->name.size + m->name2.size; return 0;
+		case ST_VMMANAGE_GC:
+			if (m->name.size || m->name2.size) return bad();
+			*out = 1; return 0;
+		}
+		return bad();
+	}
 	case ST_VMREQUEST_EXEC: {
 		const st_vmrequest_exec *e = &r->body.exec;
 		if (!e->argc || e->argc > ST_VMREQUEST_ITEMS || e->envc > ST_VMREQUEST_ITEMS || !e->argv[0].size ||
@@ -137,6 +152,16 @@ int st_vmrequest_encode(st_buf *out, const st_vmrequest *r)
 		put(b, r->body.name.size, 2);
 		memcpy(b+2, r->body.name.data, r->body.name.size);
 	}
+	else if (r->operation == ST_VMREQUEST_MANAGE) {
+		const st_vmrequest_manage *m = &r->body.manage;
+		b[0] = m->action; size_t off = 1;
+		const st_vmrequest_bytes *names[2] = {&m->name, &m->name2};
+		for (size_t i = 0; i < 2; i++) {
+			if (!names[i]->size) continue;
+			put(b+off, names[i]->size, 2); off += 2;
+			memcpy(b+off, names[i]->data, names[i]->size); off += names[i]->size;
+		}
+	}
 	else if (r->operation == ST_VMREQUEST_EXEC) {
 		const st_vmrequest_exec *e = &r->body.exec;
 		put(b, e->input, 4); put(b+4, e->output, 4); put(b+8, e->error, 4); b[12] = e->pty;
@@ -182,8 +207,32 @@ int st_vmrequest_decode_body(st_vmrequest *out, const st_vmhello_binding *bindin
 		memcpy(c->project, b, 32); memcpy(c->environment, b+32, 32);
 		c->contract = (st_vmhello_contract){get(b+64, 8), get(b+72, 8), (uint32_t)get(b+80, 4)};
 		c->flags = (uint32_t)get(b+84, 4);
-	} else if (r.operation == ST_VMREQUEST_DESTROY) {
+	} else if (r.operation == ST_VMREQUEST_DESTROY || r.operation == ST_VMREQUEST_LIST) {
 		if (n) return bad();
+	} else if (r.operation == ST_VMREQUEST_MANAGE) {
+		if (n < 1) return bad();
+		st_vmrequest_manage *m = &r.body.manage;
+		m->action = b[0];
+		switch (m->action) {
+		case ST_VMMANAGE_STAT: case ST_VMMANAGE_ROLLBACK:
+			if (n < 3 || (size_t)get(b+1, 2) != n - 3) return bad();
+			m->name = (st_vmrequest_bytes){b+3, n-3};
+			break;
+		case ST_VMMANAGE_DIFF: {
+			if (n < 5) return bad();
+			size_t k1 = (size_t)get(b+1, 2);
+			if (n-3 < k1+2) return bad();
+			size_t k2 = (size_t)get(b+3+k1, 2);
+			if (k1+5+k2 != n) return bad();
+			m->name = (st_vmrequest_bytes){b+3, k1};
+			m->name2 = (st_vmrequest_bytes){b+5+k1, k2};
+			break;
+		}
+		case ST_VMMANAGE_GC:
+			if (n != 1) return bad();
+			break;
+		default: return bad();
+		}
 	} else if (r.operation == ST_VMREQUEST_DIFF) {
 		if (n != 32) return bad();
 		memcpy(r.body.baseline, b, 32);

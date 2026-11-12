@@ -21,6 +21,7 @@ import (
 	"github.com/lambda-run/Sting/internal/vmwire"
 	"github.com/lambda-run/Sting/proc"
 	"github.com/lambda-run/Sting/sandbox"
+	"github.com/lambda-run/Sting/types"
 	"math"
 	"os"
 	"path/filepath"
@@ -84,7 +85,22 @@ func (st *Store) Commit(target [16]byte, name string) error {
 		os.RemoveAll(tmp)
 		return err
 	}
-	os.RemoveAll(dst)
+	// A replaced env becomes the previous generation rollback restores;
+	// only a directory is worth keeping.
+	if fi, err := os.Stat(dst); err == nil && fi.IsDir() {
+		gen := st.genDir(name)
+		if err := os.MkdirAll(filepath.Dir(gen), 0o700); err != nil {
+			os.RemoveAll(tmp)
+			return err
+		}
+		os.RemoveAll(gen)
+		if err := os.Rename(dst, gen); err != nil {
+			os.RemoveAll(tmp)
+			return err
+		}
+	} else {
+		os.RemoveAll(dst)
+	}
 	return os.Rename(tmp, dst)
 }
 
@@ -225,10 +241,10 @@ func (b *Broker) serveOne(ctx context.Context, receipt *vmwire.ReceivedRequest2,
 	}
 	req := req2.Operation
 	op := req.Operation
-	target := req.Target
 	if op != vmwire.CreateSandbox && op != vmwire.DestroySandbox &&
 		op != vmwire.ExecSandbox && op != vmwire.DiffSandbox &&
-		op != vmwire.CommitSandbox && op != vmwire.LoadSandbox {
+		op != vmwire.CommitSandbox && op != vmwire.LoadSandbox &&
+		op != vmwire.ListEnvs && op != vmwire.ManageEnv {
 		_, err := b.server.Respond(ctx, false)
 		return err
 	}
@@ -278,11 +294,7 @@ func (b *Broker) serveOne(ctx context.Context, receipt *vmwire.ReceivedRequest2,
 	// (RequiredIsolation mandates it).
 	noNet := req.Create == nil || req.Create.Flags&vmwire.ShareNetns == 0
 	unconfined := req.Create != nil && req.Create.Flags&vmwire.ExecUnconfined != 0
-	var envName string
-	if req.Env != nil {
-		envName = req.Env.Name
-	}
-	_, _, manifest, files, bytes, _, derr = b.controlDispatch(ctx, req2.Request, op, target, agreement, expires, noNet, unconfined, envName)
+	_, _, manifest, files, bytes, _, derr = b.controlDispatch(ctx, req2.Request, req, agreement, expires, noNet, unconfined)
 	reply = vmwire.BrokerReply{Binding: req.Binding, Target: req.Target,
 		Operation: op, Phase: vmwire.ReplyCompleted}
 	if derr != nil {
@@ -305,15 +317,16 @@ func (b *Broker) serveOne(ctx context.Context, receipt *vmwire.ReceivedRequest2,
 	return err
 }
 
-// controlDispatch performs a non-exec sandbox effect (create/destroy/diff)
-// and builds its reply owner on the bound session.
+// controlDispatch performs a non-exec sandbox or env-store effect and
+// builds its reply owner on the bound session.
 func (b *Broker) controlDispatch(ctx context.Context, request uint64,
-	op vmwire.Operation, target [16]byte, agreement *vmwire.AdmissionAgreement2,
-	expires time.Time, noNet, unconfined bool, envName string) (
+	req vmwire.BrokerRequest, agreement *vmwire.AdmissionAgreement2,
+	expires time.Time, noNet, unconfined bool) (
 	uint8, vmwire.Termination, []byte, uint64, uint64, bool, error) {
 	var manifest []byte
 	var files, bytes uint64
 	var derr error
+	op, target := req.Operation, req.Target
 	switch op {
 	case vmwire.CreateSandbox:
 		b.store.mu.Lock()
@@ -362,9 +375,49 @@ func (b *Broker) controlDispatch(ctx context.Context, request uint64,
 			derr = ErrDispatch
 		}
 	case vmwire.CommitSandbox:
-		derr = b.store.Commit(target, envName)
+		derr = b.store.Commit(target, req.Env.Name)
 	case vmwire.LoadSandbox:
-		derr = b.store.Load(target, envName)
+		derr = b.store.Load(target, req.Env.Name)
+	case vmwire.ListEnvs:
+		var doc *types.EnvList
+		doc, derr = b.store.ListEnvs()
+		if derr != nil {
+			break
+		}
+		manifest, _, derr = envSidecar(target, doc)
+		files = uint64(len(doc.Envs))
+	case vmwire.ManageEnv:
+		var doc *types.EnvManageResult
+		var n uint64
+		m := req.Manage
+		switch m.Action {
+		case vmwire.EnvStat:
+			doc, derr = b.store.StatEnv(m.Name)
+			if derr == nil {
+				n = uint64(doc.Files)
+			}
+		case vmwire.EnvDiff:
+			doc, derr = b.store.DiffEnvs(m.Name, m.Name2)
+			if derr == nil {
+				n = uint64(len(doc.Changes))
+			}
+		case vmwire.EnvGC:
+			doc, derr = b.store.GCEnvs()
+			if derr == nil {
+				n = uint64(len(doc.Removed))
+			}
+		case vmwire.EnvRollback:
+			doc, derr = b.store.RollbackEnv(m.Name)
+		default:
+			derr = ErrDispatch
+		}
+		if derr != nil {
+			break
+		}
+		files = n
+		// Like the diff, the reply's manifest digest binds the result
+		// document the client fetches over a provisioning exec.
+		manifest, _, derr = envSidecar(target, doc)
 	case vmwire.DiffSandbox:
 		b.store.mu.Lock()
 		sb, ok := b.store.sandboxes[target]

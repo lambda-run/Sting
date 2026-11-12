@@ -69,7 +69,7 @@ st_vmreply2 *st_vmreply2_new_session(st_vmchannels2 *s, const st_vmagreement2 *a
 	const st_vmwindows_key *ak = st_vmagreement2_key(a);
 	uint8_t op = st_vmagreement2_operation(a);
 	if (!s || s->closed || !a || !ak || !op || op == ST_VMREQUEST_EXEC ||
-	    op > ST_VMREQUEST_LOAD || (expires && st_mono_ns() >= expires)) {
+	    op > ST_VMREQUEST_MANAGE || (expires && st_mono_ns() >= expires)) {
 		bad(); return NULL;
 	}
 	st_vmreply2 *r = st_xcalloc(1, sizeof *r);

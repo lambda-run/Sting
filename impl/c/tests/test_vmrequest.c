@@ -110,7 +110,7 @@ static void policy(st_vmrequest *r)
 	CHECK(st_vmrequest_check(r, &p) == 0);
 	st_vmrequest_policy bad[8]; for (size_t i = 0; i < ST_ARRAY_LEN(bad); i++) bad[i] = p;
 	bad[0].binding.session[0] ^= 1; bad[1].binding.incarnation[0] ^= 1; bad[2].target[0] ^= 1;
-	bad[3].allowed = 0; bad[4].allowed = 0x80; bad[5].contract.pids = 0;
+	bad[3].allowed = 0; bad[4].allowed = (uint8_t)(1u << (r->operation % 8)); bad[5].contract.pids = 0;
 	bad[6].allowed ^= ST_VMREQUEST_ALL; memset(&bad[7], 0, sizeof bad[7]);
 	for (size_t i = 0; i < ST_ARRAY_LEN(bad); i++) CHECK(st_vmrequest_check(r, &bad[i]) < 0);
 	if (r->operation == ST_VMREQUEST_CREATE) {

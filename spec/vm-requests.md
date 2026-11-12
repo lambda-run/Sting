@@ -25,7 +25,7 @@ JSON keys or implicit host-path/ambient-environment capabilities are transmitted
 | Offset | Bytes | Field |
 | --- | --- | --- |
 | 0 | 1 | schema, exactly 1 |
-| 1 | 1 | operation: create 1, exec 2, destroy 3, diff 4 |
+| 1 | 1 | operation: create 1, exec 2, destroy 3, diff 4, commit 5, load 6, list 7, manage 8 |
 | 2 | 2 | reserved zero |
 | 4 | 4 | body length, exact |
 | 8 | 16 | session, nonzero |
@@ -112,6 +112,35 @@ target's granted baseline, not an arbitrary global snapshot. Initial fixed Diff
 reply claims are described in `vm-replies.md`; manifest encoding, bounded
 metadata/content fetching and explicit conflict-safe host Apply remain separate
 work. There is deliberately no guest-initiated Apply operation here.
+
+## Commit and Load (body 3..257 bytes)
+
+Commit snapshots the target's effective workspace into the broker's named env
+`envs/<name>`; Load seeds a workspace back from it. The body is a uint16 byte
+length followed by an env ref name: 1..255 bytes of `[A-Za-z0-9._-]`, never
+leading `.` — a plain directory name the broker maps under its envs root, not a
+host path. Commit preserves a replaced env as that env's previous generation
+for rollback.
+
+## List and Manage (list empty; manage 1..515 bytes)
+
+List has an empty body, like Destroy. It returns the broker's named env
+snapshots — names, sizes, file counts, mtimes and integrity problems — in a
+result document bound by the reply's manifest digest and read back through a
+provisioning exec, exactly like the diff sidecar.
+
+Manage carries one action byte and its env ref operands:
+
+| Body offset | Bytes | Field |
+| --- | --- | --- |
+| 0 | 1 | action: stat 1, diff 2, gc 3, rollback 4 |
+| 1 | 2 | first env ref name length (stat, diff, rollback) |
+| 3 | variable | first env ref name, then (diff only) uint16 length + second name |
+
+Stat and rollback take exactly one name; gc takes none (body is the action byte
+alone); diff takes exactly two. Action names follow the same env ref grammar as
+commit/load. The result document rides the same manifest-bound sidecar channel
+as List.
 
 ## Local policy check and ownership
 

@@ -177,6 +177,53 @@ func (c *Conn) Diff(ctx context.Context, target [16]byte, baseline [32]byte) (vm
 		Operation: vmwire.DiffSandbox, Baseline: baseline})
 }
 
+// envDoc reads an env-management result back through a provisioning exec:
+// ListEnvs and ManageEnv persist their JSON to a per-target sidecar in the
+// guest's /var/sting, like the diff entries.
+func (c *Conn) envDoc(ctx context.Context, target [16]byte, out any) error {
+	path := "/var/sting/env-" + hex.EncodeToString(target[:]) + ".json"
+	data, err := c.execCapture(ctx, target, []string{"/bin/cat", path})
+	if err != nil {
+		return err
+	}
+	if err := json.Unmarshal(data, out); err != nil {
+		return fmt.Errorf("vmclient: env result: %w", err)
+	}
+	return nil
+}
+
+// Envs admits a list of the guest broker's named env snapshots and reads
+// back the result document — names, sizes, mtimes and integrity problems.
+func (c *Conn) Envs(ctx context.Context, target [16]byte) (*types.EnvList, error) {
+	reply, err := c.Admit(ctx, vmwire.BrokerRequest{Binding: c.binding, Target: target,
+		Operation: vmwire.ListEnvs})
+	if err != nil {
+		return nil, err
+	}
+	list := &types.EnvList{}
+	if reply.Files == 0 {
+		return list, nil
+	}
+	if err := c.envDoc(ctx, target, list); err != nil {
+		return nil, err
+	}
+	return list, nil
+}
+
+// EnvManage admits one env maintenance action — stat, diff, gc or
+// rollback — and reads back its result document.
+func (c *Conn) EnvManage(ctx context.Context, target [16]byte, action vmwire.EnvAction, name, name2 string) (*types.EnvManageResult, error) {
+	if _, err := c.Admit(ctx, vmwire.BrokerRequest{Binding: c.binding, Target: target,
+		Operation: vmwire.ManageEnv, Manage: &vmwire.ManageEnvRequest{Action: action, Name: name, Name2: name2}}); err != nil {
+		return nil, err
+	}
+	res := &types.EnvManageResult{}
+	if err := c.envDoc(ctx, target, res); err != nil {
+		return nil, err
+	}
+	return res, nil
+}
+
 // DiffEntries returns the sandbox's guest-side change list: the daemon
 // persists each computed diff to a sidecar in the guest's /var/sting, which
 // this reads back through a provisioning exec.

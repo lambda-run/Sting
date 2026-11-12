@@ -25,7 +25,7 @@ type RequestReference2 struct {
 }
 
 func (r RequestReference2) valid() bool {
-	return r.Key.Binding.valid() && nonzero(r.Key.Target[:]) && r.Key.Request != 0 && r.Operation >= CreateSandbox && r.Operation <= LoadSandbox
+	return r.Key.Binding.valid() && nonzero(r.Key.Target[:]) && r.Key.Request != 0 && r.Operation >= CreateSandbox && r.Operation <= ManageEnv
 }
 
 func ReferenceRequest2(payload []byte) (RequestReference2, error) {

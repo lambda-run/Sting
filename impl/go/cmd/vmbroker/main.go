@@ -45,7 +45,7 @@ var (
 	projectHex = flag.String("project", "", "32-byte project digest hex")
 	envHex     = flag.String("environment", "", "32-byte environment digest hex")
 	baseHex    = flag.String("baseline", "", "32-byte baseline digest hex")
-	allowed    = flag.Uint("allowed", 0x3f, "allowed operation mask")
+	allowed    = flag.Uint("allowed", 0xff, "allowed operation mask")
 	loopback   = flag.Bool("loopback-forward", false, "REDIRECT sandbox loopback to the usernet gateway (Lima dev guests)")
 	vsockFwd   = flag.Uint("vsock-forward", 0, "guest CONNECT proxy port bridging sandbox loopback to host-side egress via vsock (no-NIC VZ guests)")
 	memory     = flag.Uint64("memory", 1<<30, "memory bytes")
