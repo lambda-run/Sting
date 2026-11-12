@@ -173,8 +173,14 @@ while IFS= read -r app; do
   ln -sf busybox "$TREE/seed/bin/$app"
 done < "$WORK/applets.txt"
 
-# Kernel + modules: external pinned artifacts — presence-check only.
+# Kernel + modules: external pinned artifacts. vmlinuz-virt must be
+# byte-identical to the git-tracked vmvz/image/Image — verify by sha256,
+# not just presence, so a substituted kernel is a hard failure.
+VMLINUZ_SHA256=624f12e57616ce2ac425eafb265a38f0fb037a371baf99ac75fe46c05167e1cf
 test -f "$IMAGE_DIR/vmlinuz-virt" || { echo "seed: kernel $IMAGE_DIR/vmlinuz-virt missing" >&2; exit 1; }
+actual=$(shasum -a 256 "$IMAGE_DIR/vmlinuz-virt" | awk '{print $1}')
+test "$actual" = "$VMLINUZ_SHA256" || \
+  { echo "seed: kernel digest mismatch: $actual != $VMLINUZ_SHA256" >&2; exit 1; }
 for m in virtio_mmio vsock vmw_vsock_virtio_transport_common \
          vmw_vsock_virtio_transport overlay; do
   test -f "$TREE/modules/$m.ko.gz" || \
