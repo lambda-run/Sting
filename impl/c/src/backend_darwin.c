@@ -62,6 +62,7 @@ struct st_sandbox {
 	int64_t size;
 	bool no_net;
 	bool is_env; /* seeded from a named guest env (LOAD) — clean exec env */
+	char env_id[65]; /* the LOADed env name, "" when none */
 	bool closed;
 	st_vmclient *uploaded; /* retained only during create+upload */
 	st_manifest_entry *manifest; /* upload-time host snapshot */
@@ -618,6 +619,8 @@ static st_sandbox *env_sandbox(const st_config *conf, const char *env)
 		return NULL;
 	}
 	sb->is_env = env && *env;
+	if (sb->is_env)
+		snprintf(sb->env_id, sizeof sb->env_id, "%s", env);
 	st_vmclient *c = sandbox_conn(sb);
 	if (!c) {
 		free_identity(&sb->id);
@@ -1351,7 +1354,7 @@ const char *st_sandbox_view(const st_sandbox *sb)
 pid_t st_sandbox_init_pid(const st_sandbox *sb) { (void)sb; return 1; }
 int64_t st_sandbox_size(const st_sandbox *sb) { return sb->size; }
 bool st_sandbox_is_env(const st_sandbox *sb) { return sb && sb->is_env; }
-const char *st_sandbox_env_id(const st_sandbox *sb) { (void)sb; return ""; }
+const char *st_sandbox_env_id(const st_sandbox *sb) { return sb ? sb->env_id : ""; }
 const char *st_sandbox_tree(const st_sandbox *sb) { (void)sb; return ""; }
 st_template *st_sandbox_template(const st_sandbox *sb) { (void)sb; return NULL; }
 /* The env sandbox's exec env — Go's Darwin Environ: TERM plus the guest
