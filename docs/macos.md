@@ -49,9 +49,11 @@ interop matrix (TLS, hello/hello2, request/reply, window/windows,
 admission, plan2, receive2, data2 — all real-TLS differential peers pass).
 
 `sting-go --version` and `sting-c --version` both report the build;
-`sting-c env ls`/`sandbox` report the explicit guest-backend boundary.
-Manual interactive use of both binaries works natively (terminal, PTY,
-sessions, serve/attach verified end to end).
+`sting-c sandbox` runs commands in the guest end to end (upload, exec,
+diff, `--apply`); the `env` store subcommands still report the explicit
+guest-backend boundary (envs are broker-side named snapshots without
+manifest views). Manual interactive use of both binaries works natively
+(terminal, PTY, sessions, serve/attach verified end to end).
 
 ### Go guest sandbox backend (verified end to end)
 
@@ -321,20 +323,19 @@ child's environment so `sting-sh` runs the loopback proxy: an unset
 plus the missing-library negative), `test-platform-vmwire2` (shared
 frame/credit vectors + Go↔C differential) and `test-platform-vmadmit`
 (channel admission + session2 interop) pass natively; the full Go↔C
-interop matrix above stands. `net_probe` end-to-end: a host TCP
-listener is reached from a `ShareNetns` guest sandbox via `vzclient
--sharenet` and the loopback forwarder (`NET_OK`), while a `no_net`
-sandbox cannot reach it. `tests/test_agent.c` drives the whole agent
-loop — bash tool through `sting-sh`, file tools, transcript, judge and
-verifier — against the real guest backend, including `net_probe(true)`
-isolated and `net_probe(false)` reaching the host listener and the
-"NO network" agent notice; the suite is still in `LINUX_ONLY_TESTS` on
-Darwin and passes in full against the guest backend (the serialized
-per-op session reconnects are stable: teardown emits `close_notify`,
-guest-originated loopback conns propagate half-close both ways, and the
-shell pump child closes every inherited fd it does not own). It stays
-out of the default `make test` target on Darwin because it needs the
-live `sting-dev` guest, broker and socket bridge.
+interop matrix above stands. `net_probe` end-to-end: a net-enabled
+guest sandbox reaches a host HTTP listener through the injected
+`http_proxy` and busybox `wget`, while a `no_net` sandbox cannot.
+`tests/test_agent.c` drives the whole agent loop — bash tool through
+`sting-sh`, file tools, transcript, judge and verifier — against the
+real guest backend, including `net_probe(true)` isolated and
+`net_probe(false)` reaching the host listener and the "NO network"
+agent notice. The suite runs under `make test` on Darwin and skips
+cleanly when no guest socket is present; against the live VZ guest it
+passes in full (the serialized per-op session reconnects are stable:
+teardown emits `close_notify`, guest-originated loopback conns
+propagate half-close both ways, and the shell pump child closes every
+inherited fd it does not own).
 
 ### Portable Go configuration
 

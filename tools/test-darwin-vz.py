@@ -2,7 +2,7 @@
 """Darwin/VZ guest acceptance matrix for `sting sandbox`.
 
 Drives the real Go binary against the production no-NIC guest (vmbroker
-reached through sting-vzlaunch's /tmp/sting-vz.sock bridge). Every case
+reached through sting-vzlaunch's deployment unix-socket bridge). Every case
 runs a genuine upload/exec/diff round-trip; the suite skips wholesale —
 it never fails — when the socket or binary is absent, so developers and
 CI without a running guest get a clean skip.
@@ -33,7 +33,8 @@ DEPLOYMENT = Path(os.environ.get(
 
 def broker_sock():
     """The socket the backend would dial: deployment.json's sock field,
-    or the /tmp/sting-vz.sock fallback loadDeployment uses without one."""
+    or the ~/.local/share/sting/vmvz/vz.sock fallback loadDeployment uses
+    without one."""
     if "STING_VZ_SOCK" in os.environ:
         return Path(os.environ["STING_VZ_SOCK"])
     try:
@@ -43,7 +44,7 @@ def broker_sock():
             return Path(data["sock"])
     except (OSError, ValueError):
         pass
-    return Path("/tmp/sting-vz.sock")
+    return Path.home() / ".local/share/sting/vmvz/vz.sock"
 
 
 def backend_up():

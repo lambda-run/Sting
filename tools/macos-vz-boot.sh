@@ -9,7 +9,7 @@
 #
 # Usage:
 #   macos-vz-boot.sh                       provision (idempotent) + launch in
-#                                          the foreground on /tmp/sting-vz.sock
+#                                          the foreground on $ROOT/vz.sock
 #   macos-vz-boot.sh --launchd             provision + install/start a
 #                                          LaunchAgent instead
 #   macos-vz-boot.sh --provision-only      write deployment + image only
