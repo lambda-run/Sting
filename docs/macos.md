@@ -1672,12 +1672,30 @@ native test suites; the Linux-only sandbox/cgroup/store/env backend code is
 guest-side (see above); on Darwin the sandbox backend runs over the guest
 broker wire above while the env/store paths still report explicit
 unavailability rather than compiling dead Linux calls. The selected direction is a managed Linux
-VM execution backend with native macOS frontends; the guest broker and its
-frontend wiring are implemented and verified over the private transport
-above, but the production no-NIC guest bootstrap (`sting-vzlaunch`) and the
-security acceptance are still unfinished — everything verified so far runs
-against the `sting-dev` Lima development VM, whose management SSH and NAT
-do not establish the production isolation posture.
+VM execution backend with native macOS frontends.
+
+The production no-NIC VZ guest (`vmvz/vzlaunch` + the pinned
+`linux-virt` kernel and initramfs) is implemented and verified end-to-end:
+`tools/macos-vz-boot.sh` provisions TLS identities and binding digests,
+repacks the initramfs and launches under launchd; `tools/macos-vz-seed.sh`
+stages the guest userspace from pinned, sha256-verified Alpine v3.23
+aarch64 packages; the only host↔guest transport is the vsock that vzlaunch
+bridges to a private unix socket. A full 131 MB `.git` workspace upload,
+guest exec and diff complete over that wire in ~11 s.
+
+Guest loopback networking has no NIC or netfilter to build on, so
+net-enabled sandboxes share the broker's network namespace and reach the
+host through a broker-side HTTP CONNECT proxy on the guest loopback
+(`--vsock-forward`, bridged to host `127.0.0.1:<port>` over vsock by
+vzlaunch); proxy env vars are injected into the sandbox so `curl`, `wget`,
+`git` and `apk` work — transparent `connect()` interception is
+deliberately absent, and `NoNet` sandboxes still get an isolated netns.
+
+Remaining gaps: guest-side env builds (`NewBuild` — overlay mounts and
+script execution in the guest) are not yet implemented, and the formal
+security acceptance review of the no-NIC posture is still open — the
+verified path is real, but it is not yet a signed-off production
+acceptance result.
 Linux namespace,
 overlayfs and cgroup guarantees cannot simply be attributed to Darwin.
 See the detailed unchecked tasks in `todo.md` rather than treating focused
