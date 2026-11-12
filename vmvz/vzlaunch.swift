@@ -374,7 +374,12 @@ final class VsockBridge {
                                 }
                                 if pfd.revents & Int16(POLLIN | POLLHUP) == 0 { continue }
                                 let n = read(vfd, &buf, buf.count)
+                                // Re-check after the read: if the up side's
+                                // join already timed out and flagged teardown,
+                                // unixFD may be closed and reused — never
+                                // write guest bytes into a recycled fd.
                                 if n > 0 {
+                                    if isDying() { reasonDown = "dead"; break }
                                     if !writeAll(unixFD, buf, n) {
                                         reasonDown = "unix write e=\(errno)"
                                         _ = shutdown(unixFD, SHUT_RD)
