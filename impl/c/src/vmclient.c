@@ -563,8 +563,19 @@ int st_vmclient_exec_capture(st_vmclient *c, const st_vmrequest *op,
 			st_vmexec_close(ex);
 			return -1;
 		}
-		if (ev.kind == ST_VMWIRE_DATA && ev.size && out)
-			st_buf_put(out, ev.data, ev.size);
+		if (ev.kind == ST_VMWIRE_DATA && ev.size) {
+			if (out)
+				st_buf_put(out, ev.data, ev.size);
+			/* Releasing buffered bytes frees receive room but never
+			 * returns credit: re-grant the freed room so a stream
+			 * longer than the initial window keeps flowing. */
+			uint32_t room;
+			if (st_vmexec_recv_room(ex, ev.channel, &room) && room &&
+			    st_vmexec_grant(ex, ev.channel, room) < 0) {
+				st_vmexec_close(ex);
+				return -1;
+			}
+		}
 		if (ev.kind == ST_VMWIRE_END && ev.channel < 4 && !drained[ev.channel]) {
 			drained[ev.channel] = true;
 			if (st_vmexec_send_drained(ex, ev.channel) < 0) {

@@ -38,7 +38,6 @@ extern char **environ;
 static st_vmrequest mkreq(const st_sandbox *, uint8_t op);
 static int spawn_exec(st_vmrequest *req, const st_sandbox *sb, char *const argv[],
 	char *const envp[], const char *dir);
-static int wait_input_credit(st_vmexec *ex);
 static const st_vmwindows_channel exec_lanes[3];
 
 /* Upload-time snapshot of one host path — Apply's baseline: the host file's
@@ -651,34 +650,36 @@ static int env_interactive(st_sandbox *sb, char *const argv[])
 	}
 	st_vmexec_grant(ex, 2, ST_VMWINDOW_MAX);
 	st_vmexec_grant(ex, 3, ST_VMWINDOW_MAX);
-	if (wait_input_credit(ex) < 0) {
-		st_vmexec_close(ex);
-		st_vmclient_close(c);
-		return -1;
-	}
 	bool stdin_open = true, drained[4] = {0};
+	uint64_t send_credit = 0; /* broker-granted ch1 send window */
 	while (!st_vmexec_settled(ex)) {
-		if (stdin_open) {
+		if (stdin_open && send_credit) {
 			struct pollfd pfd = {STDIN_FILENO, POLLIN, 0};
 			if (poll(&pfd, 1, 10) > 0 && (pfd.revents & (POLLIN | POLLHUP | POLLERR))) {
 				uint8_t buf[8192];
-				ssize_t n = read(STDIN_FILENO, buf, sizeof buf);
+				size_t cap = send_credit < sizeof buf ? (size_t)send_credit : sizeof buf;
+				ssize_t n = read(STDIN_FILENO, buf, cap);
 				if (n <= 0) {
 					st_vmexec_send_end(ex, 1);
 					stdin_open = false;
 				} else if (st_vmexec_send_data(ex, 1, buf, (size_t)n) < 0) {
 					break;
+				} else {
+					send_credit -= (uint64_t)n;
 				}
 			}
 		}
 		st_vmdata2_event ev;
 		if (st_vmexec_poll(ex, &ev) < 0)
 			break;
-		if (ev.kind == ST_VMWIRE_DATA && ev.size && ev.channel == 2)
-			write(STDOUT_FILENO, ev.data, ev.size);
-		else if (ev.kind == ST_VMWIRE_DATA && ev.size && ev.channel == 3)
-			write(STDERR_FILENO, ev.data, ev.size);
-		else if (ev.kind == ST_VMWIRE_END && ev.channel < 4 && !drained[ev.channel]) {
+		if (ev.kind == ST_VMWIRE2_CREDIT && ev.channel == 1) {
+			send_credit += ev.credit;
+		} else if (ev.kind == ST_VMWIRE_DATA && ev.size && (ev.channel == 2 || ev.channel == 3)) {
+			write(ev.channel == 2 ? STDOUT_FILENO : STDERR_FILENO, ev.data, ev.size);
+			uint32_t room;
+			if (st_vmexec_recv_room(ex, ev.channel, &room) && room)
+				st_vmexec_grant(ex, ev.channel, room);
+		} else if (ev.kind == ST_VMWIRE_END && ev.channel < 4 && !drained[ev.channel]) {
 			drained[ev.channel] = true;
 			st_vmexec_send_drained(ex, ev.channel);
 		}
@@ -985,32 +986,22 @@ static int upload_exec(st_sandbox *sb, const char *cmd, int (*stream)(st_vmexec 
 	st_vmexec_grant(ex, 3, ST_VMWINDOW_MAX);
 	bool drained[4] = {0};
 	int rc = 0;
-	/* The wire forbids a Data frame before the peer's Credit2 grants send
-	 * window: collect the broker's stdin grant (and any early EOFs) before
-	 * streaming, mirroring Go waitCredit. */
-	if (stream) {
-		for (;;) {
-			st_vmdata2_event ev;
-			if (st_vmexec_recv_deadline(ex, &ev, st_mono_ns() + 3600LL * 1000000000) < 0) {
-				rc = -1;
-				break;
-			}
-			if (ev.kind == ST_VMWIRE_END && ev.channel < 4 && !drained[ev.channel]) {
-				drained[ev.channel] = true;
-				st_vmexec_send_drained(ex, ev.channel);
-			}
-			if (ev.kind == ST_VMWIRE2_CREDIT && ev.channel == 1)
-				break;
-		}
-		if (!rc && stream(ex, ud) < 0)
-			rc = -1;
-	}
+	/* Streaming owns the channel-1 credit window end to end (the pump's
+	 * send_credit discipline): it waits on the broker's grants and never
+	 * sends beyond them. */
+	if (stream && stream(ex, ud) < 0)
+		rc = -1;
 	if (!rc)
 		st_vmexec_send_end(ex, 1);
 	while (!st_vmexec_settled(ex)) {
 		st_vmdata2_event ev;
 		if (st_vmexec_recv_deadline(ex, &ev, st_mono_ns() + 3600LL * 1000000000) < 0)
 			break;
+		if (ev.kind == ST_VMWIRE_DATA && ev.size && ev.channel < 4) {
+			uint32_t room;
+			if (st_vmexec_recv_room(ex, ev.channel, &room) && room)
+				st_vmexec_grant(ex, ev.channel, room);
+		}
 		if (ev.kind == ST_VMWIRE_END && ev.channel < 4 && !drained[ev.channel]) {
 			drained[ev.channel] = true;
 			st_vmexec_send_drained(ex, ev.channel);
@@ -1025,18 +1016,46 @@ static int upload_exec(st_sandbox *sb, const char *cmd, int (*stream)(st_vmexec 
 	return rc;
 }
 
-/* The wire forbids a Data frame before the peer's Credit2 grants send
- * window: consume the broker's stdin grant (and any early ENDs) before
- * the first send_data, mirroring Go waitCredit. */
-static int wait_input_credit(st_vmexec *ex)
+struct file_upload { int fd; };
+/* Send bytes on channel 1 strictly inside the broker's credit window:
+ * wait on the peer's grants (and drain early ENDs) between sends — a
+ * send larger than the window fences the session. src >= 0 streams the
+ * fd; src < 0 sends n bytes from mem. */
+static int send_credit(st_vmexec *ex, int src, const uint8_t *mem, size_t n)
 {
+	uint64_t credit = 0;
 	bool drained[4] = {0};
+	size_t off = 0;
+	char buf[8192];
 	for (;;) {
+		while (credit && (src >= 0 || off < n)) {
+			size_t cap = credit < sizeof buf ? (size_t)credit : sizeof buf;
+			const uint8_t *d;
+			if (src >= 0) {
+				ssize_t rn = read(src, buf, cap);
+				if (rn <= 0)
+					return rn < 0 ? -1 : 0;
+				d = (const uint8_t *)buf;
+				cap = (size_t)rn;
+			} else {
+				if (cap > n - off)
+					cap = n - off;
+				d = mem + off;
+				off += cap;
+			}
+			if (st_vmexec_send_data(ex, 1, d, cap) < 0)
+				return -1;
+			credit -= cap;
+		}
+		if (src < 0 && off == n)
+			return 0;
 		st_vmdata2_event ev;
 		if (st_vmexec_recv_deadline(ex, &ev, st_mono_ns() + 3600LL * 1000000000) < 0)
 			return -1;
-		if (ev.kind == ST_VMWIRE2_CREDIT && ev.channel == 1)
-			return 0;
+		if (ev.kind == ST_VMWIRE2_CREDIT && ev.channel == 1) {
+			credit += ev.credit;
+			continue;
+		}
 		if (ev.kind == ST_VMWIRE_END && ev.channel < 4 && !drained[ev.channel]) {
 			drained[ev.channel] = true;
 			st_vmexec_send_drained(ex, ev.channel);
@@ -1044,17 +1063,10 @@ static int wait_input_credit(st_vmexec *ex)
 	}
 }
 
-struct file_upload { int fd; };
 static int stream_file(st_vmexec *ex, void *ud)
 {
 	struct file_upload *f = ud;
-	char buf[8192];
-	ssize_t n;
-	while ((n = read(f->fd, buf, sizeof buf)) > 0) {
-		if (st_vmexec_send_data(ex, 1, (const uint8_t *)buf, n) < 0)
-			return -1;
-	}
-	return n < 0 ? -1 : 0;
+	return send_credit(ex, f->fd, NULL, 0);
 }
 
 static int sandbox_upload(st_sandbox *sb)
@@ -1070,14 +1082,30 @@ static int sandbox_upload(st_sandbox *sb)
 	st_buf_put(&prov, dirs.p, dirs.n);
 	st_buf_put(&prov, links.p, links.n);
 	int rc = 0;
-	/* Provision exec (skip when the project is file-only: no dirs/links). */
-	if (dirs.n || links.n)
-		rc = upload_exec(sb, prov.p, NULL, NULL);
+	/* Provision execs: the mkdir/ln script can far exceed the wire's
+	 * per-string bound on large trees — split at ';' boundaries into
+	 * chunks that each fit one argv entry. Every command in prov uses
+	 * absolute paths, so chunks are self-contained. */
+	for (const char *p = prov.p, *end = p + prov.n; rc == 0 && p < end;) {
+		size_t lim = (size_t)(end - p) < 20000 ? (size_t)(end - p) : 20000;
+		if (lim < (size_t)(end - p)) {
+			while (lim && p[lim - 1] != ';')
+				lim--;
+			if (!lim)
+				lim = 20000; /* no ';' in range: pathological long segment */
+		}
+		char *chunk = malloc(lim + 1);
+		memcpy(chunk, p, lim);
+		chunk[lim] = '\0';
+		rc = upload_exec(sb, chunk, NULL, NULL);
+		free(chunk);
+		p += lim;
+	}
 	/* Stream each regular file's bytes over stdin. */
 	for (size_t i = 0; rc == 0 && i < files.n;) {
 		const char *rel = files.p + i;
 		i += strlen(rel) + 1;
-		char nfull[1200], cmd[1400];
+		char nfull[2200], cmd[2400];
 		snprintf(nfull, sizeof nfull, "%s/%s", sb->lower, rel);
 		int fd = open(nfull, O_RDONLY);
 		if (fd < 0)
@@ -1322,13 +1350,10 @@ static pid_t spawn_shell(st_sandbox *sb, char *const argv[], char *const envp[],
 		st_vmexec *ux = st_vmclient_exec(c, &req, exec_lanes, 3);
 		if (ux) {
 			st_vmexec_grant(ux, 2, ST_VMWINDOW_MAX); st_vmexec_grant(ux, 3, ST_VMWINDOW_MAX);
-			char buf[8192]; ssize_t rn;
 			lseek(f, 0, SEEK_SET);
-			if (wait_input_credit(ux) < 0) {
+			if (send_credit(ux, f, NULL, 0) < 0) {
 				st_vmexec_close(ux); st_vmclient_close(c); continue;
 			}
-			while ((rn = read(f, buf, sizeof buf)) > 0)
-				if (st_vmexec_send_data(ux, 1, (uint8_t *)buf, rn) < 0) break;
 			st_vmexec_send_end(ux, 1);
 			while (!st_vmexec_settled(ux)) { st_vmdata2_event ev; if (st_vmexec_recv_deadline(ux, &ev, st_mono_ns() + 3600LL * 1000000000) < 0) break; if (ev.kind == ST_VMWIRE_END) st_vmexec_send_drained(ux, ev.channel); }
 			st_vmreply rp; st_vmexec_reply(ux, &rp);
@@ -1552,11 +1577,13 @@ pid_t st_sandbox_spawn(void *ud, char *const argv[], char *const envp[], const c
 		st_vmdata2_event ev;
 		if (st_vmexec_recv_deadline(ex, &ev, st_mono_ns() + 3600LL * 1000000000) < 0)
 			break;
-		if (ev.kind == ST_VMWIRE_DATA && ev.size && ev.channel == 2)
-			write(STDOUT_FILENO, ev.data, ev.size);
-		else if (ev.kind == ST_VMWIRE_DATA && ev.size && ev.channel == 3)
-			write(STDERR_FILENO, ev.data, ev.size);
-		else if (ev.kind == ST_VMWIRE_END && ev.channel < 4 && !drained[ev.channel]) {
+		if ((ev.kind == ST_VMWIRE_DATA && ev.size && ev.channel == 2) ||
+		    (ev.kind == ST_VMWIRE_DATA && ev.size && ev.channel == 3)) {
+			write(ev.channel == 2 ? STDOUT_FILENO : STDERR_FILENO, ev.data, ev.size);
+			uint32_t room;
+			if (st_vmexec_recv_room(ex, ev.channel, &room) && room)
+				st_vmexec_grant(ex, ev.channel, room);
+		} else if (ev.kind == ST_VMWIRE_END && ev.channel < 4 && !drained[ev.channel]) {
 			drained[ev.channel] = true;
 			st_vmexec_send_drained(ex, ev.channel);
 		}
@@ -2061,15 +2088,11 @@ int st_sandbox_guest_exec(st_sandbox *sb, char *const argv[], const uint8_t *std
 	st_vmexec *ex = st_vmclient_exec(c, &req, exec_lanes, 3);
 	if (!ex) { st_vmclient_close(c); return -1; }
 	st_vmexec_grant(ex, 2, ST_VMWINDOW_MAX); st_vmexec_grant(ex, 3, ST_VMWINDOW_MAX);
-	if (stdin_data && stdin_n) {
-		int wc = wait_input_credit(ex);
-		int sd = wc == 0 ? st_vmexec_send_data(ex, 1, stdin_data, stdin_n) : -1;
-		if (wc < 0 || sd < 0) {
-			st_vmexec_close(ex);
-			st_vmclient_close(c);
-			st_seterr("sandbox: could not feed the exec's stdin");
-			return -1;
-		}
+	if (stdin_data && stdin_n && send_credit(ex, -1, stdin_data, stdin_n) < 0) {
+		st_vmexec_close(ex);
+		st_vmclient_close(c);
+		st_seterr("sandbox: could not feed the exec's stdin");
+		return -1;
 	}
 	st_vmexec_send_end(ex, 1);
 	bool drained[4] = {0};
@@ -2077,8 +2100,13 @@ int st_sandbox_guest_exec(st_sandbox *sb, char *const argv[], const uint8_t *std
 		st_vmdata2_event ev;
 		if (st_vmexec_recv_deadline(ex, &ev, st_mono_ns() + 3600LL * 1000000000) < 0)
 			break;
-		if (ev.kind == ST_VMWIRE_DATA && ev.size && (ev.channel == 2 || ev.channel == 3) && out)
-			st_buf_put(out, ev.data, ev.size);
+		if (ev.kind == ST_VMWIRE_DATA && ev.size && (ev.channel == 2 || ev.channel == 3)) {
+			if (out)
+				st_buf_put(out, ev.data, ev.size);
+			uint32_t room;
+			if (st_vmexec_recv_room(ex, ev.channel, &room) && room)
+				st_vmexec_grant(ex, ev.channel, room);
+		}
 		if (ev.kind == ST_VMWIRE_END && ev.channel < 4 && !drained[ev.channel]) {
 			drained[ev.channel] = true;
 			st_vmexec_send_drained(ex, ev.channel);
