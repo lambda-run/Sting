@@ -18,6 +18,14 @@ type Process interface {
 	Wait() (int, error)
 }
 
+// WaitStatuser reports the raw wait status word instead of Wait's shell
+// convention: 128+signal cannot distinguish `exit 137` from `kill -9`,
+// so a caller that must encode termination precisely (the exec reply)
+// prefers the raw word. One-shot like Wait — pick one.
+type WaitStatuser interface {
+	WaitStatus() (int, error)
+}
+
 // Spec describes a process to start. Files[i] becomes fd i in the child
 // (so Files[0..2] are stdin/stdout/stderr); a nil entry leaves that fd
 // closed. Setsid starts a new session; Setctty additionally makes Files[0]
@@ -71,21 +79,30 @@ func (Host) Spawn(spec Spec) (Process, error) {
 	if err != nil {
 		return nil, err
 	}
-	return osProcess{p}, nil
+	return &osProcess{p}, nil
 }
 
 type osProcess struct{ p *os.Process }
 
-func (o osProcess) Pid() int { return o.p.Pid }
+func (o *osProcess) Pid() int { return o.p.Pid }
 
-func (o osProcess) Signal(sig syscall.Signal) error { return o.p.Signal(sig) }
+func (o *osProcess) Signal(sig syscall.Signal) error { return o.p.Signal(sig) }
 
-func (o osProcess) Wait() (int, error) {
+// WaitStatus reaps the child and returns the raw wait status word.
+func (o *osProcess) WaitStatus() (int, error) {
 	st, err := o.p.Wait()
 	if err != nil {
 		return -1, err
 	}
-	return ExitStatus(st.Sys().(syscall.WaitStatus)), nil
+	return int(st.Sys().(syscall.WaitStatus)), nil
+}
+
+func (o *osProcess) Wait() (int, error) {
+	ws, err := o.WaitStatus()
+	if err != nil {
+		return -1, err
+	}
+	return ExitStatus(syscall.WaitStatus(ws)), nil
 }
 
 // ExitStatus maps a wait status to a shell-style exit code.

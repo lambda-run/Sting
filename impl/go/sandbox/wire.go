@@ -28,7 +28,7 @@ import (
 //	  opFail     message                     startup failed
 //	  opPid      pid                         (fds: pidfd)
 //	  opSpawnErr message
-//	  opExit     pid, status                 a spawned child exited (128+signal when killed)
+//	  opExit     pid, status                 a spawned child exited (raw wait status word)
 const (
 	opSpawn    = 'S'
 	opShutdown = 'Q'

@@ -341,11 +341,18 @@ frames, drain inbound stdin every
 iteration (interactive input reaches a running child), publish END only
 after a lane's backlog is sent, then complete through `ReplyServer2` on
 the settled data owner — the reply's outcome/termination/exit_code come
-from the reaped guest process. A dispatch failure before the reply owner
-exists still owes the peer an outcome: a `ReplyCompleted`-phase
-`ReplyFailed` goes out via `SendOutcome` on the unsettled data owner or
-session before it is fenced, and a wire error during the run SIGKILLs
-the child rather than deadlocking `p.Wait` on a pipe this loop serves.
+from the reaped guest process. The guest's internal `opExit` frame
+carries the raw `wait4` status word rather than the shell-collapsed
+`128+signal` code — which cannot tell `exit 137` from `kill -9` — so
+`Exited` keeps exit codes up to 255 and `Signaled` carries the real
+Linux signal number. A dispatch failure before the reply owner exists
+still owes the peer an outcome: the broker first writes the spawn error
+onto the exec's stderr lane (a real exec failure reports its cause —
+`proc: <name>: not found in PATH` — instead of a bare 127), then a
+`ReplyCompleted`-phase `ReplyFailed` goes out via `SendOutcome` on the
+unsettled data owner or session before it is fenced, and a wire error
+during the run SIGKILLs the child rather than deadlocking `p.Wait` on a
+pipe this loop serves.
 Create/destroy/diff go through
 `controlDispatch`: `sandbox.New(lower, sandbox.Options{NoNet})` over the
 target's `ws-<target>` workspace (re-create on a live target is
@@ -375,8 +382,15 @@ not a lane violation: both clients stash it (Go `pendv`, C the
 `st_vmchannels2` stash) so the pump stops waiting on lanes that will
 never settle and the reply exchange consumes the owed outcome — a
 failed exec surfaces as `ReplyFailed` with its real message instead of
-an `invalid channel receive window` fence. The specs live in
-`spec/vm-*.md` with shared Go↔C test vectors.
+an `invalid channel receive window` fence. The stash outlives the data
+owner itself: a lane-maintenance send that races the peer's post-reply
+close fences the owner with the reply already buffered (or captures it
+in a final pre-fence drain), so `WaitReply` still consumes the owed
+outcome — which both frontends report as exit 127, the can't-execute
+convention, with the broker's stderr-lane diagnostic above it. Lane
+maintenance sends (credit re-grants, drained acks) therefore only run
+on an idle poll beat, never immediately after a delivered frame. The
+specs live in `spec/vm-*.md` with shared Go↔C test vectors.
 
 **Sandbox networking.** `no_net` maps to `sandbox.Options.NoNet` — a
 private `CLONE_NEWNET` namespace with loopback down, fully isolated.

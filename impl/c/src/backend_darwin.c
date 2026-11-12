@@ -709,6 +709,21 @@ static int env_list_changes(st_sandbox *sb)
 	return 0;
 }
 
+/* Wire reply → wait-style status: signaled children report 128+signal
+ * like waitpid, exited ones their code; a failed outcome is -1 since no
+ * child status exists (Go remoteProcess maps a failed outcome to 127 at
+ * the spawn-proxy level instead). */
+static int reply_status(const st_vmreply *r)
+{
+	if (r->outcome != ST_VMREPLY_SUCCESS)
+		return -1;
+	if (r->termination == ST_VMREPLY_EXITED)
+		return r->exit_code;
+	if (r->termination == ST_VMREPLY_SIGNALED)
+		return 128 + (int)r->signal;
+	return -1;
+}
+
 /* Interactive exec: stdin is pumped to channel 1 between exec polls so a
  * real shell reads the terminal instead of a one-shot stdin buffer. */
 static int env_interactive(st_sandbox *sb, char *const argv[])
@@ -771,8 +786,7 @@ static int env_interactive(st_sandbox *sb, char *const argv[])
 	st_vmexec_reply(ex, &reply);
 	st_vmexec_close(ex);
 	st_vmclient_close(c);
-	return reply.outcome == ST_VMREPLY_SUCCESS && reply.termination == ST_VMREPLY_EXITED
-		? reply.exit_code : -1;
+	return reply_status(&reply);
 }
 
 /* `sting env run|shell` build the sandbox like Go's r.Sandbox(dir,
@@ -2054,9 +2068,20 @@ pid_t st_sandbox_spawn(void *ud, char *const argv[], char *const envp[], const c
 	if (pid < 0)
 		return -1;
 	if (pid == 0) {
-		int code = reply.outcome == ST_VMREPLY_SUCCESS &&
-			reply.termination == ST_VMREPLY_EXITED ? reply.exit_code : 255;
-		_exit(code < 0 ? 255 : (code > 127 ? 127 : code));
+		/* Wire termination → wait status: signaled children report
+		 * 128+signal like a real waitpid, exit codes pass through
+		 * untruncated, and a failed outcome reports 127 — the
+		 * can't-execute convention a missing command gets. */
+		int code;
+		if (reply.outcome != ST_VMREPLY_SUCCESS)
+			code = 127;
+		else if (reply.termination == ST_VMREPLY_EXITED)
+			code = reply.exit_code;
+		else if (reply.termination == ST_VMREPLY_SIGNALED)
+			code = 128 + (int)reply.signal;
+		else
+			code = 127;
+		_exit(code & 0xff);
 	}
 	return pid;
 }
@@ -2581,8 +2606,7 @@ int st_sandbox_guest_exec(st_sandbox *sb, char *const argv[], const uint8_t *std
 	st_vmexec_reply(ex, &reply);
 	st_vmexec_close(ex);
 	st_vmclient_close(c);
-	return reply.outcome == ST_VMREPLY_SUCCESS && reply.termination == ST_VMREPLY_EXITED
-		? reply.exit_code : -1;
+	return reply_status(&reply);
 }
 
 /* One /bin/sh -c command in the workspace; out captures stdout, returns the

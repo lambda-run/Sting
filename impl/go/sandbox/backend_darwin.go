@@ -713,6 +713,9 @@ func waitCredit(ed *vmclient.ExecData, ch uint32) error {
 	// writes a large extracted file; the bound only fences a dead peer.
 	deadline := time.Now().Add(5 * time.Minute)
 	for time.Now().Before(deadline) {
+		if ed.ReplyPending() {
+			return errors.New("sandbox: exec ended before credit")
+		}
 		got := false
 		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 		rerr := ed.Poll(ctx, func(ev vmwire.ChannelEvent2) error {
@@ -779,7 +782,11 @@ func drainAck(ctx context.Context, ed *vmclient.ExecData) error {
 // while the peer finishes work is ErrIdle, not a fence.
 func drain(ed *vmclient.ExecData) error {
 	ctx := context.Background()
-	for !ed.ChannelsSettled() {
+	// A terminal reply ends the data phase pre-settlement — the reply
+	// exchange reads it back from the session stash, not the lane drain.
+	// The stash check is the loop bound so a reply already consumed by an
+	// ancillary Poll (sendRetry's inbound drain) still ends the loop.
+	for !ed.ChannelsSettled() && !ed.ReplyPending() {
 		pollCtx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
 		rerr := ed.Poll(pollCtx, func(vmwire.ChannelEvent2) error {
 			return nil
@@ -787,6 +794,15 @@ func drain(ed *vmclient.ExecData) error {
 		cancel()
 		if rerr != nil && !errors.Is(rerr, vmwire.ErrIdle) {
 			return rerr
+		}
+		if ed.ReplyPending() {
+			return nil
+		}
+		// Maintenance sends wait for an idle beat: a just-delivered frame
+		// means more inbound may be queued, and a send racing the peer's
+		// post-reply close would fence the owner.
+		if !errors.Is(rerr, vmwire.ErrIdle) {
+			continue
 		}
 		if err := refillReceive(ctx, ed); err != nil {
 			return err
@@ -980,7 +996,7 @@ func (s *Sandbox) guestExec(argv []string, stdin []byte) ([]byte, error) {
 		}
 	}
 	_ = ed.SendEnd(ctx, 1)
-	for !ed.ChannelsSettled() {
+	for !ed.ChannelsSettled() && !ed.ReplyPending() {
 		pollCtx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
 		rerr := ed.Poll(pollCtx, func(ev vmwire.ChannelEvent2) error {
 			if ev.Kind == vmwire.Data {
@@ -995,6 +1011,12 @@ func (s *Sandbox) guestExec(argv []string, stdin []byte) ([]byte, error) {
 		cancel()
 		if rerr != nil && !errors.Is(rerr, vmwire.ErrIdle) {
 			return nil, rerr
+		}
+		if ed.ReplyPending() {
+			break
+		}
+		if !errors.Is(rerr, vmwire.ErrIdle) {
+			continue
 		}
 		if err := refillReceive(ctx, ed); err != nil {
 			return nil, err
@@ -1360,6 +1382,14 @@ type remoteProcess struct {
 
 // edCall runs one channel-owner op under the process mutex; the wire owner
 // permits exactly one in-flight frame op at a time.
+// edReplyPending reads the session stash under the same serialization as
+// other owner ops — receive mutates pendv, so the check must not race it.
+func (p *remoteProcess) edReplyPending() bool {
+	b := false
+	_ = p.edCall(func() error { b = p.ed.ReplyPending(); return nil })
+	return b
+}
+
 func (p *remoteProcess) edCall(f func() error) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -1409,7 +1439,11 @@ func (p *remoteProcess) pump(stdinF, outF, errF *os.File) {
 		}
 		_ = p.edCall(func() error { return sendRetry(ctx, p.ed, func(c context.Context) error { return p.ed.SendEnd(c, 1) }) })
 	}()
-	for !p.ed.ChannelsSettled() {
+	// A terminal reply ends the data phase pre-settlement — WaitReply
+	// drains it from the session stash. The stash check is the loop bound
+	// so a reply consumed by an ancillary Poll (the stdin pump's inbound
+	// drain) still ends the loop.
+	for !p.ed.ChannelsSettled() && !p.edReplyPending() {
 		pollCtx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
 		rerr := p.edCall(func() error {
 			return p.ed.Poll(pollCtx, func(ev vmwire.ChannelEvent2) error {
@@ -1428,19 +1462,38 @@ func (p *remoteProcess) pump(stdinF, outF, errF *os.File) {
 			})
 		})
 		cancel()
-		if rerr == nil || errors.Is(rerr, vmwire.ErrIdle) {
+		if p.edReplyPending() {
+			break
+		}
+		if rerr != nil && !errors.Is(rerr, vmwire.ErrIdle) {
+			// A stashed terminal reply outranks a lane error: fencing may
+			// still have captured the peer's outcome — WaitReply drains it.
+			if p.edReplyPending() {
+				break
+			}
+			p.termErr = fmt.Errorf("poll: %w", rerr)
+			return
+		}
+		// Lane maintenance sends run only on an idle poll: a just-delivered
+		// frame means more may be queued (the terminal reply among them),
+		// and a send racing the peer's post-reply close fences the owner —
+		// the stash survives it, but only if we never wrote at all. Keep
+		// polling while inbound frames flow; maintain on the quiet beat.
+		if errors.Is(rerr, vmwire.ErrIdle) {
 			if err := p.edCall(func() error { return refillReceive(ctx, p.ed) }); err != nil {
-				p.termErr = err
+				if p.edReplyPending() {
+					break
+				}
+				p.termErr = fmt.Errorf("refill: %w", err)
 				return
 			}
 			if err := p.edCall(func() error { return drainAck(ctx, p.ed) }); err != nil {
-				p.termErr = err
+				if p.edReplyPending() {
+					break
+				}
+				p.termErr = fmt.Errorf("drainack: %w", err)
 				return
 			}
-		}
-		if rerr != nil && !errors.Is(rerr, vmwire.ErrIdle) {
-			p.termErr = rerr
-			return
 		}
 	}
 	reply, err := p.ed.WaitReply(ctx, time.Now().Add(time.Hour))
@@ -1449,7 +1502,9 @@ func (p *remoteProcess) pump(stdinF, outF, errF *os.File) {
 		return
 	}
 	if reply.Outcome != vmwire.ReplySuccess {
-		p.termErr = fmt.Errorf("exec failed outcome=%v", reply.Outcome)
+		// The exec never ran (dispatch/spawn failure): the C spawn proxy
+		// reports it as 127 — the can't-execute convention, like a shell.
+		p.exitCode = 127
 		return
 	}
 	p.exitCode = int(reply.ExitCode)

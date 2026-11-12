@@ -276,7 +276,9 @@ func (c *Conn) execCapture(ctx context.Context, target [16]byte, argv []string) 
 	if err := ed.SendEnd(ctx, 1); err != nil {
 		return nil, err
 	}
-	for !ed.ChannelsSettled() {
+	// A terminal reply ends the data phase pre-settlement — WaitReply
+	// drains it from the session stash.
+	for !ed.ChannelsSettled() && !ed.ReplyPending() {
 		pollCtx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
 		rerr := ed.Poll(pollCtx, func(ev vmwire.ChannelEvent2) error {
 			if ev.Kind == vmwire.Data && ev.Channel == 2 {
@@ -287,6 +289,15 @@ func (c *Conn) execCapture(ctx context.Context, target [16]byte, argv []string) 
 		cancel()
 		if rerr != nil && !errors.Is(rerr, vmwire.ErrIdle) {
 			return nil, rerr
+		}
+		if ed.ReplyPending() {
+			break
+		}
+		// Maintenance sends wait for an idle beat: a just-delivered frame
+		// means more inbound may be queued, and a send racing the peer's
+		// post-reply close would fence the owner.
+		if !errors.Is(rerr, vmwire.ErrIdle) {
+			continue
 		}
 		// The peer's send window must stay open on every free byte of
 		// receive capacity, not only on bytes data just released — queued
@@ -316,8 +327,12 @@ func (c *Conn) execCapture(ctx context.Context, target [16]byte, argv []string) 
 			}
 		}
 	}
-	if _, err := ed.WaitReply(ctx, time.Now().Add(time.Minute)); err != nil {
+	reply, err := ed.WaitReply(ctx, time.Now().Add(time.Minute))
+	if err != nil {
 		return nil, err
+	}
+	if reply.Outcome != vmwire.ReplySuccess {
+		return nil, fmt.Errorf("vmclient: exec failed: outcome %d", reply.Outcome)
 	}
 	return []byte(stdout.String()), nil
 }
@@ -435,6 +450,12 @@ func (e *ExecData) Poll(ctx context.Context, deliver func(vmwire.ChannelEvent2) 
 	return e.d.Poll(ctx, deliver)
 }
 func (e *ExecData) ChannelsSettled() bool { return e.d.ChannelsSettled() }
+
+// ReplyPending reports a terminal reply already stashed on the session —
+// a dispatch failure owes ReplyFailed before lanes settle. Data loops must
+// stop on it: waiting for settlement would hang, and an ancillary Poll
+// (sendRetry's drain, waitCredit) may already have consumed the event.
+func (e *ExecData) ReplyPending() bool { return e.d.ReplyStashed() == true }
 
 // WaitReply reads the exec completion reply once lanes settle. expires
 // bounds the wait; the reply carries termination, exit code and signal.

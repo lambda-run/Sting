@@ -308,7 +308,9 @@ func (st *initState) reap(flags int) bool {
 			delete(st.kids, pid)
 		}
 		if report {
-			st.send(enc{opExit}.num(uint64(pid)).num(uint64(proc.ExitStatus(ws))))
+			// The raw wait status word, not the shell-collapsed code:
+			// proc.Wait() cannot distinguish exit 137 from kill -9.
+			st.send(enc{opExit}.num(uint64(pid)).num(uint64(ws)))
 		}
 		flags = syscall.WNOHANG
 	}

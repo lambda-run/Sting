@@ -95,10 +95,39 @@ func (d *ChannelData2) RecvFlags(channel uint32) (ended, settled, drained, ok bo
 func (d *ChannelData2) owned() bool { return d != nil && d.self == d }
 func (d *ChannelData2) live() bool  { return d.owned() && !d.closed && d.session != nil }
 
+// stashTerminalReply drains queued plaintext for a terminal reply before
+// the owner fences: a send racing the peer's post-reply close must not
+// bury a reply the session reader already pulled off the wire. Any frame
+// is accepted on the way to the reply; only Reply is kept.
+func (d *ChannelData2) stashTerminalReply() {
+	if d.session == nil || d.session.owner == nil {
+		return
+	}
+	o := d.session.owner
+	for {
+		readable, err := o.reader.waitReadable(context.Background(), time.Now())
+		if err != nil || !readable {
+			return
+		}
+		// Never block: a partial frame at the tail just ends the drain.
+		o.reader.setDeadline(time.Now())
+		frame, err := o.decoder.decoder.readFrameVersion(DecodeHeader2, func(Header) error {
+			return nil
+		})
+		if err != nil {
+			return
+		}
+		if frame.Channel == 0 && frame.Kind == Reply {
+			o.stash(frame)
+		}
+	}
+}
+
 func (d *ChannelData2) fail() {
 	if d == nil {
 		return
 	}
+	d.stashTerminalReply()
 	if d.session != nil {
 		d.session.Close()
 	}
@@ -125,6 +154,23 @@ func (d *ChannelData2) LocallyEnded() bool {
 
 // ChannelsSettled reports local drained writes plus peer drained claims only.
 // It does not prove peer honesty, process exit, resource cleanup or lease state.
+// ReplyStashed reports a terminal reply already queued on the session by
+// the data-phase receive loop — a dispatch failure owes ReplyFailed
+// before settlement, and the reply exchange still owns reading it. The
+// stash is pure buffered state: it stays readable after the owner fences,
+// since a send that races the peer's post-reply close can fence the owner
+// with the reply already consumed.
+func (d *ChannelData2) ReplyStashed() bool {
+	if d == nil || d.session == nil || d.session.owner == nil {
+		return false
+	}
+	for _, f := range d.session.owner.pendv {
+		if f.Header.Kind == Reply && f.Header.Request == d.key.Request {
+			return true
+		}
+	}
+	return false
+}
 func (d *ChannelData2) ChannelsSettled() bool {
 	return d.live() && d.windows.ChannelsSettled()
 }
@@ -282,8 +328,12 @@ func (d *ChannelData2) receive(ctx context.Context, deliver func(ChannelEvent2) 
 				return ErrWindow
 			}
 			if h.Channel == 0 {
-				// Channel-0 control frames (Reply/admission) belong to the
-				// reply exchange, not a data lane — pass lane validation.
+				// Channel-0 control frames belong to the reply exchange,
+				// not a data lane — but only a whole Reply frame may pass;
+				// any other control-lane shape is a protocol fault.
+				if h.Kind != Reply || h.Length != ReplySize {
+					return ErrWindow
+				}
 				return nil
 			}
 			dir, limit, ok := d.windows.lane(h.Channel)
@@ -319,6 +369,17 @@ func (d *ChannelData2) receive(ctx context.Context, deliver func(ChannelEvent2) 
 			// A control-lane frame the reply exchange owns — queue it and
 			// keep reading rather than delivering it to a lane deliver.
 			o.stash(frame)
+			if frame.Kind == Reply {
+				// A terminal reply ends the data phase before settlement
+				// (a dispatch failure owes ReplyFailed, not channel
+				// traffic): surface it so the pump stops draining dead
+				// lanes — reading on would only see the transport's end.
+				if derr := deliver(ChannelEvent2{Kind: Reply, Channel: 0}); derr != nil {
+					return d.failNow(final, ctx, disarm, derr)
+				}
+				o.reader.setDeadline(time.Time{})
+				return d.end(final, ctx, disarm, poll)
+			}
 			continue
 		}
 		break

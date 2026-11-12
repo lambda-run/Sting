@@ -757,6 +757,18 @@ func (p *process) Signal(sig syscall.Signal) error {
 
 func (p *process) Wait() (int, error) {
 	<-p.done
+	if p.err != nil {
+		return -1, p.err
+	}
+	// opExit carries the raw wait status word; the Process contract is
+	// the shell convention (128+signal when killed).
+	return proc.ExitStatus(syscall.WaitStatus(p.status)), nil
+}
+
+// WaitStatus reports the raw wait status word — the exec reply encoder
+// needs signaled-vs-exited exactly, which Wait's shell code collapses.
+func (p *process) WaitStatus() (int, error) {
+	<-p.done
 	return p.status, p.err
 }
 

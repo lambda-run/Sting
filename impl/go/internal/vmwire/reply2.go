@@ -207,7 +207,13 @@ func (c *ReplyClient2) live() bool {
 // NewReplyClient2 consumes the settled channel-data owner for an exec
 // completion; its whole-plan settlement is independently required evidence.
 func NewReplyClient2(d *ChannelData2, agreement *AdmissionAgreement2, expires time.Time) (*ReplyClient2, error) {
-	if !d.live() || agreement == nil || agreement.key != d.key || !d.ChannelsSettled() ||
+	// Whole-plan settlement is normally the evidence the completion is
+	// owed; a dispatch failure instead owes a ReplyFailed that arrives
+	// pre-settlement and is stashed on the session — admit it too, even
+	// after the owner fenced (a send racing the peer's post-reply close
+	// fences it with the reply already buffered).
+	if !d.owned() || d.session == nil || agreement == nil || agreement.key != d.key ||
+		(!d.ChannelsSettled() && !d.ReplyStashed()) ||
 		agreement.operation != ExecSandbox || (!expires.IsZero() && !time.Now().Before(expires)) {
 		return nil, ErrExchange
 	}
@@ -266,7 +272,12 @@ func (c *ReplyClient2) TakeSession() (*ChannelSession2, error) {
 // returned; any other frame kind, wrong request, mismatched association,
 // truncation, partial or failed read fences owner and transport.
 func (c *ReplyClient2) Receive(ctx context.Context) (reply BrokerReply, result error) {
-	if !c.live() || c.completed || ctx == nil {
+	// A fenced data owner may still owe a completion: a dispatch failure's
+	// ReplyFailed can sit buffered in the session stash after the owner
+	// died — admit the read while its association can still be verified.
+	live := c.data != nil && c.data.live() || c.session != nil && c.session.live()
+	stashed := c.data != nil && c.data.ReplyStashed()
+	if !c.owned() || c.completed || ctx == nil || !live && !stashed {
 		return BrokerReply{}, c.fail()
 	}
 	var o *readyOwnership2

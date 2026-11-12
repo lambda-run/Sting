@@ -598,11 +598,17 @@ func (b *Broker) execDispatch(ctx context.Context, req2 vmwire.BrokerRequest2,
 	b.store.mu.Lock()
 	unconfined := b.store.privileged[req.Target]
 	b.store.mu.Unlock()
-	status, derr := b.runExec(ctx, d, sb, req.Exec, agreement, unconfined)
+	status, raw, derr := b.runExec(ctx, d, sb, req.Exec, agreement, unconfined)
 	if derr != nil {
+		// The ReplyFailed that follows carries no text — ship the spawn
+		// diagnostic on the exec's stderr lane first, the way a real exec
+		// failure reports its cause instead of a bare 127.
+		if req.Exec != nil && req.Exec.Stderr != 0 {
+			b.execDiagnostic(ctx, d, req.Exec.Stderr, derr)
+		}
 		return 0, 0, 0, false, derr
 	}
-	code, signal, term := execStatus(status)
+	code, signal, term := execStatus(status, raw)
 	rs, err := vmwire.NewReplyServer2(d, agreement, expires)
 	if err != nil {
 		return 0, 0, 0, false, err
@@ -610,6 +616,30 @@ func (b *Broker) execDispatch(ctx context.Context, req2 vmwire.BrokerRequest2,
 	b.execData = nil
 	b.pendingReply = rs
 	return code, signal, term, true, nil
+}
+
+// execDiagnostic writes a dispatch failure onto the exec's stderr lane so
+// the client's stderr shows the cause (a missing program, an uncreatable
+// cwd) — the terminal ReplyFailed has no text of its own. Best-effort:
+// the peer's credit grant may not have arrived yet, so poll briefly for
+// it; a lane that never credits just loses the message, not the reply.
+func (b *Broker) execDiagnostic(ctx context.Context, d *vmwire.ChannelData2, ch uint32, derr error) {
+	msg := []byte("sting: " + derr.Error() + "\n")
+	if _, ok := d.SendCredit(ch); !ok {
+		return
+	}
+	dctx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	for {
+		if credit, ok := d.SendCredit(ch); ok && credit >= uint32(len(msg)) {
+			_ = d.SendData(dctx, ch, msg)
+			_ = d.SendEnd(dctx, ch)
+			return
+		}
+		if err := d.Poll(dctx, func(vmwire.ChannelEvent2) error { return nil }); err != nil {
+			return
+		}
+	}
 }
 
 // execReply sends the exec completion through the settled data owner and
@@ -660,14 +690,14 @@ func (b *Broker) execReply(ctx context.Context, req2 vmwire.BrokerRequest2,
 // runExec spawns the child, bridges its stdio to the channel lanes and
 // returns its reaped exit status after whole-plan settlement.
 func (b *Broker) runExec(ctx context.Context, d *vmwire.ChannelData2, sb *sandbox.Sandbox,
-	req *vmwire.ExecRequest, agreement *vmwire.AdmissionAgreement2, unconfined bool) (int, error) {
+	req *vmwire.ExecRequest, agreement *vmwire.AdmissionAgreement2, unconfined bool) (int, bool, error) {
 	bf, err := vmwire.NewChannelBuffered2(d, agreement)
 	if err != nil {
-		return -1, err
+		return -1, false, err
 	}
 	stdinR, stdinW, err := os.Pipe()
 	if err != nil {
-		return -1, err
+		return -1, false, err
 	}
 	// The stdin write end must never block the serialized wire loop: a child
 	// that stops reading stdin would otherwise stall every frame operation,
@@ -675,13 +705,13 @@ func (b *Broker) runExec(ctx context.Context, d *vmwire.ChannelData2, sb *sandbo
 	if err := syscall.SetNonblock(int(stdinW.Fd()), true); err != nil {
 		stdinR.Close()
 		stdinW.Close()
-		return -1, err
+		return -1, false, err
 	}
 	stdoutR, stdoutW, err := os.Pipe()
 	if err != nil {
 		stdinR.Close()
 		stdinW.Close()
-		return -1, err
+		return -1, false, err
 	}
 	stderrR, stderrW, err := os.Pipe()
 	if err != nil {
@@ -689,7 +719,7 @@ func (b *Broker) runExec(ctx context.Context, d *vmwire.ChannelData2, sb *sandbo
 		stdinW.Close()
 		stdoutR.Close()
 		stdoutW.Close()
-		return -1, err
+		return -1, false, err
 	}
 	// req.Cwd is root-relative; inside the sandbox the writable overlay is
 	// lower at its real path, so the child cwd is lower/cwd. A sandbox
@@ -709,7 +739,7 @@ func (b *Broker) runExec(ctx context.Context, d *vmwire.ChannelData2, sb *sandbo
 		stdinW.Close()
 		stdoutR.Close()
 		stderrR.Close()
-		return -1, err
+		return -1, false, err
 	}
 	// The wire owner serializes every frame operation on this goroutine;
 	// the pipe pumps only touch the buffered queues.
@@ -989,7 +1019,18 @@ func (b *Broker) runExec(ctx context.Context, d *vmwire.ChannelData2, sb *sandbo
 			}
 		}
 	}()
-	status, werr := p.Wait()
+	// The raw wait status word is the truth — proc.Wait's shell convention
+	// (128+signal) cannot distinguish `exit 137` from `kill -9`, which
+	// breaks the reply's termination encoding for exit codes ≥128.
+	var status int
+	var raw bool
+	var werr error
+	if wd, ok := p.(proc.WaitStatuser); ok {
+		status, werr = wd.WaitStatus()
+		raw = true
+	} else {
+		status, werr = p.Wait()
+	}
 	wgDone := make(chan struct{})
 	go func() { wg.Wait(); close(wgDone) }()
 	select {
@@ -1003,22 +1044,32 @@ func (b *Broker) runExec(ctx context.Context, d *vmwire.ChannelData2, sb *sandbo
 	for err := range errs {
 		if err != nil {
 			p.Signal(syscall.SIGKILL)
-			return -1, err
+			return -1, false, err
 		}
 	}
 	if werr != nil {
-		return -1, werr
+		return -1, false, werr
 	}
 	if !bf.ChannelsSettled() {
 		p.Signal(syscall.SIGKILL)
-		return -1, ErrDispatch
+		return -1, false, ErrDispatch
 	}
-	return status, nil
+	return status, raw, nil
 }
 
 // execStatus maps a reaped wait status to the reply's termination/exit code.
 // Signals use Linux guest numbers per the reply codec contract.
-func execStatus(status int) (uint8, uint8, vmwire.Termination) {
+func execStatus(status int, raw bool) (uint8, uint8, vmwire.Termination) {
+	if raw {
+		// Raw wait status word: signaled exits carry the signal in the
+		// low 7 bits (0x80 = core dump), exited ones carry code<<8.
+		if status&0x7f != 0 {
+			return 0, uint8(status & 0x7f), vmwire.Signaled
+		}
+		return uint8((status >> 8) & 0xff), 0, vmwire.Exited
+	}
+	// Shell-collapsed fallback: 128+n is ambiguous for real exit codes
+	// ≥128 — unreachable for spawners that report the raw word.
 	if status >= 128 {
 		return 0, uint8(status - 128), vmwire.Signaled
 	}
