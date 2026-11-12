@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"math"
 	"testing"
 	"time"
@@ -200,8 +201,10 @@ func TestRequestReceiverDeadlineCancellation(t *testing.T) {
 				defer timer.Stop()
 				want = context.Canceled
 			case "truncated":
+				// Peer hung up without a request: a clean EOF, not a
+				// malformed request — the serve loop ends quietly on it.
 				c.owner.raw.Close()
-				want = ErrRequest
+				want = io.EOF
 			case "no-expiry":
 				grant.Expires = time.Time{}
 				want = ErrRequest

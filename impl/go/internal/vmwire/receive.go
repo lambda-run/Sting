@@ -2,6 +2,8 @@ package vmwire
 
 import (
 	"context"
+	"errors"
+	"io"
 	"time"
 )
 
@@ -117,6 +119,13 @@ func (r *RequestReceiver) Next(parent context.Context, grant RequestGrant) (out 
 		return nil
 	})
 	if err != nil {
+		// A clean EOF between requests is a routine client disconnect,
+		// not an invalid request — propagate it so the serve loop can
+		// end quietly. Protocol faults (bad headers, replays, truncation)
+		// stay ErrRequest.
+		if errors.Is(err, io.EOF) {
+			return nil, err
+		}
 		return nil, ErrRequest
 	}
 	request, err := DecodeRequestFrame(frame.Header, frame.Payload)

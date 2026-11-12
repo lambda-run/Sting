@@ -15,6 +15,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/hex"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -420,7 +421,9 @@ func serve(connFD int, identity vmwire.TLSIdentity, binding vmwire.Binding,
 		fmt.Fprintln(os.Stderr, "broker: nil")
 		return
 	}
-	if err := brk.Serve(context.Background()); err != nil {
+	// A clean client disconnect ends the serialized request loop with
+	// io.EOF — routine teardown, not a serve fault worth logging.
+	if err := brk.Serve(context.Background()); err != nil && !errors.Is(err, io.EOF) {
 		fmt.Fprintln(os.Stderr, "serve:", err)
 	}
 }
