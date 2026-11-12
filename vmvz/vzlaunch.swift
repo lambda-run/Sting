@@ -297,6 +297,12 @@ final class VsockBridge {
                     FileHandle.standardError.write("vsock connected port=\(self.port)\n".data(using: .utf8)!)
                     let vfd = conn.fileDescriptor
                     // conn owns vfd; keep the object alive for the bridge lifetime.
+                    // VZ's connection fd is BLOCKING despite the pump's EAGAIN
+                    // handling below — a blocking write() wedges the pump thread
+                    // inside the kernel with no POLLOUT escape, serializing both
+                    // directions behind one stuck send. Force nonblocking so
+                    // writeAll's EAGAIN+POLLOUT retry actually runs.
+                    _ = fcntl(vfd, F_SETFL, fcntl(vfd, F_GETFL) | O_NONBLOCK)
                     // The blocking pump runs on a dedicated thread so a wedged
                     // connection cannot exhaust the global pool and starve accept.
                     Thread.detachNewThread {
@@ -327,58 +333,92 @@ final class VsockBridge {
                             return true
                         }
                         // The client end is made nonblocking so a stalled
-                        // reader cannot wedge the whole pump inside write;
+                        // reader cannot wedge its pump inside write;
                         // reads then report EAGAIN and writes take writeAll's
                         // POLLOUT wait like the vsock side.
                         let flags = fcntl(unixFD, F_GETFL)
                         _ = fcntl(unixFD, F_SETFL, flags | O_NONBLOCK)
-                        var buf = [UInt8](repeating: 0, count: 1 << 15)
-                        var fds = [pollfd(), pollfd()]
-                        var reason = "loop"
                         var up = 0, down = 0
-                        // conn.fileDescriptor is nonblocking: a POLLIN that
-                        // carries no payload (transport bookkeeping) reads
-                        // EAGAIN and must not tear down the pipe. Each side's
-                        // EOF propagates as a half-close — shutdown the peer's
-                        // write side — so in-flight frames still drain and the
-                        // guest sees a clean EOF that ends its request loop
-                        // and revokes the op lease. Once either side has
-                        // EOF'd the drain is bounded so a peer that never
-                        // closes back cannot pin the pump open.
-                        var uEOF = false, vEOF = false
-                        while true {
-                            fds[0] = pollfd(fd: unixFD, events: uEOF ? 0 : Int16(POLLIN), revents: 0)
-                            fds[1] = pollfd(fd: vfd, events: vEOF ? 0 : Int16(POLLIN), revents: 0)
-                            let pr = poll(&fds, 2, (uEOF || vEOF) ? 2000 : -1)
-                            if pr < 0 { reason = "poll \(errno)"; break }
-                            if pr == 0 { reason = "drained"; break }
-                            if !uEOF && fds[0].revents & Int16(POLLIN | POLLHUP) != 0 {
-                                let n = read(unixFD, &buf, buf.count)
-                                if n > 0 {
-                                    if !writeAll(vfd, buf, n) { reason = "vsock write e=\(errno)"; break }
-                                    up += n
-                                } else if n == 0 || errno != EAGAIN && errno != EWOULDBLOCK {
-                                    uEOF = true
-                                    if shutdown(vfd, SHUT_WR) != 0 { reason = "vsock shutdown e=\(errno)"; break }
+                        var reasonUp = "loop", reasonDown = "loop"
+                        let downDone = DispatchSemaphore(value: 0)
+                        // Teardown flag shared with the down thread: the join
+                        // below sets it so a thread parked in poll wakes on
+                        // its tick and never writes into a closed unixFD —
+                        // the number could be reused by a later accept.
+                        let dieLock = NSLock()
+                        var dyingBox = false
+                        let isDying = { () -> Bool in
+                            dieLock.lock(); defer { dieLock.unlock() }
+                            return dyingBox
+                        }
+                        let setDying = { dieLock.lock(); dyingBox = true; dieLock.unlock() }
+                        // Each direction gets its own thread: a single-threaded
+                        // pump parked in writeAll starves inbound reads, and
+                        // under full-duplex exec load (a stdin flood answered
+                        // by a stdout flood) the peer's unread output wedges
+                        // both directions at once. EOF on a side half-closes
+                        // the peer's write end so in-flight bytes still drain
+                        // and the guest sees a clean request-loop EOF; a
+                        // shutdown failure is not fatal — a dead peer ends the
+                        // other direction on its own.
+                        Thread.detachNewThread {
+                            var buf = [UInt8](repeating: 0, count: 1 << 15)
+                            while true {
+                                if isDying() { reasonDown = "dead"; break }
+                                var pfd = pollfd(fd: vfd, events: Int16(POLLIN), revents: 0)
+                                if poll(&pfd, 1, 1000) < 0 { reasonDown = "poll \(errno)"; break }
+                                if pfd.revents & Int16(POLLERR | POLLNVAL) != 0 {
+                                    reasonDown = "err r=\(pfd.revents)"
+                                    _ = shutdown(unixFD, SHUT_RD) // wake the up poll: conn is dead
+                                    break
                                 }
-                            }
-                            if !vEOF && fds[1].revents & Int16(POLLIN | POLLHUP) != 0 {
+                                if pfd.revents & Int16(POLLIN | POLLHUP) == 0 { continue }
                                 let n = read(vfd, &buf, buf.count)
                                 if n > 0 {
-                                    if !writeAll(unixFD, buf, n) { reason = "unix write e=\(errno)"; break }
+                                    if !writeAll(unixFD, buf, n) {
+                                        reasonDown = "unix write e=\(errno)"
+                                        _ = shutdown(unixFD, SHUT_RD)
+                                        break
+                                    }
                                     down += n
-                                } else if n == 0 || errno != EAGAIN && errno != EWOULDBLOCK {
-                                    vEOF = true
-                                    if shutdown(unixFD, SHUT_WR) != 0 { reason = "unix shutdown e=\(errno)"; break }
+                                } else if n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK) {
+                                    _ = shutdown(unixFD, SHUT_WR)
+                                    reasonDown = "eof"
+                                    break
                                 }
                             }
-                            if uEOF && vEOF { reason = "eof"; break }
-                            if (fds[0].revents | fds[1].revents) & Int16(POLLERR | POLLNVAL) != 0 {
-                                reason = "err u=\(fds[0].revents) v=\(fds[1].revents)"
+                            downDone.signal()
+                        }
+                        var buf = [UInt8](repeating: 0, count: 1 << 15)
+                        while true {
+                            var pfd = pollfd(fd: unixFD, events: Int16(POLLIN), revents: 0)
+                            if poll(&pfd, 1, -1) < 0 { reasonUp = "poll \(errno)"; break }
+                            if pfd.revents & Int16(POLLERR | POLLNVAL) != 0 {
+                                reasonUp = "err r=\(pfd.revents)"; break
+                            }
+                            if pfd.revents & Int16(POLLIN | POLLHUP) == 0 { continue }
+                            let n = read(unixFD, &buf, buf.count)
+                            if n > 0 {
+                                if !writeAll(vfd, buf, n) { reasonUp = "vsock write e=\(errno)"; break }
+                                up += n
+                            } else if n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK) {
+                                _ = shutdown(vfd, SHUT_WR)
+                                reasonUp = "eof"
                                 break
                             }
                         }
-                        FileHandle.standardError.write("vsock pump end: \(reason) up=\(up) down=\(down)\n".data(using: .utf8)!)
+                        // Bound the surviving direction's drain — a peer that
+                        // never closes back cannot pin the pump open. If it
+                        // is still running, flag teardown and shut the client
+                        // end so a write in flight fails, then join again:
+                        // the down thread must not outlive the close or it
+                        // could write into a reused descriptor.
+                        if downDone.wait(timeout: .now() + 2) == .timedOut {
+                            setDying()
+                            _ = shutdown(unixFD, SHUT_RDWR)
+                            _ = downDone.wait(timeout: .now() + 2)
+                        }
+                        FileHandle.standardError.write("vsock pump end: \(reasonUp)/\(reasonDown) up=\(up) down=\(down)\n".data(using: .utf8)!)
                         close(unixFD)
                     }
                 }

@@ -774,7 +774,7 @@ static void guest_sig_send(st_vmexec *ex)
 	int sig = guest_sig_linux(guest_sig);
 	guest_sig = 0;
 	if (sig)
-		st_vmexec_signal(ex, (uint8_t)sig);
+		st_vmexec_sendq_signal(ex, (uint8_t)sig);
 }
 
 /* Install the forwarding handler for one exec pump; restore afterwards.
@@ -824,24 +824,26 @@ static int env_interactive(st_sandbox *sb, char *const argv[])
 		st_vmclient_close(c);
 		return -1;
 	}
-	st_vmexec_grant(ex, 2, ST_VMWINDOW_MAX);
-	st_vmexec_grant(ex, 3, ST_VMWINDOW_MAX);
+	st_vmexec_sendq_grant(ex, 2, ST_VMWINDOW_MAX);
+	st_vmexec_sendq_grant(ex, 3, ST_VMWINDOW_MAX);
 	bool stdin_open = true, drained[4] = {0};
 	uint64_t send_credit = 0; /* broker-granted ch1 send window */
 	struct sigaction oint, oquit;
 	guest_sig_watch(&oint, &oquit);
 	while (!st_vmexec_settled(ex)) {
 		guest_sig_send(ex);
-		if (stdin_open && send_credit) {
+		if (stdin_open && send_credit &&
+		    st_vmexec_sendq_pending(ex) < ST_VMWINDOW_MAX) {
 			struct pollfd pfd = {STDIN_FILENO, POLLIN, 0};
-			if (poll(&pfd, 1, 10) > 0 && (pfd.revents & (POLLIN | POLLHUP | POLLERR))) {
+			if (poll(&pfd, 1, 0) > 0 && (pfd.revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL))) {
 				uint8_t buf[8192];
 				size_t cap = send_credit < sizeof buf ? (size_t)send_credit : sizeof buf;
 				ssize_t n = read(STDIN_FILENO, buf, cap);
 				if (n <= 0) {
-					st_vmexec_send_end(ex, 1);
+					if (st_vmexec_sendq_end(ex, 1) < 0)
+						break;
 					stdin_open = false;
-				} else if (st_vmexec_send_data(ex, 1, buf, (size_t)n) < 0) {
+				} else if (st_vmexec_sendq_data(ex, 1, buf, (size_t)n) < 0) {
 					break;
 				} else {
 					send_credit -= (uint64_t)n;
@@ -849,8 +851,11 @@ static int env_interactive(st_sandbox *sb, char *const argv[])
 			}
 		}
 		st_vmdata2_event ev;
-		if (st_vmexec_poll(ex, &ev) < 0)
+		int rc = st_vmexec_poll(ex, &ev);
+		if (rc < 0)
 			break;
+		if (rc == 1)
+			continue;
 		if (ev.kind == ST_VMWIRE_REPLY)
 			break; /* ReplyFailed stashed; st_vmexec_reply drains it */
 		if (ev.kind == ST_VMWIRE2_CREDIT && ev.channel == 1) {
@@ -859,12 +864,13 @@ static int env_interactive(st_sandbox *sb, char *const argv[])
 			write(ev.channel == 2 ? STDOUT_FILENO : STDERR_FILENO, ev.data, ev.size);
 			uint32_t room;
 			if (st_vmexec_recv_room(ex, ev.channel, &room) && room)
-				st_vmexec_grant(ex, ev.channel, room);
+				st_vmexec_sendq_grant(ex, ev.channel, room);
 		} else if (ev.kind == ST_VMWIRE_END && ev.channel < 4 && !drained[ev.channel]) {
 			drained[ev.channel] = true;
-			st_vmexec_send_drained(ex, ev.channel);
+			st_vmexec_sendq_drained(ex, ev.channel);
 		}
 	}
+	st_vmexec_sendq_flush(ex);
 	guest_sig_unwatch(&oint, &oquit);
 	st_vmreply reply;
 	st_vmexec_reply(ex, &reply);
@@ -1209,8 +1215,8 @@ static int upload_exec(st_sandbox *sb, const char *cmd, int (*stream)(st_vmexec 
 		st_vmclient_close(c);
 		return -1;
 	}
-	st_vmexec_grant(ex, 2, ST_VMWINDOW_MAX);
-	st_vmexec_grant(ex, 3, ST_VMWINDOW_MAX);
+	st_vmexec_sendq_grant(ex, 2, ST_VMWINDOW_MAX);
+	st_vmexec_sendq_grant(ex, 3, ST_VMWINDOW_MAX);
 	bool drained[4] = {0};
 	int rc = 0;
 	/* Streaming owns the channel-1 credit window end to end (the pump's
@@ -1220,23 +1226,27 @@ static int upload_exec(st_sandbox *sb, const char *cmd, int (*stream)(st_vmexec 
 		rc = -1;
 	/* END even on a failed stream: the guest reader must see stdin close
 	 * or the exec never settles and the drain below hangs. */
-	st_vmexec_send_end(ex, 1);
+	st_vmexec_sendq_end(ex, 1);
 	while (!st_vmexec_settled(ex)) {
 		st_vmdata2_event ev;
-		if (st_vmexec_recv_deadline(ex, &ev, st_mono_ns() + 3600LL * 1000000000) < 0)
+		int prc = st_vmexec_poll(ex, &ev);
+		if (prc < 0)
 			break;
+		if (prc == 1)
+			continue;
 		if (ev.kind == ST_VMWIRE_REPLY)
 			break; /* ReplyFailed stashed; st_vmexec_reply drains it */
 		if (ev.kind == ST_VMWIRE_DATA && ev.size && ev.channel < 4) {
 			uint32_t room;
 			if (st_vmexec_recv_room(ex, ev.channel, &room) && room)
-				st_vmexec_grant(ex, ev.channel, room);
+				st_vmexec_sendq_grant(ex, ev.channel, room);
 		}
 		if (ev.kind == ST_VMWIRE_END && ev.channel < 4 && !drained[ev.channel]) {
 			drained[ev.channel] = true;
-			st_vmexec_send_drained(ex, ev.channel);
+			st_vmexec_sendq_drained(ex, ev.channel);
 		}
 	}
+	st_vmexec_sendq_flush(ex);
 	st_vmreply reply;
 	if (rc == 0 && st_vmexec_reply(ex, &reply) == 0 &&
 	    (reply.outcome != ST_VMREPLY_SUCCESS || reply.termination != ST_VMREPLY_EXITED || reply.exit_code != 0))
@@ -1257,18 +1267,21 @@ static int credit_send(st_vmexec *ex, ssize_t (*fill)(void *, uint8_t *, size_t)
 	bool drained[4] = {0};
 	uint8_t buf[8192];
 	for (;;) {
-		while (credit) {
+		while (credit && st_vmexec_sendq_pending(ex) < ST_VMWINDOW_MAX) {
 			size_t cap = credit < sizeof buf ? (size_t)credit : sizeof buf;
 			ssize_t n = fill(ud, buf, cap);
 			if (n <= 0)
 				return n < 0 ? -1 : 0;
-			if (st_vmexec_send_data(ex, 1, buf, (size_t)n) < 0)
+			if (st_vmexec_sendq_data(ex, 1, buf, (size_t)n) < 0)
 				return -1;
 			credit -= (uint64_t)n;
 		}
 		st_vmdata2_event ev;
-		if (st_vmexec_recv_deadline(ex, &ev, st_mono_ns() + 3600LL * 1000000000) < 0)
+		int rc = st_vmexec_poll(ex, &ev);
+		if (rc < 0)
 			return -1;
+		if (rc == 1)
+			continue;
 		if (ev.kind == ST_VMWIRE_REPLY)
 			return -1; /* ReplyFailed stashed; the caller's reply drains it */
 		if (ev.kind == ST_VMWIRE2_CREDIT && ev.channel == 1) {
@@ -1277,7 +1290,7 @@ static int credit_send(st_vmexec *ex, ssize_t (*fill)(void *, uint8_t *, size_t)
 		}
 		if (ev.kind == ST_VMWIRE_END && ev.channel < 4 && !drained[ev.channel]) {
 			drained[ev.channel] = true;
-			st_vmexec_send_drained(ex, ev.channel);
+			st_vmexec_sendq_drained(ex, ev.channel);
 		}
 	}
 }
@@ -1643,7 +1656,13 @@ st_sandbox *st_sandbox_new(const char *lower, const st_sandbox_opts *opts)
 	st_sandbox *sb = calloc(1, sizeof *sb);
 	if (!sb)
 		return NULL;
-	realpath(lower, sb->lower);
+	/* Go's absDir resolves the lower with EvalSymlinks: a missing or
+	 * dangling project dir fails the sandbox before any guest work. */
+	if (!realpath(lower, sb->lower)) {
+		st_seterr("sandbox: lstat %s: %s", lower, strerror(errno));
+		free(sb);
+		return NULL;
+	}
 	sb->cfg = *backend_cfg();
 	if (default_identity(&sb->id) < 0) {
 		st_seterr("sandbox: cannot load vmvz TLS identity");
@@ -1898,13 +1917,14 @@ static pid_t spawn_shell(st_sandbox *sb, char *const argv[], char *const envp[],
 		if (!c) continue;
 		st_vmexec *ux = st_vmclient_exec(c, &req, exec_lanes, 3);
 		if (ux) {
-			st_vmexec_grant(ux, 2, ST_VMWINDOW_MAX); st_vmexec_grant(ux, 3, ST_VMWINDOW_MAX);
+			st_vmexec_sendq_grant(ux, 2, ST_VMWINDOW_MAX); st_vmexec_sendq_grant(ux, 3, ST_VMWINDOW_MAX);
 			lseek(f, 0, SEEK_SET);
 			if (send_credit(ux, f, NULL, 0) < 0) {
 				st_vmexec_close(ux); st_vmclient_close(c); continue;
 			}
-			st_vmexec_send_end(ux, 1);
-			while (!st_vmexec_settled(ux)) { st_vmdata2_event ev; if (st_vmexec_recv_deadline(ux, &ev, st_mono_ns() + 3600LL * 1000000000) < 0) break; if (ev.kind == ST_VMWIRE_REPLY) break; if (ev.kind == ST_VMWIRE_END) st_vmexec_send_drained(ux, ev.channel); }
+			st_vmexec_sendq_end(ux, 1);
+			while (!st_vmexec_settled(ux)) { st_vmdata2_event ev; int prc = st_vmexec_poll(ux, &ev); if (prc < 0) break; if (prc == 1) continue; if (ev.kind == ST_VMWIRE_REPLY) break; if (ev.kind == ST_VMWIRE_END) st_vmexec_sendq_drained(ux, ev.channel); }
+			st_vmexec_sendq_flush(ux);
 			st_vmreply rp; st_vmexec_reply(ux, &rp);
 			st_vmexec_close(ux);
 		}
@@ -1958,8 +1978,8 @@ static pid_t spawn_shell(st_sandbox *sb, char *const argv[], char *const envp[],
 			_exit(1);
 		st_vmexec *ex = st_vmclient_exec(c, &req, exec_lanes, 3);
 		if (!ex) _exit(1);
-		st_vmexec_grant(ex, 2, ST_VMWINDOW_MAX);
-		st_vmexec_grant(ex, 3, ST_VMWINDOW_MAX);
+		st_vmexec_sendq_grant(ex, 2, ST_VMWINDOW_MAX);
+		st_vmexec_sendq_grant(ex, 3, ST_VMWINDOW_MAX);
 		/* fds[3] = cmdR → ch1; ch3 → fds[4] = stateW. One process drives
 		 * both directions: TLS session state cannot be split across a
 		 * fork boundary, so cmdR feeding and the receive pump multiplex
@@ -1968,7 +1988,7 @@ static pid_t spawn_shell(st_sandbox *sb, char *const argv[], char *const envp[],
 		int stateW = n_fds > 4 ? fds[4] : -1;
 		bool fed_end = false;
 		if (cmdR < 0) {
-			st_vmexec_send_end(ex, 1);
+			st_vmexec_sendq_end(ex, 1);
 			fed_end = true;
 		} else {
 			fcntl(cmdR, F_SETFL, O_NONBLOCK);
@@ -1992,10 +2012,15 @@ static pid_t spawn_shell(st_sandbox *sb, char *const argv[], char *const envp[],
 		while (!st_vmexec_settled(ex)) {
 			guest_sig_send(ex);
 			int sfd = st_vmexec_fd(ex);
+			if (st_vmexec_sendq_flush(ex) < 0)
+				break;
 			bool outq_pend = outq_off < outq.n;
 			bool stateq_pend = stateq_off < stateq.n;
+			/* POLLOUT on sfd only while the outbox holds bytes: otherwise
+			 * an always-writable socket would spin the whole pump. */
+			bool tx_pend = st_vmexec_sendq_pending(ex) != 0;
 			struct pollfd pfds[4] = {
-				{sfd, POLLIN, 0},
+				{sfd, POLLIN | (tx_pend ? POLLOUT : 0), 0},
 				{cmdR, POLLIN | POLLHUP, 0},
 				{n_fds > 1 ? fds[1] : -1, outq_pend ? POLLOUT : 0, 0},
 				{stateW, stateq_pend ? POLLOUT : 0, 0},
@@ -2014,14 +2039,16 @@ static pid_t spawn_shell(st_sandbox *sb, char *const argv[], char *const envp[],
 				if (stateq_off == stateq.n) { stateq.n = stateq_off = 0; }
 			}
 			bool in_hup = cmdR >= 0 && (pfds[1].revents & POLLHUP);
-			if (cmdR >= 0 && (pfds[1].revents & (POLLIN | POLLHUP))) {
+			if (cmdR >= 0 && (pfds[1].revents & (POLLIN | POLLHUP)) &&
+			    st_vmexec_sendq_pending(ex) < ST_VMWINDOW_MAX) {
 				char buf[8192];
 				size_t cap = send_credit < sizeof buf ? (size_t)send_credit : sizeof buf;
 				if (cap == 0) {
 					/* No committed send credit: only a real EOF may close the
 					 * lane — never send byte data on zero credit (it fences). */
 					if (in_hup) {
-						st_vmexec_send_end(ex, 1);
+						if (st_vmexec_sendq_end(ex, 1) < 0)
+							break;
 						fed_end = true;
 						close(cmdR);
 						cmdR = -1;
@@ -2030,11 +2057,12 @@ static pid_t spawn_shell(st_sandbox *sb, char *const argv[], char *const envp[],
 				}
 				ssize_t rn = read(cmdR, buf, cap);
 				if (rn > 0) {
-					if (st_vmexec_send_data(ex, 1, (uint8_t *)buf, (size_t)rn) < 0)
+					if (st_vmexec_sendq_data(ex, 1, (uint8_t *)buf, (size_t)rn) < 0)
 						break;
 					send_credit -= (uint64_t)rn;
 				} else if (rn == 0 || (rn < 0 && errno != EAGAIN && errno != EINTR)) {
-					st_vmexec_send_end(ex, 1);
+					if (st_vmexec_sendq_end(ex, 1) < 0)
+						break;
 					fed_end = true;
 					close(cmdR);
 					cmdR = -1;
@@ -2064,19 +2092,20 @@ static pid_t spawn_shell(st_sandbox *sb, char *const argv[], char *const envp[],
 				 * stream longer than the 64 KiB window keeps flowing without
 				 * over-topping the producer's pending send. */
 				if (st_vmexec_recv_room(ex, 2, &room) && room)
-					st_vmexec_grant(ex, 2, room);
+					st_vmexec_sendq_grant(ex, 2, room);
 			} else if (ev.kind == ST_VMWIRE_DATA && ev.size && ev.channel == 3 && stateW >= 0) {
 				uint32_t room;
 				st_buf_put(&stateq, ev.data, ev.size);
 				if (st_vmexec_recv_room(ex, 3, &room) && room)
-					st_vmexec_grant(ex, 3, room);
+					st_vmexec_sendq_grant(ex, 3, room);
 			} else if (ev.kind == ST_VMWIRE_END && ev.channel < 4 && !drained[ev.channel]) {
 				drained[ev.channel] = true;
-				st_vmexec_send_drained(ex, ev.channel);
+				st_vmexec_sendq_drained(ex, ev.channel);
 			}
 		}
 		if (!fed_end)
-			st_vmexec_send_end(ex, 1);
+			st_vmexec_sendq_end(ex, 1);
+		st_vmexec_sendq_flush(ex);
 		st_vmreply reply;
 		st_vmexec_reply(ex, &reply);
 		/* Best-effort final drain of queued output before the child exits. */
@@ -2123,18 +2152,45 @@ pid_t st_sandbox_spawn(void *ud, char *const argv[], char *const envp[], const c
 		st_vmclient_close(c);
 		return -1;
 	}
-	st_vmexec_grant(ex, 2, ST_VMWINDOW_MAX);
-	st_vmexec_grant(ex, 3, ST_VMWINDOW_MAX);
-	st_vmexec_send_end(ex, 1);
-	bool drained[4] = {0};
+	st_vmexec_sendq_grant(ex, 2, ST_VMWINDOW_MAX);
+	st_vmexec_sendq_grant(ex, 3, ST_VMWINDOW_MAX);
+	/* fds[0] is the child's stdin source (Linux dup2 contract): feed its
+	 * bytes over ch1 within the broker's send credit like env_interactive;
+	 * an invalid/absent fd means the child's stdin is already EOF. */
+	bool stdin_open = n_fds > 0 && fds[0] >= 0, drained[4] = {0};
+	uint64_t send_credit = 0;
+	if (!stdin_open)
+		st_vmexec_sendq_end(ex, 1);
 	struct sigaction oint, oquit;
 	guest_sig_watch(&oint, &oquit);
 	while (!st_vmexec_settled(ex)) {
 		guest_sig_send(ex);
+		/* Stage stdin behind the outbox instead of entering a blocking
+		 * send: a wedged write would park the loop while inbound lanes
+		 * flood, deadlocking the transport against the broker's own
+		 * blocked writes. The queue cap is the local backpressure. */
+		if (stdin_open && send_credit &&
+		    st_vmexec_sendq_pending(ex) < ST_VMWINDOW_MAX) {
+			struct pollfd pfd = {fds[0], POLLIN, 0};
+			if (poll(&pfd, 1, 0) > 0 && (pfd.revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL))) {
+				uint8_t buf[8192];
+				size_t cap = send_credit < sizeof buf ? (size_t)send_credit : sizeof buf;
+				ssize_t n = read(fds[0], buf, cap);
+				if (n <= 0) {
+					if (st_vmexec_sendq_end(ex, 1) < 0)
+						break;
+					stdin_open = false;
+				} else if (st_vmexec_sendq_data(ex, 1, buf, (size_t)n) < 0) {
+					break;
+				} else {
+					send_credit -= (uint64_t)n;
+				}
+			}
+		}
 		st_vmdata2_event ev;
-		/* st_vmexec_poll wakes on its 20ms bound between frames, so a
-		 * caught terminal signal above never waits on the long receive
-		 * deadline the blocking variant uses. */
+		/* st_vmexec_poll flushes the outbox then wakes on its 20ms
+		 * bound between frames, so neither a queued send nor a caught
+		 * terminal signal waits on the long receive deadline. */
 		int rc = st_vmexec_poll(ex, &ev);
 		if (rc < 0)
 			break;
@@ -2142,17 +2198,20 @@ pid_t st_sandbox_spawn(void *ud, char *const argv[], char *const envp[], const c
 			continue;
 		if (ev.kind == ST_VMWIRE_REPLY)
 			break; /* ReplyFailed stashed; st_vmexec_reply drains it */
-		if ((ev.kind == ST_VMWIRE_DATA && ev.size && ev.channel == 2) ||
+		if (ev.kind == ST_VMWIRE2_CREDIT && ev.channel == 1) {
+			send_credit += ev.credit;
+		} else if ((ev.kind == ST_VMWIRE_DATA && ev.size && ev.channel == 2) ||
 		    (ev.kind == ST_VMWIRE_DATA && ev.size && ev.channel == 3)) {
 			write(ev.channel == 2 ? STDOUT_FILENO : STDERR_FILENO, ev.data, ev.size);
 			uint32_t room;
 			if (st_vmexec_recv_room(ex, ev.channel, &room) && room)
-				st_vmexec_grant(ex, ev.channel, room);
+				st_vmexec_sendq_grant(ex, ev.channel, room);
 		} else if (ev.kind == ST_VMWIRE_END && ev.channel < 4 && !drained[ev.channel]) {
 			drained[ev.channel] = true;
-			st_vmexec_send_drained(ex, ev.channel);
+			st_vmexec_sendq_drained(ex, ev.channel);
 		}
 	}
+	st_vmexec_sendq_flush(ex);
 	guest_sig_unwatch(&oint, &oquit);
 	st_vmreply reply;
 	st_vmexec_reply(ex, &reply);
@@ -2672,19 +2731,22 @@ int st_sandbox_guest_exec(st_sandbox *sb, char *const argv[], const uint8_t *std
 		free(envp);
 	}
 	if (!ex) { st_vmclient_close(c); return -1; }
-	st_vmexec_grant(ex, 2, ST_VMWINDOW_MAX); st_vmexec_grant(ex, 3, ST_VMWINDOW_MAX);
+	st_vmexec_sendq_grant(ex, 2, ST_VMWINDOW_MAX); st_vmexec_sendq_grant(ex, 3, ST_VMWINDOW_MAX);
 	if (stdin_data && stdin_n && send_credit(ex, -1, stdin_data, stdin_n) < 0) {
 		st_vmexec_close(ex);
 		st_vmclient_close(c);
 		st_seterr("sandbox: could not feed the exec's stdin");
 		return -1;
 	}
-	st_vmexec_send_end(ex, 1);
+	st_vmexec_sendq_end(ex, 1);
 	bool drained[4] = {0};
 	while (!st_vmexec_settled(ex)) {
 		st_vmdata2_event ev;
-		if (st_vmexec_recv_deadline(ex, &ev, st_mono_ns() + 3600LL * 1000000000) < 0)
+		int prc = st_vmexec_poll(ex, &ev);
+		if (prc < 0)
 			break;
+		if (prc == 1)
+			continue;
 		if (ev.kind == ST_VMWIRE_REPLY)
 			break; /* ReplyFailed stashed; st_vmexec_reply drains it */
 		if (ev.kind == ST_VMWIRE_DATA && ev.size && (ev.channel == 2 || ev.channel == 3)) {
@@ -2692,13 +2754,14 @@ int st_sandbox_guest_exec(st_sandbox *sb, char *const argv[], const uint8_t *std
 				st_buf_put(out, ev.data, ev.size);
 			uint32_t room;
 			if (st_vmexec_recv_room(ex, ev.channel, &room) && room)
-				st_vmexec_grant(ex, ev.channel, room);
+				st_vmexec_sendq_grant(ex, ev.channel, room);
 		}
 		if (ev.kind == ST_VMWIRE_END && ev.channel < 4 && !drained[ev.channel]) {
 			drained[ev.channel] = true;
-			st_vmexec_send_drained(ex, ev.channel);
+			st_vmexec_sendq_drained(ex, ev.channel);
 		}
 	}
+	st_vmexec_sendq_flush(ex);
 	st_vmreply reply;
 	st_vmexec_reply(ex, &reply);
 	st_vmexec_close(ex);
@@ -3356,10 +3419,10 @@ static int gb_next(st_build *b, int64_t deadline, uint8_t *op, st_buf *out)
 				st_buf_put(&b->diag, ev.data, ev.size);
 			uint32_t room;
 			if (st_vmexec_recv_room(b->ex, ev.channel, &room) && room)
-				st_vmexec_grant(b->ex, ev.channel, room);
+				st_vmexec_sendq_grant(b->ex, ev.channel, room);
 		}
 		if (ev.kind == ST_VMWIRE_END && ev.channel < 4)
-			st_vmexec_send_drained(b->ex, ev.channel);
+			st_vmexec_sendq_drained(b->ex, ev.channel);
 	}
 }
 
@@ -3732,8 +3795,8 @@ st_build *st_build_new(const char *upper, const char *work)
 	b->ex = st_vmclient_exec(b->conn, &req, exec_lanes, 3);
 	if (!b->ex)
 		goto fail;
-	st_vmexec_grant(b->ex, 2, ST_VMWINDOW_MAX);
-	st_vmexec_grant(b->ex, 3, 65536);
+	st_vmexec_sendq_grant(b->ex, 2, ST_VMWINDOW_MAX);
+	st_vmexec_sendq_grant(b->ex, 3, 65536);
 	uint8_t op;
 	st_buf out = {0};
 	if (gb_next(b, st_mono_ns() + 60LL * 1000000000, &op, &out) == 0 &&
@@ -3912,7 +3975,8 @@ int st_build_close(st_build *b)
 		st_buf_putc(&quit, GB_QUIT);
 		gb_send(b, &quit); /* best effort: a dead helper lost its lane */
 		st_buf_free(&quit);
-		st_vmexec_send_end(b->ex, 1);
+		st_vmexec_sendq_end(b->ex, 1);
+		st_vmexec_sendq_flush(b->ex);
 		st_vmexec_close(b->ex);
 	}
 	if (b->conn)

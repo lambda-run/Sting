@@ -7,9 +7,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <errno.h>
-#include <stdio.h>
 #include <unistd.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include "sting/vmclient.h"
@@ -20,6 +20,7 @@
 #include "sting/vmhello2.h"
 #include "sting/vmtls_loop.h"
 #include "vmdata2_private.h"
+#include "vmwindows_private.h"
 #include "sting/loop.h"
 #include "sting/base.h"
 
@@ -33,6 +34,8 @@ struct st_vmclient {
 	uint8_t target[16];
 };
 
+typedef struct st_vmexec_txq st_vmexec_txq;
+
 struct st_vmexec {
 	st_vmclient *c;
 	st_vmdata2 *d;
@@ -43,6 +46,11 @@ struct st_vmexec {
 	/* Retained receive buffer: st_vmexec_recv copies each Data payload here
 	 * so the returned event stays valid until the next recv on this exec. */
 	uint8_t copy[ST_VMWIRE_MAX_DATA];
+	/* Outbox: frames staged by the sendq API flush opportunistically from
+	 * the pump, never inside a blocking op — a wedged send can then no
+	 * longer starve inbound drains (the full-duplex deadlock). */
+	st_vmexec_txq *tx_head, **tx_tail;
+	size_t tx_pending;
 };
 
 /* ---- generic loop driver: run until the callback stops it ---- */
@@ -289,6 +297,189 @@ static int admit(st_vmclient *c, const st_vmrequest *op,
 	return j.result == ST_VMADMISSION2_REFUSED ? 1 : 0;
 }
 
+/* ---- exec outbox ---- */
+
+struct st_vmexec_txq {
+	struct st_vmexec_txq *next;
+	uint32_t channel;
+	uint8_t prepare;	/* ST_VMWINDOWS_PREPARE_* step, 0 for channel 0 */
+	uint32_t prepare_n;
+	uint8_t commit;		/* ST_VMWINDOWS_COMMIT_* step, 0 for channel 0 */
+	uint8_t seq_done;
+	size_t used, size;
+	uint8_t buf[];		/* ST_VMWIRE_HEADER + payload */
+};
+
+/* Stage one encoded frame behind the outbox: the lane's prepare step runs
+ * as the frame becomes the active send (the send window admits only one
+ * staged op at a time); the commit step and sequence publish land only
+ * after the whole frame reaches the transport (st_vmexec_sendq_flush).
+ * The stamped sequence is patched in at first write so queued order always
+ * matches wire order — never mix a sendq exec with the synchronous send
+ * ops, which would bypass the queue and publish out of order. */
+static int txq_stage(st_vmexec *ex, uint8_t kind, uint32_t channel,
+	const uint8_t *payload, size_t n, uint8_t prepare, uint32_t pn,
+	uint8_t commit)
+{
+	st_vmdata2 *d = ex->d;
+	if (!d || n > ST_VMWIRE_MAX_PAYLOAD)
+		return -1;
+	st_vmexec_txq *e = st_xmalloc(sizeof *e + ST_VMWIRE_HEADER + n);
+	/* Sequence 1 is a nonzero placeholder for header validation; the real
+	 * sequence is patched over bytes 24..31 at first write in flush. */
+	st_vmwire_header h = {.kind = kind, .length = (uint32_t)n,
+		.channel = channel, .request = st_vmdata2_key(d)->request, .sequence = 1};
+	if (st_vmwire2_encode(e->buf, &h) < 0 || (n && (memcpy(e->buf + ST_VMWIRE_HEADER,
+	    payload, n), 0))) {
+		free(e);
+		st_vmdata2_free(d);
+		ex->d = NULL;
+		return -1;
+	}
+	e->next = NULL;
+	e->channel = channel;
+	e->prepare = prepare;
+	e->prepare_n = pn;
+	e->commit = commit;
+	e->seq_done = 0;
+	e->used = 0;
+	e->size = ST_VMWIRE_HEADER + n;
+	if (ex->tx_tail)
+		*ex->tx_tail = e;
+	else
+		ex->tx_head = e;
+	ex->tx_tail = &e->next;
+	ex->tx_pending += e->size;
+	return 0;
+}
+
+static bool txq_lane(st_vmexec *ex, uint32_t channel, uint8_t want)
+{
+	uint8_t direction; uint32_t limit;
+	return ex->d && st_vmwindows_lane(st_vmdata2_windows(ex->d), channel,
+	    &direction, &limit) && direction == want;
+}
+
+int st_vmexec_sendq_data(st_vmexec *ex, uint32_t ch, const uint8_t *b, size_t n)
+{
+	if (!b || !n || n > ST_VMWIRE_MAX_DATA ||
+	    !txq_lane(ex, ch, ST_VMWINDOWS_SEND))
+		return -1;
+	return txq_stage(ex, ST_VMWIRE_DATA, ch, b, n,
+		ST_VMWINDOWS_PREPARE_DATA, (uint32_t)n, ST_VMWINDOWS_COMMIT_WRITE);
+}
+
+int st_vmexec_sendq_end(st_vmexec *ex, uint32_t ch)
+{
+	if (!txq_lane(ex, ch, ST_VMWINDOWS_SEND))
+		return -1;
+	return txq_stage(ex, ST_VMWIRE_END, ch, NULL, 0,
+		ST_VMWINDOWS_PREPARE_END, 0, ST_VMWINDOWS_COMMIT_WRITE);
+}
+
+int st_vmexec_sendq_drained(st_vmexec *ex, uint32_t ch)
+{
+	if (!txq_lane(ex, ch, ST_VMWINDOWS_RECEIVE))
+		return -1;
+	return txq_stage(ex, ST_VMWIRE2_DRAINED, ch, NULL, 0,
+		ST_VMWINDOWS_PREPARE_DRAINED, 0, ST_VMWINDOWS_COMMIT_DRAINED);
+}
+
+int st_vmexec_sendq_grant(st_vmexec *ex, uint32_t ch, uint32_t bytes)
+{
+	uint8_t payload[8];
+	if (!bytes || bytes > ST_VMWINDOW_MAX ||
+	    !txq_lane(ex, ch, ST_VMWINDOWS_RECEIVE) ||
+	    st_vmwire2_credit_encode(payload, bytes) < 0)
+		return -1;
+	return txq_stage(ex, ST_VMWIRE2_CREDIT, ch, payload, sizeof payload,
+		ST_VMWINDOWS_PREPARE_CREDIT, bytes, ST_VMWINDOWS_COMMIT_CREDIT);
+}
+
+int st_vmexec_sendq_signal(st_vmexec *ex, uint8_t sig)
+{
+	if (!sig)
+		return -1;
+	return txq_stage(ex, ST_VMWIRE2_SIGNAL, 0, &sig, 1, 0, 0, 0);
+}
+
+/* Write staged frames until the transport stalls: 1 while bytes remain,
+ * 0 when the outbox is empty, -1 after the data owner fenced. Never
+ * blocks — a full socket leaves the queue for the next pump pass, so
+ * inbound drains keep running under full-duplex load. */
+int st_vmexec_sendq_flush(st_vmexec *ex)
+{
+	st_vmdata2 *d = ex->d;
+	if (!d)
+		return ex->tx_head ? -1 : 0;
+	st_vmready2_stream *s = st_vmdata2_stream(d);
+	while (ex->tx_head) {
+		st_vmexec_txq *e = ex->tx_head;
+		if (!e->seq_done) {
+			uint32_t pn = e->prepare_n;
+			if (e->commit == ST_VMWINDOWS_COMMIT_CREDIT) {
+				/* Grantable room is a moving target: accepts
+				 * since the stage may have shrunk it, so clamp
+				 * to what's free now — a zero grant is
+				 * invalid wire, drop it (a later stage
+				 * covers the freed bytes). */
+				uint32_t room = 0;
+				if (!st_vmdata2_recv_room(d, e->channel, &room) ||
+				    !room || !(pn = pn < room ? pn : room)) {
+					ex->tx_head = e->next;
+					ex->tx_pending -= e->size;
+					free(e);
+					continue;
+				}
+				st_vmwire2_credit_encode(e->buf + ST_VMWIRE_HEADER, pn);
+			}
+			/* The lane's prepare step runs as the frame becomes the
+			 * active send — the send window admits only one staged
+			 * op at a time, so it cannot live at stage time. */
+			if (e->prepare && st_vmwindows_step(st_vmdata2_windows(d),
+			    st_vmdata2_key(d), e->channel, e->prepare, pn) < 0) {
+				st_vmdata2_free(d);
+				ex->d = NULL;
+				return -1;
+			}
+			uint64_t seq = *st_vmdata2_sequence(d);
+			for (int i = 0; i < 8; i++)
+				e->buf[24+i] = (uint8_t)(seq >> (56-8*i));
+			e->seq_done = 1;
+		}
+		ssize_t n = st_vmtls_write(s->tls, e->buf+e->used, e->size-e->used);
+		if (n == ST_VMTLS_AGAIN)
+			return 1;
+		if (n <= 0 || (size_t)n > e->size-e->used) {
+			st_vmdata2_free(d);
+			ex->d = NULL;
+			return -1;
+		}
+		e->used += (size_t)n;
+		if (e->used < e->size)
+			return 1;
+		(*st_vmdata2_sequence(d))++;
+		s->next_sequence++;
+		ex->tx_head = e->next;
+		ex->tx_pending -= e->size;
+		if (e->channel && st_vmwindows_step(st_vmdata2_windows(d),
+		    st_vmdata2_key(d), e->channel, e->commit, 0) < 0) {
+			free(e);
+			st_vmdata2_free(d);
+			ex->d = NULL;
+			return -1;
+		}
+		free(e);
+	}
+	ex->tx_tail = NULL;
+	return 0;
+}
+
+size_t st_vmexec_sendq_pending(const st_vmexec *ex)
+{
+	return ex->tx_pending;
+}
+
 /* ---- public ops ---- */
 
 st_vmexec *st_vmclient_exec(st_vmclient *c, const st_vmrequest *op,
@@ -387,14 +578,37 @@ int st_vmexec_recv_deadline(st_vmexec *ex, st_vmdata2_event *event, int64_t dead
 	j.copy = ex->copy;
 	if (deadline)
 		ex->deadline = deadline;
-	if (d2_op(ex, st_vmdata2_receive(ex->c->loop, ex->d, deadline, d2_done, &j), &j) < 0)
-		return -1;
-	if (event) {
-		*event = j.event;
-		if (event->size)
-			event->data = j.copy;
+	/* Chunked polls, not one blocking op: every pass flushes the outbox,
+	 * so a caller parked on a reply can never starve queued sends behind
+	 * a full socket. The bound mirrors vmdata2's begin(): zero is the
+	 * five-second data fence, positive is the caller's exact cap. */
+	int64_t bound = deadline > 0 ? deadline : st_mono_ns() + 5000000000LL;
+	for (;;) {
+		if (st_vmexec_sendq_flush(ex) < 0)
+			return -1;
+		int64_t step = st_mono_ns() + 20LL * 1000000;
+		if (step > bound)
+			step = bound;
+		int rc = d2_op(ex, st_vmdata2_poll(ex->c->loop, ex->d, step, d2_done, &j), &j);
+		if (rc < 0)
+			return -1;
+		if (rc == 0) {
+			if (event) {
+				*event = j.event;
+				if (event->size)
+					event->data = j.copy;
+			}
+			return 0;
+		}
+		if (st_mono_ns() >= bound) {
+			/* Expiry fences the owner exactly like a receive op's own
+			 * deadline firing. */
+			st_vmdata2_free(ex->d);
+			ex->d = NULL;
+			st_seterr("vmwire: receive deadline exceeded");
+			return -1;
+		}
 	}
-	return 0;
 }
 
 int st_vmexec_recv(st_vmexec *ex, st_vmdata2_event *event)
@@ -409,6 +623,8 @@ int st_vmexec_poll(st_vmexec *ex, st_vmdata2_event *event)
 {
 	d2_job j = {0};
 	j.copy = ex->copy;
+	if (st_vmexec_sendq_flush(ex) < 0)
+		return -1;
 	if (!ex->deadline)
 		ex->deadline = st_mono_ns() + 3600LL * 1000000000;
 	int rc = d2_op(ex, st_vmdata2_poll(ex->c->loop, ex->d,
@@ -543,6 +759,11 @@ void st_vmexec_close(st_vmexec *ex)
 {
 	if (!ex)
 		return;
+	while (ex->tx_head) {
+		st_vmexec_txq *e = ex->tx_head;
+		ex->tx_head = e->next;
+		free(e);
+	}
 	if (ex->d)
 		st_vmdata2_free(ex->d);
 	free(ex);

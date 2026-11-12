@@ -860,16 +860,21 @@ func (b *Broker) runExec(ctx context.Context, d *vmwire.ChannelData2, sb *sandbo
 			if !credited && stdinCap != 0 {
 				err := send(func(c context.Context) error { return bf.Grant(c, req.Stdin, stdinCap) })
 				if err != nil {
-					if errors.Is(err, vmwire.ErrQueueFull) {
-						continue
+					if !errors.Is(err, vmwire.ErrQueueFull) {
+						fail(err)
+						return
 					}
-					fail(err)
-					return
+					/* Outbox congestion: leave credited=false and run the
+					 * work/Poll pass anyway — reading the peer's frames is
+					 * what drains its writes and frees our outbox. The grant
+					 * retries on the next pass. */
+				} else {
+					credited = true
 				}
-				credited = true
 			}
 			// Surface pipe EOFs and drain-acks as lane frames, and pump any
 			// credited outbound bytes — all before blocking on receive.
+		work:
 			for {
 				done := true
 				select {
@@ -910,8 +915,13 @@ func (b *Broker) runExec(ctx context.Context, d *vmwire.ChannelData2, sb *sandbo
 				pcancel()
 				if err != nil {
 					if errors.Is(err, vmwire.ErrQueueFull) {
+						/* Outbox congestion: only Poll's inbound read lets
+						 * the peer drain our writes — retrying here spins
+						 * the work loop while the socket never gets read,
+						 * deadlocking full-duplex traffic. Break to Poll and
+						 * retry next pass; held/pending state survives. */
 						done = false
-						continue
+						break work
 					}
 					fail(err)
 					return
@@ -927,7 +937,7 @@ func (b *Broker) runExec(ctx context.Context, d *vmwire.ChannelData2, sb *sandbo
 						if err != nil {
 							if errors.Is(err, vmwire.ErrQueueFull) {
 								done = false
-								continue
+								break work
 							}
 							fail(err)
 							return
@@ -962,7 +972,7 @@ func (b *Broker) runExec(ctx context.Context, d *vmwire.ChannelData2, sb *sandbo
 							 * them before the send would silently destroy
 							 * credit and wedge the peer's sender for good. */
 							done = false
-							continue
+							break work
 						}
 						fail(err)
 						return
@@ -974,16 +984,17 @@ func (b *Broker) runExec(ctx context.Context, d *vmwire.ChannelData2, sb *sandbo
 					/* Drained claims the whole inbound lane reached the
 					 * child: a still-buffered lane or retained pendingStdin
 					 * would be truncated by the close below, so the claim
-					 * and the EOF both wait for a fully-drained lane. */
+					 * and the EOF both wait for a fully-drained lane. Break to
+					 * Poll — its inbound reads are what refill the lane. */
 					if bf.Buffered(req.Stdin) != 0 || len(pendingStdin) != 0 {
 						done = false
-						continue
+						break work
 					}
 					err = send(func(c context.Context) error { return bf.Drained(c, req.Stdin) })
 					if err != nil {
 						if errors.Is(err, vmwire.ErrQueueFull) {
 							done = false
-							continue
+							break work
 						}
 						fail(err)
 						return

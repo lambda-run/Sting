@@ -249,11 +249,16 @@ static void receive_step(st_vmdata2_pending *p)
 			if (n == ST_VMTLS_AGAIN) { watch(p, st_vmtls_want(tls)); return; }
 			if (n <= 0 || (size_t)n > need) { finish(p, ST_VMDATA2_REJECTED, NULL); return; }
 			p->raw_used += (size_t)n;
+			/* A poll's bound covers only the idle wait for the first
+			 * plaintext byte; once a frame is in flight it converts to the
+			 * normal data fence — a mid-frame expiry would tear down a
+			 * healthy session under load. */
+			if (p->poll)
+				p->deadline = st_mono_ns() + DATA2_TIMEOUT_NS;
 			if (p->raw_used < ST_VMWIRE_HEADER) continue;
 			st_vmwire_header h;
 			int dh = st_vmwire2_decode(&h, p->raw, sizeof p->raw);
 			int rh = dh < 0 ? -1 : (receive_header(p, &h) ? 0 : -2);
-			if (dh >= 0)
 			if (dh < 0 || rh < 0) {
 				finish(p, ST_VMDATA2_REJECTED, NULL); return;
 			}

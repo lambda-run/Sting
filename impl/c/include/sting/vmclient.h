@@ -80,6 +80,21 @@ int st_vmexec_reply(st_vmexec *, st_vmreply *out);
 /* The exec's transport fd, for polling alongside a local channel; -1 when
  * the data phase is gone. Readiness is advisory: TLS holds buffered state. */
 int st_vmexec_fd(const st_vmexec *);
+/* Outbox sends: stage a frame then let st_vmexec_poll/recv_deadline (or an
+ * explicit st_vmexec_sendq_flush) write it opportunistically — never mix
+ * with the synchronous send ops on one exec, which would jump the queue and
+ * publish out of order. Staging runs the lane's prepare step like the sync
+ * constructors; -1 fences the data owner. */
+int st_vmexec_sendq_data(st_vmexec *, uint32_t channel, const uint8_t *, size_t);
+int st_vmexec_sendq_end(st_vmexec *, uint32_t channel);
+int st_vmexec_sendq_drained(st_vmexec *, uint32_t channel);
+int st_vmexec_sendq_grant(st_vmexec *, uint32_t channel, uint32_t bytes);
+int st_vmexec_sendq_signal(st_vmexec *, uint8_t signal);
+/* Flush staged frames until the transport stalls: 1 pending, 0 empty, -1
+ * fenced. Never blocks — safe to call every pump pass. */
+int st_vmexec_sendq_flush(st_vmexec *);
+/* Unsent outbox bytes, for local backpressure on feed loops. */
+size_t st_vmexec_sendq_pending(const st_vmexec *);
 void st_vmexec_close(st_vmexec *);
 
 /* Capture-style convenience: exec a command, stream its stdout to out

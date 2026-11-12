@@ -109,7 +109,14 @@ the host with upload-time manifest-digest conflict checking, canonical-path
 validation and staged atomic writes, and `st_sandbox_free` destroys the
 sandbox. The C exec channel lifecycle mirrors the Go client's: receive-lane
 credit grants on stdout/stderr, a CREDIT wait before streaming stdin data,
-per-END DRAINED acknowledgements and settled-channel reply read.
+per-END DRAINED acknowledgements and settled-channel reply read. Sends are
+staged on a per-exec outbox (`st_vmexec_sendq_*`) that `st_vmexec_poll` and
+the chunked `st_vmexec_recv_deadline` flush opportunistically: lane window
+prepare steps run as a frame becomes the active send, the sequence publishes
+on first write, and a credit re-grant is clamped to the receive room left at
+flush time. A wedged TLS write can then no longer starve inbound drains —
+the full-duplex deadlock a blocking send hits when a stdin flood is answered
+by a stdout flood.
 
 Protocol parity is byte-exact: C and Go share the operation enum
 (create=1, exec=2, destroy=3, diff=4), channel-lane plan (stdin=1 send,
@@ -176,7 +183,13 @@ bridged to the guest's broker listener. For the production no-NIC
 Virtualization.framework guest, `sting-vzlaunch` (`vmvz/vzlaunch.swift`)
 binds the host path with `--vsock-unix` and its `VsockBridge` pipes each
 accepted connection to the guest's virtio-socket port where `vmbroker`
-listens (`--port`, default 1024). For non-VZ guests — the `sting-dev`
+listens (`--port`, default 1024). Both ends of a bridge run nonblocking
+and each direction gets its own thread: `VZVirtioSocketConnection`'s fd
+is blocking by default, so a single-threaded pump parked in `write()`
+starves inbound reads and deadlocks full-duplex traffic. A peer EOF
+half-closes the other direction, and a straggler thread is flagged and
+joined before the client fd closes so it cannot write into a reused
+descriptor. For non-VZ guests — the `sting-dev`
 Lima development VM (`tools/macos-vm.yaml`) — the broker instead listens
 on an AF_UNIX `--sock` path that a bridge exposes on the host. The Go
 frontend uses the identical chain (`internal/vmclient` →

@@ -162,6 +162,21 @@ fences the owner afterwards — a returned error means only that the outcome
 could not be written. The settled-only reply invariant
 (`vm-replies2.md`) therefore holds only on the success path.
 
+`SendSignal` (`ChannelData2.SendSignal`, C `st_vmdata2_signal` /
+`st_vmexec_signal`) writes one channel-0 Signal frame — one payload byte, a
+guest signal number — to the bound session's owner. Unlike `SendOutcome` it
+**commits** the sequence it consumes: the frame rides mid-flight next to lane
+traffic, so it must occupy a sequence number or the peer's continuous-sequence
+check would reject the next frame. No window is stepped and no lane flag
+changes; a Signal has no channel state of its own. Inbound, a channel-0 frame
+is a control event, not a lane violation: a whole Reply is stashed for the
+reply exchange as before, and a one-byte Signal is delivered to the receive
+callback as a non-terminal event (`ChannelEvent2.Signal` /
+`st_vmdata2_event.signal`) — any other channel-0 shape is a protocol fault.
+The broker's exec loop turns the event into a guest process-group signal;
+frontends use it to forward a host ^C/^\ to the remote exec, the only reach
+into an in-flight operation while dispatch serializes.
+
 ## Settlement semantics
 
 `LocallyEnded` / `st_vmdata2_locally_ended` reports only local receive-drain

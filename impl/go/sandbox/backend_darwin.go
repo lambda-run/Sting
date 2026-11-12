@@ -629,7 +629,7 @@ func sendStream(ctx context.Context, ed *vmclient.ExecData, ch uint32, data []by
 				if m > vmwire.MaxData {
 					m = vmwire.MaxData
 				}
-				if err := sendRetry(ctx, ed, func(c context.Context) error { return ed.SendData(c, ch, data[off:off+m]) }); err != nil {
+				if err := sendRetry(ctx, ed, func(c context.Context) error { return ed.SendData(c, ch, data[off:off+m]) }, nil); err != nil {
 					return err
 				}
 				off += m
@@ -645,7 +645,7 @@ func sendStream(ctx context.Context, ed *vmclient.ExecData, ch uint32, data []by
 		 * tears the conn down on POLLOUT timeout. Drain pending inbound frames
 		 * after every send so the buffer never fills and the ledger stays
 		 * current. */
-		if err := drainInbound(ctx, ed); err != nil {
+		if err := drainInbound(ctx, ed, nil); err != nil {
 			return err
 		}
 	}
@@ -656,16 +656,17 @@ func sendStream(ctx context.Context, ed *vmclient.ExecData, ch uint32, data []by
 // without blocking — Poll on a tiny deadline reports ErrIdle once the queue is
 // empty. It also re-grants receive credit and acks drained lanes so the peer
 // is never starved while the caller is busy writing.
-func drainInbound(ctx context.Context, ed *vmclient.ExecData) error {
+func drainInbound(ctx context.Context, ed *vmclient.ExecData, deliver func(vmwire.ChannelEvent2) error) error {
+	if deliver == nil {
+		deliver = func(vmwire.ChannelEvent2) error { return nil }
+	}
 	for {
 		/* The poll deadline must exceed the reader's pollEpsilon (1ms) or the
 		 * effective read window collapses to ~0 and Poll reports ErrIdle with
 		 * frames still buffered — the drain must actually read to relieve the
 		 * socket buffer. */
 		pollCtx, cancel := context.WithTimeout(ctx, 2*time.Millisecond)
-		rerr := ed.Poll(pollCtx, func(vmwire.ChannelEvent2) error {
-			return nil
-		})
+		rerr := ed.Poll(pollCtx, deliver)
 		cancel()
 		if rerr != nil {
 			if errors.Is(rerr, vmwire.ErrIdle) {
@@ -684,7 +685,7 @@ func drainInbound(ctx context.Context, ed *vmclient.ExecData) error {
 // ErrQueueFull is congestion, not a fence — the caller waits a beat and
 // resends. Inbound frames meanwhile accumulate in the session reader for
 // the caller's next Poll, so nothing is lost across phases.
-func sendRetry(ctx context.Context, ed *vmclient.ExecData, op func(context.Context) error) error {
+func sendRetry(ctx context.Context, ed *vmclient.ExecData, op func(context.Context) error, deliver func(vmwire.ChannelEvent2) error) error {
 	for {
 		err := op(ctx)
 		if !errors.Is(err, vmwire.ErrQueueFull) {
@@ -695,7 +696,7 @@ func sendRetry(ctx context.Context, ed *vmclient.ExecData, op func(context.Conte
 		 * down-write stalls until it tears the conn down (unix write EAGAIN
 		 * after its POLLOUT budget). Drain them while waiting so backpressure
 		 * alone never kills the connection. */
-		if derr := drainInbound(ctx, ed); derr != nil {
+		if derr := drainInbound(ctx, ed, deliver); derr != nil {
 			return derr
 		}
 		select {
@@ -1420,16 +1421,67 @@ func (p *remoteProcess) pump(stdinF, outF, errF *os.File) {
 	}()
 	ctx := context.Background()
 	go func() {
+		/* The child's output must not be dropped while this goroutine waits
+		 * on a credit grant or outbox congestion — forward delivered
+		 * output-lane events to the same sinks the settle loop uses. */
+		deliver := func(ev vmwire.ChannelEvent2) error {
+			if ev.Kind == vmwire.Data {
+				var w io.Writer
+				if ev.Channel == 2 {
+					w = outF
+				} else if ev.Channel == 3 {
+					w = errF
+				}
+				if w != nil {
+					w.Write(ev.Data)
+				}
+			}
+			return nil
+		}
 		if stdinF != nil {
 			buf := make([]byte, 4096)
 			for {
 				n, err := stdinF.Read(buf)
 				if n > 0 {
 					b := append([]byte(nil), buf[:n]...)
-					if p.edCall(func() error {
-						return sendRetry(ctx, p.ed, func(c context.Context) error { return p.ed.SendData(c, 1, b) })
-					}) != nil {
-						break
+					for len(b) > 0 {
+						if p.edReplyPending() {
+							break
+						}
+						stop := false
+						_ = p.edCall(func() error {
+							/* Data beyond the peer's granted window fences the
+							 * owner, so a large stream waits out a
+							 * drained-credit beat rather than racing the
+							 * broker's re-grants. */
+							avail, ok := p.ed.SendCredit(1)
+							if ok && avail > 0 {
+								m := len(b)
+								if uint32(m) > avail {
+									m = int(avail)
+								}
+								if m > vmwire.MaxData {
+									m = vmwire.MaxData
+								}
+								if serr := sendRetry(ctx, p.ed, func(c context.Context) error { return p.ed.SendData(c, 1, b[:m]) }, deliver); serr != nil {
+									stop = true
+									return serr
+								}
+								b = b[m:]
+								return nil
+							}
+							pollCtx, pcancel := context.WithTimeout(ctx, 50*time.Millisecond)
+							rerr := p.ed.Poll(pollCtx, deliver)
+							pcancel()
+							if rerr != nil && !errors.Is(rerr, vmwire.ErrIdle) {
+								stop = true
+								return rerr
+							}
+							return nil
+						})
+						if stop {
+							break
+						}
 					}
 				}
 				if err != nil {
@@ -1437,7 +1489,7 @@ func (p *remoteProcess) pump(stdinF, outF, errF *os.File) {
 				}
 			}
 		}
-		_ = p.edCall(func() error { return sendRetry(ctx, p.ed, func(c context.Context) error { return p.ed.SendEnd(c, 1) }) })
+		_ = p.edCall(func() error { return sendRetry(ctx, p.ed, func(c context.Context) error { return p.ed.SendEnd(c, 1) }, deliver) })
 	}()
 	// A terminal reply ends the data phase pre-settlement — WaitReply
 	// drains it from the session stash. The stash check is the loop bound

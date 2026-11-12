@@ -22,11 +22,18 @@ Two new kinds exist **only** in v2:
 | --- | --- | --- | --- | --- |
 | credit | 8 | nonzero | nonzero | exactly 8 |
 | drained | 9 | nonzero | nonzero | exactly 0 |
+| signal | 10 | nonzero | exactly 0 | exactly 1 |
 
 Every kind requires a nonzero sequence. Unknown kinds/versions, bad magic,
 reserved data, invalid field combinations and length violations fail. The v1
-encoder rejects kinds 8/9; the v1 decoder rejects every version-2 header. The v2
+encoder rejects kinds 8..10; the v1 decoder rejects every version-2 header. The v2
 decoder rejects every version-1 header, including otherwise valid old kinds.
+
+A signal frame's single payload byte is a guest (Linux) signal number the
+broker delivers to the exec's process group. It rides the exec's own channel-0
+control lane because dispatch serializes operations — an in-flight exec is only
+reachable on its own session. It consumes exactly one sequence like lane
+traffic; it is not terminal for the data phase.
 Explicit version selection is local trusted configuration, not inferred from
 received bytes.
 
