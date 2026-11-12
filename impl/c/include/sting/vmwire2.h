@@ -7,6 +7,10 @@
  * version-2 headers. No v2 TLS/hello, endpoint, dispatcher or exec enabled. */
 #define ST_VMWIRE2_CREDIT 8
 #define ST_VMWIRE2_DRAINED 9
+/* Channel-0 control frame whose single payload byte is a guest signal
+ * number for the exec's process group: dispatch is serialized, so an
+ * in-flight exec is reachable only on its own session. */
+#define ST_VMWIRE2_SIGNAL 10
 #define ST_VMWIRE2_MAX_CREDIT 1048576
 int st_vmwire2_encode(uint8_t out[ST_VMWIRE_HEADER], const st_vmwire_header *);
 int st_vmwire2_decode(st_vmwire_header *, const uint8_t *, size_t);

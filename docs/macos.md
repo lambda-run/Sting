@@ -135,9 +135,12 @@ the sandbox path:
   guest workspace and rewrites `/dev/fd/N` references so the rcfile and
   live channel pipes reach the guest. The broker drains interactive stdin
   every iteration rather than only at EOF, so `Exec` commands reach bash
-  while it runs. `remoteProcess.Signal` closes the conn to kill the guest
-  exec, so `sleep`/`timeout` cancellation and shell restart work; the full
-  `TestRunChecksTimeoutsAndBudget` cancellation path passes.
+  while it runs. `remoteProcess.Signal` sends a channel-0 Signal frame to
+  the broker, which signals the guest child's process group — real
+  trappable semantics with the reply carrying the true termination —
+  falling back to conn-close only when the exec's wire owner is already
+  dead; `sleep`/`timeout` cancellation and shell restart work, and the
+  full `TestRunChecksTimeoutsAndBudget` cancellation path passes.
 - **File tools write the guest**: `sandbox.Root` (`guestRoot` on Darwin,
   `osRoot` on Linux) issues `cat`/`stat`/`rm`/`mkdir`/`ln`/`mv`/`chmod`
   execs into the guest workspace, so `w.dir` stays the original host tree
@@ -368,7 +371,7 @@ tickets/resumption/renegotiation/compression, a 5 s handshake deadline,
 32-byte `STVM` headers (kind, length, channel, request, strictly
 increasing per-direction sequence) with kinds
 HELLO/REQUEST/REPLY/DATA/END/CANCEL/ERROR plus the v2-only CREDIT
-(8-byte grant) and DRAINED; DATA payloads cap at `ST_VMWIRE_MAX_DATA`
+(8-byte grant), DRAINED and SIGNAL; DATA payloads cap at `ST_VMWIRE_MAX_DATA`
 (64 KiB), whole payloads at 1 MiB. Above framing sit the typed layers,
 mirrored byte-exact between C and Go: `vmhello2` contract + channel
 budget negotiation, `vmchannels2` sessions, `vmadmission2` exchanges
@@ -389,8 +392,25 @@ in a final pre-fence drain), so `WaitReply` still consumes the owed
 outcome — which both frontends report as exit 127, the can't-execute
 convention, with the broker's stderr-lane diagnostic above it. Lane
 maintenance sends (credit re-grants, drained acks) therefore only run
-on an idle poll beat, never immediately after a delivered frame. The
-specs live in `spec/vm-*.md` with shared Go↔C test vectors.
+on an idle poll beat, never immediately after a delivered frame.
+SIGNAL is the exec's in-band interrupt: a channel-0 frame whose single
+payload byte is a Linux guest signal number, consuming one sequence
+like lane traffic. The client's `SendSignal` (Go `ExecData.SendSignal`,
+C `st_vmexec_signal`) writes it mid-exec — a separate conn's operation
+would serialize behind the running exec — the broker's wire loop reads
+it as a control event and calls `p.Signal`, and because exec spawns
+carry `proc.Spec.Setpgid` (a `flagSetpgid` bit through the guest's
+spawn wire) the signal reaches the child's whole process group like a
+host foreground ^C. Frontends forward SIGINT/SIGQUIT: Go `oneShot`
+notifies a forwarder into `remoteProcess.Signal` (translating the
+divergent Darwin numbers); C installs `guest_sig_*` watch/restore and
+polls the flag inside the 20 ms `st_vmexec_poll` beat, restoring the
+caller's disposition and re-raising on unwind so the signal still
+applies locally. The exec then completes normally — the reply carries
+`Signaled` with the real guest signal, mapped to `128+signal` on both
+frontends (verified live: ^C on `sleep`/`sh -c` children and `env run`
+returns 130, ^\ returns 131).
+The specs live in `spec/vm-*.md` with shared Go↔C test vectors.
 
 **Sandbox networking.** `no_net` maps to `sandbox.Options.NoNet` — a
 private `CLONE_NEWNET` namespace with loopback down, fully isolated.

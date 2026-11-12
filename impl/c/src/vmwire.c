@@ -35,6 +35,8 @@ static bool valid2(const st_vmwire_header *h)
 	if (h->kind == ST_VMWIRE2_CREDIT || h->kind == ST_VMWIRE2_DRAINED)
 		return h->sequence && h->request && h->channel &&
 			((h->kind == ST_VMWIRE2_CREDIT && h->length == 8) || (h->kind == ST_VMWIRE2_DRAINED && !h->length));
+	if (h->kind == ST_VMWIRE2_SIGNAL)
+		return h->sequence && h->request && !h->channel && h->length == 1;
 	return valid(h);
 }
 

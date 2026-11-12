@@ -574,6 +574,9 @@ func (s *Sandbox) Spawn(spec proc.Spec) (proc.Process, error) {
 	if spec.Setctty {
 		flags |= flagSetctty
 	}
+	if spec.Setpgid {
+		flags |= flagSetpgid
+	}
 	env := spec.Env
 	if env == nil && s.env {
 		env = s.Environ(os.Getenv("TERM")) // no host variable passes through
@@ -618,6 +621,7 @@ func (s *Sandbox) Spawn(spec proc.Spec) (proc.Process, error) {
 			return nil, fmt.Errorf("sandbox: spawn: %w", err)
 		}
 		p.pid = hostPid
+		p.group = spec.Setpgid
 		return p, nil
 	case err := <-s.spawnErr:
 		return nil, err
@@ -737,16 +741,23 @@ type process struct {
 	pidfd  int // -1 once exited
 	status int
 	err    error
+	group  bool // spawned a process-group leader (proc.Spec.Setpgid)
 }
 
 func (p *process) Pid() int { return p.pid }
 
 // Signal sends sig through a pidfd, so it can never hit a recycled pid.
+// A group-leader child (Spec.Setpgid) additionally gets kill(-pgid): the
+// pidfd only names the leader, while a forwarded terminal signal must
+// reach children the process forked — the shape ^C has on a host pgroup.
 func (p *process) Signal(sig syscall.Signal) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.pidfd < 0 {
 		return os.ErrProcessDone
+	}
+	if p.group && p.pid != 0 {
+		_ = syscall.Kill(-p.pid, sig)
 	}
 	_, _, errno := syscall.Syscall6(sysPidfdSendSignal, uintptr(p.pidfd), uintptr(sig), 0, 0, 0, 0)
 	if errno != 0 {

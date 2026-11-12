@@ -29,7 +29,9 @@ type WaitStatuser interface {
 // Spec describes a process to start. Files[i] becomes fd i in the child
 // (so Files[0..2] are stdin/stdout/stderr); a nil entry leaves that fd
 // closed. Setsid starts a new session; Setctty additionally makes Files[0]
-// its controlling terminal (PTY children). Path is the program to run when
+// its controlling terminal (PTY children). Setpgid makes the child its own
+// process-group leader so Signal can reach the whole group — the shape a
+// terminal's ^C has on the foreground group. Path is the program to run when
 // it differs from Argv[0] (a login shell's argv[0] is "-bash"); "" runs
 // Argv[0]. A Path or Argv[0] without a slash is looked up in the PATH of Env.
 type Spec struct {
@@ -40,6 +42,7 @@ type Spec struct {
 	Files   []*os.File
 	Setsid  bool
 	Setctty bool
+	Setpgid bool
 }
 
 // Spawner starts a process somewhere.
@@ -73,20 +76,33 @@ func (Host) Spawn(spec Spec) (Process, error) {
 			Setsid:  spec.Setsid,
 			Setctty: spec.Setctty,
 			Ctty:    0,
+			Setpgid: spec.Setpgid,
 		},
 	}
 	p, err := os.StartProcess(path, spec.Argv, attr)
 	if err != nil {
 		return nil, err
 	}
-	return &osProcess{p}, nil
+	return &osProcess{p: p, group: spec.Setpgid}, nil
 }
 
-type osProcess struct{ p *os.Process }
+type osProcess struct {
+	p     *os.Process
+	group bool
+}
 
 func (o *osProcess) Pid() int { return o.p.Pid }
 
-func (o *osProcess) Signal(sig syscall.Signal) error { return o.p.Signal(sig) }
+// Signal sends sig to the process — to its whole process group when the
+// spec made it a group leader, matching terminal group delivery. The
+// direct signal still goes to the leader: kill(-pgid) alone loses the
+// reap-owner status on a pid the caller itself must wait on.
+func (o *osProcess) Signal(sig syscall.Signal) error {
+	if o.group {
+		_ = syscall.Kill(-o.p.Pid, sig)
+	}
+	return o.p.Signal(sig)
+}
 
 // WaitStatus reaps the child and returns the raw wait status word.
 func (o *osProcess) WaitStatus() (int, error) {

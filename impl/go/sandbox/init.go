@@ -250,6 +250,7 @@ func (st *initState) spawn(m message) {
 			Setsid:    flags&flagSetsid != 0,
 			Setctty:   flags&flagSetctty != 0,
 			Ctty:      0,
+			Setpgid:   flags&flagSetpgid != 0,
 			Pdeathsig: syscall.SIGKILL,
 		},
 	}

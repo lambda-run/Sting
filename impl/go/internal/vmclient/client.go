@@ -423,6 +423,13 @@ func (e *ExecData) SendDrained(ctx context.Context, ch uint32) error {
 	return e.d.SendDrained(ctx, ch)
 }
 
+// SendSignal asks the broker to signal the exec's guest process group —
+// the only way to reach an in-flight exec, since dispatch serializes all
+// requests and a second control connection would queue behind this one.
+func (e *ExecData) SendSignal(ctx context.Context, sig uint8) error {
+	return e.d.SendSignal(ctx, sig)
+}
+
 // SendCredit returns the committed peer credit for a data send on ch.
 func (e *ExecData) SendCredit(ch uint32) (uint32, bool) { return e.d.SendCredit(ch) }
 func (e *ExecData) RecvWindow(ch uint32) (credit, buffered, limit uint32, ok bool) {

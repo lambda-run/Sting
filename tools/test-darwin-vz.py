@@ -17,10 +17,12 @@ import http.server
 import os
 from pathlib import Path
 import shutil
+import signal
 import socket
 import subprocess
 import tempfile
 import threading
+import time
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -231,6 +233,25 @@ class VZAcceptance(unittest.TestCase):
         r = sandbox(proj, "/no/such/program", "arg")
         self.assertNotEqual(r.returncode, 0)
         self.assertTrue(r.stderr.strip(), "expected a diagnostic")
+
+    def test_signal_forwarding(self):
+        """SIGINT to the frontend kills the guest process over the wire
+        Signal frame: the reply carries the real Signaled termination —
+        128+2 locally — not a conn-close exit, and the guest does not
+        run out the sleep."""
+        proj = self.make({"a.txt": "x\n"})
+        proc = subprocess.Popen(
+            [str(BINARY), "sandbox", "-dir", str(proj), "--", "sleep", "30"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            time.sleep(4)  # let the exec reach the guest
+            sent = time.monotonic()
+            proc.send_signal(signal.SIGINT)
+            _, err = proc.communicate(timeout=30)
+        finally:
+            proc.kill()
+        self.assertEqual(proc.returncode, 130, err)
+        self.assertLess(time.monotonic() - sent, 20, "guest ran out the sleep after SIGINT")
 
     def test_serialized_sessions_one_sandbox(self):
         """One run is create -> upload-exec -> exec -> diff -> destroy over

@@ -924,3 +924,54 @@ func TestChannelData2SaturatedSocketFences(t *testing.T) {
 		t.Fatalf("saturated write outlived its bound: %v", elapsed)
 	}
 }
+
+func TestChannelData2SignalFrame(t *testing.T) {
+	ctx := context.Background()
+
+	// Server → client direction: a Signal on channel 0 delivers as an event
+	// and leaves the owner live — it is not a terminal Reply.
+	p := newDataPair2Wrap(t, false)
+	rawFrame2(t, p.serverRaw, Header{Kind: Signal, Length: 1, Channel: 0,
+		Request: p.key.Request, Sequence: 3}, []byte{2})
+	got := receiveEvent2(t, p.client, Signal, 0)
+	if got.Signal != 2 {
+		t.Fatalf("signal byte %d", got.Signal)
+	}
+	if !p.client.live() {
+		t.Fatal("signal fenced the owner")
+	}
+	p.client.Close()
+
+	// Client → broker direction: SendSignal consumes exactly one sequence
+	// number, so a lane frame behind it stays continuous.
+	p = newDataPair2(t)
+	if err := p.client.SendSignal(ctx, 9); err != nil {
+		t.Fatal("send signal", err)
+	}
+	got = receiveEvent2(t, p.server, Signal, 0)
+	if got.Signal != 9 {
+		t.Fatalf("signal byte %d", got.Signal)
+	}
+	if err := p.server.GrantCredit(ctx, 1, 4); err != nil {
+		t.Fatal("grant stdin credit", err)
+	}
+	receiveEvent2(t, p.client, Credit2, 1)
+	if err := p.client.SendData(ctx, 1, []byte("ping")); err != nil {
+		t.Fatal("data after signal", err)
+	}
+	if ev := receiveEvent2(t, p.server, Data, 1); string(ev.Data) != "ping" {
+		t.Fatalf("data after signal %q", ev.Data)
+	}
+
+	// Malformed control-lane shapes are refused at encode: the header
+	// codec enforces the signal's fixed shape, not just the receive policy.
+	for _, h := range []Header{
+		{Kind: Signal, Length: 2, Channel: 0, Request: p.key.Request, Sequence: 3},
+		{Kind: Signal, Length: 1, Channel: 1, Request: p.key.Request, Sequence: 3},
+		{Kind: Signal, Length: 0, Channel: 0, Request: p.key.Request, Sequence: 3},
+	} {
+		if _, err := EncodeHeader2(h); err == nil {
+			t.Fatalf("malformed signal header %+v encoded", h)
+		}
+	}
+}

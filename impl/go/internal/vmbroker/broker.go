@@ -731,7 +731,7 @@ func (b *Broker) runExec(ctx context.Context, d *vmwire.ChannelData2, sb *sandbo
 		spawner = proc.Host{}
 	}
 	p, err := spawner.Spawn(proc.Spec{Argv: req.Argv, Dir: filepath.Join(sb.Lower(), req.Cwd), Env: procEnv(req),
-		Files: []*os.File{stdinR, stdoutW, stderrW}})
+		Files: []*os.File{stdinR, stdoutW, stderrW}, Setpgid: true})
 	stdinR.Close()
 	stdoutW.Close()
 	stderrW.Close()
@@ -1009,6 +1009,12 @@ func (b *Broker) runExec(ctx context.Context, d *vmwire.ChannelData2, sb *sandbo
 			err := bf.Poll(pollCtx, func(ev vmwire.ChannelEvent2) error {
 				if ev.Kind == vmwire.End && ev.Channel == req.Stdin {
 					stdinEOF = true
+				}
+				if ev.Kind == vmwire.Signal {
+					// The client forwarded a host signal (e.g. ^C): deliver
+					// it to the child's process group so a `sh -c` chain
+					// dies together, like the host foreground pgroup.
+					p.Signal(syscall.Signal(ev.Signal))
 				}
 				return nil
 			})

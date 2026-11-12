@@ -64,6 +64,9 @@ bool st_vmexec_recv_room(st_vmexec *, uint32_t channel, uint32_t *);
 int st_vmexec_send_data(st_vmexec *, uint32_t channel, const uint8_t *, size_t);
 int st_vmexec_send_end(st_vmexec *, uint32_t channel);
 int st_vmexec_send_drained(st_vmexec *, uint32_t channel);
+/* Forward one guest signal to the exec's process group over the channel-0
+ * control lane — the only reach into an in-flight exec. */
+int st_vmexec_signal(st_vmexec *, uint8_t sig);
 /* Receive one channel frame into event; 0 ok, -1 fences the owner.
  * deadline == 0: the wire's receive fence; > 0: the caller's exact cap
  * (persistent execs bound far past the fence — e.g. the lease TTL). */

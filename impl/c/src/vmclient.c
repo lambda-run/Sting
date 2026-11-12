@@ -372,6 +372,15 @@ int st_vmexec_send_drained(st_vmexec *ex, uint32_t ch)
 	d2_job j = {0};
 	return d2_op(ex, st_vmdata2_send_drained(ex->c->loop, ex->d, ch, ex->deadline, d2_done, &j), &j);
 }
+
+/* A forwarded terminal signal (the user's ^C): the broker delivers the
+ * guest-numbered byte to the exec's process group and the real reaped
+ * status rides the completion reply — no fabricated local status. */
+int st_vmexec_signal(st_vmexec *ex, uint8_t sig)
+{
+	d2_job j = {0};
+	return d2_op(ex, st_vmdata2_signal(ex->c->loop, ex->d, sig, ex->deadline, d2_done, &j), &j);
+}
 int st_vmexec_recv_deadline(st_vmexec *ex, st_vmdata2_event *event, int64_t deadline)
 {
 	d2_job j = {0};

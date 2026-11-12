@@ -27,6 +27,9 @@ type ChannelEvent2 struct {
 	Channel uint32
 	Data    []byte
 	Credit  uint64
+	// Signal carries the payload byte of a channel-0 Signal frame — a
+	// guest signal number for the exec's process group.
+	Signal uint8
 }
 
 // ChannelData2 owns the data/EOF/credit/drain phase for one already-admitted
@@ -328,13 +331,15 @@ func (d *ChannelData2) receive(ctx context.Context, deliver func(ChannelEvent2) 
 				return ErrWindow
 			}
 			if h.Channel == 0 {
-				// Channel-0 control frames belong to the reply exchange,
-				// not a data lane — but only a whole Reply frame may pass;
-				// any other control-lane shape is a protocol fault.
-				if h.Kind != Reply || h.Length != ReplySize {
-					return ErrWindow
+				// Channel-0 control frames belong to the reply exchange
+				// (and to exec signalling), not a data lane — only a whole
+				// Reply or a one-byte Signal may pass; any other
+				// control-lane shape is a protocol fault.
+				if h.Kind == Reply && h.Length == ReplySize ||
+					h.Kind == Signal && h.Length == 1 {
+					return nil
 				}
-				return nil
+				return ErrWindow
 			}
 			dir, limit, ok := d.windows.lane(h.Channel)
 			if !ok {
@@ -366,6 +371,16 @@ func (d *ChannelData2) receive(ctx context.Context, deliver func(ChannelEvent2) 
 			}
 		})
 		if err == nil && frame.Channel == 0 {
+			if frame.Kind == Signal {
+				// An inbound signal request is one received frame like
+				// any other — deliver it and end this receive; unlike a
+				// stashed Reply it is not terminal for the data phase.
+				if derr := deliver(ChannelEvent2{Kind: Signal, Channel: 0, Signal: frame.Payload[0]}); derr != nil {
+					return d.failNow(final, ctx, disarm, derr)
+				}
+				o.reader.setDeadline(time.Time{})
+				return d.end(final, ctx, disarm, poll)
+			}
 			// A control-lane frame the reply exchange owns — queue it and
 			// keep reading rather than delivering it to a lane deliver.
 			o.stash(frame)
@@ -605,6 +620,28 @@ func (d *ChannelData2) SendOutcome(ctx context.Context, reply BrokerReply) error
 		return ErrWindow
 	}
 	return sendSessionFrame(ctx, d.session, d.sequence, Reply, d.key.Request, payload)
+}
+
+// SendSignal writes a channel-0 Signal frame asking the broker to deliver a
+// guest signal to the exec's process group. Unlike SendOutcome it commits the
+// sequence it consumes: the frame rides mid-flight next to lane traffic, and
+// the peer's continuous-sequence check admits one frame per sequence number.
+func (d *ChannelData2) SendSignal(ctx context.Context, sig uint8) error {
+	final, err := d.begin(ctx, false)
+	if err != nil {
+		return err
+	}
+	if sig == 0 || d.sequence == ^uint64(0) {
+		d.busy = false
+		d.fail()
+		return ErrWindow
+	}
+	if err := sendSessionFrame(ctx, d.session, d.sequence, Signal, d.key.Request, []byte{sig}); err != nil {
+		return d.failNow(final, ctx, func() {}, ErrWindow)
+	}
+	d.sequence++
+	d.session.sequence = d.sequence
+	return d.end(final, ctx, func() {}, false)
 }
 
 // SendOutcome writes one Completed reply frame bound to request on a session

@@ -169,11 +169,12 @@ static bool receive_header(st_vmdata2_pending *p, const st_vmwire_header *h)
 	if (h->request != d->key.request) return false;
 	p->channel = h->channel;
 	p->kind = h->kind;
-	/* Channel-0 control frames (a terminal Reply landing mid-drain) belong
-	 * to the reply exchange: complete() stashes them for the pending reply
-	 * reader instead of delivering a lane event. */
+	/* Channel-0 control frames belong to the control lane, not a data
+	 * lane: a terminal Reply is stashed for the reply exchange, a Signal
+	 * is delivered as an event — any other shape is a protocol fault. */
 	if (!h->channel)
-		return h->kind == ST_VMWIRE_REPLY && h->length == ST_VMREPLY_SIZE;
+		return (h->kind == ST_VMWIRE_REPLY && h->length == ST_VMREPLY_SIZE) ||
+			(h->kind == ST_VMWIRE2_SIGNAL && h->length == 1);
 	uint8_t direction;
 	if (!st_vmwindows_lane(d->windows, h->channel, &direction, &p->limit)) return false;
 	switch (h->kind) {
@@ -217,7 +218,9 @@ static void complete(st_vmdata2_pending *p)
 		finish(p, ST_VMDATA2_RECEIVED, &event);
 		return;
 	}
-	if (dec->header.kind == ST_VMWIRE_DATA) {
+	if (dec->header.kind == ST_VMWIRE2_SIGNAL) {
+		event.signal = dec->payload[0];
+	} else if (dec->header.kind == ST_VMWIRE_DATA) {
 		event.data = dec->payload; event.size = dec->header.length;
 		if (st_vmwindows_step(d->windows, &d->key, event.channel, ST_VMWINDOWS_RELEASE_DATA,
 		    (uint32_t)event.size) < 0) result = ST_VMDATA2_REJECTED;
@@ -354,7 +357,9 @@ static void send_step(st_vmdata2_pending *p)
 		}
 		d->sequence++;
 		d->session->stream->next_sequence++;
-		if (st_vmwindows_step(d->windows, &d->key, p->channel, p->commit, 0) < 0) {
+		/* Channel-0 control frames (Signal) have no lane — the sequence
+		 * commit above is all the accounting they get. */
+		if (p->channel && st_vmwindows_step(d->windows, &d->key, p->channel, p->commit, 0) < 0) {
 			finish(p, ST_VMDATA2_REJECTED, NULL); return;
 		}
 		st_vmdata2_event event = {.kind = p->kind, .channel = p->channel, .credit = p->credit};
@@ -426,6 +431,20 @@ st_vmdata2_pending *st_vmdata2_send_drained(st_loop *loop, st_vmdata2 *d, uint32
 	if (!lane(d, channel, ST_VMWINDOWS_RECEIVE, &direction, &limit) ||
 	    st_vmwindows_step(d->windows, &d->key, channel, ST_VMWINDOWS_PREPARE_DRAINED, 0) < 0 ||
 	    prepare_send(p, ST_VMWIRE2_DRAINED, channel, NULL, 0, ST_VMWINDOWS_COMMIT_DRAINED, 0) < 0) {
+		fence(d); free(p->tx); free(p); return NULL;
+	}
+	return arm_send(p);
+}
+
+/* One channel-0 Signal frame carrying a guest signal number: the only
+ * reach into an in-flight exec, since dispatch serializes the broker's
+ * ops. No lane or window step — the sequence commit alone accounts it. */
+st_vmdata2_pending *st_vmdata2_signal(st_loop *loop, st_vmdata2 *d, uint8_t sig,
+	int64_t deadline, st_vmdata2_done done, void *ud)
+{
+	st_vmdata2_pending *p = begin(loop, d, deadline, done, ud, true);
+	if (!p) return NULL;
+	if (!sig || prepare_send(p, ST_VMWIRE2_SIGNAL, 0, &sig, 1, 0, 0) < 0) {
 		fence(d); free(p->tx); free(p); return NULL;
 	}
 	return arm_send(p);

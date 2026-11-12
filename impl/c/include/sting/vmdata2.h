@@ -14,6 +14,7 @@ typedef struct {
 	const uint8_t *data;
 	size_t size;
 	uint64_t credit;
+	uint8_t signal;   /* payload byte of a ST_VMWIRE2_SIGNAL event */
 } st_vmdata2_event;
 
 enum st_vmdata2_result {
@@ -71,6 +72,11 @@ st_vmdata2_pending *st_vmdata2_send_end(st_loop *, st_vmdata2 *, uint32_t channe
 /* Local receive-drain acknowledgement only after all bytes were delivered and
  * EOF was received. Not process/resource cleanup. Full-write commit only. */
 st_vmdata2_pending *st_vmdata2_send_drained(st_loop *, st_vmdata2 *, uint32_t channel,
+	int64_t deadline, st_vmdata2_done, void *);
+/* One channel-0 Signal frame carrying a guest signal number — the only reach
+ * into an in-flight exec (dispatch serializes the broker's ops). No lane or
+ * window accounting; the sequence commit alone orders it against lane traffic. */
+st_vmdata2_pending *st_vmdata2_signal(st_loop *, st_vmdata2 *, uint8_t sig,
 	int64_t deadline, st_vmdata2_done, void *);
 /* Cancel is silent and fences/frees the owner. Free once; a completed pending
  * may be freed from its callback. Callers must cancel before freeing an owner. */

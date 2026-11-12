@@ -27,6 +27,13 @@ const (
 	End
 	Cancel
 	Error
+	_ // 8-9 are Credit2/Drained2 in frame2.go
+	_
+	// Signal is a channel-0 control frame carrying one payload byte: a
+	// guest signal number the broker delivers to the exec's process group.
+	// It rides the exec's own session because dispatch is serialized — an
+	// in-flight exec can only be reached on its own connection.
+	Signal Kind = 10
 )
 
 var (

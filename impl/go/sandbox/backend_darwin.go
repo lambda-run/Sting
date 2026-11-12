@@ -1517,14 +1517,80 @@ func (p *remoteProcess) pump(stdinF, outF, errF *os.File) {
 // process is addressed through its data session, not a host pid.
 func (p *remoteProcess) Pid() int { return 0 }
 
-// Signal terminates the guest process: closing the wire connection cancels
-// the exec's session, which makes the broker kill the child process group —
-// the only control path a remote pid space exposes is its session lifetime.
+// Signal forwards sig to the guest process over the exec's channel-0
+// control lane — the only path that reaches an in-flight exec, since the
+// broker serializes dispatch and a second conn would queue behind it. The
+// wire carries Linux guest numbers: darwin syscall.Signal values diverge
+// from Linux for the BSD-extended set, so translate what callers pass.
+// A dead send means the exec already ended — fall back to session close,
+// which still cancels any in-flight dispatch on the broker.
 func (p *remoteProcess) Signal(sig syscall.Signal) error {
-	if p.conn != nil {
+	select {
+	case <-p.done:
+		return os.ErrProcessDone
+	default:
+	}
+	guest, ok := guestSignal(sig)
+	if !ok {
+		return fmt.Errorf("sandbox: unsupported signal %d", sig)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	err := p.edCall(func() error { return p.ed.SendSignal(ctx, guest) })
+	cancel()
+	if err != nil && p.conn != nil {
 		p.conn.Close()
 	}
 	return nil
+}
+
+// guestSignal maps Darwin host signal numbers onto Linux guest ones — the
+// wire protocol speaks guest numbers. The POSIX set matches; the
+// BSD-extended set diverges (SIGUSR1 is 30 here, 10 there; SIGBUS is 10
+// here, 7 there), so the whole range is spelled out rather than ranged.
+func guestSignal(sig syscall.Signal) (uint8, bool) {
+	switch sig {
+	case syscall.SIGHUP, syscall.SIGINT, syscall.SIGQUIT, syscall.SIGILL,
+		syscall.SIGTRAP, syscall.SIGABRT, syscall.SIGFPE, syscall.SIGKILL,
+		syscall.SIGSEGV, syscall.SIGPIPE, syscall.SIGALRM, syscall.SIGTERM:
+		return uint8(sig), true // identical POSIX numbering
+	case syscall.SIGBUS:
+		return 7, true
+	case syscall.SIGSYS:
+		return 31, true
+	case syscall.SIGURG:
+		return 23, true
+	case syscall.SIGSTOP:
+		return 19, true
+	case syscall.SIGTSTP:
+		return 20, true
+	case syscall.SIGCONT:
+		return 18, true
+	case syscall.SIGCHLD:
+		return 17, true
+	case syscall.SIGTTIN:
+		return 21, true
+	case syscall.SIGTTOU:
+		return 22, true
+	case syscall.SIGIO:
+		return 29, true
+	case syscall.SIGXCPU:
+		return 24, true
+	case syscall.SIGXFSZ:
+		return 25, true
+	case syscall.SIGVTALRM:
+		return 26, true
+	case syscall.SIGPROF:
+		return 27, true
+	case syscall.SIGWINCH:
+		return 28, true
+	case syscall.SIGUSR1:
+		return 10, true
+	case syscall.SIGUSR2:
+		return 12, true
+	}
+	// SIGEMT, SIGINFO and the rest of the BSD-only set have no guest
+	// equivalent — report it rather than deliver the wrong signal.
+	return 0, false
 }
 
 func (p *remoteProcess) Wait() (int, error) {

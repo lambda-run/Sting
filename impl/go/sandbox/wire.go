@@ -41,6 +41,7 @@ const (
 
 	flagSetsid  = 1
 	flagSetctty = 2
+	flagSetpgid = 4
 
 	packetSize = 32 << 10 // payload bytes per packet, well under the default unix datagram limit
 	maxMessage = 8 << 20  // bound on a reassembled message

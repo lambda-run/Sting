@@ -724,6 +724,86 @@ static int reply_status(const st_vmreply *r)
 	return -1;
 }
 
+/* Terminal signal forwarding: on Linux the exec'd command shares sting's
+ * process group and ^C reaches it from the terminal; on Darwin the child
+ * runs in the guest, outside every host group, so the frontend catches
+ * SIGINT/SIGQUIT and forwards the guest-numbered byte over the exec's
+ * channel-0 control lane. The broker delivers it to the child's process
+ * group and the real reaped status rides the completion reply. */
+static volatile sig_atomic_t guest_sig;
+
+static void on_guest_sig(int sig) { guest_sig = sig; }
+
+/* Darwin signal numbers diverge from Linux for the BSD-extended set —
+ * SIGUSR1 is 30 here, 10 there; SIGBUS 10 here, 7 there — so the whole
+ * range is spelled out rather than ranged. Zero means no guest equivalent
+ * (SIGEMT, SIGINFO): the signal is dropped, never mistranslated. */
+static int guest_sig_linux(int sig)
+{
+	switch (sig) {
+	case SIGHUP: case SIGINT: case SIGQUIT: case SIGILL:
+	case SIGTRAP: case SIGABRT: case SIGFPE: case SIGKILL:
+	case SIGSEGV: case SIGPIPE: case SIGALRM: case SIGTERM:
+		return sig;
+	case SIGBUS:    return 7;
+	case SIGSYS:    return 31;
+	case SIGURG:    return 23;
+	case SIGSTOP:   return 19;
+	case SIGTSTP:   return 20;
+	case SIGCONT:   return 18;
+	case SIGCHLD:   return 17;
+	case SIGTTIN:   return 21;
+	case SIGTTOU:   return 22;
+	case SIGIO:     return 29;
+	case SIGXCPU:   return 24;
+	case SIGXFSZ:   return 25;
+	case SIGVTALRM: return 26;
+	case SIGPROF:   return 27;
+	case SIGWINCH:  return 28;
+	case SIGUSR1:   return 10;
+	case SIGUSR2:   return 12;
+	}
+	return 0;
+}
+
+/* Forward a caught terminal signal to the guest exec group. */
+static void guest_sig_send(st_vmexec *ex)
+{
+	if (!guest_sig)
+		return;
+	int sig = guest_sig_linux(guest_sig);
+	guest_sig = 0;
+	if (sig)
+		st_vmexec_signal(ex, (uint8_t)sig);
+}
+
+/* Install the forwarding handler for one exec pump; restore afterwards.
+ * A NULL prev installs, a NULL sa restores — the paired calls bracket the
+ * pump loop so callers' own dispositions survive outside it. */
+static void guest_sig_watch(struct sigaction *oint, struct sigaction *oquit)
+{
+	struct sigaction sa = {.sa_handler = on_guest_sig};
+	sigemptyset(&sa.sa_mask);
+	guest_sig = 0;
+	sigaction(SIGINT, &sa, oint);
+	sigaction(SIGQUIT, &sa, oquit);
+}
+
+/* Restore the saved dispositions, then re-deliver a caught signal under
+ * them: on Linux the terminal's signal reaches every process in the
+ * group, so a caller that dies on ^C must still die — the swallow is only
+ * a forwarding hop, not a disposition change. Callers that ignored the
+ * signal (cmd_sandbox's SIG_IGN) absorb it and proceed to report the
+ * child's status. */
+static void guest_sig_unwatch(const struct sigaction *oint, const struct sigaction *oquit)
+{
+	sigaction(SIGINT, oint, NULL);
+	sigaction(SIGQUIT, oquit, NULL);
+	if (guest_sig)
+		raise(guest_sig);
+	guest_sig = 0;
+}
+
 /* Interactive exec: stdin is pumped to channel 1 between exec polls so a
  * real shell reads the terminal instead of a one-shot stdin buffer. */
 static int env_interactive(st_sandbox *sb, char *const argv[])
@@ -748,7 +828,10 @@ static int env_interactive(st_sandbox *sb, char *const argv[])
 	st_vmexec_grant(ex, 3, ST_VMWINDOW_MAX);
 	bool stdin_open = true, drained[4] = {0};
 	uint64_t send_credit = 0; /* broker-granted ch1 send window */
+	struct sigaction oint, oquit;
+	guest_sig_watch(&oint, &oquit);
 	while (!st_vmexec_settled(ex)) {
+		guest_sig_send(ex);
 		if (stdin_open && send_credit) {
 			struct pollfd pfd = {STDIN_FILENO, POLLIN, 0};
 			if (poll(&pfd, 1, 10) > 0 && (pfd.revents & (POLLIN | POLLHUP | POLLERR))) {
@@ -782,6 +865,7 @@ static int env_interactive(st_sandbox *sb, char *const argv[])
 			st_vmexec_send_drained(ex, ev.channel);
 		}
 	}
+	guest_sig_unwatch(&oint, &oquit);
 	st_vmreply reply;
 	st_vmexec_reply(ex, &reply);
 	st_vmexec_close(ex);
@@ -1903,7 +1987,10 @@ static pid_t spawn_shell(st_sandbox *sb, char *const argv[], char *const envp[],
 		 * 64 KiB receive window keeps flowing. */
 		if (n_fds > 1 && fds[1] >= 0) fcntl(fds[1], F_SETFL, O_NONBLOCK);
 		if (stateW >= 0) fcntl(stateW, F_SETFL, O_NONBLOCK);
+		struct sigaction oint, oquit;
+		guest_sig_watch(&oint, &oquit);
 		while (!st_vmexec_settled(ex)) {
+			guest_sig_send(ex);
 			int sfd = st_vmexec_fd(ex);
 			bool outq_pend = outq_off < outq.n;
 			bool stateq_pend = stateq_off < stateq.n;
@@ -2040,10 +2127,19 @@ pid_t st_sandbox_spawn(void *ud, char *const argv[], char *const envp[], const c
 	st_vmexec_grant(ex, 3, ST_VMWINDOW_MAX);
 	st_vmexec_send_end(ex, 1);
 	bool drained[4] = {0};
+	struct sigaction oint, oquit;
+	guest_sig_watch(&oint, &oquit);
 	while (!st_vmexec_settled(ex)) {
+		guest_sig_send(ex);
 		st_vmdata2_event ev;
-		if (st_vmexec_recv_deadline(ex, &ev, st_mono_ns() + 3600LL * 1000000000) < 0)
+		/* st_vmexec_poll wakes on its 20ms bound between frames, so a
+		 * caught terminal signal above never waits on the long receive
+		 * deadline the blocking variant uses. */
+		int rc = st_vmexec_poll(ex, &ev);
+		if (rc < 0)
 			break;
+		if (rc == 1)
+			continue;
 		if (ev.kind == ST_VMWIRE_REPLY)
 			break; /* ReplyFailed stashed; st_vmexec_reply drains it */
 		if ((ev.kind == ST_VMWIRE_DATA && ev.size && ev.channel == 2) ||
@@ -2057,6 +2153,7 @@ pid_t st_sandbox_spawn(void *ud, char *const argv[], char *const envp[], const c
 			st_vmexec_send_drained(ex, ev.channel);
 		}
 	}
+	guest_sig_unwatch(&oint, &oquit);
 	st_vmreply reply;
 	st_vmexec_reply(ex, &reply);
 	st_vmexec_close(ex);

@@ -88,9 +88,11 @@ func oneShot(conf *config.Config, env, dir string, opts sandbox.Options, argv []
 	}
 	defer sb.Close()
 
-	// The command shares this process group and terminal: ^C and ^\ are
-	// for it, not for us.
-	sigs := make(chan os.Signal, 1)
+	// The command shares this process group and terminal on Linux: ^C and
+	// ^\ are for it, not for us. On Darwin the command runs in the guest,
+	// outside our group — the terminal only reaches us, so the forwarder
+	// below carries the signal over the exec's wire control lane.
+	sigs := make(chan os.Signal, 4)
 	signal.Notify(sigs, syscall.SIGINT, syscall.SIGQUIT)
 	envv := os.Environ()
 	if sb.IsEnv() {
@@ -106,8 +108,20 @@ func oneShot(conf *config.Config, env, dir string, opts sandbox.Options, argv []
 		fmt.Fprintln(os.Stderr, "sting:", err)
 		return 127
 	}
+	stop := make(chan struct{})
+	go func() {
+		for {
+			select {
+			case sig := <-sigs:
+				_ = p.Signal(sig.(syscall.Signal))
+			case <-stop:
+				return
+			}
+		}
+	}()
 	status, err := p.Wait()
 	signal.Stop(sigs)
+	close(stop)
 	if sb.OOMKilled() {
 		fmt.Fprintln(os.Stderr, "sting: sandbox: "+rt.OOM(sb))
 		return 137

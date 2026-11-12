@@ -18,6 +18,9 @@ func (h Header) valid2() bool {
 		return h.Sequence != 0 && h.Request != 0 && h.Channel != 0 &&
 			(h.Kind == Credit2 && h.Length == 8 || h.Kind == Drained2 && h.Length == 0)
 	}
+	if h.Kind == Signal {
+		return h.Sequence != 0 && h.Request != 0 && h.Channel == 0 && h.Length == 1
+	}
 	return h.valid()
 }
 
