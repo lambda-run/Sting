@@ -840,12 +840,10 @@ static st_vmrequest mkreq(const st_sandbox *sb, uint8_t op)
 	return r;
 }
 
-/* Recursive lower walk: provision dirs/links, record regular files for
- * streaming, and collect the upload-time manifest (Apply's baseline).
- * ctx carries the accumulation buffers and the workspace prefix. */
+/* Recursive lower walk collecting the upload-time manifest (Apply's
+ * baseline). Its DFS order — a dir lands before its children — is also
+ * the tar stream's emit order. */
 struct upload_walk {
-	st_buf *dirs, *links, *files;
-	const char *wspref;
 	st_manifest_entry *m;
 	size_t mlen, mcap;
 	int err;
@@ -919,7 +917,6 @@ static int r_walk(const char *root, const char *rel, int depth, struct upload_wa
 		if (lstat(nfull, &st) < 0)
 			continue;
 		if (S_ISDIR(st.st_mode)) {
-			st_buf_printf(w->dirs, "mkdir -p '%s/%s';", w->wspref, nrel);
 			if (manifest_add(w, nrel, 'd', &st, NULL) < 0)
 				w->err = -1;
 			r_walk(root, nrel, depth + 1, w);
@@ -928,13 +925,10 @@ static int r_walk(const char *root, const char *rel, int depth, struct upload_wa
 			ssize_t m = readlink(nfull, tgt, sizeof tgt - 1);
 			if (m > 0) {
 				tgt[m] = 0;
-				st_buf_printf(w->links, "ln -sfn '%s' '%s/%s';",
-					      tgt, w->wspref, nrel);
 				if (manifest_add(w, nrel, 'l', &st, tgt) < 0)
 					w->err = -1;
 			}
 		} else if (S_ISREG(st.st_mode)) {
-			st_buf_put(w->files, nrel, strlen(nrel) + 1);
 			if (manifest_add(w, nrel, 'f', &st, NULL) < 0 ||
 			    file_digest(nfull, &w->m[w->mlen - 1]) < 0)
 				w->err = -1;
@@ -961,15 +955,14 @@ static void sh_exec(st_vmrequest *req, const char *cmd)
 }
 
 static const st_vmwindows_channel exec_lanes[3] = {
-	{1, 65536, ST_VMWINDOWS_SEND},
+	{1, ST_VMWINDOW_MAX, ST_VMWINDOWS_SEND},
 	{2, ST_VMWINDOW_MAX, ST_VMWINDOWS_RECEIVE},
 	{3, ST_VMWINDOW_MAX, ST_VMWINDOWS_RECEIVE},
 };
 
-/* Upload the host project into the guest workspace: provision directories
- * and links through one exec, then stream each regular file over stdin.
- * Each exec consumes its session, so every one opens a fresh conn.
- * Mirrors Go sandbox.upload. */
+/* One sh -c exec in the sandbox: open a fresh session (each exec consumes
+ * its conn's admission), optionally stream channel 1 through the pump,
+ * then drain the output lanes and take the reply's exit status. */
 static int upload_exec(st_sandbox *sb, const char *cmd, int (*stream)(st_vmexec *, void *), void *ud)
 {
 	st_vmclient *c = sandbox_conn(sb);
@@ -991,8 +984,9 @@ static int upload_exec(st_sandbox *sb, const char *cmd, int (*stream)(st_vmexec 
 	 * sends beyond them. */
 	if (stream && stream(ex, ud) < 0)
 		rc = -1;
-	if (!rc)
-		st_vmexec_send_end(ex, 1);
+	/* END even on a failed stream: the guest reader must see stdin close
+	 * or the exec never settles and the drain below hangs. */
+	st_vmexec_send_end(ex, 1);
 	while (!st_vmexec_settled(ex)) {
 		st_vmdata2_event ev;
 		if (st_vmexec_recv_deadline(ex, &ev, st_mono_ns() + 3600LL * 1000000000) < 0)
@@ -1016,39 +1010,26 @@ static int upload_exec(st_sandbox *sb, const char *cmd, int (*stream)(st_vmexec 
 	return rc;
 }
 
-struct file_upload { int fd; };
 /* Send bytes on channel 1 strictly inside the broker's credit window:
  * wait on the peer's grants (and drain early ENDs) between sends — a
- * send larger than the window fences the session. src >= 0 streams the
- * fd; src < 0 sends n bytes from mem. */
-static int send_credit(st_vmexec *ex, int src, const uint8_t *mem, size_t n)
+ * send larger than the window fences the session. fill() writes up to
+ * cap bytes into buf, returning the count, 0 at end-of-stream and -1 on
+ * error. */
+static int credit_send(st_vmexec *ex, ssize_t (*fill)(void *, uint8_t *, size_t), void *ud)
 {
 	uint64_t credit = 0;
 	bool drained[4] = {0};
-	size_t off = 0;
-	char buf[8192];
+	uint8_t buf[8192];
 	for (;;) {
-		while (credit && (src >= 0 || off < n)) {
+		while (credit) {
 			size_t cap = credit < sizeof buf ? (size_t)credit : sizeof buf;
-			const uint8_t *d;
-			if (src >= 0) {
-				ssize_t rn = read(src, buf, cap);
-				if (rn <= 0)
-					return rn < 0 ? -1 : 0;
-				d = (const uint8_t *)buf;
-				cap = (size_t)rn;
-			} else {
-				if (cap > n - off)
-					cap = n - off;
-				d = mem + off;
-				off += cap;
-			}
-			if (st_vmexec_send_data(ex, 1, d, cap) < 0)
+			ssize_t n = fill(ud, buf, cap);
+			if (n <= 0)
+				return n < 0 ? -1 : 0;
+			if (st_vmexec_send_data(ex, 1, buf, (size_t)n) < 0)
 				return -1;
-			credit -= cap;
+			credit -= (uint64_t)n;
 		}
-		if (src < 0 && off == n)
-			return 0;
 		st_vmdata2_event ev;
 		if (st_vmexec_recv_deadline(ex, &ev, st_mono_ns() + 3600LL * 1000000000) < 0)
 			return -1;
@@ -1063,65 +1044,232 @@ static int send_credit(st_vmexec *ex, int src, const uint8_t *mem, size_t n)
 	}
 }
 
-static int stream_file(st_vmexec *ex, void *ud)
+/* fd/mem adapter keeping send_credit's callers on the pump: src >= 0
+ * streams the fd; src < 0 sends n bytes from mem. */
+struct credit_src {
+	int fd;
+	const uint8_t *mem;
+	size_t n, off;
+};
+static ssize_t credit_fill(void *ud, uint8_t *buf, size_t cap)
 {
-	struct file_upload *f = ud;
-	return send_credit(ex, f->fd, NULL, 0);
+	struct credit_src *s = ud;
+	if (s->fd >= 0)
+		return read(s->fd, buf, cap);
+	size_t left = s->n - s->off;
+	if (!left)
+		return 0;
+	if (cap > left)
+		cap = left;
+	memcpy(buf, s->mem + s->off, cap);
+	s->off += cap;
+	return (ssize_t)cap;
+}
+static int send_credit(st_vmexec *ex, int src, const uint8_t *mem, size_t n)
+{
+	struct credit_src s = { src, mem, n, 0 };
+	return credit_send(ex, credit_fill, &s);
 }
 
+/* POSIX ustar producer for the upload stream: one 512-byte header per
+ * manifest entry (dirs carry a trailing '/', links a linkname), file
+ * content 512-padded, and a two-block zero trailer. tar_fill emits bytes
+ * lazily as the credit pump drains them — the tree never buffers in RAM. */
+struct tar_src {
+	const st_sandbox *sb;
+	size_t idx;         /* next manifest entry to emit */
+	int fd;             /* regular file being streamed, or -1 */
+	uint64_t left;      /* its content bytes still owed to the stream */
+	size_t pad;         /* alignment zeros still owed */
+	uint8_t pend[1024]; /* pending header block or zero trailer */
+	size_t poff, plen;
+	bool tail;          /* trailer already queued */
+	bool err;
+};
+
+/* Encode v as n-1 zero-padded octal digits + NUL into an n-byte field. */
+static void tar_oct(uint8_t *f, size_t n, uint64_t v)
+{
+	char tmp[24];
+	snprintf(tmp, sizeof tmp, "%0*llo", (int)(n - 1), (unsigned long long)v);
+	memcpy(f, tmp, n - 1);
+}
+
+/* ustar name fields: rel >100 chars splits at a '/' — prefix <=155 at
+ * offset 345, name <=100 at offset 0. -1 when no boundary works. */
+static int tar_name(uint8_t h[512], const char *rel)
+{
+	size_t n = strlen(rel);
+	if (n <= 100) {
+		memcpy(h, rel, n);
+		return 0;
+	}
+	const char *cut = NULL;
+	for (const char *s = rel; s[1]; s++)
+		if (*s == '/' && s - rel <= 155 && n - (s - rel) - 1 <= 100)
+			cut = s;
+	if (!cut)
+		return -1;
+	memcpy(h, cut + 1, n - (size_t)(cut - rel) - 1);
+	memcpy(h + 345, rel, (size_t)(cut - rel));
+	return 0;
+}
+
+/* Build e's header in t->pend; for 'f' also open the file and arm the
+ * content stream. 0 emitted, 1 skipped (unreadable/unstattable), -1
+ * unencodable. */
+static int tar_emit(struct tar_src *t, const st_manifest_entry *e)
+{
+	char type = '0';
+	const char *link = NULL;
+	uint64_t size = 0, mtime = 0;
+	char full[2200], name[1100];
+	snprintf(full, sizeof full, "%s/%s", t->sb->lower, e->path);
+	snprintf(name, sizeof name, "%s%s", e->path, e->kind == 'd' ? "/" : "");
+	struct stat st;
+	if (lstat(full, &st) < 0)
+		return 1;
+	mtime = (uint64_t)st.st_mtime;
+	if (e->kind == 'd') {
+		type = '5';
+	} else if (e->kind == 'l') {
+		type = '2';
+		link = e->target ? e->target : "";
+		if (strlen(link) > 100)
+			return -1; /* ustar linkname is unsplittable */
+	} else {
+		t->fd = open(full, O_RDONLY);
+		if (t->fd < 0)
+			return 1; /* unreadable: skip, as the old per-file loop did */
+		if (fstat(t->fd, &st) < 0) {
+			close(t->fd);
+			t->fd = -1;
+			return 1;
+		}
+		size = (uint64_t)st.st_size;
+		mtime = (uint64_t)st.st_mtime;
+		t->left = size;
+		t->pad = (512 - size % 512) % 512;
+	}
+	uint8_t *h = t->pend;
+	memset(h, 0, 512);
+	/* A dir's trailing '/' is conventional, not load-bearing (typeflag '5'
+	 * carries the kind): drop it when it is the one char over the limit. */
+	if (tar_name(h, name) < 0 &&
+	    (e->kind != 'd' || tar_name(h, e->path) < 0))
+		return -1;
+	tar_oct(h + 100, 8, e->mode);
+	tar_oct(h + 108, 8, 0);            /* uid */
+	tar_oct(h + 116, 8, 0);            /* gid */
+	tar_oct(h + 124, 12, size);
+	tar_oct(h + 136, 12, mtime);
+	h[156] = (uint8_t)type;
+	if (link)
+		memcpy(h + 157, link, strlen(link));
+	memcpy(h + 257, "ustar\0" "00", 8); /* POSIX magic + version */
+	memset(h + 148, ' ', 8);            /* checksum fields count as spaces */
+	unsigned sum = 0;
+	for (int i = 0; i < 512; i++)
+		sum += h[i];
+	char chk[8];
+	snprintf(chk, sizeof chk, "%06o", sum);
+	memcpy(h + 148, chk, 6);
+	h[154] = '\0'; /* six digits, NUL, space */
+	t->plen = 512;
+	return 0;
+}
+
+/* Produce up to cap archive bytes; 0 once the trailer has drained. */
+static ssize_t tar_fill(void *ud, uint8_t *buf, size_t cap)
+{
+	struct tar_src *t = ud;
+	size_t off = 0;
+	while (off < cap) {
+		if (t->err)
+			return -1;
+		if (t->poff < t->plen) {
+			size_t k = t->plen - t->poff;
+			if (k > cap - off)
+				k = cap - off;
+			memcpy(buf + off, t->pend + t->poff, k);
+			t->poff += k;
+			off += k;
+			if (t->poff == t->plen)
+				t->poff = t->plen = 0;
+			continue;
+		}
+		if (t->fd >= 0) {
+			if (t->left) {
+				size_t k = t->left < cap - off ? (size_t)t->left : cap - off;
+				ssize_t n = read(t->fd, buf + off, k);
+				if (n <= 0) {
+					t->err = true; /* file shrank mid-stream */
+					return -1;
+				}
+				t->left -= (uint64_t)n;
+				off += (size_t)n;
+				continue;
+			}
+			if (t->pad) {
+				size_t k = t->pad < cap - off ? t->pad : cap - off;
+				memset(buf + off, 0, k);
+				t->pad -= k;
+				off += k;
+				continue;
+			}
+			close(t->fd);
+			t->fd = -1;
+			continue;
+		}
+		if (t->idx < t->sb->n_manifest) {
+			int r = tar_emit(t, &t->sb->manifest[t->idx++]);
+			if (r < 0) {
+				t->err = true;
+				return -1;
+			}
+			continue; /* emitted (header queued) or skipped */
+		}
+		if (!t->tail) {
+			memset(t->pend, 0, sizeof t->pend);
+			t->plen = sizeof t->pend;
+			t->tail = true;
+			continue;
+		}
+		break;
+	}
+	return (ssize_t)off;
+}
+
+static int stream_tar(st_vmexec *ex, void *ud)
+{
+	return credit_send(ex, tar_fill, ud);
+}
+
+/* Upload the host project into the guest workspace: ONE exec carries the
+ * whole tree as a ustar stream on the stdin lane into busybox tar — a
+ * per-file exec costs a full serialized session each, and a large tree's
+ * provision script does not fit an exec argv (Go uploadTree). */
 static int sandbox_upload(st_sandbox *sb)
 {
 	char ws[600];
 	ws_path(sb, ws, sizeof ws);
-	st_buf prov = {0}, dirs = {0}, links = {0}, files = {0};
-	struct upload_walk w = { &dirs, &links, &files, ws, NULL, 0, 0, 0 };
+	struct upload_walk w = {0};
 	r_walk(sb->lower, "", 0, &w);
 	sb->manifest = w.m;
 	sb->n_manifest = w.mlen;
-	st_buf_printf(&prov, "cd '%s';", ws);
-	st_buf_put(&prov, dirs.p, dirs.n);
-	st_buf_put(&prov, links.p, links.n);
-	int rc = 0;
-	/* Provision execs: the mkdir/ln script can far exceed the wire's
-	 * per-string bound on large trees — split at ';' boundaries into
-	 * chunks that each fit one argv entry. Every command in prov uses
-	 * absolute paths, so chunks are self-contained. */
-	for (const char *p = prov.p, *end = p + prov.n; rc == 0 && p < end;) {
-		size_t lim = (size_t)(end - p) < 20000 ? (size_t)(end - p) : 20000;
-		if (lim < (size_t)(end - p)) {
-			while (lim && p[lim - 1] != ';')
-				lim--;
-			if (!lim)
-				lim = 20000; /* no ';' in range: pathological long segment */
-		}
-		char *chunk = malloc(lim + 1);
-		memcpy(chunk, p, lim);
-		chunk[lim] = '\0';
-		rc = upload_exec(sb, chunk, NULL, NULL);
-		free(chunk);
-		p += lim;
-	}
-	/* Stream each regular file's bytes over stdin. */
-	for (size_t i = 0; rc == 0 && i < files.n;) {
-		const char *rel = files.p + i;
-		i += strlen(rel) + 1;
-		char nfull[2200], cmd[2400];
-		snprintf(nfull, sizeof nfull, "%s/%s", sb->lower, rel);
-		int fd = open(nfull, O_RDONLY);
-		if (fd < 0)
-			continue;
-		struct stat st;
-		fstat(fd, &st);
-		snprintf(cmd, sizeof cmd, "cd '%s' && cat > '%s' && chmod %o '%s'",
-			 ws, rel, st.st_mode & 0777, rel);
-		struct file_upload f = { fd };
-		rc = upload_exec(sb, cmd, stream_file, &f);
-		close(fd);
-	}
-	st_buf_free(&prov);
-	st_buf_free(&dirs);
-	st_buf_free(&links);
-	st_buf_free(&files);
+	if (!w.mlen)
+		return 0;
+	st_buf cmd = {0};
+	st_buf_puts(&cmd, "umask 022; mkdir -p ");
+	shq_into(&cmd, ws);
+	st_buf_puts(&cmd, " && cd ");
+	shq_into(&cmd, ws);
+	st_buf_puts(&cmd, " && exec busybox tar -xf -");
+	struct tar_src t = { .sb = sb, .fd = -1 };
+	int rc = upload_exec(sb, cmd.p, stream_tar, &t);
+	if (t.fd >= 0)
+		close(t.fd);
+	st_buf_free(&cmd);
 	return rc;
 }
 
