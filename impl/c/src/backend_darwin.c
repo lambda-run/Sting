@@ -2045,7 +2045,10 @@ static pid_t spawn_shell(st_sandbox *sb, char *const argv[], char *const envp[],
 				size_t cap = send_credit < sizeof buf ? (size_t)send_credit : sizeof buf;
 				if (cap == 0) {
 					/* No committed send credit: only a real EOF may close the
-					 * lane — never send byte data on zero credit (it fences). */
+					 * lane — never send byte data on zero credit (it fences).
+					 * Fall through to the exec poll: its receive pass is the
+					 * only place a re-grant can arrive — skipping it here would
+					 * livelock on cmdR's level-triggered POLLIN. */
 					if (in_hup) {
 						if (st_vmexec_sendq_end(ex, 1) < 0)
 							break;
@@ -2053,21 +2056,20 @@ static pid_t spawn_shell(st_sandbox *sb, char *const argv[], char *const envp[],
 						close(cmdR);
 						cmdR = -1;
 					}
-					continue;
+				} else {
+					ssize_t rn = read(cmdR, buf, cap);
+					if (rn > 0) {
+						if (st_vmexec_sendq_data(ex, 1, (uint8_t *)buf, (size_t)rn) < 0)
+							break;
+						send_credit -= (uint64_t)rn;
+					} else if (rn == 0 || (rn < 0 && errno != EAGAIN && errno != EINTR)) {
+						if (st_vmexec_sendq_end(ex, 1) < 0)
+							break;
+						fed_end = true;
+						close(cmdR);
+						cmdR = -1;
+					}
 				}
-				ssize_t rn = read(cmdR, buf, cap);
-				if (rn > 0) {
-					if (st_vmexec_sendq_data(ex, 1, (uint8_t *)buf, (size_t)rn) < 0)
-						break;
-					send_credit -= (uint64_t)rn;
-				} else if (rn == 0 || (rn < 0 && errno != EAGAIN && errno != EINTR)) {
-					if (st_vmexec_sendq_end(ex, 1) < 0)
-						break;
-					fed_end = true;
-					close(cmdR);
-					cmdR = -1;
-				}
-				continue;
 			}
 			/* OpenSSL buffers decrypted plaintext poll() cannot see on sfd:
 			 * st_vmexec_poll drains any complete frame every pass and idles

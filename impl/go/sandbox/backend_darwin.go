@@ -1495,7 +1495,12 @@ func (p *remoteProcess) pump(stdinF, outF, errF *os.File) {
 	// drains it from the session stash. The stash check is the loop bound
 	// so a reply consumed by an ancillary Poll (the stdin pump's inbound
 	// drain) still ends the loop.
-	for !p.ed.ChannelsSettled() && !p.edReplyPending() {
+	edSettled := func() bool {
+		b := false
+		_ = p.edCall(func() error { b = p.ed.ChannelsSettled(); return nil })
+		return b
+	}
+	for !edSettled() && !p.edReplyPending() {
 		pollCtx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
 		rerr := p.edCall(func() error {
 			return p.ed.Poll(pollCtx, func(ev vmwire.ChannelEvent2) error {
@@ -1548,7 +1553,12 @@ func (p *remoteProcess) pump(stdinF, outF, errF *os.File) {
 			}
 		}
 	}
-	reply, err := p.ed.WaitReply(ctx, time.Now().Add(time.Hour))
+	var reply vmwire.BrokerReply
+	err := p.edCall(func() error {
+		var werr error
+		reply, werr = p.ed.WaitReply(ctx, time.Now().Add(time.Hour))
+		return werr
+	})
 	if err != nil {
 		p.termErr = err
 		return

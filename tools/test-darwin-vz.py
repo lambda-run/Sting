@@ -197,6 +197,17 @@ class VZAcceptance(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(r.stdout.count(": OK"), 96, r.stdout[-200:])
 
+    def test_stdin_full_duplex(self):
+        """600 KiB piped through the guest returns byte-exact — pins the
+        full-duplex path: stdin forwards over lane 1 while stdout floods
+        back on lane 2, with credit pacing on both ends."""
+        proj = self.make({"a.txt": "x\n"})
+        payload = "".join(f"{i:08x}-full-duplex-sting\n" for i in range(24000))
+        r = subprocess.run([str(BINARY), "sandbox", "-dir", str(proj), "--", "cat"],
+                           input=payload, text=True, capture_output=True, timeout=TIMEOUT)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout, payload)
+
     def test_concurrent_sandboxes(self):
         """Parallel invocations get isolated guest workspaces."""
         projs = [fixture({"who.txt": f"owner-{i}\n"}) for i in range(3)]

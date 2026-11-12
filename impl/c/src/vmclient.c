@@ -777,9 +777,11 @@ int st_vmclient_exec_capture(st_vmclient *c, const st_vmrequest *op,
 	st_vmexec *ex = st_vmclient_exec(c, op, lanes, nlanes);
 	if (!ex)
 		return -1;
-	/* Grant stdout + stderr credit; send stdin End. */
-	if (st_vmexec_grant(ex, 2, 65536) < 0 || st_vmexec_grant(ex, 3, 65536) < 0 ||
-	    st_vmexec_send_end(ex, 1) < 0) {
+	/* Grant stdout + stderr credit; send stdin End. Staged sends, not sync
+	 * ops: a wedged write during the drain loop below must never starve
+	 * the inbound lanes the outbox flush keeps moving. */
+	if (st_vmexec_sendq_grant(ex, 2, 65536) < 0 || st_vmexec_sendq_grant(ex, 3, 65536) < 0 ||
+	    st_vmexec_sendq_end(ex, 1) < 0) {
 		st_vmexec_close(ex);
 		return -1;
 	}
@@ -805,14 +807,14 @@ int st_vmclient_exec_capture(st_vmclient *c, const st_vmrequest *op,
 			 * longer than the initial window keeps flowing. */
 			uint32_t room;
 			if (st_vmexec_recv_room(ex, ev.channel, &room) && room &&
-			    st_vmexec_grant(ex, ev.channel, room) < 0) {
+			    st_vmexec_sendq_grant(ex, ev.channel, room) < 0) {
 				st_vmexec_close(ex);
 				return -1;
 			}
 		}
 		if (ev.kind == ST_VMWIRE_END && ev.channel < 4 && !drained[ev.channel]) {
 			drained[ev.channel] = true;
-			if (st_vmexec_send_drained(ex, ev.channel) < 0) {
+			if (st_vmexec_sendq_drained(ex, ev.channel) < 0) {
 				st_vmexec_close(ex);
 				return -1;
 			}
