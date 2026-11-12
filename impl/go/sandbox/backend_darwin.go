@@ -271,7 +271,15 @@ func New(lower string, opts Options) (*Sandbox, error) {
 			return nil, fmt.Errorf("sandbox: env %q: %w", opts.EnvID, lerr)
 		}
 	}
-	_, cerr := conn.Create(ctx, target, project, env)
+	// A net-enabled sandbox shares the broker's netns so its loopback
+	// connects reach the guest CONNECT proxy (--vsock-forward), which
+	// bridges to the host over vsock — the no-NIC guest has no other
+	// outbound path. NoNet sandboxes keep the private netns.
+	var createFlags vmwire.CreateFlag
+	if !opts.NoNet {
+		createFlags = vmwire.ShareNetns
+	}
+	_, cerr := conn.CreateFlags(ctx, target, project, env, createFlags)
 	conn.Close()
 	if cerr != nil {
 		return nil, fmt.Errorf("sandbox: %w", cerr)
@@ -760,15 +768,18 @@ func (s *Sandbox) Spawn(spec proc.Spec) (proc.Process, error) {
 		k, v, _ := strings.Cut(e, "=")
 		env = append(env, vmwire.EnvEntry{Name: k, Value: v})
 	}
-	// Networking on the Darwin guest is a sting-sh loopback→host forwarder:
-	// tell sting-sh to bind 127.0.0.1's ephemeral range and relay to the
-	// VZLaunch NetForward listener when the sandbox is not network-isolated.
-	// STING_NET_HOST selects the host transport: unset dials the host over
-	// vsock :1026 (the vzlaunch guest has no NIC); a gateway address dials
-	// it directly (e.g. the Lima usernet host at 192.168.5.2). The broker's
-	// own environment carries the deployment's choice through to sting-sh.
+	// Networking on the no-NIC Darwin guest is an HTTP CONNECT proxy the
+	// broker runs on its own loopback (--vsock-forward); the sandbox shares
+	// that netns, so proxy env vars are the reachability contract — the
+	// guest kernel has no netfilter for transparent interception. vzlaunch
+	// bridges each CONNECT to host 127.0.0.1:<port> over vsock :1026.
 	if !s.opts.NoNet {
-		env = append(env, vmwire.EnvEntry{Name: "STING_NET", Value: "1"})
+		env = append(env,
+			vmwire.EnvEntry{Name: "STING_NET", Value: "1"},
+			vmwire.EnvEntry{Name: "http_proxy", Value: "http://127.0.0.1:40002"},
+			vmwire.EnvEntry{Name: "https_proxy", Value: "http://127.0.0.1:40002"},
+			vmwire.EnvEntry{Name: "all_proxy", Value: "http://127.0.0.1:40002"},
+		)
 		if h := os.Getenv("STING_NET_HOST"); h != "" {
 			env = append(env, vmwire.EnvEntry{Name: "STING_NET_HOST", Value: h})
 		}

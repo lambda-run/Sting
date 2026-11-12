@@ -12,6 +12,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"encoding/hex"
 	"flag"
@@ -20,6 +21,8 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/lambda-run/Sting/internal/vmbroker"
@@ -44,6 +47,7 @@ var (
 	baseHex    = flag.String("baseline", "", "32-byte baseline digest hex")
 	allowed    = flag.Uint("allowed", 0x3f, "allowed operation mask")
 	loopback   = flag.Bool("loopback-forward", false, "REDIRECT sandbox loopback to the usernet gateway (Lima dev guests)")
+	vsockFwd   = flag.Uint("vsock-forward", 0, "guest CONNECT proxy port bridging sandbox loopback to host 127.0.0.1 via vsock (no-NIC VZ guests)")
 	memory     = flag.Uint64("memory", 1<<30, "memory bytes")
 	pids       = flag.Uint("pids", 64, "pid limit")
 	leaseTTL   = flag.Uint("lease-ttl", 3600, "lease TTL seconds")
@@ -158,6 +162,9 @@ func main() {
 	if *loopback {
 		go startLoopbackForward()
 	}
+	if *vsockFwd != 0 {
+		go startVsockForward(uint32(*vsockFwd))
+	}
 	for {
 		connFD, _, err := unix.Accept(fd)
 		if err != nil {
@@ -223,6 +230,117 @@ func relayLoopback(c net.Conn) {
 		} else {
 			up.Close()
 		}
+	}()
+	io.Copy(c, up)
+}
+
+// vsockNetForwardPort is the VZLaunch NetForward listener: the guest dials
+// VMADDR_CID_HOST:netFwdPort and sends the target port big-endian; vzlaunch
+// connects the host's 127.0.0.1:<port> and pumps both directions.
+const vsockNetForwardPort = 1026
+
+// startVsockForward runs an HTTP CONNECT proxy on the broker netns's
+// loopback — the no-NIC VZ guest's loopback→host story. Sandboxes that
+// share this netns reach it at 127.0.0.1:<listen>; each CONNECT dials the
+// host over vsock and bridges. Transparent capture needs netfilter this
+// kernel lacks, so discovery is by proxy env (http_proxy etc.) injected
+// by the host backend for net-enabled sandboxes.
+func startVsockForward(listen uint32) {
+	ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", listen))
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "vsock forward listen:", err)
+		return
+	}
+	for {
+		c, err := ln.Accept()
+		if err != nil {
+			continue
+		}
+		go relayConnect(c)
+	}
+}
+
+// relayConnect handles one CONNECT request: read the target host:port,
+// dial the host's NetForward listener over AF_VSOCK, hand it the port,
+// answer 200, then shuttle bytes both ways.
+func relayConnect(c net.Conn) {
+	defer c.Close()
+	br := bufio.NewReader(c)
+	line, err := br.ReadString('\n')
+	if err != nil {
+		return
+	}
+	method, rest, _ := strings.Cut(line, " ")
+	target, _, _ := strings.Cut(rest, " ")
+	target = strings.TrimSpace(target)
+	var host, portStr string
+	connect := method == "CONNECT"
+	if connect {
+		host, portStr, _ = strings.Cut(target, ":")
+	} else if strings.HasPrefix(target, "http://") {
+		// Plain-HTTP requests arrive in absolute-URI form; forward the
+		// request line rewritten to origin form after the port preamble.
+		u := strings.TrimPrefix(target, "http://")
+		authority, path, _ := strings.Cut(u, "/")
+		host, portStr, _ = strings.Cut(authority, ":")
+		if portStr == "" {
+			portStr = "80"
+		}
+		rest = method + " /" + path + " HTTP/1.1\r\n"
+	} else {
+		io.WriteString(c, "HTTP/1.1 405 Method Not Allowed\r\n\r\n")
+		return
+	}
+	port, err := strconv.Atoi(strings.TrimSpace(portStr))
+	if err != nil || port <= 0 || port > 65535 ||
+		(host != "127.0.0.1" && host != "localhost") {
+		io.WriteString(c, "HTTP/1.1 403 Forbidden\r\n\r\n")
+		return
+	}
+	// Buffer request headers; CONNECT discards them, plain HTTP forwards
+	// them after the rewritten request line.
+	var hdrs strings.Builder
+	for {
+		h, herr := br.ReadString('\n')
+		if herr != nil || h == "\r\n" || h == "\n" {
+			break
+		}
+		if !connect {
+			hdrs.WriteString(h)
+		}
+	}
+	if !connect {
+		rest += hdrs.String() + "\r\n"
+	}
+	fd, err := unix.Socket(unix.AF_VSOCK, unix.SOCK_STREAM, 0)
+	if err != nil {
+		io.WriteString(c, "HTTP/1.1 502 Bad Gateway\r\n\r\n")
+		return
+	}
+	if err := unix.Connect(fd, &unix.SockaddrVM{
+		CID: unix.VMADDR_CID_HOST, Port: vsockNetForwardPort}); err != nil {
+		unix.Close(fd)
+		io.WriteString(c, "HTTP/1.1 502 Bad Gateway\r\n\r\n")
+		return
+	}
+	up := &fileConn{os.NewFile(uintptr(fd), "vsock")}
+	defer up.Close()
+	if _, err := up.Write([]byte{byte(port >> 8), byte(port)}); err != nil {
+		io.WriteString(c, "HTTP/1.1 502 Bad Gateway\r\n\r\n")
+		return
+	}
+	if connect {
+		if _, err := io.WriteString(c, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
+			return
+		}
+	} else {
+		if _, err := io.WriteString(up, rest); err != nil {
+			return
+		}
+	}
+	go func() {
+		io.Copy(up, br)
+		up.Close()
 	}()
 	io.Copy(c, up)
 }

@@ -111,6 +111,7 @@ cat > "$TREE/etc/sting/daemon.args" <<EOF
 --environment $ENVIRONMENT
 --baseline $BASELINE
 --allowed $ALLOWED
+--vsock-forward 40002
 --memory 1073741824
 --pids 64
 --lease-ttl 3600

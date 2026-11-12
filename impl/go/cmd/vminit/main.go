@@ -43,6 +43,10 @@ func main() {
 		"vmw_vsock_virtio_transport", "overlay"} {
 		loadModule("/modules/" + m + ".ko.gz")
 	}
+	// lo must be up for sandbox↔broker loopback traffic — the CONNECT proxy
+	// and any intra-guest service live on 127.0.0.1, and a fresh netns
+	// brings lo up only when told.
+	loUp()
 	devs, _ := filepath.Glob("/sys/bus/virtio/devices/*/device")
 	for _, dev := range devs {
 		if id, err := os.ReadFile(dev); err == nil {
@@ -86,6 +90,30 @@ func main() {
 	_ = syscall.Reboot(syscall.LINUX_REBOOT_CMD_POWER_OFF)
 	for {
 		select {}
+	}
+}
+
+// loUp brings the loopback interface up via SIOCSIFFLAGS — equivalent to
+// `ip link set lo up` without an ip binary in the initramfs.
+func loUp() {
+	fd, err := unix.Socket(unix.AF_INET, unix.SOCK_DGRAM, 0)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "vminit: lo socket: %v\n", err)
+		return
+	}
+	defer unix.Close(fd)
+	var ifr [40]byte
+	copy(ifr[:], "lo")
+	if _, _, errno := unix.Syscall(unix.SYS_IOCTL, uintptr(fd),
+		unix.SIOCGIFFLAGS, uintptr(unsafe.Pointer(&ifr[0]))); errno != 0 {
+		fmt.Fprintf(os.Stderr, "vminit: lo getflags: %v\n", errno)
+		return
+	}
+	flags := *(*uint32)(unsafe.Pointer(&ifr[16]))
+	*(*uint32)(unsafe.Pointer(&ifr[16])) = flags | unix.IFF_UP | unix.IFF_RUNNING
+	if _, _, errno := unix.Syscall(unix.SYS_IOCTL, uintptr(fd),
+		unix.SIOCSIFFLAGS, uintptr(unsafe.Pointer(&ifr[0]))); errno != 0 {
+		fmt.Fprintf(os.Stderr, "vminit: lo setflags: %v\n", errno)
 	}
 }
 
