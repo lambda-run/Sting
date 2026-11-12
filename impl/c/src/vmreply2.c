@@ -55,9 +55,14 @@ static bool live(const st_vmreply2 *r)
 st_vmreply2 *st_vmreply2_new(st_vmdata2 *d, const st_vmagreement2 *a, int64_t expires)
 {
 	const st_vmwindows_key *ak = st_vmagreement2_key(a), *dk = st_vmdata2_key(d);
+	/* The reply is owed once lanes settle — or already, when a dispatch
+	 * failure sent ReplyFailed pre-settlement and the data reader parked
+	 * it in the session stash. */
+	bool outcome_owed = d && st_vmdata2_session(d) && st_vmdata2_session(d)->stashed;
 	if (!d || !a || !ak || !dk || memcmp(ak, dk, sizeof *dk) ||
 	    st_vmagreement2_operation(a) != ST_VMREQUEST_EXEC ||
-	    !st_vmdata2_channels_settled(d) || (expires && st_mono_ns() >= expires)) {
+	    (!st_vmdata2_channels_settled(d) && !outcome_owed) ||
+	    (expires && st_mono_ns() >= expires)) {
 		bad(); return NULL;
 	}
 	st_vmreply2 *r = st_xcalloc(1, sizeof *r);
@@ -235,6 +240,33 @@ static int channel_complete(st_vmreply2_pending *p)
 static void receive_step(st_vmreply2_pending *p)
 {
 	if (p->watched) { st_loop_del_fd(p->loop, p->fd); p->watched = false; }
+	/* A data-phase reader may have swallowed our terminal Reply while a
+	 * lane drain held the stream: drain the session stash before reading
+	 * the transport. */
+	st_vmchannels2 *sess = p->owner->data ? st_vmdata2_session(p->owner->data)
+		: p->owner->session;
+	if (sess && sess->stashed) {
+		st_vmwire_header sh = sess->stash_header;
+		uint8_t payload[ST_VMREPLY_SIZE];
+		memcpy(payload, sess->stash_payload, sizeof payload);
+		sess->stashed = false;
+		if (sh.kind == ST_VMWIRE_REPLY && sh.request == p->owner->key.request) {
+			st_vmreply_expectation expect = {.binding = p->owner->key.binding,
+				.request = p->owner->key.request, .operation = p->owner->operation,
+				.max_files = ST_VMREPLY_MAX_FILES, .max_bytes = INT64_MAX};
+			memcpy(expect.target, p->owner->key.target, 16);
+			if (st_vmreply_frame(&p->reply, &sh, payload, sizeof payload, &expect) >= 0 &&
+			    p->reply.phase == ST_VMREPLY_COMPLETED) {
+				p->owner->completed = true;
+				st_vmreply2 *r = p->owner;
+				detach(p);
+				p->finished = true;
+				p->receive_done(p->loop, ST_VMREPLY2_RECEIVED, r, &p->reply, p->ud);
+				return;
+			}
+		}
+		finish(p, ST_VMREPLY2_REJECTED); return;
+	}
 	st_vmtls *tls = p->owner->data ? st_vmdata2_stream(p->owner->data)->tls : p->owner->session->stream->tls;
 	for (;;) {
 		if (st_mono_ns() >= p->deadline) { finish(p, ST_VMREPLY2_EXPIRED); return; }

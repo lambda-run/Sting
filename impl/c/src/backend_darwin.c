@@ -699,6 +699,8 @@ static int env_interactive(st_sandbox *sb, char *const argv[])
 		st_vmdata2_event ev;
 		if (st_vmexec_poll(ex, &ev) < 0)
 			break;
+		if (ev.kind == ST_VMWIRE_REPLY)
+			break; /* ReplyFailed stashed; st_vmexec_reply drains it */
 		if (ev.kind == ST_VMWIRE2_CREDIT && ev.channel == 1) {
 			send_credit += ev.credit;
 		} else if (ev.kind == ST_VMWIRE_DATA && ev.size && (ev.channel == 2 || ev.channel == 3)) {
@@ -1037,6 +1039,8 @@ static int upload_exec(st_sandbox *sb, const char *cmd, int (*stream)(st_vmexec 
 		st_vmdata2_event ev;
 		if (st_vmexec_recv_deadline(ex, &ev, st_mono_ns() + 3600LL * 1000000000) < 0)
 			break;
+		if (ev.kind == ST_VMWIRE_REPLY)
+			break; /* ReplyFailed stashed; st_vmexec_reply drains it */
 		if (ev.kind == ST_VMWIRE_DATA && ev.size && ev.channel < 4) {
 			uint32_t room;
 			if (st_vmexec_recv_room(ex, ev.channel, &room) && room)
@@ -1079,6 +1083,8 @@ static int credit_send(st_vmexec *ex, ssize_t (*fill)(void *, uint8_t *, size_t)
 		st_vmdata2_event ev;
 		if (st_vmexec_recv_deadline(ex, &ev, st_mono_ns() + 3600LL * 1000000000) < 0)
 			return -1;
+		if (ev.kind == ST_VMWIRE_REPLY)
+			return -1; /* ReplyFailed stashed; the caller's reply drains it */
 		if (ev.kind == ST_VMWIRE2_CREDIT && ev.channel == 1) {
 			credit += ev.credit;
 			continue;
@@ -1691,7 +1697,7 @@ static pid_t spawn_shell(st_sandbox *sb, char *const argv[], char *const envp[],
 				st_vmexec_close(ux); st_vmclient_close(c); continue;
 			}
 			st_vmexec_send_end(ux, 1);
-			while (!st_vmexec_settled(ux)) { st_vmdata2_event ev; if (st_vmexec_recv_deadline(ux, &ev, st_mono_ns() + 3600LL * 1000000000) < 0) break; if (ev.kind == ST_VMWIRE_END) st_vmexec_send_drained(ux, ev.channel); }
+			while (!st_vmexec_settled(ux)) { st_vmdata2_event ev; if (st_vmexec_recv_deadline(ux, &ev, st_mono_ns() + 3600LL * 1000000000) < 0) break; if (ev.kind == ST_VMWIRE_REPLY) break; if (ev.kind == ST_VMWIRE_END) st_vmexec_send_drained(ux, ev.channel); }
 			st_vmreply rp; st_vmexec_reply(ux, &rp);
 			st_vmexec_close(ux);
 		}
@@ -1834,6 +1840,8 @@ static pid_t spawn_shell(st_sandbox *sb, char *const argv[], char *const envp[],
 				break;
 			if (rr > 0)
 				continue; /* idle: loop back and keep the pipes moving */
+			if (ev.kind == ST_VMWIRE_REPLY)
+				break; /* ReplyFailed stashed; st_vmexec_reply drains it */
 			if (ev.kind == ST_VMWIRE2_CREDIT && ev.channel == 1) {
 				send_credit += ev.credit;
 				continue;
@@ -1913,6 +1921,8 @@ pid_t st_sandbox_spawn(void *ud, char *const argv[], char *const envp[], const c
 		st_vmdata2_event ev;
 		if (st_vmexec_recv_deadline(ex, &ev, st_mono_ns() + 3600LL * 1000000000) < 0)
 			break;
+		if (ev.kind == ST_VMWIRE_REPLY)
+			break; /* ReplyFailed stashed; st_vmexec_reply drains it */
 		if ((ev.kind == ST_VMWIRE_DATA && ev.size && ev.channel == 2) ||
 		    (ev.kind == ST_VMWIRE_DATA && ev.size && ev.channel == 3)) {
 			write(ev.channel == 2 ? STDOUT_FILENO : STDERR_FILENO, ev.data, ev.size);
@@ -2436,6 +2446,8 @@ int st_sandbox_guest_exec(st_sandbox *sb, char *const argv[], const uint8_t *std
 		st_vmdata2_event ev;
 		if (st_vmexec_recv_deadline(ex, &ev, st_mono_ns() + 3600LL * 1000000000) < 0)
 			break;
+		if (ev.kind == ST_VMWIRE_REPLY)
+			break; /* ReplyFailed stashed; st_vmexec_reply drains it */
 		if (ev.kind == ST_VMWIRE_DATA && ev.size && (ev.channel == 2 || ev.channel == 3)) {
 			if (out)
 				st_buf_put(out, ev.data, ev.size);
@@ -3018,6 +3030,14 @@ static int gb_next(st_build *b, int64_t deadline, uint8_t *op, st_buf *out)
 		st_vmdata2_event ev;
 		if (st_vmexec_recv_deadline(b->ex, &ev, deadline) < 0) {
 			st_seterr("sandbox: guest build: reply timed out");
+			return -1;
+		}
+		if (ev.kind == ST_VMWIRE_REPLY) {
+			st_vmreply reply;
+			if (st_vmexec_reply(b->ex, &reply) == 0)
+				st_seterr("sandbox: guest build: helper refused: %d", reply.outcome);
+			else
+				st_seterr("sandbox: guest build: helper refused");
 			return -1;
 		}
 		if (ev.kind == ST_VMWIRE_DATA && ev.size && ev.channel < 4) {

@@ -563,6 +563,10 @@ int st_vmclient_exec_capture(st_vmclient *c, const st_vmrequest *op,
 			st_vmexec_close(ex);
 			return -1;
 		}
+		/* A pre-settlement ReplyFailed arrives off-lane: the reply is
+		 * stashed for st_vmexec_reply; stop draining dead lanes. */
+		if (ev.kind == ST_VMWIRE_REPLY)
+			break;
 		if (ev.kind == ST_VMWIRE_DATA && ev.size) {
 			if (out)
 				st_buf_put(out, ev.data, ev.size);

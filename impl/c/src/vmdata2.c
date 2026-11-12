@@ -166,11 +166,16 @@ static bool lane(const st_vmdata2 *d, uint32_t channel, uint8_t want,
 static bool receive_header(st_vmdata2_pending *p, const st_vmwire_header *h)
 {
 	st_vmdata2 *d = p->owner;
-	if (h->request != d->key.request || !h->channel) return false;
-	uint8_t direction;
-	if (!st_vmwindows_lane(d->windows, h->channel, &direction, &p->limit)) return false;
+	if (h->request != d->key.request) return false;
 	p->channel = h->channel;
 	p->kind = h->kind;
+	/* Channel-0 control frames (a terminal Reply landing mid-drain) belong
+	 * to the reply exchange: complete() stashes them for the pending reply
+	 * reader instead of delivering a lane event. */
+	if (!h->channel)
+		return h->kind == ST_VMWIRE_REPLY && h->length == ST_VMREPLY_SIZE;
+	uint8_t direction;
+	if (!st_vmwindows_lane(d->windows, h->channel, &direction, &p->limit)) return false;
 	switch (h->kind) {
 	case ST_VMWIRE_DATA: {
 		bool dir = direction == ST_VMWINDOWS_RECEIVE && h->length && h->length <= ST_VMWIRE_MAX_DATA;
@@ -196,6 +201,22 @@ static void complete(st_vmdata2_pending *p)
 	st_vmwire_decoder *dec = &d->session->stream->decoder;
 	st_vmdata2_event event = {.kind = dec->header.kind, .channel = dec->header.channel};
 	enum st_vmdata2_result result = ST_VMDATA2_RECEIVED;
+	if (dec->header.kind == ST_VMWIRE_REPLY) {
+		/* Terminal outcome consumed by a lane drain: park the whole frame
+		 * on the session for the reply exchange, then wake the pump with a
+		 * Reply-kind event so it stops waiting on lanes that will never
+		 * settle. The owner stays live; the reply reader owns the close. */
+		if (d->session->stashed || dec->header.channel ||
+		    dec->header.length != ST_VMREPLY_SIZE) {
+			finish(p, ST_VMDATA2_REJECTED, NULL);
+			return;
+		}
+		d->session->stash_header = dec->header;
+		memcpy(d->session->stash_payload, dec->payload, ST_VMREPLY_SIZE);
+		d->session->stashed = true;
+		finish(p, ST_VMDATA2_RECEIVED, &event);
+		return;
+	}
 	if (dec->header.kind == ST_VMWIRE_DATA) {
 		event.data = dec->payload; event.size = dec->header.length;
 		if (st_vmwindows_step(d->windows, &d->key, event.channel, ST_VMWINDOWS_RELEASE_DATA,
@@ -430,4 +451,5 @@ void st_vmdata2_pending_free(st_vmdata2_pending *p)
 st_vmwindows *st_vmdata2_windows(const st_vmdata2 *d) { return d ? d->windows : NULL; }
 const st_vmwindows_key *st_vmdata2_key(const st_vmdata2 *d) { return d ? &d->key : NULL; }
 st_vmready2_stream *st_vmdata2_stream(const st_vmdata2 *d) { return d ? d->session->stream : NULL; }
+st_vmchannels2 *st_vmdata2_session(const st_vmdata2 *d) { return d ? d->session : NULL; }
 uint64_t *st_vmdata2_sequence(st_vmdata2 *d) { return d ? &d->sequence : NULL; }
