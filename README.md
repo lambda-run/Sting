@@ -33,7 +33,7 @@ Start Sting with a session name, `sting --session demo`, then join it from any o
 
 ### Try it
 
-Sting runs on Linux.
+Sting runs on Linux and on Apple Silicon macOS (sandboxed execution there runs in a managed Linux guest VM; see [below](#macos)).
 
 ```sh
 git clone https://github.com/lambda-run/Sting && cd Sting
@@ -115,7 +115,7 @@ make build-c && ./bin/sting-c      # C
 make build-all                    # both, without switching branches
 ```
 
-Subcommands: `classify`, `ast`, `ask` (headless agent task), `llm` (one model turn), `proxy`, `providers`, `login [provider]`, `logout`, `accounts`, `usage`, `check`, `serve`, `attach`, `sandbox`, `bench`, `config path|show|check|init`, `toml` (TOML → tagged JSON), `env build|ls|show|diff|run|shell|commit|rollback|gc|verify` (environments), `shell` (always the terminal), `help`, `version`. Global options `--config FILE` and `--set KEY=VALUE` go before the subcommand or the terminal options (`--session NAME`, `--model M`, `--no-sandbox`, `--no-net`, `-l`/`--login`, `-i`, `--noprofile`, `--norc`, `--rcfile FILE`). Native executables require Linux user namespaces and overlayfs.
+Subcommands: `classify`, `ast`, `ask` (headless agent task), `llm` (one model turn), `proxy`, `providers`, `login [provider]`, `logout`, `accounts`, `usage`, `check`, `serve`, `attach`, `sandbox`, `bench`, `config path|show|check|init`, `toml` (TOML → tagged JSON), `env build|ls|show|diff|run|shell|commit|rollback|gc|verify` (environments), `shell` (always the terminal), `help`, `version`. Global options `--config FILE` and `--set KEY=VALUE` go before the subcommand or the terminal options (`--session NAME`, `--model M`, `--no-sandbox`, `--no-net`, `-l`/`--login`, `-i`, `--noprofile`, `--norc`, `--rcfile FILE`). Sandboxed execution uses Linux user namespaces and overlayfs: natively on Linux, inside the managed guest VM on macOS ([below](#macos)).
 
 ### Browser Linux
 
@@ -152,6 +152,14 @@ For isolated verification without reading a real user's credential files, run `b
 The selected default is `dlmalloc`, one guest CPU, JSPI/native Wasm longjmp, whole-build LTO, WasmFS and independently rebound native preboot. It favors measured sequential tool/I/O execution; the separately verified two-CPU profile has lower observed resume latency. [Repeated cold/resume medians and complete-runtime measurements](reference/ram-env/README.md#repeated-boot-measurements-and-selected-default), source/artifact pins and diagnostic limits are retained in [the browser evidence](reference/ram-env/browser-linux-results.json). These unpaid protocol checks are not paid model-quality or human-provider authorization results.
 
 The [follow-on optimization evidence](reference/ram-env/README.md#follow-on-wasm-linux-optimization-candidates) distinguishes demonstrated cache-transfer/compiled-size savings from unproven boot/CPU gains. JIT promotion stays at `1500`; lower thresholds increased compilation/cache churn. Required Linux services and dynamic restored-root preparation remain enabled.
+
+### macOS
+
+On Apple Silicon (arm64) macOS both frontends build as native Mach-O executables; sandboxed execution runs in a managed Alpine Linux/aarch64 guest under Virtualization.framework. `vmvz/vzlaunch.swift` runs as an unprivileged launchd agent (`ai.sting.vzlaunch`) holding only the `com.apple.security.virtualization` entitlement and bridges a private unix socket under the 0700 deployment root (`~/.local/share/sting/vmvz/vz.sock`) to the guest's `vmbroker` over virtio-vsock. `tools/macos-vz-boot.sh` provisions the deployment: `deployment.json` binding digests plus the pinned mutual-TLS client/broker certificates under `tls/`. The guest has no virtual NIC: net-enabled sandboxes reach the internet only through the broker's HTTP CONNECT proxy, whose connections vzlaunch's vsock `NetForwardListener` resolves and dials host-side (proxy environment variables are injected into execs); `--no-net` disables it.
+
+Working end to end on both frontends against the live guest: sandbox execs (stdout/stderr/exit status), stdin piping including full-duplex streams, signal forwarding, project upload preserving contents/modes/symlinks, `diff` and `--apply` with manifest-digest conflict detection and strict path rejection, `env build|run|shell|ls|show|diff|rollback|gc|verify`, concurrent sandboxes and `serve`/`attach` over a real PTY. The transport is the v2 wire ([spec/vm-wire2.md](spec/vm-wire2.md)) over vsock+mutual-TLS with per-channel credit accounting: the C client stages sends on an async outbox so writes never block the receive pump, Go paces stdin by send credit, and vzlaunch's bridge pumps are two-threaded nonblocking with half-close.
+
+Limits: arm64 only (Intel macOS is not claimed); the guest is one shared VM, not a VM per sandbox, so isolation is workspace- and contract-level inside that guest; there is no warm pool yet (each sandbox uses one serialized wire session and `Template` exists as the policy carrier); there is no cgroup-equivalent resource-enforcement spec (guest memory is fixed at boot); agent/LLM paths are untested without provider credentials and `env commit` needs an agent session; CI covers the native frontend tests on macos-14/15 but not yet the VM backend. Verified by `python3 tools/test-darwin-vz.py` (10/10 against `sting-go` and `sting-c`), the C suite's `spawn_feed`/`hammer_conn` live regressions, `make -C impl/c test` including the Go↔C peer tests, `go test -race` over `sandbox`/`internal/vmbroker`/`internal/vmwire` and `STING_E2E=1 go test ./sandbox -run Guest`. Full status, the focused checks and the Lima development VM are in [docs/macos.md](docs/macos.md).
 
 ## Measured on this host
 
@@ -206,15 +214,15 @@ Judge v1 passed 3 (Go) and 5 (C) runs that failed the hidden tests; v3's differe
 
 ## Not done yet
 
-macOS/Metal front end, ZFS-in-RAM backend (not needed: environments are content-addressed trees on tmpfs, see [reference/ram-env/README.md](reference/ram-env/README.md)), and the full-fidelity language layer for languages other than Bash described in the prior designs. "TMC's MetalX" from todo.md could not be identified (candidates in [reference/todo/README.md](reference/todo/README.md)); "NAC" is taken to be `arcee-ai/nac`.
+A Metal GUI layer for macOS (the native terminal frontend already runs there; see [docs/macos.md](docs/macos.md)), ZFS-in-RAM backend (not needed: environments are content-addressed trees on tmpfs, see [reference/ram-env/README.md](reference/ram-env/README.md)), and the full-fidelity language layer for languages other than Bash described in the prior designs. "TMC's MetalX" from todo.md could not be identified (candidates in [reference/todo/README.md](reference/todo/README.md)); "NAC" is taken to be `arcee-ai/nac`.
 
 ## Development checks
 
 Go requires Go 1.26; C requires a C17 compiler and OpenSSL development headers.
-Native macOS port progress, verified focused checks and remaining limitations
-are documented in [docs/macos.md](docs/macos.md). The complete shared auth
-helper, Go terminal/host-shell/session tests and C event-loop/host-shell/session tests run on Apple Silicon; this is not yet
-full macOS application or sandbox support.
+Native macOS builds, the verified guest-VM execution backend, focused checks
+and remaining limitations are documented in [docs/macos.md](docs/macos.md)
+and [above](#macos). The complete shared auth
+helper, Go terminal/host-shell/session tests and C event-loop/host-shell/session tests run on Apple Silicon.
 Both require Linux, Make and Bash; source builds of the shared auth package also require pinned Bun 1.4.0. Run from the repository root:
 
 ```sh

@@ -1,12 +1,19 @@
 # macOS port: development status
 
-The native macOS port is in progress. **Neither complete application is
-supported yet.** A native terminal frontend and its execution/isolation backend
-are separate requirements; disabling sandboxing is not a secure substitute.
+The native macOS port is in progress. Both frontends build and run natively
+on Apple Silicon (arm64 only; Intel macOS is not claimed), and the
+production execution/transport/Apply boundary — a managed no-NIC Alpine
+Linux/aarch64 guest under Virtualization.framework — is implemented and
+verified end to end (see "Remaining platform work"). What remains open is
+full application acceptance: agent/LLM paths are untested without provider
+credentials, there is no per-sandbox VM or warm pool yet, and the security
+posture has no formal sign-off. A native terminal frontend and its
+execution/isolation backend are separate requirements; disabling
+sandboxing is not a secure substitute.
 The implementation/acceptance checklist is in `todo.md`.
-The production execution/transport/Apply boundary is designed in
-[`macos-backend-design.md`](macos-backend-design.md); it is not implemented
-or accepted merely because the development VM works.
+The boundary is designed in
+[`macos-backend-design.md`](macos-backend-design.md); the development VM
+below remains regression evidence, not production approval.
 
 ## Verified on the development Mac
 
@@ -17,16 +24,18 @@ Host: macOS 15.5, Apple Silicon arm64. Go 1.27.3 and Homebrew Bash 5.3.20.
 `make build-all` produces three native arm64 Mach-O executables:
 `bin/sting` (Go default), `bin/sting-go` and `bin/sting-c`. The Go build
 graph compiles in full on Darwin after the cgroup/sandbox/runtime backend
-was split into a Linux implementation plus an explicit Darwin
-platform-boundary error (`sandbox: darwin has no Linux user/mount
-namespaces, overlayfs or cgroup v2; sandboxed tool execution needs the
-guest backend, which is not implemented yet`). The C build compiles every
+was split into a Linux implementation plus a Darwin guest backend
+(`backend_darwin.go`, below); with no deployment reachable it fails with
+the explicit boundary `sandbox: the VZ guest backend is not running
+(sting-vzlaunch serves the broker over the host socket)`
+rather than pretending host isolation. The C build compiles every
 portable source natively; the Linux-only guest-side sources (namespaces,
-overlayfs, cgroup, store, Alpine/apk pipeline, env commands) are selected
-out by the Makefile. `src/backend_darwin.c` now implements the real guest
+overlayfs, cgroup, Linux env command) are selected
+out by the Makefile. `src/backend_darwin.c` implements the real guest
 backend over the broker wire (see "C sandbox backend over the guest"
-below); the `env`/`sandbox` commands and the no-backend fallback path
-still report the explicit boundary rather than pretending host isolation.
+below), including the Darwin `env` command; with no deployment socket
+reachable the no-backend fallback path still reports the explicit
+boundary rather than pretending host isolation.
 Portable parsing code (nix specs, apk solvers,
 alpine repos) and the portable ignore/diff classification are real code on
 both platforms, not stubs.
@@ -699,7 +708,7 @@ remains. Native CI and C test/conformance require these gates; remote CI has not
 private unpaid fixtures, not installed frontend/gateway/full VM acceptance or
 a claim that blocking filesystem/stderr I/O has a hard deadline.
 
-### Typed VM requests (no dispatcher enabled)
+### Typed VM requests (development log)
 
 `make -C impl/c test-platform-vmrequest test-platform-vmrequest-sanitize` tests
 the real Go/C create/exec/destroy/diff payload codecs and exact local grant
@@ -1419,8 +1428,9 @@ dispatch and cleanup-backed exec remain disabled.
   groups pass normally and with AddressSanitizer/UndefinedBehaviorSanitizer;
   100 ordinary and 20 sanitized stress runs pass. Coverage includes saturated
   thread posts, stale-registration fencing, combined readiness, socket errors,
-  EOF, timer ordering and registered sandbox-status descriptors. The complete
-  C application still does not compile on Darwin.
+  EOF, timer ordering and registered sandbox-status descriptors. (These
+  checks predate the complete Darwin build: `bin/sting-c` now compiles and
+  runs natively, per "Native binaries and full application suites".)
 - C's persistent host shell now uses native Darwin PTY/bootstrap/entropy APIs
   and `posix_spawn` with controlling-tty/session setup, signal reset and
   default descriptor closure. All nine existing/extended shell test groups
@@ -1485,8 +1495,9 @@ dispatch and cleanup-backed exec remain disabled.
   ThreadSanitizer, with digest/reset known answers, missing-library/trust failure
   and eight concurrent initializers. Repeated native HTTP and crypto runs pass.
   This is not broker mutual authentication, a provider grant or full frontend
-  acceptance. The full C build still stops in Linux-only `agent.c` filesystem
-  access; it has not become a supported native application.
+  acceptance. (The full C build has since been ported: `bin/sting-c` now
+  builds and runs natively, per "Native binaries and full application
+  suites".)
 - Go/C have separate pinned TLS 1.3 mutual-authentication helpers for the future
   broker, with isolated trust, exact peer pins/names, dedicated ALPN,
   cancellation/deadlines and secret-safe diagnostics. Native and Linux ARM64
@@ -1727,6 +1738,18 @@ repository root. The current developer installation is
 `~/.local/share/sting/toolchains/bun-1.4.0/bun-darwin-aarch64/bun`.
 No shell profile or macOS security settings were changed to run these checks.
 
+With the production deployment running (`tools/macos-vz-boot.sh`, which
+loads the `ai.sting.vzlaunch` LaunchAgent), the live-guest checks are:
+
+```sh
+python3 tools/test-darwin-vz.py                       # 10 cases; STING_GO_BINARY selects the binary
+cd impl/go && STING_E2E=1 go test ./sandbox -run Guest -v
+```
+
+Both skip cleanly when the broker socket is absent, so they are safe to
+leave in local runs. The Lima development VM below is a regression
+runner, not this backend.
+
 ## Isolated Linux ARM64 development VM
 
 With user approval, Lima 2.2.1 runs `sting-dev` using Apple VZ, two CPUs,
@@ -1799,10 +1822,11 @@ VM is not yet a production execution backend or security acceptance result.
 ## Remaining platform work
 
 Both frontends now build as native arm64 Mach-O binaries and pass their
-native test suites; the Linux-only sandbox/cgroup/store/env backend code is
-guest-side (see above); on Darwin the sandbox backend runs over the guest
-broker wire above while the env/store paths still report explicit
-unavailability rather than compiling dead Linux calls. The selected direction is a managed Linux
+native test suites; the Linux-only sandbox/cgroup backend code is
+guest-side (see above). On Darwin the sandbox backend runs over the guest
+broker wire above and the `env` commands drive the guest broker's env
+store over the same wire — the host env store is never populated — rather
+than compiling dead Linux calls. The selected direction is a managed Linux
 VM execution backend with native macOS frontends.
 
 The production no-NIC VZ guest (`vmvz/vzlaunch` + the pinned
@@ -1822,7 +1846,14 @@ and its `--no-net` counterpart, a ~1.5 MB tree verified by guest
 `sha256sum -c`, serialized and concurrent sandboxes, the named-env
 commit/load snapshot and a judge-style post-tree verifier — and
 `python3 tools/test-darwin-vz.py` drives the same matrix through the
-`sting sandbox` CLI including exit-code propagation and `--apply`.
+`sting sandbox` CLI including exit-code propagation, signal forwarding,
+full-duplex stdin and `--apply`; it passes 10/10 against both
+`sting-go` and `sting-c`. The rest of the live verification:
+`make -C impl/c test` passes the full native suite including the Go↔C
+peer tests and the `spawn_feed`/`hammer_conn` guest regressions,
+`go test -race` passes over `sandbox`, `internal/vmbroker` and
+`internal/vmwire`, and `serve`/`attach` over a real PTY works end to end
+on both binaries.
 
 Guest loopback networking has no NIC or netfilter to build on, so
 net-enabled sandboxes share the broker's network namespace and reach out
@@ -1877,6 +1908,18 @@ confined) mounts overlayfs, runs the script inside the merged root via
 chroot with a `CLONE_NEWNS` mount namespace, and the host pulls the
 resulting upper layer back as a tar stream applied into the store.
 Verified end-to-end by `go test ./sandbox -run GuestBuild`.
+
+**Current limits.** Apple Silicon (arm64) only; Intel macOS is not
+claimed. The guest is one shared VM, not a VM per sandbox: isolation is
+workspace- and contract-level inside that guest (`ws-<target>` plus the
+admitted capability/resource contract), not hypervisor separation
+between sandboxes. There is no warm pool yet — each sandbox gets one
+serialized wire session and `Template` exists only as the policy
+carrier. There is no cgroup-equivalent resource-enforcement spec for the
+deployment; guest memory is fixed at boot. Agent/LLM paths are untested
+without provider credentials, and `env commit` needs an agent session.
+CI covers the native frontend tests on macos-14/15 but not yet the VM
+backend.
 
 The verified path is real and isolated as described above; a formal
 sign-off of the posture against a production threat model is still open.

@@ -1,8 +1,10 @@
 # Native macOS execution backend design
 
-Status: design for implementation, **not a supported backend**. Native Go/C
-frontends, Linux guest execution and host Apply are three separate boundaries.
-The development Lima VM is a regression runner, not the production broker.
+Status: implemented on Apple Silicon; this document remains the design
+rationale. Native Go/C frontends, Linux guest execution and host Apply are
+three separate boundaries. The development Lima VM is a regression runner,
+not the production broker — production is `vmvz/vzlaunch.swift` under
+Virtualization.framework (see `docs/macos.md`).
 
 ## Decisions and constraints
 

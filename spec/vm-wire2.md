@@ -1,10 +1,11 @@
-# Explicit VM framing v2 (local codec, not a deployed protocol)
+# Explicit VM framing v2 (deployed macOS guest protocol)
 
-Status: Go/C header/credit codecs, bounded decoders and separately selected v2
-TLS-authentication helpers implemented. Go `Establish2` and C `st_vmready2_start`
-own v2 readiness I/O, audited under serialized ownership contracts in
-`docs/vm-ready2-audit.md`. Operation integration remains pending.
-**No channel transport/dispatcher, actual resource authority or exec is enabled.**
+Status: deployed. Go/C header/credit codecs, bounded decoders and v2
+TLS-authentication are live on the Darwin backend: `vmbroker` serves it in the
+guest over vsock, the frontends dial it through `vzlaunch`. Go `Establish2` and
+C `st_vmready2_start` own v2 readiness I/O, audited under serialized ownership
+contracts in `docs/vm-ready2-audit.md`. Channel transport, the dispatcher and
+exec/upload/diff/manage operations run on this protocol in production.
 The separate v2 hello and readiness owners are specified in `vm-hello2.md`.
 Do not send v2 headers over a v1 authenticated/ready stream. V2 readiness uses
 explicitly pinned ALPN `sting-vmwire/2` and completes the separate v2 hello.
