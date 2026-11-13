@@ -114,6 +114,138 @@ jobs:
           go vet ./env/store
           go test -race -count=1 -timeout 120s ./env/store
           CGO_ENABLED=0 go test -count=1 -timeout 120s ./env/store
+  macos-vz-backend:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-14, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: impl/go/go.mod
+          cache-dependency-path: impl/go/go.sum
+      - name: Host toolchain for image staging and the C frontend
+        run: |
+          brew install bash openssl@3 squashfs
+          echo "$(brew --prefix bash)/bin" >> "$GITHUB_PATH"
+      - name: Frontend binaries that drive the guest wire
+        run: |
+          make -C impl/go build-native
+          make -C impl/c bin/sting
+      - name: sting-vzlaunch with the adhoc-signed virtualization entitlement
+        run: |
+          xcrun swiftc -parse-as-library -O -framework Virtualization \
+            -o vmvz/vzlaunch vmvz/vzlaunch.swift
+          codesign --force --sign - --entitlements vmvz/vzlaunch.entitlements vmvz/vzlaunch
+          codesign --verify --verbose=2 vmvz/vzlaunch
+          codesign -d --entitlements - vmvz/vzlaunch 2>/dev/null | grep -q com.apple.security.virtualization
+      - name: Initramfs skeleton, committed kernel and pinned 6.18.22-0-virt modules
+        run: |
+          TREE=vmvz/image/initramfs-build
+          # No script owns the mount-point skeleton or the module set on a
+          # fresh checkout: the modules are artifacts of the pinned linux-virt
+          # build, not producible in-repo, and the v3.23 package repo no longer
+          # carries linux-virt-6.18.22. Alpine archives the matching release
+          # netboot modloop; pin it by digest like macos-vz-seed.sh pins apks.
+          install -d "$TREE/bin" "$TREE/sbin" "$TREE/lib" "$TREE/modules" \
+            "$TREE/etc/sting" "$TREE/seed" \
+            "$TREE/dev" "$TREE/proc" "$TREE/sys" "$TREE/run" "$TREE/tmp" "$TREE/var"
+          cp vmvz/image/Image vmvz/image/vmlinuz-virt
+          KREL=6.18.22-0-virt
+          WORK=$(mktemp -d)
+          curl -fsSL "https://dl-cdn.alpinelinux.org/alpine/v3.23/releases/aarch64/netboot-3.23.4/modloop-virt" \
+            -o "$WORK/modloop-virt"
+          test "$(shasum -a 256 "$WORK/modloop-virt" | awk '{print $1}')" = \
+            8881f8646186f3657e196ad844fa392fbebe63255264c44be381637158b89da5
+          unsquashfs -f -d "$WORK/ml" "$WORK/modloop-virt" >/dev/null
+          for m in virtio_mmio vsock vmw_vsock_virtio_transport_common \
+                   vmw_vsock_virtio_transport overlay; do
+            ko=$(find "$WORK/ml/modules/$KREL" -name "$m.ko" | head -1)
+            test -f "$ko"
+            strings "$ko" | grep -q "vermagic=$KREL"
+            gzip -9 -n -c "$ko" > "$TREE/modules/$m.ko.gz"
+          done
+      - name: Pinned Alpine guest userland (busybox/bash/python3, sha256-verified)
+        run: tools/macos-vz-seed.sh
+      - name: Guest daemons and raw boot kernel (macos-vz-image.sh build steps)
+        run: |
+          # macos-vz-image.sh verifies etc/sting/daemon.args + certs before it
+          # packs, but macos-vz-boot.sh provisions those later; meanwhile
+          # boot.sh requires vmlinux.raw up front. Run the image script's own
+          # build/extract commands verbatim here — boot.sh then repacks the
+          # initramfs through image.sh --skip-build and writes the manifest.
+          TREE=$PWD/vmvz/image/initramfs-build
+          export GOOS=linux GOARCH=arm64 CGO_ENABLED=0
+          (cd impl/go &&
+            go build -trimpath -o "$TREE/init" ./cmd/vminit &&
+            go build -trimpath -o "$TREE/sbin/sting-vmbroker" ./cmd/vmbroker &&
+            go build -trimpath -o "$TREE/sbin/sting-sh" ./cmd/stingsh)
+          python3 - vmvz/image/vmlinuz-virt vmvz/image/vmlinux.raw <<'PY'
+          import sys, zlib
+          data = open(sys.argv[1], 'rb').read()
+          pos = data.find(b'\x1f\x8b\x08')
+          if pos < 0:
+              # Already a raw Image (ARMd magic at 0x38).
+              if data[0x38:0x3c] != b'ARMd':
+                  sys.exit('kernel %s: no gzip payload and no ARMd magic' % sys.argv[1])
+              open(sys.argv[2], 'wb').write(data)
+          else:
+              out = zlib.decompressobj(31).decompress(data[pos:], 64*1024*1024)
+              if out[0x38:0x3c] != b'ARMd':
+                  sys.exit('kernel %s: decompressed payload lacks ARMd magic' % sys.argv[1])
+              open(sys.argv[2], 'wb').write(out)
+          PY
+      - name: Provision and boot the no-NIC guest (TLS deployment + vzlaunch)
+        run: |
+          tools/macos-vz-boot.sh --cpus 2 --memory 2048 \
+            > "$RUNNER_TEMP/vzlaunch.log" 2>&1 &
+          echo "VZLAUNCH_PID=$!" >> "$GITHUB_ENV"
+      - name: Wait for the guest broker over the vsock bridge
+        run: |
+          d=$(mktemp -d); echo probe > "$d/probe.txt"
+          for i in $(seq 1 60); do
+            if impl/go/bin/sting sandbox -dir "$d" -- true >/dev/null 2>&1; then
+              echo "guest broker answered on attempt $i"
+              exit 0
+            fi
+            sleep 3
+          done
+          echo "guest never became ready; vzlaunch log tail:" >&2
+          tail -100 "$RUNNER_TEMP/vzlaunch.log" >&2
+          exit 1
+      - name: Go backend lifecycle and isolation acceptance against the live guest
+        working-directory: impl/go
+        run: |
+          STING_E2E=1 go test -count=1 -v ./sandbox -run Guest 2>&1 | tee "$RUNNER_TEMP/guest-e2e.log"
+          test "${PIPESTATUS[0]}" -eq 0
+          ! grep -q -- '--- SKIP' "$RUNNER_TEMP/guest-e2e.log"
+          grep -q '^ok' "$RUNNER_TEMP/guest-e2e.log"
+      - name: Go frontend sandbox acceptance over the VZ wire
+        run: |
+          STING_GO_BINARY=$PWD/impl/go/bin/sting \
+            python3 tools/test-darwin-vz.py 2>&1 | tee "$RUNNER_TEMP/vz-go.log"
+          test "${PIPESTATUS[0]}" -eq 0
+          grep -qx 'OK' "$RUNNER_TEMP/vz-go.log"
+      - name: C frontend sandbox acceptance over the same VZ wire
+        run: |
+          STING_GO_BINARY=$PWD/impl/c/bin/sting \
+            python3 tools/test-darwin-vz.py 2>&1 | tee "$RUNNER_TEMP/vz-c.log"
+          test "${PIPESTATUS[0]}" -eq 0
+          grep -qx 'OK' "$RUNNER_TEMP/vz-c.log"
+      - name: Tear down the VZ guest and private deployment root
+        if: always()
+        run: |
+          if [ -n "${VZLAUNCH_PID:-}" ]; then
+            kill -TERM "$VZLAUNCH_PID" 2>/dev/null || true
+            sleep 2
+            kill -9 "$VZLAUNCH_PID" 2>/dev/null || true
+          fi
+          rm -rf "$HOME/.local/share/sting/vmvz"
+          echo "--- vzlaunch log (tail) ---"
+          tail -60 "$RUNNER_TEMP/vzlaunch.log" || true
   checks:
     runs-on: ubuntu-latest
     steps:
