@@ -249,6 +249,27 @@ func (c *AdmissionClient2) Close() error {
 	return s.Close()
 }
 
+// Live reports whether the exchange still owns a live, idle session — the
+// state a warm pool may hand to the next serialized operation. An accepted
+// exec's TakeSession, a protocol fence, a dead transport or unread input
+// all end it; a completed non-exec exchange leaves none.
+func (c *AdmissionClient2) Live() bool {
+	if !c.owned() || c.session == nil || !c.session.live() {
+		return false
+	}
+	o := c.session.owner
+	if o.server || o.reader == nil || o.reader.streamErr() != nil ||
+		o.decoder.decoder.failed || o.writerErr() != nil ||
+		len(o.reader.ch) > 0 || o.reader.hasHead() {
+		return false
+	}
+	o.pend.Lock()
+	pend := len(o.pendv)
+	o.pend.Unlock()
+	u, err := c.session.Usage()
+	return pend == 0 && err == nil && u == (AdmissionUsage{})
+}
+
 // TakeSession relinquishes the accepted exchange for a later owning phase such
 // as byte/drain transport. It does not grant data, dispatch or resource authority;
 // the caller must reconstruct policy/lease ownership separately.

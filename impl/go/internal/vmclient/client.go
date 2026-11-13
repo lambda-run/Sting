@@ -8,6 +8,8 @@ package vmclient
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -16,6 +18,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -43,6 +46,7 @@ type Conn struct {
 	ac      *vmwire.AdmissionClient2
 	grant   vmwire.RequestGrant
 	binding vmwire.Binding
+	key     string // deployment identity from poolKey(cfg); set at Connect
 }
 
 // transientDial reports whether a unix-socket dial error is a transient
@@ -119,7 +123,7 @@ func Connect(ctx context.Context, cfg Config) (*Conn, error) {
 	if cfg.LeaseTTL == 0 {
 		expires = time.Now().Add(time.Hour)
 	}
-	return &Conn{conn: conn, ac: ac, binding: cfg.Binding,
+	return &Conn{conn: conn, ac: ac, binding: cfg.Binding, key: poolKey(cfg),
 		grant: vmwire.RequestGrant{Policy: cfg.Policy, Expires: expires}}, nil
 }
 
@@ -487,4 +491,212 @@ func (c *Conn) Close() error {
 	err := c.conn.Close()
 	c.conn = nil
 	return err
+}
+
+/* ---- warm session pool ----
+ * Connect's dial + mutual-TLS + hello + session-negotiation chain is the
+ * expensive part of a sandbox op and produces a conn whose admission
+ * exchange stays live across serialized non-exec operations. Pool keeps a
+ * bounded set of those authenticated conns warm, keyed by the deployment
+ * identity they were dialled for, so a redeployed broker never receives a
+ * stale session. Checkout is exclusive — one conn serves one serialized op
+ * (or one exec's whole data phase) at a time. */
+
+// poolKey is the deployment identity a warm session may serve: the dial
+// socket, the pinned TLS material, the session binding and every
+// deployment-level field a request is charged against. The per-sandbox
+// target instance (policy Target's low half) is deliberately absent — the
+// wire binds the namespace's high half only, and rebind installs the
+// checkout's own instance policy.
+func poolKey(cfg Config) string {
+	h := sha256.New()
+	h.Write([]byte(cfg.Sock))
+	h.Write([]byte{0})
+	h.Write(cfg.Identity.CertificatePEM)
+	h.Write([]byte{0})
+	h.Write(cfg.Identity.PrivateKeyPEM)
+	h.Write([]byte{0})
+	h.Write(cfg.Identity.PeerCertificatePEM)
+	h.Write([]byte{0})
+	h.Write([]byte(cfg.Identity.PeerName))
+	var b [8]byte
+	u64 := func(v uint64) { binary.BigEndian.PutUint64(b[:], v); h.Write(b[:]) }
+	u64(uint64(cfg.Required.Contract.Capabilities))
+	u64(cfg.Required.Contract.MemoryBytes)
+	u64(uint64(cfg.Required.Contract.Pids))
+	u64(cfg.Required.ChannelBudget.AggregateBytes)
+	u64(uint64(cfg.Required.ChannelBudget.PerChannelBytes))
+	u64(uint64(cfg.Required.ChannelBudget.Channels))
+	for _, p := range []struct{ vmwire.Binding }{
+		{cfg.Binding}, {cfg.Policy.Binding},
+	} {
+		h.Write(p.Session[:])
+		h.Write(p.Incarnation[:])
+	}
+	h.Write(cfg.Policy.Target[:8])
+	h.Write(cfg.Policy.Project[:])
+	h.Write(cfg.Policy.Environment[:])
+	h.Write(cfg.Policy.Baseline[:])
+	u64(uint64(cfg.Policy.Contract.Capabilities))
+	u64(cfg.Policy.Contract.MemoryBytes)
+	u64(uint64(cfg.Policy.Contract.Pids))
+	u64(uint64(cfg.Policy.Allowed))
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// reusable reports whether the conn still owns a live, idle serialized
+// control session — the only state the pool may hand to another op: an
+// exec's data phase, a protocol fence or a dead transport all end it.
+func (c *Conn) reusable() bool {
+	return c != nil && c.conn != nil && c.ac != nil && c.ac.Live()
+}
+
+// rebind re-points the conn's retained grant at the checkout's policy. The
+// pool key guarantees every deployment-level field already matches; what
+// differs is the per-sandbox target instance and the lease deadline.
+func (c *Conn) rebind(cfg Config) {
+	c.grant.Policy = cfg.Policy
+	ttl := cfg.LeaseTTL
+	if ttl <= 0 {
+		ttl = time.Hour
+	}
+	c.grant.Expires = time.Now().Add(ttl)
+}
+
+const (
+	// warmPoolCap bounds idle conns — each pins a broker-side lease until
+	// closed, so the pool must not grow with op count.
+	warmPoolCap = 4
+	// warmPoolIdleTTL stays below the broker's three-second lease handover:
+	// an idle pooled conn still pins its binding's one live lease, and a
+	// foreign process's Issue must not wait past the handover for it.
+	warmPoolIdleTTL = 1500 * time.Millisecond
+	// warmPoolTakeWait bounds a take's wait for a checked-out conn to come
+	// back — under one-lease-per-binding a concurrent fresh dial deadlocks
+	// on the live lease, so same-process checkout serializes through the
+	// pool instead.
+	warmPoolTakeWait = 500 * time.Millisecond
+)
+
+type warmConn struct {
+	conn  *Conn
+	timer *time.Timer
+}
+
+// Pool is a bounded set of warm serialized sessions to one broker
+// deployment. It is safe for concurrent use; each checked-out conn is
+// exclusively owned until Put.
+type Pool struct {
+	mu   sync.Mutex
+	wake chan struct{} // closed and remade on each Put to broadcast
+	idle []*warmConn
+	// dial and live are test seams; production leaves them nil.
+	dial func(context.Context, Config) (*Conn, error)
+	live func(*Conn) bool
+}
+
+func NewPool() *Pool { return &Pool{wake: make(chan struct{})} }
+
+func (p *Pool) liveConn(c *Conn) bool {
+	if p.live != nil {
+		return p.live(c)
+	}
+	return c.reusable()
+}
+
+// Get checks out one serialized session for cfg's deployment: a warm
+// pooled conn when the pool holds a live, key-matched one, else a fresh
+// Connect. A conn held by another op briefly blocks the take — under the
+// broker's one-lease-per-binding a concurrent fresh dial would deadlock on
+// the live lease — so same-process checkout serializes through the pool.
+func (p *Pool) Get(ctx context.Context, cfg Config) (*Conn, error) {
+	key := poolKey(cfg)
+	deadline := time.Now().Add(warmPoolTakeWait)
+	for {
+		p.mu.Lock()
+		if p.wake == nil {
+			p.wake = make(chan struct{})
+		}
+		var found *warmConn
+		var dead []*warmConn
+		kept := p.idle[:0]
+		for _, w := range p.idle {
+			switch {
+			case !p.liveConn(w.conn):
+				dead = append(dead, w)
+			case found == nil && w.conn.key == key:
+				found = w
+			default:
+				kept = append(kept, w)
+			}
+		}
+		p.idle = kept
+		wake := p.wake
+		p.mu.Unlock()
+		for _, w := range dead {
+			w.timer.Stop()
+			w.conn.Close()
+		}
+		if found != nil {
+			found.timer.Stop()
+			found.conn.rebind(cfg)
+			return found.conn, nil
+		}
+		if !time.Now().Before(deadline) {
+			break
+		}
+		select {
+		case <-wake:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(time.Until(deadline)):
+		}
+	}
+	dial := p.dial
+	if dial == nil {
+		dial = Connect
+	}
+	return dial(ctx, cfg)
+}
+
+// Put returns a checked-out conn to the pool when it still owns a live,
+// idle control session; a spent or fenced conn is closed instead.
+func (p *Pool) Put(c *Conn) {
+	if c == nil {
+		return
+	}
+	p.mu.Lock()
+	if p.wake == nil {
+		p.wake = make(chan struct{})
+	}
+	if len(p.idle) < warmPoolCap && c.key != "" && p.liveConn(c) {
+		w := &warmConn{conn: c}
+		w.timer = time.AfterFunc(warmPoolIdleTTL, func() { p.expire(w) })
+		p.idle = append(p.idle, w)
+		close(p.wake)
+		p.wake = make(chan struct{})
+		p.mu.Unlock()
+		return
+	}
+	p.mu.Unlock()
+	c.Close()
+}
+
+// expire evicts an idle conn once its broker-lease hazard window ends. A
+// take that claimed the entry first wins — the timer then no-ops rather
+// than closing a checked-out conn.
+func (p *Pool) expire(w *warmConn) {
+	p.mu.Lock()
+	removed := false
+	for i, e := range p.idle {
+		if e == w {
+			p.idle = append(p.idle[:i], p.idle[i+1:]...)
+			removed = true
+			break
+		}
+	}
+	p.mu.Unlock()
+	if removed {
+		w.conn.Close()
+	}
 }

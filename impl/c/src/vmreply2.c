@@ -268,6 +268,12 @@ static void receive_step(st_vmreply2_pending *p)
 		finish(p, ST_VMREPLY2_REJECTED); return;
 	}
 	st_vmtls *tls = p->owner->data ? st_vmdata2_stream(p->owner->data)->tls : p->owner->session->stream->tls;
+	/* On the session path the stream's shared decoder owns wire sequence:
+	 * feed every consumed chunk so a reused control session's next admit
+	 * feeds a strictly-later sequence — skipping it would fence the
+	 * decoder the first time a pooled conn read again. The data path
+	 * feeds the same decoder itself, so it must not double-feed here. */
+	st_vmwire_decoder *dec = !p->owner->data && p->owner->session ? &p->owner->session->stream->decoder : NULL;
 	for (;;) {
 		if (st_mono_ns() >= p->deadline) { finish(p, ST_VMREPLY2_EXPIRED); return; }
 		uint8_t *dst; size_t need; int phase;
@@ -286,6 +292,12 @@ static void receive_step(st_vmreply2_pending *p)
 			return;
 		}
 		if (n <= 0 || (size_t)n > need) { finish(p, ST_VMREPLY2_REJECTED); return; }
+		if (dec) {
+			size_t fed;
+			if (st_vmwire2_feed(dec, dst, (size_t)n, &fed) < 0 || fed != (size_t)n) {
+				finish(p, ST_VMREPLY2_REJECTED); return;
+			}
+		}
 		if (phase == 0) {
 			p->raw_used += (size_t)n;
 			if (p->raw_used < ST_VMWIRE_HEADER) continue;

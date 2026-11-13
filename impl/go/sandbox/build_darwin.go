@@ -108,7 +108,7 @@ func NewBuild(upperDir, workDir string) (*Build, error) {
 			{ID: 3, Capacity: 16384, Direction: vmwire.WindowReceive},
 		})
 	if err != nil {
-		conn.Close()
+		releaseConn(conn)
 		sb.Close()
 		return nil, err
 	}
@@ -126,7 +126,7 @@ func NewBuild(upperDir, workDir string) (*Build, error) {
 	if err == nil && op == gbErr {
 		err = errors.New("sandbox: guest build: " + gbStr(payload))
 	}
-	conn.Close()
+	releaseConn(conn)
 	sb.Close()
 	if err == nil {
 		err = errors.New("sandbox: guest build: unexpected reply")
@@ -406,7 +406,7 @@ func (b *Build) Close() error {
 	_ = b.send(ctx, enc{gbOpQuit})
 	_ = b.ed.SendEnd(ctx, 1)
 	cancel()
-	b.conn.Close()
+	releaseConn(b.conn)
 	if err := b.sb.Close(); err != nil && first == nil {
 		first = err
 	}

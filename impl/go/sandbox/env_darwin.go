@@ -65,7 +65,7 @@ func GuestEnvs() ([]types.EnvInfo, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer conn.Close()
+	defer releaseConn(conn)
 	list, err := conn.Envs(context.Background(), sb.target)
 	if err != nil {
 		return nil, err
@@ -103,6 +103,6 @@ func GuestEnvManage(action vmwire.EnvAction, name, name2 string) (*types.EnvMana
 	if err != nil {
 		return nil, err
 	}
-	defer conn.Close()
+	defer releaseConn(conn)
 	return conn.EnvManage(context.Background(), sb.target, action, name, name2)
 }

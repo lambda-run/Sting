@@ -132,7 +132,7 @@ build/tests/%: tests/%.c $(LIBOBJ) $(wildcard tests/*.h)
 build/tests/test_auth: bin/sting
 
 # Tests run from impl/c and read the canonical ../../spec/vectors/.
-test: auth-helper $(TESTS) bin/sting test-platform-attach test-platform-term test-platform-memory test-platform-auth-helper test-platform-auth-resolver test-platform-auth-bridge test-platform-llm test-platform-bench test-platform-vmrequest test-platform-vmreply test-platform-vmwindow test-platform-vmwindows test-platform-vmwire2 test-platform-vmhello2 test-platform-bash-diagnostics test-platform-vmadmit test-platform-vmplan2 test-platform-vmlease
+test: auth-helper $(TESTS) bin/sting test-platform-attach test-platform-term test-platform-memory test-platform-auth-helper test-platform-auth-resolver test-platform-auth-bridge test-platform-llm test-platform-bench test-platform-vmrequest test-platform-vmreply test-platform-vmwindow test-platform-vmwindows test-platform-vmwire2 test-platform-vmhello2 test-platform-bash-diagnostics test-platform-vmadmit test-platform-vmplan2 test-platform-vmlease test-platform-vmclient
 	@set -e; for t in $(TESTS); do echo "== $$t"; ./$$t; done
 
 clean:
@@ -661,6 +661,15 @@ build/platform-tests/vmtls_peer_san: $(VMTLS_TEST_DEPS)
 build/platform-tests/vmtls_peer_thread: $(VMTLS_TEST_DEPS)
 	@mkdir -p $(@D)
 	$(CC) $(CFLAGS) -O1 -fsanitize=thread -fno-omit-frame-pointer $(LDFLAGS) -o $@ $(filter %.c,$^) -pthread -ldl
+
+# The driver includes src/vmclient.c to reach the pool's statics; keep it out
+# of the compile line like the *_faults fixtures.
+VMCLIENT_TEST_DEPS := $(filter-out tests/vmtls_peer.c,$(VMTLS_TEST_DEPS)) src/vmclient.c src/vmreply2.c tests/vmclient_pool.c
+test-platform-vmclient: build/platform-tests/test_vmclient
+	./build/platform-tests/test_vmclient
+build/platform-tests/test_vmclient: $(VMCLIENT_TEST_DEPS)
+	@mkdir -p $(@D)
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $(filter-out src/vmclient.c,$(filter %.c,$^)) -pthread -ldl
 
 build/platform-tests/vmtls_ready2_faults: $(VMTLS_TEST_DEPS) tests/vmready2_faults.c
 	@mkdir -p $(@D)

@@ -262,6 +262,37 @@ st_vmchannels2 *st_vmadmission_client2_take_session(st_vmadmission_client2 *c)
 	free(c);session->claimed=false;
 	return session;
 }
+/* Relinquish the session while keeping the client shell and its admission
+ * ledger — a reply exchange owns the session transiently, then
+ * attach_session hands it back so this ledger serializes the next request
+ * (take_session frees the shell for a permanent data-phase transfer). */
+st_vmchannels2 *st_vmadmission_client2_detach_session(st_vmadmission_client2 *c)
+{
+	if(!c || !c->session) {bad();return NULL;}
+	st_vmchannels2 *session=c->session;c->session=NULL;
+	session->claimed=false;
+	return session;
+}
+int st_vmadmission_client2_attach_session(st_vmadmission_client2 *c,st_vmchannels2 *s)
+{
+	if(!c || c->session || !s || s->closed || s->claimed) {bad();return -1;}
+	s->claimed=true;c->session=s;
+	return 0;
+}
+/* True while the client holds a live, idle serialized session a warm pool
+ * may admit on: authenticated transport, unfenced decoder, unsaturated
+ * sequence, no stashed reply and no outstanding channel usage. Mirrors Go
+ * AdmissionClient2.Live. */
+int st_vmadmission_client2_live(const st_vmadmission_client2 *c)
+{
+	const st_vmchannels2 *s=c?c->session:NULL;
+	if(!s || s->closed || !s->claimed || !s->stream || !s->stream->tls ||
+	   s->stashed || s->stream->decoder.failed || s->stream->decoder.version!=2 ||
+	   !s->stream->next_sequence || s->stream->decoder.sequence.last==UINT64_MAX ||
+	   st_vmtls_authenticated_fd(s->stream->tls)<0 || !empty_usage(s->admission))
+		return 0;
+	return 1;
+}
 static void client_detach(st_vmadmission_client2_pending *p)
 {
 	if(p->watched) {st_loop_del_fd(p->loop,p->fd);p->watched=false;}

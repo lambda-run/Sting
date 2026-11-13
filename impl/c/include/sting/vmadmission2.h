@@ -47,6 +47,17 @@ void st_vmadmission_client2_free(st_vmadmission_client2 *);
  * unchanged; success frees the client shell and transfers the session with no
  * retained dispatch/data authority. */
 st_vmchannels2 *st_vmadmission_client2_take_session(st_vmadmission_client2 *);
+/* Relinquish the session while keeping the client shell and its admission
+ * ledger — a reply exchange owns it transiently, then attach_session hands
+ * a live, unclaimed session back so this ledger serializes the next
+ * request. The pair replaces take_session where the client (not a data
+ * phase) stays the session's owner. */
+st_vmchannels2 *st_vmadmission_client2_detach_session(st_vmadmission_client2 *);
+int st_vmadmission_client2_attach_session(st_vmadmission_client2 *,st_vmchannels2 *);
+/* True while the client holds a live, idle serialized session a warm pool
+ * may admit on: authenticated transport, unfenced decoder, unsaturated
+ * sequence, no stashed reply and no outstanding channel usage. */
+int st_vmadmission_client2_live(const st_vmadmission_client2 *);
 typedef void (*st_vmadmission_client2_done)(st_loop *,enum st_vmadmission2_result,st_vmadmission_client2 *,void *);
 st_vmadmission_client2_pending *st_vmadmission_client2_start(st_loop *,st_vmadmission_client2 *,
 	const st_vmreceive_grant *,const st_vmrequest *operation,const st_vmwindows_channel *,size_t,

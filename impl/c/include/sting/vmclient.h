@@ -46,6 +46,19 @@ typedef struct st_vmexec st_vmexec;
 st_vmclient *st_vmclient_connect(const st_vmclient_config *cfg);
 void st_vmclient_close(st_vmclient *);
 
+/* Warm-session pool: take() checks out one serialized session for cfg's
+ * deployment — a pooled authenticated conn when one is live and idle, else
+ * a fresh connect. The deployment identity (socket, pinned TLS material,
+ * binding, policy digests — everything but the per-sandbox target
+ * instance) gates reuse, so a redeployed broker never receives a stale
+ * session, and each checkout is exclusively owned until put(). put()
+ * returns the conn to the bounded pool while its session is still live and
+ * idle; a spent (exec'd) or fenced conn is closed instead. healthy()
+ * reports that reusable state. Mirrors Go vmclient.Pool. */
+st_vmclient *st_vmclient_take(const st_vmclient_config *cfg);
+void st_vmclient_put(st_vmclient *);
+int st_vmclient_healthy(st_vmclient *);
+
 const st_vmhello_binding *st_vmclient_binding(const st_vmclient *);
 
 /* Admit a non-channel op (create/diff/destroy) and receive its reply.

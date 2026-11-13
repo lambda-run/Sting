@@ -206,9 +206,10 @@ func Supported() error {
 }
 
 // Sandbox is one created guest sandbox bound to a host project directory.
-// It holds no connection: every operation opens a fresh serialized session
-// against the persistent target — the wire model admits non-channel ops
-// freely but an exec relinquishes its session for the data phase.
+// It holds no connection: every operation checks a serialized session out
+// of the warm pool against the persistent target — the wire model admits
+// non-channel ops freely but an exec relinquishes its session for the data
+// phase.
 type Sandbox struct {
 	mu       sync.Mutex
 	cfg      vmclient.Config
@@ -220,10 +221,22 @@ type Sandbox struct {
 	atClose  []func()
 }
 
-// conn opens one serialized session for an operation; callers close it.
+// connPool is the process's warm-session pool: a checked-out conn serves
+// one serialized op (or one exec's whole data phase), then goes back while
+// its admission session is still live — the dial/TLS/hello/admission chain
+// runs once per conn instead of once per op.
+var connPool = vmclient.NewPool()
+
+// conn checks out one serialized session for an operation — a warm pooled
+// conn for this deployment when the pool has one, else a fresh Connect;
+// callers release it with releaseConn.
 func (s *Sandbox) conn(ctx context.Context) (*vmclient.Conn, error) {
-	return vmclient.Connect(ctx, s.cfg)
+	return connPool.Get(ctx, s.cfg)
 }
+
+// releaseConn returns a checked-out conn to the warm pool while it is
+// still reusable; a spent or fenced conn is closed instead.
+func releaseConn(c *vmclient.Conn) { connPool.Put(c) }
 
 // guestWSRoot is the broker's workspace root inside the guest; workspaces
 // materialize as ws-<target> beneath it and named envs live in envs/.
@@ -289,7 +302,7 @@ func New(lower string, opts Options) (*Sandbox, error) {
 	// Create serialize on the same session like any control ops.
 	if opts.EnvID != "" {
 		if _, lerr := conn.Load(ctx, target, opts.EnvID); lerr != nil {
-			conn.Close()
+			releaseConn(conn)
 			// The failed reply carries no message; the broker parks the
 			// reason in the target's env sidecar — read it through a
 			// throwaway sandbox like EnvManage's failure path.
@@ -311,7 +324,7 @@ func New(lower string, opts Options) (*Sandbox, error) {
 		createFlags |= vmwire.ExecUnconfined
 	}
 	_, cerr := conn.CreateFlags(ctx, target, project, env, createFlags)
-	conn.Close()
+	releaseConn(conn)
 	if cerr != nil {
 		return nil, fmt.Errorf("sandbox: %w", cerr)
 	}
@@ -361,7 +374,7 @@ func (s *Sandbox) streamTar(ctx context.Context, argv []string, root string) err
 	if err != nil {
 		return err
 	}
-	defer conn.Close()
+	defer releaseConn(conn)
 	ed, err := conn.Exec(ctx, vmwire.BrokerRequest{Binding: s.cfg.Binding,
 		Target: s.target, Operation: vmwire.ExecSandbox,
 		Exec: &vmwire.ExecRequest{Stdin: 1, Stdout: 2, Stderr: 3, Cwd: "",
@@ -530,7 +543,7 @@ func (s *Sandbox) materializeFiles(ctx context.Context, spec proc.Spec, argv []s
 				{ID: 3, Capacity: 16384, Direction: vmwire.WindowReceive},
 			})
 		if err != nil {
-			conn.Close()
+			releaseConn(conn)
 			return err
 		}
 		_ = ed.GrantCredit(ctx, 2, 8192)
@@ -548,7 +561,7 @@ func (s *Sandbox) materializeFiles(ctx context.Context, spec proc.Spec, argv []s
 			}
 		}
 		reply, rerr := ed.WaitReply(ctx, time.Now().Add(time.Minute))
-		conn.Close()
+		releaseConn(conn)
 		if rc != 0 || rerr != nil || reply.Outcome != vmwire.ReplySuccess || reply.ExitCode != 0 {
 			return fmt.Errorf("sandbox: materialize fd %d failed", i)
 		}
@@ -583,7 +596,7 @@ func (s *Sandbox) execShell(ctx context.Context, cmd string) error {
 	if err != nil {
 		return err
 	}
-	defer conn.Close()
+	defer releaseConn(conn)
 	// The script rides the stdin lane, not argv: exec requests cap at
 	// MaxExecBytes, which a large manifest's mkdir/ln provisioning exceeds.
 	ed, err := conn.Exec(ctx, vmwire.BrokerRequest{Binding: s.cfg.Binding,
@@ -953,7 +966,7 @@ func (s *Sandbox) Spawn(spec proc.Spec) (proc.Process, error) {
 			{ID: 3, Capacity: 16384, Direction: vmwire.WindowReceive},
 		})
 	if err != nil {
-		conn.Close()
+		releaseConn(conn)
 		return nil, err
 	}
 	return newRemoteProcess(ed, spec, conn, stdinF, outF, errF)
@@ -978,7 +991,7 @@ func (s *Sandbox) guestExec(argv []string, stdin []byte) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer conn.Close()
+	defer releaseConn(conn)
 	ed, err := conn.Exec(ctx, vmwire.BrokerRequest{Binding: s.cfg.Binding,
 		Target: s.target, Operation: vmwire.ExecSandbox,
 		Exec: &vmwire.ExecRequest{Stdin: 1, Stdout: 2, Stderr: 3, Cwd: "",
@@ -1064,7 +1077,7 @@ func (s *Sandbox) diff() ([]types.Change, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer conn.Close()
+	defer releaseConn(conn)
 	return conn.DiffEntries(context.Background(), s.target, s.cfg.Policy.Baseline)
 }
 
@@ -1117,7 +1130,7 @@ func (s *Sandbox) Commit(ctx context.Context, name string) error {
 	if err != nil {
 		return err
 	}
-	defer conn.Close()
+	defer releaseConn(conn)
 	reply, err := conn.Commit(ctx, s.target, name)
 	if err != nil {
 		return err
@@ -1280,7 +1293,7 @@ func (s *Sandbox) fetchEntry(ctx context.Context, rel string) ([]byte, uint32, s
 	if err != nil {
 		return nil, 0, "", false, err
 	}
-	defer conn.Close()
+	defer releaseConn(conn)
 	return conn.Fetch(ctx, s.target, s.wsPath()+"/"+rel)
 }
 
@@ -1368,7 +1381,7 @@ func (s *Sandbox) Close() error {
 	if err != nil {
 		return err
 	}
-	defer conn.Close()
+	defer releaseConn(conn)
 	_, err = conn.Destroy(context.Background(), s.target)
 	return err
 }
@@ -1414,7 +1427,7 @@ func newRemoteProcess(ed *vmclient.ExecData, spec proc.Spec, conn *vmclient.Conn
 // waits for settlement plus the completion reply.
 func (p *remoteProcess) pump(stdinF, outF, errF *os.File) {
 	defer close(p.done)
-	defer p.conn.Close()
+	defer releaseConn(p.conn)
 	defer func() {
 		for _, f := range []*os.File{stdinF, outF, errF} {
 			if f != nil {
@@ -1492,7 +1505,9 @@ func (p *remoteProcess) pump(stdinF, outF, errF *os.File) {
 				}
 			}
 		}
-		_ = p.edCall(func() error { return sendRetry(ctx, p.ed, func(c context.Context) error { return p.ed.SendEnd(c, 1) }, deliver) })
+		_ = p.edCall(func() error {
+			return sendRetry(ctx, p.ed, func(c context.Context) error { return p.ed.SendEnd(c, 1) }, deliver)
+		})
 	}()
 	// A terminal reply ends the data phase pre-settlement — WaitReply
 	// drains it from the session stash. The stash check is the loop bound
@@ -1603,7 +1618,7 @@ func (p *remoteProcess) Signal(sig syscall.Signal) error {
 	err := p.edCall(func() error { return p.ed.SendSignal(ctx, guest) })
 	cancel()
 	if err != nil && p.conn != nil {
-		p.conn.Close()
+		releaseConn(p.conn)
 	}
 	return nil
 }
@@ -1684,9 +1699,9 @@ func selected(p string, sel []string) bool {
 	return false
 }
 
-// Template is the warm-pool analogue: it carries the frontend's resource
-// and env policy into the guest contract. Until pooling lands it creates
-// one serialized session per Sandbox.
+// Template carries the frontend's resource and env policy into the guest
+// contract; its sandboxes check out serialized sessions from the warm
+// connPool like everything else.
 type TemplateConfig struct {
 	Env       bool
 	Self      bool

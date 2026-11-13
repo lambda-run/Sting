@@ -243,10 +243,13 @@ static void ws_path(const st_sandbox *sb, char *out, size_t n)
 	snprintf(out, n, "%s/ws-%s", ws_root, sb->target_hex);
 }
 
-/* Open one serialized session for an operation; callers close it. */
+/* Check out one serialized session for an operation — a warm pooled conn
+ * for this deployment when the pool has one, else a fresh connect; callers
+ * release it with st_vmclient_put. The dial/TLS/hello/admission chain runs
+ * once per conn instead of once per op. */
 static st_vmclient *sandbox_conn(const st_sandbox *sb)
 {
-	st_vmclient *c = st_vmclient_connect(&sb->cfg);
+	st_vmclient *c = st_vmclient_take(&sb->cfg);
 	return c;
 }
 
@@ -484,7 +487,7 @@ static int env_op(st_sandbox *sb, uint8_t op, const char *name)
 	req.body.name = (st_vmrequest_bytes){(const uint8_t *)name, strlen(name)};
 	st_vmreply reply;
 	int rc = admit_control(c, &req, &reply);
-	st_vmclient_close(c);
+	st_vmclient_put(c);
 	/* A failed LOAD/COMMIT parks its reason in the target's env sidecar
 	 * like ManageEnv — the reply carries only the outcome. */
 	if (rc < 0)
@@ -664,8 +667,8 @@ static st_sandbox *env_sandbox_mode(const st_config *conf, const char *env, bool
 	sb->no_net = !conf->sandbox.network;
 	sb->unconfined = unconf;
 	sb->cfg.identity = &sb->id;
-	/* Per-op conns: one admit consumes the session, so LOAD and CREATE each
-	 * open a fresh serialized session. */
+	/* Per-op conns come from the warm pool: a completed admit leaves the
+	 * session live, so LOAD and CREATE may share one pooled conn. */
 	if (env && *env && env_op(sb, ST_VMREQUEST_LOAD, env) < 0) {
 		free_identity(&sb->id);
 		free(sb);
@@ -683,7 +686,7 @@ static st_sandbox *env_sandbox_mode(const st_config *conf, const char *env, bool
 	st_vmrequest cre = mkreq(sb, ST_VMREQUEST_CREATE);
 	st_vmreply reply;
 	int ok = admit_control(c, &cre, &reply);
-	st_vmclient_close(c);
+	st_vmclient_put(c);
 	if (ok < 0) {
 		free_identity(&sb->id);
 		free(sb);
@@ -821,7 +824,7 @@ static int env_interactive(st_sandbox *sb, char *const argv[])
 		free(envp);
 	}
 	if (!ex) {
-		st_vmclient_close(c);
+		st_vmclient_put(c);
 		return -1;
 	}
 	st_vmexec_sendq_grant(ex, 2, ST_VMWINDOW_MAX);
@@ -875,7 +878,7 @@ static int env_interactive(st_sandbox *sb, char *const argv[])
 	st_vmreply reply;
 	st_vmexec_reply(ex, &reply);
 	st_vmexec_close(ex);
-	st_vmclient_close(c);
+	st_vmclient_put(c);
 	return reply_status(&reply);
 }
 
@@ -1212,7 +1215,7 @@ static int upload_exec(st_sandbox *sb, const char *cmd, int (*stream)(st_vmexec 
 	sh_exec(&req, cmd);
 	st_vmexec *ex = st_vmclient_exec(c, &req, exec_lanes, 3);
 	if (!ex) {
-		st_vmclient_close(c);
+		st_vmclient_put(c);
 		return -1;
 	}
 	st_vmexec_sendq_grant(ex, 2, ST_VMWINDOW_MAX);
@@ -1252,7 +1255,7 @@ static int upload_exec(st_sandbox *sb, const char *cmd, int (*stream)(st_vmexec 
 	    (reply.outcome != ST_VMREPLY_SUCCESS || reply.termination != ST_VMREPLY_EXITED || reply.exit_code != 0))
 		rc = 1;
 	st_vmexec_close(ex);
-	st_vmclient_close(c);
+	st_vmclient_put(c);
 	return rc;
 }
 
@@ -1692,7 +1695,7 @@ st_sandbox *st_sandbox_new(const char *lower, const st_sandbox_opts *opts)
 			return NULL;
 		}
 	}
-	st_vmclient *c = st_vmclient_connect(&sb->cfg);
+	st_vmclient *c = sandbox_conn(sb);
 	if (!c) {
 		free_identity(&sb->id);
 		free(sb);
@@ -1703,16 +1706,16 @@ st_sandbox *st_sandbox_new(const char *lower, const st_sandbox_opts *opts)
 	st_vmrequest req = mkreq(sb, ST_VMREQUEST_CREATE);
 	st_vmreply reply;
 	if (admit_control(c, &req, &reply) < 0) {
-		st_vmclient_close(c);
+		st_vmclient_put(c);
 		free_identity(&sb->id);
 		free(sb);
 		return NULL;
 	}
-	st_vmclient_close(c);
-	/* Upload the host project (each exec opens a fresh conn); env-mode
-	 * workspaces run on the env's tree instead. A failed upload still owes
-	 * the guest a Destroy — without it the created sandbox survives until
-	 * the broker's lease TTL reaps it. */
+	st_vmclient_put(c);
+	/* Upload the host project (each exec checks out a session for its
+	 * data phase); env-mode workspaces run on the env's tree instead. A
+	 * failed upload still owes the guest a Destroy — without it the
+	 * created sandbox survives until the broker's lease TTL reaps it. */
 	if (!sb->is_env && sandbox_upload(sb) < 0) {
 		st_sandbox_free(sb);
 		return NULL;
@@ -1921,7 +1924,7 @@ static pid_t spawn_shell(st_sandbox *sb, char *const argv[], char *const envp[],
 			st_vmexec_sendq_grant(ux, 2, ST_VMWINDOW_MAX); st_vmexec_sendq_grant(ux, 3, ST_VMWINDOW_MAX);
 			lseek(f, 0, SEEK_SET);
 			if (send_credit(ux, f, NULL, 0) < 0) {
-				st_vmexec_close(ux); st_vmclient_close(c); continue;
+				st_vmexec_close(ux); st_vmclient_put(c); continue;
 			}
 			st_vmexec_sendq_end(ux, 1);
 			while (!st_vmexec_settled(ux)) { st_vmdata2_event ev; int prc = st_vmexec_poll(ux, &ev); if (prc < 0) break; if (prc == 1) continue; if (ev.kind == ST_VMWIRE_REPLY) break; if (ev.kind == ST_VMWIRE_END) st_vmexec_sendq_drained(ux, ev.channel); }
@@ -1929,7 +1932,7 @@ static pid_t spawn_shell(st_sandbox *sb, char *const argv[], char *const envp[],
 			st_vmreply rp; st_vmexec_reply(ux, &rp);
 			st_vmexec_close(ux);
 		}
-		st_vmclient_close(c);
+		st_vmclient_put(c);
 		/* Rewrite "/dev/fd/<i>" and "/proc/self/fd/<i>" refs in av to gpath. */
 		char pat1[40], pat2[40];
 		snprintf(pat1, sizeof pat1, "/dev/fd/%d", i);
@@ -1967,7 +1970,9 @@ static pid_t spawn_shell(st_sandbox *sb, char *const argv[], char *const envp[],
 			if (!keep)
 				close(fd);
 		}
-		st_vmclient *c = sandbox_conn(sb);
+		/* A fresh conn, never the pool: the child's inherited pool state
+		 * (mutex, idle conns on just-swept fds) is untrusted after fork. */
+		st_vmclient *c = st_vmclient_connect(&sb->cfg);
 		if (!c) _exit(1);
 		char **nav = calloc(64, sizeof *nav);
 		nav[0] = "/sbin/sting-sh";
@@ -2119,7 +2124,7 @@ static pid_t spawn_shell(st_sandbox *sb, char *const argv[], char *const envp[],
 		st_buf_free(&outq);
 		st_buf_free(&stateq);
 		st_vmexec_close(ex);
-		st_vmclient_close(c);
+		st_vmclient_close(c); /* raw connect above; the pool is untrusted post-fork */
 		_exit(reply.outcome == ST_VMREPLY_SUCCESS ? 0 : 1);
 	}
 	for (size_t i = 0; i < nargv; i++)
@@ -2146,13 +2151,13 @@ pid_t st_sandbox_spawn(void *ud, char *const argv[], char *const envp[], const c
 	ws_path(sb, ws, sizeof ws);
 	st_vmrequest req = mkreq(sb, ST_VMREQUEST_EXEC);
 	if (spawn_exec(&req, sb, argv, envp, dir) < 0) {
-		st_vmclient_close(c);
+		st_vmclient_put(c);
 		st_seterr("sandbox: spawn dir outside the project");
 		return -1;
 	}
 	st_vmexec *ex = st_vmclient_exec(c, &req, exec_lanes, 3);
 	if (!ex) {
-		st_vmclient_close(c);
+		st_vmclient_put(c);
 		return -1;
 	}
 	st_vmexec_sendq_grant(ex, 2, ST_VMWINDOW_MAX);
@@ -2219,7 +2224,7 @@ pid_t st_sandbox_spawn(void *ud, char *const argv[], char *const envp[], const c
 	st_vmreply reply;
 	st_vmexec_reply(ex, &reply);
 	st_vmexec_close(ex);
-	st_vmclient_close(c);
+	st_vmclient_put(c);
 	/* The guest child already ran to completion (a synchronous exec);
 	 * callers waitpid on the returned pid. Fork a proxy child that exits
 	 * with the exec's outcome so waitpid reports it truthfully. */
@@ -2263,10 +2268,10 @@ int st_sandbox_diff(st_sandbox *sb, st_change **out, size_t *n_out)
 	st_vmrequest req = mkreq(sb, ST_VMREQUEST_DIFF);
 	st_vmreply reply;
 	if (admit_control(c, &req, &reply) < 0) {
-		st_vmclient_close(c);
+		st_vmclient_put(c);
 		return -1;
 	}
-	st_vmclient_close(c);
+	st_vmclient_put(c);
 	/* Read the sidecar over a fresh session — real argv, no shell quoting. */
 	char sidecar[700];
 	snprintf(sidecar, sizeof sidecar, "/var/sting/pub/diff-%s.json", sb->target_hex);
@@ -2278,7 +2283,7 @@ int st_sandbox_diff(st_sandbox *sb, st_change **out, size_t *n_out)
 	spawn_exec(&req2, sb, catargs, NULL, "");
 	st_buf json = {0};
 	int rc = st_vmclient_exec_capture(c, &req2, exec_lanes, 3, &json);
-	st_vmclient_close(c);
+	st_vmclient_put(c);
 	if (rc != 0 || !json.n) {
 		st_buf_free(&json);
 		return -1;
@@ -2417,7 +2422,7 @@ static int fetch_entry(st_sandbox *sb, const char *rel, st_buf *out,
 	sh_exec(&req, cmd.p);
 	int rc = st_vmclient_exec_capture(c, &req, exec_lanes, 3, out);
 	st_buf_free(&cmd);
-	st_vmclient_close(c);
+	st_vmclient_put(c);
 	if (rc != 0 || out->n == 0)
 		return -1;
 	char *nl = memchr(out->p, '\n', out->n);
@@ -2686,7 +2691,7 @@ void st_sandbox_free(st_sandbox *sb)
 		st_vmrequest req = mkreq(sb, ST_VMREQUEST_DESTROY);
 		st_vmreply reply;
 		admit_control(c, &req, &reply);
-		st_vmclient_close(c);
+		st_vmclient_put(c);
 	}
 	for (size_t i = 0; i < sb->n_manifest; i++) {
 		free(sb->manifest[i].path);
@@ -2735,11 +2740,11 @@ int st_sandbox_guest_exec(st_sandbox *sb, char *const argv[], const uint8_t *std
 			free(envp[i]);
 		free(envp);
 	}
-	if (!ex) { st_vmclient_close(c); return -1; }
+	if (!ex) { st_vmclient_put(c); return -1; }
 	st_vmexec_sendq_grant(ex, 2, ST_VMWINDOW_MAX); st_vmexec_sendq_grant(ex, 3, ST_VMWINDOW_MAX);
 	if (stdin_data && stdin_n && send_credit(ex, -1, stdin_data, stdin_n) < 0) {
 		st_vmexec_close(ex);
-		st_vmclient_close(c);
+		st_vmclient_put(c);
 		st_seterr("sandbox: could not feed the exec's stdin");
 		return -1;
 	}
@@ -2770,7 +2775,7 @@ int st_sandbox_guest_exec(st_sandbox *sb, char *const argv[], const uint8_t *std
 	st_vmreply reply;
 	st_vmexec_reply(ex, &reply);
 	st_vmexec_close(ex);
-	st_vmclient_close(c);
+	st_vmclient_put(c);
 	return reply_status(&reply);
 }
 
@@ -2940,7 +2945,7 @@ static void env_op_error(st_sandbox *sb)
 			st_arena_free(a);
 		}
 		st_buf_free(&json);
-		st_vmclient_close(c);
+		st_vmclient_put(c);
 	}
 	st_sandbox_free(th);
 }
@@ -2966,7 +2971,7 @@ static st_json *env_doc(const st_config *conf, uint8_t op, uint8_t action,
 	}
 	st_vmreply reply;
 	int arc = admit_control(c, &req, &reply);
-	st_vmclient_close(c);
+	st_vmclient_put(c);
 	char admit_err[256] = {0};
 	if (arc < 0)
 		snprintf(admit_err, sizeof admit_err, "%s", st_errmsg());
@@ -2984,7 +2989,7 @@ static st_json *env_doc(const st_config *conf, uint8_t op, uint8_t action,
 	spawn_exec(&req2, sb, catargs, NULL, "");
 	st_buf json = {0};
 	int rc = st_vmclient_exec_capture(c, &req2, exec_lanes, 3, &json);
-	st_vmclient_close(c);
+	st_vmclient_put(c);
 	if (rc != 0 || !json.n) {
 		st_buf_free(&json);
 		goto fail;
@@ -3985,7 +3990,7 @@ int st_build_close(st_build *b)
 		st_vmexec_close(b->ex);
 	}
 	if (b->conn)
-		st_vmclient_close(b->conn);
+		st_vmclient_put(b->conn);
 	if (b->sb)
 		st_sandbox_free(b->sb);
 	for (size_t i = 0; i < b->n_seen; i++)

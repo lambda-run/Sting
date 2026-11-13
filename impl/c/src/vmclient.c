@@ -7,9 +7,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <errno.h>
+#include <stdio.h>
 #include <unistd.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <pthread.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include "sting/vmclient.h"
@@ -19,6 +21,7 @@
 #include "sting/vmready2.h"
 #include "sting/vmhello2.h"
 #include "sting/vmtls_loop.h"
+#include "sting/http.h"
 #include "vmdata2_private.h"
 #include "vmwindows_private.h"
 #include "sting/loop.h"
@@ -32,7 +35,10 @@ struct st_vmclient {
 	st_vmhello_binding binding;
 	st_vmrequest_policy policy;
 	uint8_t target[16];
+	uint8_t key[32]; /* deployment identity from vmclient_key; set at connect */
 };
+
+static void vmclient_key(const st_vmclient_config *cfg, uint8_t out[32]);
 
 typedef struct st_vmexec_txq st_vmexec_txq;
 
@@ -194,6 +200,7 @@ st_vmclient *st_vmclient_connect(const st_vmclient_config *cfg)
 	/* The grant's contract must equal the negotiated sandbox contract the
 	 * session admitted — carry it for admission's exact-equality check. */
 	c->policy.contract = rj.stream->agreement.sandbox;
+	vmclient_key(cfg, c->key);
 	return c;
 }
 
@@ -243,8 +250,8 @@ static int admit(st_vmclient *c, const st_vmrequest *op,
 		 const st_vmwindows_channel *lanes, size_t nlanes,
 		 st_vmexec **exec_out)
 {
-	if (!c->ac) {
-		st_seterr("vmclient: no session (exec consumed it)");
+	if (!c->ac || !st_vmadmission_client2_live(c->ac)) {
+		st_seterr("vmclient: no live session");
 		return -1;
 	}
 	st_vmreceive_grant g = { .policy = c->policy,
@@ -697,8 +704,11 @@ int st_vmexec_reply(st_vmexec *ex, st_vmreply *out)
 }
 
 /* A non-channel admit plus its operation reply: admit() leaves the
- * admission client holding the session; take it, run st_vmreply2 for the
- * completed reply, then relinquish the session for any serialized next op. */
+ * admission client holding the session; the reply exchange owns it for the
+ * completed reply, then the client re-attaches it so the next serialized
+ * op — or the warm pool — reuses the same authenticated session. Only a
+ * cleanly completed exchange reaches the re-attach; anything else fences
+ * and drops the session like before. */
 int st_vmclient_admit(st_vmclient *c, const st_vmrequest *op, st_vmreply *out)
 {
 	if (admit(c, op, NULL, 0, NULL) < 0)
@@ -707,26 +717,21 @@ int st_vmclient_admit(st_vmclient *c, const st_vmrequest *op, st_vmreply *out)
 		st_seterr("vmclient: admit left no session for the reply");
 		return -1;
 	}
-	/* st_vmreply2 wants the admitted agreement for association; take_session
-	 * frees the client shell but leaves its records — including the
-	 * agreement — owned by the caller. Pass it to the reply owner and free
-	 * it ourselves after. */
+	/* st_vmreply2 borrows the last record's agreement for association and
+	 * owns the session while the reply is read; detach (not take_session)
+	 * keeps the client shell and its ledger — and the agreement — for the
+	 * session's return. */
 	const st_vmagreement2 *ag = st_vmadmission_client2_agreement(c->ac);
-	st_vmchannels2 *sess = st_vmadmission_client2_take_session(c->ac);
-	c->ac = NULL;
-	c->sess = NULL;
-	/* The session owns the shared TLS stream; freeing it later (directly or
-	 * via the reply owner) releases the TLS, so the client must not. */
-	c->tls = NULL;
+	st_vmchannels2 *sess = st_vmadmission_client2_detach_session(c->ac);
 	if (!sess || !ag) {
-		if (sess)
+		if (sess && st_vmadmission_client2_attach_session(c->ac, sess) < 0)
 			st_vmchannels2_free(sess);
 		return -1;
 	}
 	st_vmreply2 *r = st_vmreply2_new_session(sess, ag, 0);
 	if (!r) {
-		st_vmchannels2_free(sess);
-		st_vmagreement2_free((st_vmagreement2 *)ag);
+		if (st_vmadmission_client2_attach_session(c->ac, sess) < 0)
+			st_vmchannels2_free(sess);
 		return -1;
 	}
 	reply_job j = {0};
@@ -734,14 +739,24 @@ int st_vmclient_admit(st_vmclient *c, const st_vmrequest *op, st_vmreply *out)
 	if (!p || drive(c->loop) < 0 || j.calls != 1) {
 		st_vmreply2_pending_free(p);
 		st_vmreply2_free(r);
-		st_vmagreement2_free((st_vmagreement2 *)ag);
 		return -1;
 	}
 	st_vmreply2_pending_free(p);
-	st_vmreply2_free(r);
-	st_vmagreement2_free((st_vmagreement2 *)ag);
-	if (j.result != ST_VMREPLY2_RECEIVED)
+	if (j.result != ST_VMREPLY2_RECEIVED) {
+		/* The reply exchange fences the session on failure; free closes
+		 * it, and the client stays session-less. */
+		st_vmreply2_free(r);
 		return -1;
+	}
+	sess = st_vmreply2_take_session(r);
+	st_vmreply2_free(r);
+	if (!sess || st_vmadmission_client2_attach_session(c->ac, sess) < 0) {
+		if (sess)
+			st_vmchannels2_free(sess);
+		st_vmadmission_client2_free(c->ac);
+		c->ac = NULL;
+		return -1;
+	}
 	if (out)
 		*out = j.reply;
 	return 0;
@@ -820,4 +835,176 @@ int st_vmclient_exec_capture(st_vmclient *c, const st_vmrequest *op,
 	st_vmexec_close(ex);
 	return reply.outcome == ST_VMREPLY_SUCCESS && reply.termination == ST_VMREPLY_EXITED
 		? reply.exit_code : -1;
+}
+
+/* ---- warm session pool ----
+ * connect's dial + mutual-TLS + hello + session negotiation is the
+ * expensive part of a sandbox op, and a completed non-exec admit leaves
+ * the serialized session live. The pool keeps a bounded set of those
+ * authenticated conns warm, keyed by the deployment identity they were
+ * dialled for, so a redeployed broker never receives a stale session.
+ * Checkout is exclusive — one conn serves one serialized op (or one
+ * exec's whole data phase) at a time. Mirrors Go vmclient.Pool. */
+
+#define VMCLIENT_POOL_CAP 4
+/* Idle bound below the broker's three-second lease handover: a pooled conn
+ * still pins its binding's one live lease, and a foreign process's Issue
+ * must not wait out the handover for it. */
+#define VMCLIENT_POOL_IDLE_NS 1500000000LL
+/* A take waits briefly for a checked-out conn's return: under the broker's
+ * one-lease-per-binding a concurrent fresh dial would deadlock on the live
+ * lease, so same-process checkout serializes through the pool. */
+#define VMCLIENT_POOL_WAIT_NS 500000000LL
+
+static struct {
+	pthread_mutex_t mu;
+	pthread_cond_t wake;
+	struct { uint8_t key[32]; st_vmclient *conn; int64_t deadline; }
+		idle[VMCLIENT_POOL_CAP];
+	int n;
+} vmclient_pool = { PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, {{0}}, 0 };
+
+/* The deployment identity a warm session may serve: the dial socket, the
+ * pinned TLS material, the session binding and every deployment-level
+ * field a request is charged against. The per-sandbox target instance
+ * (target's low half) is deliberately absent — the wire binds the
+ * namespace's high half only, and take() rebinds the checkout's own
+ * instance policy. Mirrors Go poolKey. */
+static void vmclient_key(const st_vmclient_config *cfg, uint8_t out[32])
+{
+	st_digest_ctx *h = st_digest_new(ST_SHA256);
+	if (!h) {
+		memset(out, 0, 32);
+		return;
+	}
+	const st_vmtls_identity *id = cfg->identity;
+	uint32_t z = 0;
+	st_digest_update(h, cfg->sock, strlen(cfg->sock) + 1);
+	if (id) {
+		st_digest_update(h, id->certificate, id->certificate_n);
+		st_digest_update(h, &z, 1);
+		st_digest_update(h, id->private_key, id->private_key_n);
+		st_digest_update(h, &z, 1);
+		st_digest_update(h, id->peer_certificate, id->peer_certificate_n);
+		st_digest_update(h, &z, 1);
+		st_digest_update(h, id->peer_name, id->peer_name ? strlen(id->peer_name) + 1 : 0);
+	}
+	st_digest_update(h, &cfg->binding, sizeof cfg->binding);
+	st_digest_update(h, cfg->target, 8);
+	st_digest_update(h, cfg->project, 32);
+	st_digest_update(h, cfg->environment, 32);
+	st_digest_update(h, cfg->baseline, 32);
+	uint32_t w;
+	w = cfg->memory;         st_digest_update(h, &w, 4);
+	w = cfg->pids;           st_digest_update(h, &w, 4);
+	w = cfg->channel_budget; st_digest_update(h, &w, 4);
+	st_digest_update(h, &cfg->allowed, 1);
+	st_digest_final(h, out);
+	st_digest_free(h);
+}
+
+/* Rebind the conn's retained policy at the checkout's config: the pool key
+ * guarantees every deployment-level field already matches; what differs is
+ * the per-sandbox target instance. The negotiated contract carries over —
+ * it is admission-checked against the session's agreement, not a digest. */
+static void vmclient_rebind(st_vmclient *c, const st_vmclient_config *cfg)
+{
+	memcpy(c->target, cfg->target, 16);
+	c->policy.binding = cfg->binding;
+	memcpy(c->policy.target, cfg->target, 16);
+	memcpy(c->policy.project, cfg->project, 32);
+	memcpy(c->policy.environment, cfg->environment, 32);
+	memcpy(c->policy.baseline, cfg->baseline, 32);
+	c->policy.allowed = cfg->allowed ? cfg->allowed : ST_VMREQUEST_ALL;
+}
+
+int st_vmclient_healthy(st_vmclient *c)
+{
+	return c && c->ac && st_vmadmission_client2_live(c->ac);
+}
+
+/* Evict entry i — the caller holds the pool mutex; the close runs after
+ * unlocking so a conn teardown can never block a waiting take. */
+static void pool_reap(int i)
+{
+	st_vmclient *w = vmclient_pool.idle[i].conn;
+	vmclient_pool.idle[i] = vmclient_pool.idle[--vmclient_pool.n];
+	pthread_mutex_unlock(&vmclient_pool.mu);
+	st_vmclient_close(w);
+	pthread_mutex_lock(&vmclient_pool.mu);
+}
+
+st_vmclient *st_vmclient_take(const st_vmclient_config *cfg)
+{
+	if (!cfg)
+		return NULL;
+	uint8_t key[32];
+	vmclient_key(cfg, key);
+	int64_t deadline = st_mono_ns() + VMCLIENT_POOL_WAIT_NS;
+	pthread_mutex_lock(&vmclient_pool.mu);
+	for (;;) {
+		st_vmclient *taken = NULL;
+		int i = 0;
+		while (i < vmclient_pool.n) {
+			if (st_mono_ns() >= vmclient_pool.idle[i].deadline ||
+			    !st_vmclient_healthy(vmclient_pool.idle[i].conn)) {
+				pool_reap(i);
+				continue;
+			}
+			if (!taken && !memcmp(vmclient_pool.idle[i].key, key, 32)) {
+				taken = vmclient_pool.idle[i].conn;
+				vmclient_pool.idle[i] = vmclient_pool.idle[--vmclient_pool.n];
+				continue;
+			}
+			i++;
+		}
+		if (taken) {
+			pthread_mutex_unlock(&vmclient_pool.mu);
+			vmclient_rebind(taken, cfg);
+			return taken;
+		}
+		if (st_mono_ns() >= deadline)
+			break;
+		struct timespec ts;
+		clock_gettime(CLOCK_REALTIME, &ts);
+		ts.tv_nsec += 20000000; /* 20ms slices like the Go select loop */
+		if (ts.tv_nsec >= 1000000000) {
+			ts.tv_sec++;
+			ts.tv_nsec -= 1000000000;
+		}
+		pthread_cond_timedwait(&vmclient_pool.wake, &vmclient_pool.mu, &ts);
+	}
+	pthread_mutex_unlock(&vmclient_pool.mu);
+	return st_vmclient_connect(cfg);
+}
+
+void st_vmclient_put(st_vmclient *c)
+{
+	if (!c)
+		return;
+	pthread_mutex_lock(&vmclient_pool.mu);
+	/* Reap expired/dead entries first so a burst cannot hit the cap on
+	 * conns that are already gone. */
+	int i = 0;
+	while (i < vmclient_pool.n) {
+		if (st_mono_ns() >= vmclient_pool.idle[i].deadline ||
+		    !st_vmclient_healthy(vmclient_pool.idle[i].conn))
+			pool_reap(i);
+		else
+			i++;
+	}
+	uint8_t zero[32] = {0};
+	if (vmclient_pool.n < VMCLIENT_POOL_CAP && memcmp(c->key, zero, 32) &&
+	    st_vmclient_healthy(c)) {
+		vmclient_pool.idle[vmclient_pool.n].conn = c;
+		memcpy(vmclient_pool.idle[vmclient_pool.n].key, c->key, 32);
+		vmclient_pool.idle[vmclient_pool.n].deadline =
+			st_mono_ns() + VMCLIENT_POOL_IDLE_NS;
+		vmclient_pool.n++;
+		pthread_cond_signal(&vmclient_pool.wake);
+		pthread_mutex_unlock(&vmclient_pool.mu);
+		return;
+	}
+	pthread_mutex_unlock(&vmclient_pool.mu);
+	st_vmclient_close(c);
 }
