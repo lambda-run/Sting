@@ -1,53 +1,48 @@
 # Sting
 
-An agent harness that kills slop. Sting is an inverted terminal: every line you type goes to a coding agent, unless it is valid Bash, in which case it runs directly in your real, persistent shell.
+**Fix a failing test without leaving your Bash prompt.**
 
-```
-if (valid_bash(line)) { run(line); return }   # decided from a full Bash AST + command resolution
-llm(line)                                      # agent in a RAM sandbox, completion proven to a judge
-```
+Type a command and Bash runs it. Type a request and a coding agent works on a scratch copy of your project. Sting checks the fix against the original code, and you choose which files to bring back.
 
-## New to Sting? Start here
+**[▶ Watch the demo · 24s MP4](docs/media/terminal.mp4?raw=1)** · [Try it on Linux](#try-it-on-linux) · [Explore the sample project](bench/harnesses/tasks/T5/repo)
 
-Sting is a terminal that also has an AI coding assistant built in. You don't switch modes or open a chat window: you type into one prompt, and Sting works out what you meant.
+[![A test run reports three errors. The prompt changes from Bash to the agent, the judge checks the fix, and the developer applies cfg.py and reruns all five tests.](docs/media/terminal.gif)](docs/media/terminal.mp4?raw=1)
 
-![When you press Enter, Sting checks whether the line is a real shell command. If it is, it runs in your shell like any terminal. If not, an AI agent does it in a safe copy of your project.](docs/img/what-happens.svg)
+*Scripted walkthrough of the [parser task](bench/harnesses/tasks/T5/task.txt). The before-and-after test results are real. The agent exchange and judge verdict are illustrative.*
 
-- **Type a command** (`ls`, `git status`, `npm test`, `cd src`) and it runs in your normal shell. Your aliases, history and current folder all stay as they are.
-- **Type a request in plain words** ("fix the failing test", "why is the build slow?") and an AI agent takes it on.
-- The prompt shows which way a line will go before you press Enter. To overrule it, start the line with `$ ` to force the shell, or press Alt-Enter to send it to the agent.
+## One prompt, from failure to fix
 
-### The agent can't break your project
+| What you type | What happens |
+| --- | --- |
+| `python3 -m unittest -q` | A green `$` means Bash will run the command. Your directory, aliases and shell variables stay with you. |
+| `Fix cfg.py using the rules in its docstring.` | A purple `?` means the agent will take the request. It can edit files and run tests in its own working copy. |
+| `/diff` | See which paths the agent changed. Sting’s judge also runs checks against the original and revised code. |
+| `/apply main cfg.py` | Copy just `cfg.py` from the main agent into your project. Rerun the tests in your shell. |
 
-![The agent edits and runs code in a scratch copy held in memory. A judge checks that the work really works and sends it back if not. You look at the changes with /diff and copy them into your project with /apply.](docs/img/safe-changes.svg)
+You see the route **before you press Enter**. Start a line with `$ ` to force Bash, or press **Alt+Enter** to send it to the agent. Commands you send to Bash act directly on your machine.
 
-1. The agent works in a **scratch copy** of your project held in memory, so it can edit files and run code without touching the real ones.
-2. When the agent says it's finished, a separate **judge** checks the work, for example by running tests before and after the change. If the work doesn't pass, the agent keeps going.
-3. Type **`/diff`** to see what changed. When you're happy, **`/apply`** copies the changes into your project. Until then, nothing on your disk changes.
+## Try it on Linux
 
-### Use one session from several terminals
-
-![You start Sting with a session name; your other terminals, including ssh logins as the same user, join with sting attach and share one shell and its agents.](docs/img/share-session.svg)
-
-Start Sting with a session name, `sting --session demo`, then join it from any other terminal with `sting attach demo`: a second window, a tmux pane, or an ssh login to the same machine. Only your own user account can join; Sting refuses other users. Every terminal sees the same screen and can type, and each line shows which terminal typed it. (`sting serve --session demo` runs a session with no screen of its own, for example on a server you only attach to.)
-
-### Try it
-
-Sting runs on Linux.
+The default build uses Go 1.26, Make, Bash and Bun 1.4.0. Agent sandboxes use Linux user namespaces and a systemd user session. See the [environment guide](spec/env.md) for how the working copies are built.
 
 ```sh
-git clone https://github.com/lambda-run/Sting && cd Sting
-make build                        # Go: ./bin/sting (also ./bin/sting-go)
-./bin/sting login claude           # or set ANTHROPIC_API_KEY
-./bin/sting                        # start typing
+git clone https://github.com/lambda-run/Sting.git
+cd Sting
+make build
+./bin/sting login claude
+./bin/sting
 ```
 
-Using ChatGPT/Codex or an OpenAI key instead? Sting uses a Claude model by default, so pick an OpenAI one when you start:
+Already have `ANTHROPIC_API_KEY` set? Skip the login step. For ChatGPT or Codex, run `./bin/sting login codex` and start with `./bin/sting --model openai/gpt-5.5`. You can also use `OPENAI_API_KEY` with an OpenAI model.
 
-```sh
-./bin/sting login codex            # or set OPENAI_API_KEY
-./bin/sting --model openai/gpt-5.5
-```
+## Try competing fixes or pick up a session elsewhere
+
+- **Try three fixes in parallel.** Run `/spawn 3 Fix the parser without changing its public API`. Each agent gets its own working copy. Use `/agents` to find the runs and `/diff` with an agent name to inspect the changed paths.
+- **Pick up the same session over SSH.** Start `sting --session demo`, then run `sting attach demo` from a second terminal on the same host under the same user account. Both terminals share the shell, transcript and agents.
+- **Use the terminal in a browser.** The [browser build](browser-linux/) boots Linux and Bash under WebAssembly and runs the native Go and C executables inside the guest.
+
+<details>
+<summary><strong>Commands, sign-in and installation</strong></summary>
 
 The root install ships coexisting `sting-go` and `sting-c`, the Go `sting` default, and one complete shared `sting-auth` package with `pi_natives.linux-x64-baseline.node` and `sting-auth.provenance.json`. Pinned Bun 1.4.0 builds the helper with embedded runtime and ESM bytecode; the complete unchanged native addon stays adjacent instead of being copied out of a giant embedded payload at startup. Installed users need neither Bun nor a separate oh-my-pi installation. Use `make install`: copying only an executable is not a complete package.
 
@@ -67,9 +62,27 @@ The root install ships coexisting `sting-go` and `sting-c`, the Go `sting` defau
 | Ctrl-C | Clear the line, stop the agent, or interrupt a command |
 | Ctrl-D | Quit (on an empty line) |
 
+</details>
+
+<details>
+<summary><strong>How routing, scratch copies and shared sessions work</strong></summary>
+
+![When you press Enter, Sting checks whether the line is a real shell command. If it is, it runs in your shell like any terminal. If not, an AI agent does it in a safe copy of your project.](docs/img/what-happens.svg)
+
+![The agent edits and runs code in a scratch copy held in memory. A judge checks that the work really works and sends it back if not. You look at the changes with /diff and copy them into your project with /apply.](docs/img/safe-changes.svg)
+
+![You start Sting with a session name; your other terminals, including ssh logins as the same user, join with sting attach and share one shell and its agents.](docs/img/share-session.svg)
+
 The diagrams are in [docs/img/](docs/img/). Open any `.excalidraw` file at [excalidraw.com](https://excalidraw.com) to edit it.
 
-The rest of this README is for people working on Sting itself.
+</details>
+
+## For developers
+
+[Protocol](spec/protocol.md) · [Input routing](spec/classify.md) · [Implementation guide](docs/implementations.md) · [Benchmark report](bench/harnesses/REPORT.md)
+
+<details>
+<summary><strong>Go and C implementations, shell behavior and configuration</strong></summary>
 
 ## Implementations
 
@@ -106,6 +119,11 @@ Both implementations follow [spec/](spec/README.md) and are checked against the 
 - **Hooks.** Ten hotkey slots (F1–F10, Alt-1..Alt-0), each a stack of `builtin:`, `shell:` or `llm:` actions, plus event hooks such as `shell.fail`, set in the `[hooks]` table of the configuration.
 - **Configuration.** TOML 1.1 ([spec/config.md](spec/config.md)), parsed by Sting's own decoder (passes the official `toml-test` suite): built-in defaults ([default-config.toml](spec/default-config.toml)), `$XDG_CONFIG_DIRS/sting/config.toml`, `~/.config/sting/config.toml`, `STING_MODEL`/`STING_*_BASE_URL`, `--set KEY=VALUE`, then command-line flags. Model, agent limits, judge, sandbox, provider endpoints, proxy, history and hooks; problems are reported per key (`file:line:col: error: …`) and never stop the shell. `sting config show` prints every effective value with its source, `sting config check` validates, `sting config init` writes the documented template.
 - **Token routing.** `sting proxy` serves `/v1/messages` and `/v1/responses` with subscription credentials injected, round-robin across accounts, per-request usage log.
+
+</details>
+
+<details>
+<summary><strong>Build options and the browser Linux runtime</strong></summary>
 
 ## Run
 
@@ -152,6 +170,11 @@ For isolated verification without reading a real user's credential files, run `b
 The selected default is `dlmalloc`, one guest CPU, JSPI/native Wasm longjmp, whole-build LTO, WasmFS and independently rebound native preboot. It favors measured sequential tool/I/O execution; the separately verified two-CPU profile has lower observed resume latency. [Repeated cold/resume medians and complete-runtime measurements](reference/ram-env/README.md#repeated-boot-measurements-and-selected-default), source/artifact pins and diagnostic limits are retained in [the browser evidence](reference/ram-env/browser-linux-results.json). These unpaid protocol checks are not paid model-quality or human-provider authorization results.
 
 The [follow-on optimization evidence](reference/ram-env/README.md#follow-on-wasm-linux-optimization-candidates) distinguishes demonstrated cache-transfer/compiled-size savings from unproven boot/CPU gains. JIT promotion stays at `1500`; lower thresholds increased compilation/cache churn. Required Linux services and dynamic restored-root preparation remain enabled.
+
+</details>
+
+<details>
+<summary><strong>Measurements, benchmark comparisons and limitations</strong></summary>
 
 ## Measured on this host
 
@@ -208,6 +231,11 @@ Judge v1 passed 3 (Go) and 5 (C) runs that failed the hidden tests; v3's differe
 
 macOS/Metal front end, ZFS-in-RAM backend (not needed: environments are content-addressed trees on tmpfs, see [reference/ram-env/README.md](reference/ram-env/README.md)), and the full-fidelity language layer for languages other than Bash described in the prior designs. "TMC's MetalX" from todo.md could not be identified (candidates in [reference/todo/README.md](reference/todo/README.md)); "NAC" is taken to be `arcee-ai/nac`.
 
+</details>
+
+<details>
+<summary><strong>Development checks and conformance tests</strong></summary>
+
 ## Development checks
 
 Go requires Go 1.26; C requires a C17 compiler and OpenSSL development headers.
@@ -229,3 +257,5 @@ the reported reasons. The CI workflow runs both implementations on every PR.
 See [the migration notes](docs/implementations.md) for source revisions and scope.
 
 The `unified_layout_integration` cohort in [the canonical evidence](reference/ram-env/canonical-adapter-results.json) records the root checks, complete root/focused installs and six fresh official Harbor success/failure/cancellation cases. All six passed independent full-root grading and official ATIF validation. Earlier standalone-layout cohorts remain separately labeled.
+
+</details>
