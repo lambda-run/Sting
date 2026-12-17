@@ -115,7 +115,8 @@ static void test_delegation(void)
 	expect(ARGS("sting", "--set", "a=b", "--config=x", "--set=c=d", "--config", "y", "-c", "echo \"$0|$*\"", "z",
 		    "--model"),
 	       NULL, 0, "z|--model\n", "");
-	expect(ARGS("sting", "-c", "shopt login_shell; echo $0"), NULL, 0, "login_shell    \toff\nbash\n", "");
+	/* Check the exit status (1 means off) because shopt output spacing varies by Bash version. */
+	expect(ARGS("sting", "-c", "echo \"$0\"; shopt -q login_shell"), NULL, 1, "bash\n", "");
 	/* A login shell (argv[0] with a dash, as login, sshd and tmux start it). */
 	expect(ARGS("-sting", "-c", "shopt -q login_shell && echo login; echo $0"), NULL, 0, "login\n-bash\n", "");
 	expect(ARGS("sting", "-lc", "shopt -q login_shell && echo login"), NULL, 0, "login\n", "");
